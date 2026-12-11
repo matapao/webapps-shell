@@ -121,7 +121,7 @@ func TestRenameMenuEntry(t *testing.T) {
 func TestShellName(t *testing.T) {
 	e := newShell(t)
 	e.s.namer.exe, e.s.namer.app = "", "" // the test's program is installed nowhere
-	if res, b := e.do("GET", "/shell/name", "", nil); res.StatusCode != 200 || b != `{"name":"WebApps"}`+"\n" {
+	if res, b := e.do("GET", "/shell/name", "", nil); res.StatusCode != 200 || b != `{"name":"WebApps","named":false}`+"\n" {
 		t.Fatalf("name: %d %q", res.StatusCode, b)
 	}
 	if res, b := e.do("PUT", "/shell/name", `{"name":"a/b"}`, nil); res.StatusCode != 422 || !strings.Contains(b, "can't have") {
@@ -130,7 +130,7 @@ func TestShellName(t *testing.T) {
 	if res, b := e.do("PUT", "/shell/name", `{"name":" Kontoret "}`, nil); res.StatusCode != 200 || !strings.Contains(b, `"Kontoret"`) {
 		t.Fatalf("named: %d %s", res.StatusCode, b)
 	}
-	if e.s.namer.Name() != "Kontoret" {
+	if e.s.namer.Name() != "Kontoret" || !e.s.namer.Named() {
 		t.Fatal("the name isn't kept")
 	}
 	app := map[string]string{"Authorization": "Bearer " + e.s.appToken("demo"), "Host": strings.TrimPrefix(e.s.appOrigin("demo"), "http://")}

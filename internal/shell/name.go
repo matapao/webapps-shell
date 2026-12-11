@@ -97,27 +97,26 @@ func (n *namer) Name() string {
 	return DefaultName
 }
 
-// Set keeps the name and gives it to where the shell is installed.
-func (n *namer) Set(name string) (string, error) {
-	name, err := checkName(name)
-	if err != nil {
-		return "", err
-	}
+// Named says whether the person has named it, even WebApps.
+func (n *namer) Named() bool {
+	return exists(filepath.Join(n.data, "name"))
+}
+
+// Set keeps a name checkName took, then gives it to where the shell is
+// installed; an error says why that didn't take it.
+func (n *namer) Set(name string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if err := n.give(name); err != nil {
-		return "", err
-	}
 	if err := os.WriteFile(filepath.Join(n.data, "name"), []byte(name+"\n"), 0o600); err != nil {
-		return "", err
+		return err
 	}
-	return name, nil
+	return n.give(name)
 }
 
 // Apply gives the kept name to where the shell is installed, as it starts:
 // none until the person names it.
 func (n *namer) Apply() error {
-	if _, err := os.Stat(filepath.Join(n.data, "name")); err != nil {
+	if !n.Named() {
 		return nil
 	}
 	n.mu.Lock()
@@ -254,7 +253,7 @@ func (s *shell) nameRoutes(mux *http.ServeMux) {
 			http.NotFound(w, r)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"name": s.namer.Name()})
+		writeJSON(w, 200, map[string]any{"name": s.namer.Name(), "named": s.namer.Named()})
 	}))
 	mux.HandleFunc("PUT /shell/name", s.guard(func(w http.ResponseWriter, r *http.Request) {
 		if callerOf(r) != "" {
@@ -268,11 +267,17 @@ func (s *shell) nameRoutes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]any{"error": "the body is {\"name\": …}"})
 			return
 		}
-		name, err := s.namer.Set(body.Name)
+		name, err := checkName(body.Name)
 		if err != nil {
 			writeJSON(w, 422, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]any{"name": name})
+		// The name is kept even when its icon on the computer can't take it (an app only an administrator
+		// renames): the person is told why.
+		answer := map[string]any{"name": name}
+		if err := s.namer.Set(name); err != nil {
+			answer["error"] = err.Error()
+		}
+		writeJSON(w, 200, answer)
 	}))
 }

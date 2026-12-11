@@ -15,17 +15,32 @@
       <!-- The icons: the page's home. Each is a link, so a click opens the app here, Cmd or Ctrl and click opens it in
            a new tab, and the browser's own menu has the rest. -->
       <section class="home" id="home" aria-labelledby="home-title" hidden>
-        <h1 class="visually-hidden" id="home-title">Apps</h1>
-        <nav class="corner-nav" aria-label="Shell">
-          <a class="icon-button" id="to-chat" href="#chat" title="Chat" aria-label="Chat"><span class="badge" id="badge-chat" hidden></span></a>
-          <a class="icon-button" id="to-settings" href="#settings" title="Settings" aria-label="Settings"></a>
-        </nav>
-        <ul class="app-grid" id="app-grid" aria-labelledby="home-title"></ul>
-        <div class="empty" id="apps-empty" hidden>
-          <p><strong>No apps installed yet.</strong></p>
-          <p class="muted">Install one with <code>webapps-shell install &lt;folder&gt;</code>; it appears here.</p>
+        <header class="home-bar">
+          <h1 class="home-title" id="home-title">WebApps</h1>
+          <nav class="home-nav" aria-label="WebApps">
+            <a class="pill" id="to-chat" href="#chat"><span id="to-chat-label">Chat</span><span class="badge" id="badge-chat" hidden></span></a>
+            <a class="pill" id="to-settings" href="#settings"><span id="to-settings-label">Settings</span></a>
+          </nav>
+        </header>
+        <!-- The first time it opens: the name the person calls it, which its icon on the computer takes too. -->
+        <form class="welcome" id="welcome" hidden>
+          <h2 id="welcome-title">Welcome</h2>
+          <label class="muted" for="welcome-name" id="welcome-text"></label>
+          <span class="name-field">
+            <input type="text" id="welcome-name" maxlength="60" autocomplete="off" required />
+            <button type="submit" class="button primary" id="welcome-save">Save</button>
+            <button type="button" class="button" id="welcome-keep"></button>
+          </span>
+          <p class="error-line" id="welcome-error" role="alert" hidden></p>
+        </form>
+        <div class="home-apps">
+          <ul class="app-grid" id="app-grid" aria-labelledby="home-title"></ul>
+          <div class="empty" id="apps-empty" hidden>
+            <p><strong>No apps installed yet.</strong></p>
+            <p class="muted">Install one with <code>webapps-shell install &lt;folder&gt;</code>; it appears here.</p>
+          </div>
+          <p class="error-line" id="apps-error" role="alert" hidden></p>
         </div>
-        <p class="error-line" id="apps-error" role="alert" hidden></p>
       </section>
 
       <!-- One app or the chat alone, filling the page, or a split of them (stage.ts). -->
@@ -56,8 +71,8 @@
       </main>
 
       <section class="settings" id="settings" aria-labelledby="settings-title" hidden>
-        <nav class="corner-nav" aria-label="Shell">
-          <a class="icon-button" id="settings-home" href="#" title="All apps" aria-label="All apps"></a>
+        <nav class="corner-nav" aria-label="WebApps">
+          <a class="pill" id="settings-home" href="#"><span id="settings-home-label">Apps</span></a>
         </nav>
         <div class="settings-body">
           <h1 id="settings-title">Settings</h1>

@@ -193,22 +193,94 @@ select {
 
 .home {
   overflow: auto;
-  padding: clamp(56px, 14vh, 140px) clamp(24px, 6vw, 80px) 48px;
+  padding: 0 clamp(20px, 5vw, 64px) 48px;
+}
+
+.home-bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 22px 0;
+}
+
+.home-title {
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.home-nav {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+}
+
+.pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 16px 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 550;
+  text-decoration: none;
+  box-shadow: var(--shadow);
+  transition: background 0.15s;
+}
+
+.pill:hover,
+.pill:focus-visible {
+  background: var(--surface-3);
+}
+
+.welcome {
+  max-width: 960px;
+  margin: 8px auto 24px;
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.welcome h2 {
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.home-apps {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: clamp(28px, 6vh, 56px) clamp(16px, 3vw, 32px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.5);
 }
 
 .app-grid {
   list-style: none;
-  margin: 0 auto;
+  margin: 0;
   padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 20px 12px;
-  max-width: 900px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 24px 12px;
+  justify-items: center;
 }
 
 .app-grid > li {
-  width: 112px;
+  width: 120px;
 }
 
 .app-tile {
@@ -233,9 +305,9 @@ select {
 
 .app-art {
   position: relative;
-  width: 64px;
-  height: 64px;
-  border-radius: 16px;
+  width: 76px;
+  height: 76px;
+  border-radius: 18px;
   overflow: hidden;
   box-shadow: var(--shadow);
   transition: transform 0.1s;
@@ -1484,7 +1556,7 @@ body.resizing .app-frame {
 
 @media (max-width: 1100px) {
   .home {
-    padding: 56px 28px 32px;
+    padding: 0 20px 32px;
   }
 
   .pane-head .muted.small {

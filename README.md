@@ -16,7 +16,8 @@ and open **WebApps**:
 - **Windows**: the `-setup.exe` (x64 or arm64)
 - **Linux**: the `.run` (amd64 or arm64), with `sh webapps-shell-*.run`
 
-It installs for you alone, with no administrator. Rename it in its settings if you like.
+On macOS it goes in Applications (your password is asked once); on Windows and Linux it is installed for you alone.
+The first time it opens, you can give it a name of your own.
 
 ## Use
 

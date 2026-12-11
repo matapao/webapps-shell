@@ -1,5 +1,6 @@
 // The sidebar's chat: one conversation with Claude Code or Codex, kept in
 // sessionStorage, each message a turn (POST /shell/turns, read as a stream).
+import { w } from "./words.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, stream, text } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
 import { icons } from "./icons.js";
@@ -110,7 +111,7 @@ function renderMessages() {
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
     clear(list);
     if (!state.messages.length) {
-        list.append(h("div", { class: "chat-empty" }, h("p", { text: "Ask an agent on this computer." }), h("p", { class: "muted small", text: "Its calls to anything outside wait here for you, above the message box." })));
+        list.append(h("div", { class: "chat-empty" }, h("p", { text: w("chatEmpty") }), h("p", { class: "muted small", text: w("chatEmptyMore") })));
     }
     for (const m of state.messages) {
         const names = { user: "You", agent: nameOf(m.runtime), error: "Didn't finish", note: "" };

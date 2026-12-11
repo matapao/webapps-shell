@@ -1,6 +1,7 @@
 // The shell's page: its icons (home), one app or the chat filling the page, a
 // split of them, and the settings, each at an address of its own (layout.ts),
 // so the browser's history, tabs, windows and bookmarks do the rest.
+import { w, lang } from "./words.js";
 import { api, errorMessage, errorStatus, listIn, takeToken, forgetToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
 import { icons } from "./icons.js";
@@ -87,41 +88,62 @@ function route() {
         fn();
 }
 /** The tab's title and icon: the app's own when one app fills the page. */
-/** What the person calls the shell on this computer (/shell/name). */
+/** What the person calls the shell on this computer (/shell/name), and whether they have named it yet. */
 let shellName = "WebApps";
+let named = true;
+function showName() {
+    $("home-title").textContent = shellName;
+    $("welcome").hidden = named;
+    $("welcome-keep").textContent = w("keep", shellName);
+    setTitle();
+}
 async function loadName() {
     try {
         const got = (await api("/shell/name"));
         if (typeof got?.name === "string" && got.name)
             shellName = got.name;
+        named = got?.named !== false;
+        $("welcome-name", HTMLInputElement).value = shellName;
     }
     catch {
         // The name stays WebApps until it can be read.
     }
-    setTitle();
+    showName();
+}
+/** Names it, and says in errorEl why its icon on the computer didn't take the name, if it didn't. */
+async function putName(name, errorEl) {
+    errorEl.hidden = true;
+    try {
+        const got = (await api("/shell/name", { method: "PUT", body: { name } }));
+        if (typeof got?.name === "string")
+            shellName = got.name;
+        named = true;
+        if (typeof got?.error === "string" && got.error) {
+            errorEl.textContent = w("renameFailed") + got.error;
+            errorEl.hidden = false;
+        }
+        showName();
+        return true;
+    }
+    catch (err) {
+        errorEl.textContent = w("renameFailed") + errorMessage(err);
+        errorEl.hidden = false;
+        return false;
+    }
 }
 async function saveName() {
     const input = $("name-input", HTMLInputElement);
-    $("name-error").hidden = true;
     $("name-saved").textContent = "";
-    try {
-        const got = (await api("/shell/name", { method: "PUT", body: { name: input.value } }));
-        if (typeof got?.name === "string")
-            shellName = got.name;
+    if (await putName(input.value, $("name-error"))) {
         input.value = shellName;
-        $("name-saved").textContent = "Saved.";
-        setTitle();
-    }
-    catch (err) {
-        $("name-error").textContent = "Couldn't rename it: " + errorMessage(err);
-        $("name-error").hidden = false;
+        $("name-saved").textContent = w("saved");
     }
 }
 function setTitle() {
     let base = shellName;
     let favicon = "/shell/icon.svg";
     if (view.kind === "settings")
-        base = "Settings";
+        base = w("settings");
     else if (view.kind === "panes") {
         const panes = view.panes;
         base = panes.map((k) => (k === CHAT ? "Chat" : apps.find((a) => a.id === k)?.name || k)).join(" · ");
@@ -254,9 +276,22 @@ async function start() {
         return;
     }
     answerPeers();
+    document.documentElement.lang = lang;
+    $("to-chat-label").textContent = w("chat");
+    $("to-settings-label").textContent = w("settings");
+    $("settings-home-label").textContent = w("apps");
+    $("settings-title").textContent = w("settings");
+    $("welcome-title").textContent = w("welcome");
+    $("welcome-text").textContent = w("nameIt");
+    $("welcome-save").textContent = w("save");
     $("to-chat").prepend(icon(icons.chat));
-    $("to-settings").append(icon(icons.settings));
-    $("settings-home").append(icon(icons.grid));
+    $("to-settings").prepend(icon(icons.settings));
+    $("settings-home").prepend(icon(icons.grid));
+    $("welcome").addEventListener("submit", (e) => {
+        e.preventDefault();
+        void putName($("welcome-name", HTMLInputElement).value, $("welcome-error"));
+    });
+    $("welcome-keep").addEventListener("click", () => void putName(shellName, $("welcome-error")));
     $("split-on").addEventListener("change", () => {
         prefs.set("split", $("split-on", HTMLInputElement).checked);
     });

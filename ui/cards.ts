@@ -3,6 +3,7 @@
 // chat's composer. An app's own calls are the app's to show, through /boxes.
 // Polls GET /boxes and renders each pending one as a card.
 
+import { w } from "./words.js";
 import { api, errorMessage, errorStatus, listIn, objectOf } from "./api.js";
 import { byId as $, h, icon, timeEl, refreshTimes } from "./dom.js";
 import { icons } from "./icons.js";
@@ -151,8 +152,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     badge.hidden = n === 0;
     badge.textContent = n > 99 ? "99+" : String(n);
     const link = $("to-chat");
-    link.setAttribute("aria-label", n ? `Chat, ${n} waiting` : "Chat");
-    link.title = n ? `Chat: ${n} waiting` : "Chat";
+    link.setAttribute("aria-label", n ? `${w("chat")}, ${n}` : w("chat"));
     if (visible()) render();
     onPending(n);
   }

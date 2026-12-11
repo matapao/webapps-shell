@@ -4,9 +4,9 @@
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
-    <!-- For the person alone, as on Windows and Linux: the app in ~/Applications, no password asked, and theirs to
-         rename (its name in its settings). -->
-    <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+    <!-- In /Applications, where Finder's Applications and Launchpad have it: an administrator's password is asked once.
+         An administrator renames it there without one (its name in its settings). -->
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <allowed-os-versions>
         <os-version min="@MIN_MACOS@"/>
     </allowed-os-versions>

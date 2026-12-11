@@ -1,0 +1,216 @@
+package shell
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// provider is a stand-in OAuth provider and the API behind it: its sign-in
+// page sends the browser straight back with a code, its token address hands
+// out tokens, and its API answers with the Authorization it was given.
+type provider struct {
+	*httptest.Server
+	mu        sync.Mutex
+	challenge string
+	tokens    int
+	forms     []url.Values
+	auths     []string
+	refused   bool
+}
+
+func newProvider(t *testing.T) *provider {
+	p := &provider{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/authorize", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		p.mu.Lock()
+		p.challenge = q.Get("code_challenge")
+		p.mu.Unlock()
+		http.Redirect(w, r, q.Get("redirect_uri")+"?code=the-code&state="+url.QueryEscape(q.Get("state")), http.StatusFound) //nolint:gosec // the stand-in provider sends the test's browser back where it asked
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.forms = append(p.forms, r.PostForm)
+		u, pw, _ := r.BasicAuth()
+		p.auths = append(p.auths, u+":"+pw+" "+r.Header.Get("X-Sub"))
+		if r.PostForm.Get("grant_type") == "authorization_code" && !pkceOK(r.PostForm.Get("code_verifier"), p.challenge) {
+			writeJSON(w, 400, map[string]any{"error": "invalid_grant"})
+			return
+		}
+		p.tokens++
+		writeJSON(w, 200, map[string]any{"access_token": fmt.Sprintf("tok-%d", p.tokens), "refresh_token": "ref", "expires_in": 3600})
+	})
+	mux.HandleFunc("/session", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		p.mu.Lock()
+		p.auths = append(p.auths, r.Method+" "+r.URL.RawQuery+" "+string(b))
+		p.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"value": map[string]any{"token": "session-tok"}})
+	})
+	mux.HandleFunc("/api/me", func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		refused := p.refused
+		p.refused = false
+		p.mu.Unlock()
+		if refused {
+			w.WriteHeader(401)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"auth": r.Header.Get("Authorization")})
+	})
+	p.Server = httptest.NewServer(mux)
+	t.Cleanup(p.Close)
+	return p
+}
+
+// pkceOK is whether a verifier matches a challenge.
+func pkceOK(verifier, challenge string) bool {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:]) == challenge
+}
+
+func (e *shellEnv) connect(t *testing.T, auth map[string]any, base string) {
+	t.Helper()
+	conn := map[string]any{"app": "demo", "id": "acct", "kind": "http", "base_url": base, "enabled": true, "auth": auth,
+		"nodes": map[string]any{"me": map[string]any{"description": "Who am I.", "annotations": map[string]any{"readOnlyHint": true},
+			"behind": map[string]any{"call": map[string]any{"method": "GET", "path": "/api/me"}}}}}
+	b, _ := json.Marshal(conn)
+	if res, body := e.do("POST", "/shell/connections", string(b), nil); res.StatusCode != 200 {
+		t.Fatalf("add: %d %s", res.StatusCode, body)
+	}
+}
+
+func (e *shellEnv) callMe(t *testing.T) (string, error) {
+	t.Helper()
+	n := e.s.g.Node("acct_me")
+	r, err := e.s.g.Plan(n, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.Send()
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.Marshal(out)
+	return string(b), nil
+}
+
+func (e *shellEnv) view(t *testing.T) connView {
+	t.Helper()
+	_, body := e.do("GET", "/shell/connections?app=demo", "", nil)
+	var list struct{ Connections []connView }
+	_ = json.Unmarshal([]byte(body), &list)
+	if len(list.Connections) != 1 {
+		t.Fatalf("connections: %s", body)
+	}
+	return list.Connections[0]
+}
+
+// A sign-in in the browser: the provider's page with PKCE and the app's
+// client, the person sent back to the shell's listener, the code taken for a
+// token there; each call then carries it, one the service refuses gets a new
+// one from the refresh token, and a sign-out forgets it. The token is never
+// shown.
+func TestSignInInTheBrowser(t *testing.T) {
+	p := newProvider(t)
+	e := newShell(t)
+	e.connect(t, map[string]any{"authorizationUrl": p.URL + "/authorize", "tokenUrl": p.URL + "/token", "clientId": "{client_id}",
+		"clientSecret": "client_secret", "scopes": []string{"read", "write"}, "authParams": map[string]string{"prompt": "consent"}}, p.URL)
+	if _, err := e.callMe(t); err == nil || !strings.Contains(err.Error(), "sign in") {
+		t.Fatalf("a call before the sign-in: %v", err)
+	}
+	if res, body := e.do("POST", "/shell/connections/demo/acct/signin", "", nil); res.StatusCode != 400 || !strings.Contains(body, "values") {
+		t.Fatalf("a sign-in before its values: %d %s", res.StatusCode, body)
+	}
+	e.do("POST", "/shell/connections/demo/acct/inputs", `{"inputs":{"client_id":"app-1","client_secret":"s3cret"}}`, nil)
+	res, body := e.do("POST", "/shell/connections/demo/acct/signin", "", nil)
+	var started struct{ URL string }
+	_ = json.Unmarshal([]byte(body), &started)
+	u, _ := url.Parse(started.URL)
+	q := u.Query()
+	if res.StatusCode != 200 || q.Get("client_id") != "app-1" || q.Get("scope") != "read write" || q.Get("prompt") != "consent" ||
+		q.Get("code_challenge_method") != "S256" || !strings.HasPrefix(q.Get("redirect_uri"), "http://127.0.0.1:") {
+		t.Fatalf("sign-in page: %d %s", res.StatusCode, started.URL)
+	}
+	if v := e.view(t); !v.SigningIn || v.SignedIn {
+		t.Fatalf("while signing in: %+v", v)
+	}
+	// The browser: the provider's page, then back to the shell's listener.
+	req, err := http.NewRequestWithContext(t.Context(), "GET", started.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(back.Body)
+	_ = back.Body.Close()
+	if !strings.Contains(string(page), "Signed in") {
+		t.Fatalf("back at the shell: %d %s", back.StatusCode, page)
+	}
+	v := e.view(t)
+	if !v.SignedIn || v.SigningIn || v.Grant != "code" {
+		t.Fatalf("signed in: %+v", v)
+	}
+	if strings.Contains(fmt.Sprint(e.view(t)), "tok-1") {
+		t.Fatal("the token is shown")
+	}
+	if p.forms[0].Get("client_secret") != "s3cret" || p.forms[0].Get("code") != "the-code" {
+		t.Fatalf("token request: %v", p.forms[0])
+	}
+	if out, err := e.callMe(t); err != nil || !strings.Contains(out, "Bearer tok-1") {
+		t.Fatalf("call: %v %s", err, out)
+	}
+	p.mu.Lock()
+	p.refused = true
+	p.mu.Unlock()
+	_, _ = e.callMe(t)
+	if out, err := e.callMe(t); err != nil || !strings.Contains(out, "Bearer tok-2") || p.forms[1].Get("grant_type") != "refresh_token" {
+		t.Fatalf("after a refusal: %v %s %v", err, out, p.forms)
+	}
+	e.do("POST", "/shell/connections/demo/acct/signout", "", nil)
+	if v := e.view(t); v.SignedIn {
+		t.Fatal("still signed in")
+	}
+}
+
+// Client credentials, the client proving itself with HTTP Basic and the
+// recipe's own headers; and a login, the person's values sent, the token
+// taken from the answer and carried as Basic with its user.
+func TestSignInWithoutTheBrowser(t *testing.T) {
+	p := newProvider(t)
+	e := newShell(t)
+	e.connect(t, map[string]any{"grant": "client", "tokenUrl": p.URL + "/token", "clientId": "{app_key}", "clientSecret": "client_key",
+		"tokenAuth": "basic", "tokenHeaders": map[string]string{"X-Sub": "{sub}"}}, p.URL)
+	e.do("POST", "/shell/connections/demo/acct/inputs", `{"inputs":{"app_key":"A","client_key":"K","sub":"S"}}`, nil)
+	if out, err := e.callMe(t); err != nil || !strings.Contains(out, "Bearer tok-1") || p.auths[0] != "A:K S" ||
+		p.forms[0].Get("grant_type") != "client_credentials" {
+		t.Fatalf("client grant: %v %s %v", err, out, p.auths)
+	}
+
+	e2 := newShell(t)
+	e2.connect(t, map[string]any{"grant": "login", "tokenUrl": p.URL + "/session", "tokenBody": map[string]string{"consumerToken": "{consumer}"},
+		"tokenUntil": "expirationDate", "tokenField": "value.token", "tokenTtl": 86400, "basicUser": "0"}, p.URL)
+	e2.do("POST", "/shell/connections/demo/acct/inputs", `{"inputs":{"consumer":"C"}}`, nil)
+	out, err := e2.callMe(t)
+	want := "Basic MDpzZXNzaW9uLXRvaw==" // 0:session-tok
+	if err != nil || !strings.Contains(out, want) {
+		t.Fatalf("login grant: %v %s", err, out)
+	}
+	last := p.auths[len(p.auths)-1]
+	if !strings.HasPrefix(last, "PUT ") || !strings.Contains(last, "consumerToken=C") || !strings.Contains(last, "expirationDate=") {
+		t.Fatalf("login sent: %s", last)
+	}
+}

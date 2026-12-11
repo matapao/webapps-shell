@@ -1,0 +1,135 @@
+name: Installers
+# The Windows and Linux installers, built, then installed and run on each system they are for. A v* tag makes a draft
+# release of them with build provenance; the macOS package is built on a Mac (installers/build.sh macos) and added to
+# the draft before it is published (README.md, Installers).
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: installers-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Windows and Linux installers
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          VERSION=0.0.0
+          if [ "$REF_TYPE" = tag ]; then VERSION="${REF_NAME#v}"; fi
+          VERSION="$VERSION" installers/build.sh windows linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    name: Windows ${{ matrix.arch }}, installed and run
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: windows-2025 }
+          - { arch: arm64, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installers
+          path: dist
+      - name: Install, for this user, silently
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $setup = Get-ChildItem dist -Filter "*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
+          Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\WebApps Shell'
+          if (-not (Test-Path (Join-Path $dir 'webapps-shell.exe'))) { throw "not installed in $dir" }
+          $link = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\WebApps Shell.lnk'
+          if (-not (Test-Path $link)) { throw "no Start menu shortcut at $link" }
+          "dir=$dir" >> $env:GITHUB_ENV
+      - name: Run it
+        shell: bash
+        run: installers/smoke.sh "$dir/webapps-shell.exe"
+      - name: Uninstall, silently
+        shell: pwsh
+        run: |
+          Start-Process -Wait -FilePath (Join-Path $env:dir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
+          if (Test-Path (Join-Path $env:dir 'webapps-shell.exe')) { throw 'still installed' }
+
+  linux:
+    name: Linux ${{ matrix.arch }}, installed and run
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installers
+          path: dist
+      - name: Install, run, uninstall
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sh dist/webapps-shell-*-linux-"$ARCH".run --yes
+          test -f ~/.local/share/applications/webapps-shell.desktop
+          installers/smoke.sh ~/.local/bin/webapps-shell
+          sh dist/webapps-shell-*-linux-"$ARCH".run --uninstall --yes
+          test ! -e ~/.local/bin/webapps-shell
+
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the release
+      id-token: write # the provenance's signature
+      attestations: write # the provenance
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installers
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: A draft release of them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes dist/*

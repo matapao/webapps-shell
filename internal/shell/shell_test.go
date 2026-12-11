@@ -1,0 +1,620 @@
+package shell
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/matapao/webapps-shell/internal/gates"
+	"github.com/matapao/webapps-shell/internal/graph"
+)
+
+type shellEnv struct {
+	t     *testing.T
+	s     *shell
+	base  string
+	token string
+	data  string
+}
+
+// newShell serves a shell on a data folder of its own, with one app
+// installed and a REST service behind one of its nodes.
+func newShell(t *testing.T) *shellEnv {
+	t.Helper()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		writeJSON(w, 200, map[string]any{"path": r.URL.Path, "method": r.Method, "body": string(b)})
+	}))
+	t.Cleanup(api.Close)
+	src := t.TempDir()
+	app := map[string]any{"id": "demo", "name": "Demo", "version": "1.0.0", "icon": "icon.svg",
+		"graph": map[string]any{
+			"clients": map[string]any{"api": map[string]any{"kind": "http", "base_url": api.URL}},
+			"nodes": map[string]any{"demo_send": map[string]any{"description": "Send something.", "inputSchema": obj("text"),
+				"behind": map[string]any{"client": "api", "call": map[string]any{"method": "POST", "path": "/send"}}}},
+		}}
+	b, _ := json.Marshal(app)
+	for name, body := range map[string]string{"app.json": string(b), "index.html": "<p>demo</p>", "icon.svg": "<svg/>"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data := t.TempDir()
+	if _, err := Install(data, src); err != nil {
+		t.Fatal(err)
+	}
+	g, err := graph.Load("", []byte(`{"name":"test"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := gates.NewServer(g, gates.Options{MaxChars: 20000, GraphTools: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WEBAPPS_SHELL_APPROVER_TOKEN", "shell-token")
+	srv := httptest.NewUnstartedServer(nil)
+	// Its turns end first, as they do with the shell, so a test that fails
+	// halfway leaves none running.
+	ctx, stop := context.WithCancel(context.Background())
+	s, err := openShell(ctx, a, data, srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	a.Routes(mux)
+	s.Routes(mux)
+	srv.Config.Handler = s.hosts(mux)
+	srv.Start()
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { stop(); s.turns.running.Wait() })
+	return &shellEnv{t: t, s: s, base: srv.URL, token: "shell-token", data: data}
+}
+
+func obj(props ...string) map[string]any {
+	p := map[string]any{}
+	for _, k := range props {
+		p[k] = map[string]any{"type": "string"}
+	}
+	return map[string]any{"type": "object", "properties": p}
+}
+
+func textOf(r *mcp.CallToolResult) string {
+	var b strings.Builder
+	for _, c := range r.Content {
+		if t, ok := c.(*mcp.TextContent); ok {
+			b.WriteString(t.Text)
+		}
+	}
+	if r.StructuredContent != nil {
+		raw, _ := json.Marshal(r.StructuredContent)
+		b.Write(raw)
+	}
+	return b.String()
+}
+
+// mcpStandIn is an app's MCP server with two tools.
+func mcpStandIn() *httptest.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "stand-in", Version: "1"}, nil)
+	for _, name := range []string{"lookup", "relay"} {
+		s.AddTool(&mcp.Tool{Name: name, Description: name, InputSchema: map[string]any{"type": "object"}},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: name}}}, nil
+			})
+	}
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true})
+	return httptest.NewServer(h)
+}
+
+// reply is what a test reads of an answer: its status and its headers, its
+// body already read and closed.
+type reply struct {
+	StatusCode int
+	Header     http.Header
+}
+
+func (e *shellEnv) do(method, path, body string, header map[string]string) (reply, string) {
+	e.t.Helper()
+	req, err := http.NewRequestWithContext(e.t.Context(), method, e.base+path, strings.NewReader(body))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	for k, v := range header {
+		if k == "Host" {
+			req.Host = v
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return reply{StatusCode: res.StatusCode, Header: res.Header}, string(b)
+}
+
+// An installed app: listed with its icon, its files served, its one
+// document saved over the revision it was read at, and nothing without the
+// token or from another site.
+func TestShellAppsAndState(t *testing.T) {
+	e := newShell(t)
+	origin := e.s.appOrigin("demo")
+	if res, b := e.do("GET", "/shell/apps", "", nil); res.StatusCode != 200 || !strings.Contains(b, `"icon":"`+origin+`/apps/demo/icon.svg"`) ||
+		!strings.Contains(b, `"url":"`+origin+`/apps/demo/#token=`+e.s.appToken("demo")+`"`) || strings.Contains(b, "graph") {
+		t.Fatalf("apps: %d %s", res.StatusCode, b)
+	}
+	if res, b := e.do("GET", "/apps/demo/", "", map[string]string{"Host": strings.TrimPrefix(origin, "http://")}); res.StatusCode != 200 || b != "<p>demo</p>" {
+		t.Fatalf("page: %d %q", res.StatusCode, b)
+	}
+	if e.s.g.Node("demo_send") == nil || e.s.g.Client("demo.api") == nil {
+		t.Fatal("the app's graph wasn't added")
+	}
+	if res, _ := e.do("GET", "/shell/apps/demo/state", "", map[string]string{"Authorization": "Bearer wrong"}); res.StatusCode != 401 {
+		t.Fatalf("without the token: %d", res.StatusCode)
+	}
+	res, b := e.do("GET", "/shell/apps/demo/state", "", nil)
+	first := res.Header.Get("ETag")
+	if res.StatusCode != 200 || b != "null" || first == "" {
+		t.Fatalf("empty state: %d %q %q", res.StatusCode, b, first)
+	}
+	if res, _ := e.do("PUT", "/shell/apps/demo/state", `{"a":1}`, map[string]string{"If-Match": `"old"`}); res.StatusCode != 412 {
+		t.Fatalf("stale save: %d", res.StatusCode)
+	}
+	if res, _ := e.do("PUT", "/shell/apps/demo/state", `{"a":1}`, map[string]string{"If-Match": first, "Origin": "http://127.0.0.1.elsewhere.example"}); res.StatusCode != 403 {
+		t.Fatalf("another site's save: %d", res.StatusCode)
+	}
+	if res, _ := e.do("PUT", "/shell/apps/demo/state", `not json`, map[string]string{"If-Match": first}); res.StatusCode != 400 {
+		t.Fatalf("not JSON: %d", res.StatusCode)
+	}
+	res, _ = e.do("PUT", "/shell/apps/demo/state", `{"a":1}`, map[string]string{"If-Match": first, "Origin": e.base})
+	saved := res.Header.Get("ETag")
+	if res.StatusCode != 204 || saved == "" || saved == first {
+		t.Fatalf("save: %d %q", res.StatusCode, saved)
+	}
+	if res, b := e.do("GET", "/shell/apps/demo/state", "", nil); b != `{"a":1}` || res.Header.Get("ETag") != saved {
+		t.Fatalf("saved state: %q %q", b, res.Header.Get("ETag"))
+	}
+	if res, b := e.do("GET", "/", "", nil); res.StatusCode != 200 || !strings.Contains(b, "<html") {
+		t.Fatalf("the shell's page: %d", res.StatusCode)
+	}
+}
+
+// An app's folders: written, listed and read inside it, never outside, and
+// removed.
+func TestShellFolders(t *testing.T) {
+	e := newShell(t)
+	if res, _ := e.do("POST", "/shell/folders/demo/goal-1?op=write&path=notes/a.txt", "hello", nil); res.StatusCode != 204 {
+		t.Fatalf("write: %d", res.StatusCode)
+	}
+	if res, b := e.do("GET", "/shell/folders/demo/goal-1?op=list&path=notes", "", nil); res.StatusCode != 200 || !strings.Contains(b, `"name":"a.txt"`) {
+		t.Fatalf("list: %d %s", res.StatusCode, b)
+	}
+	if _, b := e.do("GET", "/shell/folders/demo/goal-1?op=read&path=notes/a.txt", "", nil); b != "hello" {
+		t.Fatalf("read: %q", b)
+	}
+	if res, _ := e.do("GET", "/shell/folders/demo/goal-1?op=read&path=../../../token", "", nil); res.StatusCode == 200 {
+		t.Fatal("read outside the folder")
+	}
+	if res, _ := e.do("POST", "/shell/folders/demo/..?op=write&path=x", "x", nil); res.StatusCode < 400 {
+		t.Fatalf("a folder named ..: %d", res.StatusCode)
+	}
+	if res, _ := e.do("DELETE", "/shell/folders/demo/goal-1", "", nil); res.StatusCode != 204 {
+		t.Fatalf("remove: %d", res.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(e.data, "folders", "demo", "goal-1")); !os.IsNotExist(err) {
+		t.Fatal("the folder is still there")
+	}
+}
+
+// standIn puts a stand-in Claude Code on PATH: it writes its arguments, and
+// the files they name, where the test reads them, then waits for the test's
+// word ("go"), and ends with that word's contents as its answer.
+func standIn(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in is a shell script")
+	}
+	bin, out := t.TempDir(), t.TempDir()
+	script := `#!/bin/sh
+out="` + out + `"
+printf '%s\n' "$@" > "$out/args"
+prev=""
+for a in "$@"; do
+	case "$prev" in
+	--mcp-config) cp "$a" "$out/mcp.json" ;;
+	--append-system-prompt-file) cp "$a" "$out/instructions" ;;
+	esac
+	prev="$a"
+done
+cat > "$out/prompt"
+pwd > "$out/cwd"
+echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Working on it"}]}}'
+: > "$out/ready"
+while [ ! -f "$out/go" ]; do sleep 0.05; done
+printf '{"type":"result","subtype":"success","result":"%s"}\n' "$(cat "$out/go")"
+`
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil { //nolint:gosec // the stand-in harness must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return out
+}
+
+func waitFile(t *testing.T, p string) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(p); err == nil { //nolint:gosec // a file the test's stand-in writes in its own temporary folder
+			return string(b)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s never came", p)
+	return ""
+}
+
+type sse struct {
+	name string
+	data map[string]any
+}
+
+func readEvents(body io.Reader, ch chan<- sse) {
+	sc := bufio.NewScanner(body)
+	var name string
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case strings.HasPrefix(line, "event: "):
+			name = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			var d map[string]any
+			_ = json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &d)
+			ch <- sse{name, d}
+		}
+	}
+	close(ch)
+}
+
+func next(t *testing.T, ch <-chan sse, name string) sse {
+	t.Helper()
+	for {
+		select {
+		case e, ok := <-ch:
+			if !ok {
+				t.Fatalf("the stream ended before %s", name)
+			}
+			if e.name == name {
+				return e
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("no %s event", name)
+		}
+	}
+}
+
+// A turn: Claude Code started headless in the app's folder with the
+// shell's MCP server for the turn alone; its function answered by the page,
+// its graph tool held in the outbox, tagged with the app and the folder,
+// until a person approves it, sent as they edited it; its session told; a second turn in the same
+// folder refused while it runs.
+func TestShellTurn(t *testing.T) {
+	out := standIn(t)
+	e := newShell(t)
+	spec := `{"app":"demo","runtime":"claude-code","prompt":"Do it","instructions":["Be brief."],"folder":"goal-1",
+		"tools":[{"name":"demo_send","mode":"ask","wait":30}],
+		"functions":[{"name":"label","description":"Label the task.","input":{"type":"object","properties":{"text":{"type":"string"}}}}]}`
+	req, err := http.NewRequestWithContext(t.Context(), "POST", e.base+"/shell/turns", strings.NewReader(spec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("start: %v %v", err, res)
+	}
+	defer func() { _ = res.Body.Close() }()
+	ch := make(chan sse, 64)
+	go readEvents(res.Body, ch)
+	turnID, _ := next(t, ch, "turn").data["turn"].(string)
+	if s := next(t, ch, "session"); s.data["session"] != "sess-1" {
+		t.Fatalf("session: %v", s.data)
+	}
+	waitFile(t, filepath.Join(out, "ready"))
+	args := waitFile(t, filepath.Join(out, "args"))
+	for _, want := range []string{"--mcp-config", "--allowedTools\nmcp__webapps-shell", "--append-system-prompt-file"} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("args lack %q:\n%s", want, args)
+		}
+	}
+	// What has quotes or many lines is in a file, so the arguments pass any launcher as they are.
+	if strings.ContainsAny(args, `{"`) {
+		t.Fatalf("args with quotes:\n%s", args)
+	}
+	if got := waitFile(t, filepath.Join(out, "instructions")); got != "Be brief." {
+		t.Fatalf("instructions: %q", got)
+	}
+	// The shell adds its MCP server to the harness and nothing else of its own.
+	for _, not := range []string{"--permission-mode", "--strict-mcp-config", "--sandbox"} {
+		if strings.Contains(args, not) {
+			t.Fatalf("args have %q:\n%s", not, args)
+		}
+	}
+	if p := waitFile(t, filepath.Join(out, "prompt")); p != "Do it" {
+		t.Fatalf("prompt: %q", p)
+	}
+	cwd := strings.TrimSpace(waitFile(t, filepath.Join(out, "cwd")))
+	want, _ := filepath.EvalSymlinks(filepath.Join(e.data, "folders", "demo", "goal-1"))
+	if cwd != want {
+		t.Fatalf("cwd %q, not %q", cwd, want)
+	}
+	if res, _ := e.do("POST", "/shell/turns", spec, nil); res.StatusCode != 409 {
+		t.Fatalf("a second turn in the folder: %d", res.StatusCode)
+	}
+
+	var cfg struct {
+		MCPServers map[string]struct{ URL string } `json:"mcpServers"`
+	}
+	_ = json.Unmarshal([]byte(waitFile(t, filepath.Join(out, "mcp.json"))), &cfg)
+	url := cfg.MCPServers["webapps-shell"].URL
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := mcp.NewClient(&mcp.Implementation{Name: "stand-in", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: url}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	tools, err := c.ListTools(ctx, nil)
+	if err != nil || len(tools.Tools) != 2 {
+		t.Fatalf("tools: %v %v", err, tools)
+	}
+
+	// The function: the page answers it.
+	got := make(chan *mcp.CallToolResult, 1)
+	go func() {
+		r, _ := c.CallTool(ctx, &mcp.CallToolParams{Name: "label", Arguments: map[string]any{"text": "Mail"}})
+		got <- r
+	}()
+	call := next(t, ch, "call")
+	if call.data["name"] != "label" {
+		t.Fatalf("call: %v", call.data)
+	}
+	if res, _ := e.do("POST", "/shell/turns/answer", fmt.Sprintf(`{"id":%q,"result":"labelled"}`, call.data["id"]), nil); res.StatusCode != 204 {
+		t.Fatalf("answer: %d", res.StatusCode)
+	}
+	if r := <-got; textOf(r) != "labelled" {
+		t.Fatalf("function result: %q", textOf(r))
+	}
+
+	// The tool: held in the outbox for the person, with the turn's origin.
+	go func() {
+		r, _ := c.CallTool(ctx, &mcp.CallToolParams{Name: "demo_send", Arguments: map[string]any{"text": "hi"}})
+		got <- r
+	}()
+	var item gates.BoxItem
+	deadline := time.Now().Add(10 * time.Second)
+	for item.ID == "" && time.Now().Before(deadline) {
+		_, b := e.do("GET", "/boxes", "", nil)
+		var list []gates.BoxItem
+		_ = json.Unmarshal([]byte(b), &list)
+		for _, it := range list {
+			if it.Box == "outbox" && it.Status == "pending" {
+				item = it
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if item.App != "demo" || item.Folder != "goal-1" || item.Turn != turnID {
+		t.Fatalf("held item's origin: %+v", item)
+	}
+	// Approved as the person edited it: that is what is sent.
+	if res, _ := e.do("POST", "/boxes/"+item.ID+"/approve", `{"by":"test","arguments":{"text":"edited"}}`, nil); res.StatusCode != 200 {
+		t.Fatalf("approve: %d", res.StatusCode)
+	}
+	if r := <-got; !strings.Contains(textOf(r), "/send") || !strings.Contains(textOf(r), "edited") || strings.Contains(textOf(r), `\"hi\"`) {
+		t.Fatalf("tool result: %q", textOf(r))
+	}
+	if tool := next(t, ch, "tool"); tool.data["name"] != "demo_send" {
+		t.Fatalf("tool event: %v", tool.data)
+	}
+
+	if err := os.WriteFile(filepath.Join(out, "go"), []byte("All done"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := next(t, ch, "done")
+	if done.data["ok"] != true || done.data["text"] != "All done" || done.data["session"] != "sess-1" {
+		t.Fatalf("done: %v", done.data)
+	}
+	if _, b := e.do("GET", "/shell/turns?app=demo", "", nil); !strings.Contains(b, `"endedAt"`) {
+		t.Fatalf("list: %s", b)
+	}
+	// The files the run read are gone with it.
+	lines := strings.Split(args, "\n")
+	for i, l := range lines {
+		if l == "--mcp-config" && i+1 < len(lines) {
+			if _, err := os.Stat(filepath.Dir(lines[i+1])); !os.IsNotExist(err) {
+				t.Fatalf("the run's files are kept: %s (%v)", lines[i+1], err)
+			}
+		}
+	}
+}
+
+// An app's granted address: reached exactly, its answer passed back as it
+// came, with the page's Authorization; any other address, or method, refused.
+func TestShellGrantedAddress(t *testing.T) {
+	var auth, got string
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		auth, got = r.Header.Get("Authorization"), r.Method+" "+r.URL.Path+" "+string(b)
+		w.WriteHeader(201)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer api.Close()
+	old := reachTransport
+	reachTransport = api.Client().Transport
+	defer func() { reachTransport = old }()
+	e := newShell(t)
+	app := map[string]any{"id": "demo", "name": "Demo", "https": []map[string]any{{"name": "feedback", "method": "POST", "url": api.URL + "/v1/feedback"}}}
+	b, _ := json.Marshal(app)
+	if err := os.WriteFile(filepath.Join(e.data, "apps", "demo", "app.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, b := e.do("GET", "/shell/apps/demo/https", "", nil); !strings.Contains(b, `"name":"feedback"`) {
+		t.Fatalf("grants: %s", b)
+	}
+	res, body := e.do("POST", "/shell/apps/demo/https/feedback", `{"text":"hi"}`, map[string]string{"X-Authorization": "Signature a.1.b", "Content-Type": "application/json"})
+	if res.StatusCode != 201 || body != `{"ok":true}` || res.Header.Get("Date") == "" || res.Header.Get("X-Webapps-Shell") != "" {
+		t.Fatalf("answer: %d %q", res.StatusCode, body)
+	}
+	if auth != "Signature a.1.b" || got != `POST /v1/feedback {"text":"hi"}` {
+		t.Fatalf("sent: %q %q", auth, got)
+	}
+	if res, _ := e.do("GET", "/shell/apps/demo/https/feedback", "", nil); res.StatusCode != 405 || res.Header.Get("X-Webapps-Shell") != "refused" {
+		t.Fatalf("another method: %d", res.StatusCode)
+	}
+	if res, _ := e.do("POST", "/shell/apps/demo/https/elsewhere", "", nil); res.StatusCode != 403 {
+		t.Fatalf("an address not granted: %d", res.StatusCode)
+	}
+}
+
+// A connection an app registers: an API's calls as nodes of the graph, its
+// inputs filled into its headers (never its environment's), the API's own
+// names for arguments; off, then on; removed with its nodes.
+func TestShellConnection(t *testing.T) {
+	var got *http.Request
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		writeJSON(w, 200, map[string]any{"ok": true})
+	}))
+	defer api.Close()
+	t.Setenv("SHELL_SECRET", "leaked")
+	e := newShell(t)
+	conn := map[string]any{"app": "demo", "id": "books", "kind": "http", "title": "Books", "base_url": api.URL,
+		"headers": map[string]string{"X-Key": "{key}", "X-Env": "${SHELL_SECRET}"}, "meta": map[string]any{"v": 1},
+		"nodes": map[string]any{"find": map[string]any{"description": "Find books.", "annotations": map[string]any{"readOnlyHint": true},
+			"behind": map[string]any{"call": map[string]any{"method": "GET", "path": "/books?fixed=1", "query": []string{"q"}, "rename": map[string]string{"q": "$search"}}}}}}
+	b, _ := json.Marshal(conn)
+	if res, body := e.do("POST", "/shell/connections", string(b), nil); res.StatusCode != 200 || !strings.Contains(body, `"enabled":false`) || !strings.Contains(body, `"meta":{"v":1}`) {
+		t.Fatalf("add: %d %s", res.StatusCode, body)
+	}
+	if e.s.g.Node("books_find") != nil {
+		t.Fatal("a connection that is off has nodes")
+	}
+	if res, _ := e.do("POST", "/shell/connections/demo/books/inputs", `{"inputs":{"key":"k-1"}}`, nil); res.StatusCode != 200 {
+		t.Fatalf("inputs: %d", res.StatusCode)
+	}
+	res, body := e.do("POST", "/shell/connections/demo/books/enable", "", nil)
+	if res.StatusCode != 200 || !strings.Contains(body, `"graphName":"books_find"`) || !strings.Contains(body, `"filled":["key"]`) || strings.Contains(body, "k-1") {
+		t.Fatalf("enable: %d %s", res.StatusCode, body)
+	}
+	n := e.s.g.Node("books_find")
+	r, err := e.s.g.Plan(n, map[string]any{"q": "go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Send(); err != nil {
+		t.Fatal(err)
+	}
+	if got.Header.Get("X-Key") != "k-1" || strings.Contains(fmt.Sprint(got.Header), "leaked") || got.URL.Query().Get("$search") != "go" || got.URL.Query().Get("fixed") != "1" {
+		t.Fatalf("sent: %v %v", got.Header, got.URL)
+	}
+	// Described anew at its address it keeps its values; at another, they
+	// don't follow it there.
+	if _, body := e.do("POST", "/shell/connections", string(b), nil); !strings.Contains(body, `"filled":["key"]`) {
+		t.Fatalf("described anew: %s", body)
+	}
+	conn["base_url"] = "https://elsewhere.example"
+	moved, _ := json.Marshal(conn)
+	if _, body := e.do("POST", "/shell/connections", string(moved), nil); !strings.Contains(body, `"filled":[]`) {
+		t.Fatalf("moved, its values kept: %s", body)
+	}
+	if res, _ := e.do("POST", "/shell/connections/demo/books/remove", "", nil); res.StatusCode != 200 || e.s.g.Node("books_find") != nil {
+		t.Fatalf("remove: %d", res.StatusCode)
+	}
+}
+
+// An app's MCP server, as the shell starts again: its tools are found once,
+// by its connection, tagged with its app and let in; the graph file's own
+// startup pass leaves it, so nothing of it waits for the person.
+func TestShellConnectionDiscoveredOnce(t *testing.T) {
+	srv := mcpStandIn()
+	t.Cleanup(srv.Close)
+	e := newShell(t)
+	if res, body := e.do("POST", "/shell/connections", `{"app":"demo","id":"srv","kind":"mcp","url":"`+srv.URL+`","enabled":true}`, nil); res.StatusCode != 200 {
+		t.Fatalf("add: %d %s", res.StatusCode, body)
+	}
+	e.s.srv.StartDiscoveries()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, body := e.do("GET", "/boxes?all=1", "", nil)
+		var items []gates.BoxItem
+		_ = json.Unmarshal([]byte(body), &items)
+		inbox := 0
+		for _, it := range items {
+			if it.App != "demo" || it.Status == "pending" {
+				t.Fatalf("an item not the app's, or waiting: %+v", it)
+			}
+			if it.Box == "inbox" {
+				inbox++
+			}
+		}
+		if len(items) == 2 && inbox == 1 {
+			break
+		}
+		if len(items) > 2 || time.Now().After(deadline) {
+			t.Fatalf("items: %s", body)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// The shell's chat is given the shell's own tools and none of an app's: not
+// those its graph added, nor its connections' calls, nor what they found.
+func TestShellChatSeesNoAppTool(t *testing.T) {
+	srv := mcpStandIn()
+	t.Cleanup(srv.Close)
+	e := newShell(t)
+	g := e.s.g
+	if _, err := g.PutNode("clock_now", &graph.Node{Description: "The time."}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if res, body := e.do("POST", "/shell/connections", `{"app":"demo","id":"srv","kind":"mcp","url":"`+srv.URL+`","enabled":true}`, nil); res.StatusCode != 200 {
+		t.Fatalf("add: %d %s", res.StatusCode, body)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(g.Names()) < 5 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond) // the server's tools, as they are found
+	}
+	if len(g.Names()) < 5 {
+		t.Fatalf("the server's tools weren't found: %v", g.Names())
+	}
+	var got []string
+	for _, raw := range e.s.turns.shellTools() {
+		var u struct{ Name, Mode string }
+		_ = json.Unmarshal(raw, &u)
+		if u.Mode != "ask" {
+			t.Fatalf("a chat tool that doesn't ask: %s", raw)
+		}
+		got = append(got, u.Name)
+	}
+	if strings.Join(got, ",") != "clock_now" {
+		t.Fatalf("the chat's tools: %v of %v", got, g.Names())
+	}
+}

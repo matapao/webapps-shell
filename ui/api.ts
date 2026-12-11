@@ -1,0 +1,190 @@
+// The shell's API: the token, authorised requests, and Server-Sent Events read
+// from a fetch (EventSource cannot POST or send headers).
+
+const TOKEN_KEY = "webapps-shell-token";
+
+/** Reads #token= (and leaves the rest of the fragment), stores it, strips it. */
+export function takeToken(): string {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const fresh = params.get("token");
+  if (fresh) {
+    sessionStorage.setItem(TOKEN_KEY, fresh);
+    params.delete("token");
+    const rest = params.toString();
+    history.replaceState(null, "", location.pathname + location.search + (rest ? "#" + rest : ""));
+  }
+  return sessionStorage.getItem(TOKEN_KEY) || "";
+}
+
+export function token(): string {
+  return sessionStorage.getItem(TOKEN_KEY) || "";
+}
+
+export function forgetToken(): void {
+  sessionStorage.removeItem(TOKEN_KEY);
+}
+
+/** Thrown for a non-2xx answer; `status` is the HTTP status. */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** The HTTP status of an ApiError, 0 for anything else thrown. */
+export function errorStatus(err: unknown): number {
+  return err instanceof ApiError ? err.status : 0;
+}
+
+/** What went wrong, in words, whatever was thrown. */
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** A JSON object: not null, not an array. */
+export function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** A string, or "" for anything else. */
+export function text(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+// The shell's API sends the shapes its Go types declare (internal/shell,
+// internal/gates and internal/graph). Once an answer is known to be the object
+// or the list it should be, listIn and objectOf read it as that type.
+
+/** The list at got[key] (got itself, with no key), or [] when there is none. */
+export function listIn<T extends object>(got: unknown, key?: string): T[] {
+  let list = got;
+  if (key !== undefined) list = isRecord(got) ? got[key] : undefined;
+  return Array.isArray(list) ? (list as T[]) : [];
+}
+
+/** got as the object T, or null when it is no object. */
+export function objectOf<T extends object>(got: unknown): T | null {
+  return isRecord(got) ? (got as T) : null;
+}
+
+const unauthorisedListeners = new Set<() => void>();
+export function onUnauthorised(fn: () => void): void {
+  unauthorisedListeners.add(fn);
+}
+
+function headers(extra: Record<string, string> = {}): Record<string, string> {
+  return { Authorization: "Bearer " + token(), ...extra };
+}
+
+async function failure(res: Response): Promise<ApiError> {
+  let message: unknown = res.status + " " + res.statusText;
+  try {
+    const body = await res.text();
+    if (body) {
+      try {
+        const parsed: unknown = JSON.parse(body);
+        message = isRecord(parsed) ? parsed.error || parsed.message || body : body;
+      } catch {
+        message = body;
+      }
+    }
+  } catch {
+    // keep the status line
+  }
+  if (res.status === 401) unauthorisedListeners.forEach((fn) => fn());
+  return new ApiError(res.status, String(message).trim());
+}
+
+/** The request a call sends: its method, headers and JSON body. */
+function request(method: string, body: unknown, signal: AbortSignal | undefined, extra?: Record<string, string>): RequestInit {
+  const init: RequestInit & { headers: Record<string, string> } = { method, headers: headers(extra), cache: "no-store" };
+  if (signal) init.signal = signal;
+  if (body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  return init;
+}
+
+export interface ApiOptions {
+  method?: string;
+  body?: unknown;
+  signal?: AbortSignal;
+}
+
+/** GET or POST JSON; resolves to the parsed body (or null for an empty one). */
+export async function api(path: string, { method = "GET", body, signal }: ApiOptions = {}): Promise<unknown> {
+  const res = await fetch(path, request(method, body, signal));
+  if (!res.ok) throw await failure(res);
+  const answer = await res.text();
+  return answer ? (JSON.parse(answer) as unknown) : null;
+}
+
+/** One Server-Sent Event: its name, its id, and its data (parsed as JSON when it is). */
+export interface StreamEvent {
+  event: string;
+  id: string;
+  data: unknown;
+}
+
+export interface StreamOptions {
+  body?: unknown;
+  signal?: AbortSignal;
+  onEvent: (ev: StreamEvent) => void;
+}
+
+/**
+ * Opens an event stream (POST with a JSON body, or GET without one) and calls
+ * onEvent({event, id, data}) for each event, data parsed as JSON when it is.
+ * Resolves when the stream ends.
+ */
+export async function stream(path: string, { body, signal, onEvent }: StreamOptions): Promise<void> {
+  const init = request(body === undefined ? "GET" : "POST", body, signal, { Accept: "text/event-stream" });
+  const res = await fetch(path, init);
+  if (!res.ok) throw await failure(res);
+  if (!res.body) throw new ApiError(0, "The answer has no body to read.");
+
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  let event: { event: string; id: string; data: string[] } = { event: "message", id: "", data: [] };
+  const dispatch = (): void => {
+    if (event.data.length) {
+      const raw = event.data.join("\n");
+      let data: unknown = raw;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        // plain text data
+      }
+      onEvent({ event: event.event, id: event.id, data });
+    }
+    event = { event: "message", id: "", data: [] };
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += value;
+    let nl: number;
+    while ((nl = buffer.search(/\r\n|\r|\n/)) !== -1) {
+      if (buffer[nl] === "\r" && nl === buffer.length - 1) break; // a \n may follow in the next chunk
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + (buffer.startsWith("\r\n", nl) ? 2 : 1));
+      if (line === "") {
+        dispatch();
+        continue;
+      }
+      if (line.startsWith(":")) continue; // a comment, often a keep-alive
+      const colon = line.indexOf(":");
+      const field = colon === -1 ? line : line.slice(0, colon);
+      let val = colon === -1 ? "" : line.slice(colon + 1);
+      if (val.startsWith(" ")) val = val.slice(1);
+      if (field === "event") event.event = val;
+      else if (field === "data") event.data.push(val);
+      else if (field === "id") event.id = val;
+    }
+  }
+  dispatch();
+}

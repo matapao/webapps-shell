@@ -1,0 +1,150 @@
+package shell
+
+// Who a request is from. The shell's own page is served at 127.0.0.1 (or
+// localhost) and holds the shell's token: the person's. Each app is served on
+// an origin of its own, http://<app>.localhost:<port>, which no other app's
+// page can script or read, and its page is given a token of its own, which
+// the shell's API takes only from that origin and only for that app: its
+// document, folders, connections, turns and held calls. Any other name is
+// refused, so a website whose name is rebound to this computer reaches
+// nothing.
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"net"
+	"net/http"
+	"path"
+	"strings"
+
+	"github.com/matapao/webapps-shell/internal/gates"
+)
+
+// hostApp is the app whose origin a request's host is, "" for the shell's
+// own; known is false for a name that is neither.
+func (s *shell) hostApp(host string) (app string, known bool) {
+	name := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		name = h
+	}
+	id, ok := gates.LocalName(name)
+	if !ok || id == "" {
+		return "", ok
+	}
+	_, ok = s.installed(id)
+	return id, ok
+}
+
+type originKey struct{}
+
+type origin struct {
+	app   string
+	known bool
+}
+
+// origin is hostApp of the request, as hosts found it once.
+func (s *shell) origin(r *http.Request) (app string, known bool) {
+	if o, ok := r.Context().Value(originKey{}).(origin); ok {
+		return o.app, o.known
+	}
+	return s.hostApp(r.Host)
+}
+
+// appToken is the app's own token: made from the shell's, so it is the same
+// every time and is never kept.
+func (s *shell) appToken(app string) string {
+	m := hmac.New(sha256.New, []byte(s.token))
+	m.Write([]byte("app:" + app))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// appOrigin is the app's own origin.
+func (s *shell) appOrigin(app string) string {
+	_, port, _ := net.SplitHostPort(s.addr)
+	return "http://" + app + ".localhost:" + port
+}
+
+// caller is who a request of the API is from: "" for the person, on the
+// shell's own origin with its token, or the app on its own origin with its
+// own token; ok is false for anyone else, and for a page of another origin.
+func (s *shell) caller(r *http.Request) (string, bool) {
+	app, known := s.origin(r)
+	if !known {
+		return "", false
+	}
+	want := s.token
+	if app != "" {
+		want = s.appToken(app)
+	}
+	if subtle.ConstantTimeCompare([]byte(gates.Bearer(r)), []byte(want)) != 1 {
+		return "", false
+	}
+	if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, "http://"+r.Host) {
+		return "", false
+	}
+	return app, true
+}
+
+type callerKey struct{}
+
+// guard lets a request of the API through when caller knows who it is from.
+func (s *shell) guard(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if app, ok := s.srv.Approver(w, r); ok {
+			h(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, app)))
+		}
+	}
+}
+
+// callerOf is who a guarded request is from: "" for the person.
+func callerOf(r *http.Request) string {
+	app, _ := r.Context().Value(callerKey{}).(string)
+	return app
+}
+
+// mine says whether the request may act for app: the person for any, an app
+// for itself alone; if not, it has answered that there is no such app.
+func mine(w http.ResponseWriter, r *http.Request, app string) bool {
+	if !gates.Sees(callerOf(r), app) {
+		writeJSON(w, 404, map[string]any{"error": "no such app"})
+		return false
+	}
+	return true
+}
+
+// forApp is h for the app the path value names, when the request may act
+// for it (mine).
+func forApp(value string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if mine(w, r, r.PathValue(value)) {
+			h(w, r)
+		}
+	}
+}
+
+// hosts serves each origin its own: the shell's everything but the apps'
+// pages; an app's its own page, the API under /shell/ (but the shell's page
+// there, which its route refuses) and /boxes, never another app's page, the
+// shell's MCP servers or the rules; and no other name. It finds the origin
+// once, for the handlers after it (origin).
+func (s *shell) hosts(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		app, known := s.hostApp(r.Host)
+		r = r.WithContext(context.WithValue(r.Context(), originKey{}, origin{app, known}))
+		p := path.Clean("/" + r.URL.Path)
+		under := func(prefix string) bool { return p == prefix || strings.HasPrefix(p, prefix+"/") }
+		switch {
+		case !known:
+			http.Error(w, "this is the shell at 127.0.0.1", http.StatusMisdirectedRequest)
+		case app == "" && under("/apps"):
+			http.NotFound(w, r)
+		case app != "" && !under("/apps/"+app) && !under("/shell") && !under("/boxes"):
+			http.NotFound(w, r)
+		default:
+			next.ServeHTTP(w, r)
+		}
+	})
+}

@@ -1,0 +1,770 @@
+package shell
+
+// An app's turns: one prompt run by an agent runtime (Claude Code or Codex,
+// headless) in a folder of the app's, going on in its session. The shell sets
+// the harness up for it, the same way for every app: how much it may do on
+// its own in its folder, and one MCP server of the shell's for this turn
+// alone, which holds what the app gave the turn and nothing else:
+//
+//   - its tools: nodes of the graph, each call gated by the outbox and inbox
+//     as any other, tagged with the app, the folder and the turn, and waited
+//     for while a person decides (on the app's own card, or in the shell's);
+//   - its functions: tools the app's page answers while the turn runs;
+//   - the other agents it may ask (an app's graph of nodes): each answers on
+//     its own runtime in the same folder, reading it and writing nothing.
+//
+// The turn's events stream to the page that started it; a kept turn goes on
+// when that page goes, and any page of the app attaches to it again.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/matapao/webapps-shell/internal/agentruntimes"
+	"github.com/matapao/webapps-shell/internal/gates"
+	"github.com/matapao/webapps-shell/internal/graph"
+)
+
+// turnSpec is a turn as an app asks for it.
+type turnSpec struct {
+	App             string            `json:"app"`
+	Runtime         string            `json:"runtime"` // claude-code | codex
+	Prompt          string            `json:"prompt"`
+	Instructions    []string          `json:"instructions,omitempty"`
+	Folder          string            `json:"folder,omitempty"` // "none": a scratch folder, removed after
+	Session         string            `json:"session,omitempty"`
+	Model           string            `json:"model,omitempty"`
+	Tools           []json.RawMessage `json:"tools,omitempty"` // a name, or {name, mode: on | ask, wait}
+	SkipUnavailable bool              `json:"skipUnavailable,omitempty"`
+	Functions       []funcSpec        `json:"functions,omitempty"`
+	Graph           *turnGraph        `json:"graph,omitempty"`
+	Files           []struct {
+		Path string `json:"path"`
+		Name string `json:"name,omitempty"`
+	} `json:"files,omitempty"`
+	Keep bool `json:"keep,omitempty"`
+}
+
+type funcSpec struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Input       map[string]any `json:"input"`
+}
+
+type turnGraph struct {
+	Entry    string      `json:"entry"`
+	Nodes    []graphNode `json:"nodes"`
+	MostAsks int         `json:"mostAsks,omitempty"`
+}
+
+type graphNode struct {
+	ID           string   `json:"id"`
+	Title        string   `json:"title,omitempty"`
+	Description  string   `json:"description,omitempty"`
+	Instructions []string `json:"instructions,omitempty"`
+	Exports      []string `json:"exports,omitempty"`
+	Run          *struct {
+		Runtime string `json:"runtime"`
+	} `json:"run,omitempty"`
+	Input map[string]any `json:"input,omitempty"`
+}
+
+// toolUse is one of a turn's tools, as it may use it.
+type toolUse struct {
+	node string
+	on   bool          // sent with no one asked first
+	wait time.Duration // how long a held call is waited for
+}
+
+// event is one event of a turn's stream.
+type event struct {
+	ID   int            `json:"id"`
+	Name string         `json:"event"`
+	Data map[string]any `json:"data"`
+}
+
+// turn is one turn, while it runs and until its end is read.
+type turn struct {
+	ID      string
+	spec    turnSpec
+	Started time.Time
+	Ended   time.Time
+	session string
+	read    bool
+
+	mu     sync.Mutex
+	cond   *sync.Cond
+	events []event
+	done   bool
+	cancel context.CancelFunc
+	calls  map[string]chan funcAnswer
+	nCalls int
+	asks   chan struct{}
+}
+
+type funcAnswer struct {
+	Result any    `json:"result"`
+	Error  string `json:"error"`
+}
+
+func (t *turn) emit(name string, data map[string]any) {
+	t.mu.Lock()
+	t.events = append(t.events, event{ID: len(t.events) + 1, Name: name, Data: data})
+	if name == "session" {
+		t.session, _ = data["session"].(string)
+	}
+	t.cond.Broadcast()
+	t.mu.Unlock()
+}
+
+// say tells the turn's stream what its runtime does.
+func (t *turn) say(text string) { t.emit("activity", map[string]any{"text": text}) }
+
+// turns are the shell's turns, and the MCP servers of those that run.
+type turns struct {
+	s       *shell
+	base    context.Context // ends as the shell does, and every turn with it
+	running sync.WaitGroup
+	mu      sync.Mutex
+	byID    map[string]*turn
+	order   []string
+	servers map[string]http.Handler // by key, for /mcp/turn/{key}
+}
+
+func newTurns(ctx context.Context, s *shell) *turns {
+	return &turns{s: s, base: ctx, byID: map[string]*turn{}, servers: map[string]http.Handler{}}
+}
+
+// busy says whether a turn of the app works in the folder now.
+func (ts *turns) busy(app, folder string) bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for _, t := range ts.byID {
+		if !t.Ended.IsZero() {
+			continue
+		}
+		if t.spec.App == app && t.spec.Folder == folder {
+			return true
+		}
+	}
+	return false
+}
+
+// Start begins a turn: it runs in the background, its events kept.
+func (ts *turns) Start(spec turnSpec) (*turn, error) {
+	if _, ok := agentruntimes.ForTurn(spec.Runtime); !ok {
+		return nil, fmt.Errorf("runtime must be claude-code or codex, not %q", spec.Runtime)
+	}
+	if strings.TrimSpace(spec.Prompt) == "" {
+		return nil, errors.New("a turn needs a prompt")
+	}
+	var theirs []string
+	for _, u := range toolUses(spec.Tools) {
+		if ts.othersTool(ts.s.g.Node(u.node), spec.App) {
+			theirs = append(theirs, u.node)
+		}
+	}
+	if len(theirs) > 0 {
+		return nil, fmt.Errorf("these tools are another app's: %s", strings.Join(theirs, ", "))
+	}
+	if spec.Folder == "" {
+		spec.Folder = "none"
+	}
+	if spec.Folder != "none" && ts.busy(spec.App, spec.Folder) {
+		return nil, errBusy
+	}
+	t := &turn{ID: "turn-" + randID()[:12], spec: spec, Started: time.Now(), calls: map[string]chan funcAnswer{}}
+	t.cond = sync.NewCond(&t.mu)
+	most := 4
+	if spec.Graph != nil && spec.Graph.MostAsks > 0 {
+		most = spec.Graph.MostAsks
+	}
+	t.asks = make(chan struct{}, most)
+	ctx, cancel := context.WithTimeout(ts.base, 3*time.Hour)
+	t.cancel = cancel
+	ts.mu.Lock()
+	ts.byID[t.ID] = t
+	ts.order = append(ts.order, t.ID)
+	for len(ts.order) > 200 {
+		old := ts.byID[ts.order[0]]
+		if old != nil && old.Ended.IsZero() {
+			break
+		}
+		delete(ts.byID, ts.order[0])
+		ts.order = ts.order[1:]
+	}
+	ts.mu.Unlock()
+	ts.s.note(activity{Kind: "turn", App: spec.App, Folder: spec.Folder, Text: "A turn of " + runtimeName(spec.Runtime) + " started"})
+	ts.running.Go(func() { ts.run(ctx, t) })
+	return t, nil
+}
+
+var errBusy = errors.New("a turn of the app already works in that folder")
+
+// run is the turn, start to end.
+func (ts *turns) run(ctx context.Context, t *turn) {
+	spec := t.spec
+	ended := func(ok bool, text, failure string) {
+		data := map[string]any{"ok": ok, "text": text}
+		if t.session != "" && spec.Folder != "none" {
+			data["session"] = t.session
+		}
+		if failure != "" {
+			data["error"] = failure
+		}
+		if ctx.Err() == context.Canceled {
+			data["cancelled"] = true
+		}
+		t.mu.Lock()
+		t.Ended = time.Now()
+		t.done = true
+		t.mu.Unlock()
+		t.emit("done", data)
+		t.cancel()
+		word := "ended"
+		if !ok {
+			word = "failed"
+		}
+		ts.s.note(activity{Kind: "turn", App: spec.App, Folder: spec.Folder, Text: "A turn " + word + ": " + clip(firstLine(text+failure), 160)})
+	}
+	dir := ""
+	var err error
+	if spec.Folder == "none" {
+		dir, err = os.MkdirTemp("", "webapps-shell-turn-")
+		if err == nil {
+			defer func() { _ = os.RemoveAll(dir) }()
+		}
+	} else {
+		dir, err = ts.s.folder(spec.App, spec.Folder, true)
+	}
+	if err != nil {
+		t.emit("turn", map[string]any{"turn": t.ID})
+		ended(false, "", err.Error())
+		return
+	}
+	origin := &graph.Origin{App: spec.App, Folder: spec.Folder, Turn: t.ID}
+	if spec.App == "shell" {
+		// The shell's own chat: the shell's own tools, none of an app's, each
+		// asking the person first.
+		t.spec.Tools = ts.shellTools()
+	}
+	exposed, unavailable := ts.exposed(t)
+	turnEvent := map[string]any{"turn": t.ID}
+	if len(unavailable) > 0 {
+		if !spec.SkipUnavailable {
+			t.emit("turn", turnEvent)
+			ended(false, "", "These tools aren't in the graph now: "+strings.Join(unavailable, ", "))
+			return
+		}
+		turnEvent["unavailable"] = unavailable
+	}
+	t.emit("turn", turnEvent)
+	key, stop := ts.serve(ts.server(t, origin, exposed, ""))
+	defer stop()
+	url := "http://" + ts.s.addr + "/mcp/turn/" + key
+	prompt := spec.Prompt
+	if spec.Session == "" && len(spec.Files) > 0 {
+		var b strings.Builder
+		b.WriteString(prompt + "\n")
+		for _, f := range spec.Files {
+			b.WriteString("\n" + f.Path)
+		}
+		prompt = b.String()
+	}
+	res := agentruntimes.Headless{Runtime: spec.Runtime, Dir: dir, Prompt: prompt, Instructions: spec.Instructions,
+		Session: map[bool]string{true: "", false: spec.Session}[spec.Folder == "none"], Model: spec.Model, MCPURL: url,
+		OnSession: func(id string) {
+			if spec.Folder != "none" {
+				t.emit("session", map[string]any{"session": id})
+			}
+		},
+		OnActivity: t.say}.Run(ctx)
+	ended(res.OK, res.Text, res.Err)
+}
+
+// exposed is what the turn's own agent sees: the entry node's exports, or,
+// without a graph, every tool and function it was given. Tools not in the
+// graph now are named apart.
+func (ts *turns) exposed(t *turn) (map[string]bool, []string) {
+	out := map[string]bool{}
+	var missing []string
+	for _, u := range toolUses(t.spec.Tools) {
+		if ts.s.g.Node(u.node) == nil {
+			missing = append(missing, u.node)
+		}
+	}
+	if g := t.spec.Graph; g != nil {
+		for _, n := range g.Nodes {
+			if n.ID == g.Entry {
+				for _, e := range n.Exports {
+					out[e] = true
+				}
+			}
+		}
+		return out, missing
+	}
+	for _, f := range t.spec.Functions {
+		out[f.Name] = true
+	}
+	for _, u := range toolUses(t.spec.Tools) {
+		out[u.node] = true
+	}
+	return out, missing
+}
+
+// shellTools are the graph's nodes no app brought, for the shell's chat,
+// each asking first: an app's tools are its own turns' alone.
+func (ts *turns) shellTools() []json.RawMessage {
+	g := ts.s.g
+	names := g.Names()
+	sort.Strings(names)
+	var out []json.RawMessage
+	for _, name := range names {
+		if n := g.Node(name); n != nil && g.AppOf(n) == "" {
+			b, _ := json.Marshal(map[string]string{"name": name, "mode": "ask"})
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// maxWait is the longest a turn's tool call waits for the person, in
+// seconds: under the 300 an agent's harness waits on a quiet tool (Claude
+// Code's), so the call answers that it is held, and stays held, before then.
+const maxWait = 280
+
+func toolUses(raw []json.RawMessage) []toolUse {
+	var out []toolUse
+	for _, r := range raw {
+		var name string
+		if json.Unmarshal(r, &name) == nil {
+			out = append(out, toolUse{node: name, on: true, wait: maxWait * time.Second})
+			continue
+		}
+		var o struct {
+			Name string `json:"name"`
+			Mode string `json:"mode"`
+			Wait int    `json:"wait"`
+		}
+		if json.Unmarshal(r, &o) == nil && o.Name != "" {
+			wait := maxWait
+			if o.Wait > 0 && o.Wait <= maxWait {
+				wait = o.Wait
+			}
+			out = append(out, toolUse{node: o.Name, on: o.Mode != "ask", wait: time.Duration(wait) * time.Second})
+		}
+	}
+	return out
+}
+
+// server is the MCP server one agent of the turn reaches: what `exposed`
+// names of the turn's tools, functions and asks. ask is the ask whose agent
+// it is, or "" for the turn's own.
+func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, ask string) *mcp.Server {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "webapps-shell", Version: graph.Version}, nil)
+	gs, g := ts.s.srv, ts.s.g
+	for _, u := range toolUses(t.spec.Tools) {
+		n := g.Node(u.node)
+		if n == nil || !exposed[u.node] {
+			continue
+		}
+		srv.AddTool(gs.Tool(n), func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			n := g.Node(u.node)
+			if n == nil {
+				return errorResult("%s is no longer in the graph.", u.node), nil
+			}
+			if ts.othersTool(n, origin.App) {
+				return errorResult("%s is another app's now.", u.node), nil
+			}
+			args := argsOf(req.Params.Arguments)
+			by := ""
+			if unasked(u, g.AppOf(n), origin.App) {
+				by = origin.App + "'s rule for " + n.Name
+			}
+			res, h := gs.Dispatch(req, n, args, origin, by) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+			if h != nil {
+				res = ts.awaitHeld(ctx, t, h.ID, u.wait)
+			}
+			out := gs.Deliver(res)
+			t.emit("tool", map[string]any{"name": n.Name, "arguments": args, "result": out})
+			return out, nil
+		})
+	}
+	for _, f := range t.spec.Functions {
+		if !exposed[f.Name] {
+			continue
+		}
+		input := f.Input
+		if input == nil {
+			input = map[string]any{"type": "object"}
+		}
+		srv.AddTool(&mcp.Tool{Name: f.Name, Description: f.Description, InputSchema: input},
+			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return ts.function(ctx, t, f.Name, argsOf(req.Params.Arguments), ask), nil
+			})
+	}
+	if g := t.spec.Graph; g != nil && ask == "" {
+		for _, n := range g.Nodes {
+			if n.Run == nil || n.ID == g.Entry || !exposed[n.ID] {
+				continue
+			}
+			input := n.Input
+			if input == nil {
+				input = map[string]any{"type": "object", "properties": map[string]any{"question": strProp("What to ask")}, "required": []string{"question"}}
+			}
+			srv.AddTool(&mcp.Tool{Name: n.ID, Title: n.Title, Description: n.Description, InputSchema: input},
+				func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return ts.askNode(ctx, t, origin, n, argsOf(req.Params.Arguments)), nil
+				})
+		}
+	}
+	return srv
+}
+
+// awaitHeld waits for a held call to be decided and done, up to wait; then
+// its result, or where it stands.
+func (ts *turns) awaitHeld(ctx context.Context, t *turn, id string, wait time.Duration) *mcp.CallToolResult {
+	deadline := time.Now().Add(wait)
+	for {
+		h, _ := ts.s.srv.Held(id)
+		if h.Done {
+			return h.Final
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			res := textResult(fmt.Sprintf("Held for a person to decide (%s): %s. It goes once they approve it; nothing more comes of it in this turn.", id, h.Stage))
+			// The item it waits on, for the app to show the call where it
+			// shows its work.
+			res.StructuredContent = map[string]any{"held": map[string]any{"id": h.Waiting, "call": id, "stage": h.Stage}}
+			return res
+		}
+		t.emit("activity", map[string]any{"text": "Waiting for you: " + h.Stage})
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// function asks the app's page to answer one of its functions.
+func (ts *turns) function(ctx context.Context, t *turn, name string, args map[string]any, ask string) *mcp.CallToolResult {
+	t.mu.Lock()
+	t.nCalls++
+	id := fmt.Sprintf("%s-c%d", t.ID, t.nCalls)
+	ch := make(chan funcAnswer, 1)
+	t.calls[id] = ch
+	t.mu.Unlock()
+	data := map[string]any{"id": id, "name": name, "arguments": args}
+	if ask != "" {
+		data["ask"] = ask
+	}
+	t.emit("call", data)
+	defer func() {
+		t.mu.Lock()
+		delete(t.calls, id)
+		t.mu.Unlock()
+	}()
+	select {
+	case a := <-ch:
+		if a.Error != "" {
+			return errorResult("%s", a.Error)
+		}
+		if s, ok := a.Result.(string); ok {
+			return textResult(s)
+		}
+		b, _ := json.Marshal(a.Result)
+		return textResult(string(b))
+	case <-ctx.Done():
+		return errorResult("The turn ended before the app answered %s.", name)
+	case <-time.After(15 * time.Minute):
+		return errorResult("The app didn't answer %s.", name)
+	}
+}
+
+// askNode runs another unit's agent on the question, in the turn's folder,
+// reading it and writing nothing, with what its node exports.
+func (ts *turns) askNode(ctx context.Context, t *turn, origin *graph.Origin, n graphNode, args map[string]any) *mcp.CallToolResult {
+	select {
+	case t.asks <- struct{}{}:
+		defer func() { <-t.asks }()
+	case <-ctx.Done():
+		return errorResult("The turn ended.")
+	}
+	question, _ := args["question"].(string)
+	if question == "" {
+		b, _ := json.Marshal(args)
+		question = string(b)
+	}
+	t.mu.Lock()
+	t.nCalls++
+	id := fmt.Sprintf("%s-a%d", t.ID, t.nCalls)
+	t.mu.Unlock()
+	t.emit("ask", map[string]any{"state": "started", "node": n.ID, "ask": id, "question": question, "arguments": args})
+	exposed := map[string]bool{}
+	for _, e := range n.Exports {
+		exposed[e] = true
+	}
+	key, stop := ts.serve(ts.server(t, origin, exposed, id))
+	defer stop()
+	dir, err := ts.s.folder(t.spec.App, t.spec.Folder, true)
+	if t.spec.Folder == "none" || err != nil {
+		dir, _ = os.MkdirTemp("", "webapps-shell-ask-")
+		defer func() { _ = os.RemoveAll(dir) }()
+	}
+	runtime := t.spec.Runtime
+	if _, ok := agentruntimes.ForTurn(n.Run.Runtime); ok {
+		runtime = n.Run.Runtime
+	}
+	res := agentruntimes.Headless{Runtime: runtime, Dir: dir, Prompt: question, Instructions: n.Instructions,
+		MCPURL: "http://" + ts.s.addr + "/mcp/turn/" + key, OnActivity: t.say}.Run(ctx)
+	t.emit("ask", map[string]any{"state": "done", "node": n.ID, "ask": id, "text": res.Text, "ok": res.OK, "error": res.Err})
+	if !res.OK {
+		return errorResult("%s couldn't answer: %s", n.ID, res.Err)
+	}
+	return textResult(res.Text)
+}
+
+// serve gives an MCP server an address of its own, under a key only the
+// agent it is for is given.
+func (ts *turns) serve(srv *mcp.Server) (string, func()) {
+	key := randID() + randID()
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+	ts.mu.Lock()
+	ts.servers[key] = h
+	ts.mu.Unlock()
+	return key, func() {
+		ts.mu.Lock()
+		delete(ts.servers, key)
+		ts.mu.Unlock()
+	}
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// ------------------------------------------------------- MCP results ---
+
+func argsOf(raw json.RawMessage) map[string]any {
+	m := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &m)
+	}
+	return m
+}
+
+func strProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
+}
+
+// ------------------------------------------------------------ routes ---
+
+// Routes: POST /shell/turns (a stream), GET /shell/turns (the list, or with
+// ?turn= a turn's stream again), answers, stops, and the turns' MCP servers.
+func (ts *turns) Routes(mux *http.ServeMux) {
+	s := ts.s
+	mux.HandleFunc("POST /shell/turns", s.guard(func(w http.ResponseWriter, r *http.Request) {
+		var spec turnSpec
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&spec); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		if !mine(w, r, spec.App) {
+			return
+		}
+		t, err := ts.Start(spec) //nolint:contextcheck // a turn outlives the request that starts it: the page attaches to it again
+		switch {
+		case errors.Is(err, errBusy):
+			writeJSON(w, 409, map[string]any{"error": err.Error()})
+			return
+		case err != nil:
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		ts.stream(w, r, t, 0, !spec.Keep)
+	}))
+	mux.HandleFunc("GET /shell/turns", s.guard(func(w http.ResponseWriter, r *http.Request) {
+		if id := r.URL.Query().Get("turn"); id != "" {
+			t := ts.find(r, id)
+			if t == nil {
+				writeJSON(w, 404, map[string]any{"error": "no such turn"})
+				return
+			}
+			after, _ := strconv.Atoi(r.URL.Query().Get("after"))
+			ts.stream(w, r, t, after, false)
+			return
+		}
+		app, who := r.URL.Query().Get("app"), callerOf(r)
+		ts.mu.Lock()
+		list := []map[string]any{}
+		for _, id := range ts.order {
+			t := ts.byID[id]
+			if t == nil || (app != "" && t.spec.App != app) || !gates.Sees(who, t.spec.App) {
+				continue
+			}
+			t.mu.Lock()
+			item := map[string]any{"turn": t.ID, "app": t.spec.App, "folder": t.spec.Folder, "runtime": t.spec.Runtime,
+				"startedAt": t.Started.UTC().Format(time.RFC3339Nano), "read": t.read, "kept": t.spec.Keep}
+			if t.session != "" {
+				item["session"] = t.session
+			}
+			if !t.Ended.IsZero() {
+				item["endedAt"] = t.Ended.UTC().Format(time.RFC3339Nano)
+			}
+			t.mu.Unlock()
+			list = append(list, item)
+		}
+		ts.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"turns": list})
+	}))
+	mux.HandleFunc("POST /shell/turns/answer", s.guard(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ID string `json:"id"`
+			funcAnswer
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&body); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		t := ts.find(r, turnOfCall(body.ID))
+		if t == nil {
+			writeJSON(w, 404, map[string]any{"error": "no such call"})
+			return
+		}
+		t.mu.Lock()
+		ch := t.calls[body.ID]
+		delete(t.calls, body.ID)
+		t.mu.Unlock()
+		if ch == nil {
+			writeJSON(w, 404, map[string]any{"error": "that call was answered, or ended"})
+			return
+		}
+		ch <- body.funcAnswer
+		w.WriteHeader(204)
+	}))
+	mux.HandleFunc("POST /shell/turns/stop", s.guard(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Turn string `json:"turn"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		t := ts.find(r, body.Turn)
+		if t == nil || !t.Ended.IsZero() {
+			writeJSON(w, 404, map[string]any{"error": "no such turn running"})
+			return
+		}
+		t.cancel()
+		w.WriteHeader(204)
+	}))
+	mux.HandleFunc("/mcp/turn/{key}", func(w http.ResponseWriter, r *http.Request) {
+		if !gates.LocalOnly(w, r) {
+			return
+		}
+		ts.mu.Lock()
+		h := ts.servers[r.PathValue("key")]
+		ts.mu.Unlock()
+		if h == nil {
+			http.NotFound(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// stream writes a turn's events after `after` as server-sent events, as they
+// come, until its end. stopOnLeave: the reader going stops the turn.
+func (ts *turns) stream(w http.ResponseWriter, r *http.Request, t *turn, after int, stopOnLeave bool) {
+	fl, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(200)
+	if fl != nil {
+		fl.Flush()
+	}
+	gone := r.Context()
+	go func() {
+		<-gone.Done()
+		t.mu.Lock()
+		t.cond.Broadcast()
+		t.mu.Unlock()
+	}()
+	i := after
+	for {
+		t.mu.Lock()
+		for i >= len(t.events) && !t.done && gone.Err() == nil {
+			t.cond.Wait()
+		}
+		batch := append([]event(nil), t.events[min(i, len(t.events)):]...)
+		done := t.done && i+len(batch) >= len(t.events)
+		t.mu.Unlock()
+		for _, e := range batch {
+			b, _ := json.Marshal(e.Data)
+			if _, err := fmt.Fprintf(w, "event: %s\nid: %d\ndata: %s\n\n", e.Name, e.ID, b); err != nil {
+				break
+			}
+			i = e.ID
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+		if gone.Err() != nil {
+			if stopOnLeave && !done {
+				t.cancel()
+			}
+			return
+		}
+		if done {
+			t.mu.Lock()
+			t.read = true
+			t.mu.Unlock()
+			return
+		}
+	}
+}
+
+// unasked says whether a turn's call goes with no one asked: one the app
+// turned on, of its own tools; any other asks the person.
+func unasked(u toolUse, owner, app string) bool { return u.on && owner == app }
+
+// turnOfCall is the turn a function call's id (<turn>-c<n>) is of: a turn's
+// own id may hold "-c" too.
+func turnOfCall(id string) string { return id[:max(strings.LastIndex(id, "-c"), 0)] }
+
+// find is the turn id, when the request may see it: the person any, an app
+// its own.
+func (ts *turns) find(r *http.Request, id string) *turn {
+	ts.mu.Lock()
+	t := ts.byID[id]
+	ts.mu.Unlock()
+	if t == nil || !gates.Sees(callerOf(r), t.spec.App) {
+		return nil
+	}
+	return t
+}
+
+// othersTool says whether n is another app's than app: one no app brought
+// is no one's.
+func (ts *turns) othersTool(n *graph.Node, app string) bool {
+	owner := ts.s.g.AppOf(n)
+	return owner != "" && owner != app
+}

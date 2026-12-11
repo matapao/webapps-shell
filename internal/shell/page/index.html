@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="referrer" content="no-referrer" />
+    <title>webapps-shell</title>
+    <link rel="icon" href="/shell/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/shell/shell.css" />
+    <script type="module" src="/shell/js/shell.js"></script>
+  </head>
+  <body>
+    <div class="shell" id="shell">
+      <main class="main" id="main">
+        <section class="launcher" id="launcher" aria-labelledby="launcher-title">
+          <header class="launcher-head">
+            <h1 id="launcher-title">Apps</h1>
+            <p class="muted" id="launcher-sub"></p>
+          </header>
+          <ul class="app-grid" id="app-grid" aria-labelledby="launcher-title"></ul>
+          <div class="empty" id="apps-empty" hidden>
+            <p><strong>No apps installed yet.</strong></p>
+            <p class="muted">Install one with <code>webapps-shell install &lt;folder&gt;</code>; it appears here.</p>
+          </div>
+          <p class="error-line" id="apps-error" role="alert" hidden></p>
+        </section>
+
+        <section class="app-view" id="app-view" hidden>
+          <div class="app-bar">
+            <button class="icon-button" id="app-back" type="button" title="All apps" aria-label="All apps"></button>
+            <img class="app-bar-icon" id="app-bar-icon" alt="" width="20" height="20" />
+            <h1 class="app-bar-name" id="app-bar-name"></h1>
+            <span class="app-bar-version muted" id="app-bar-version"></span>
+            <span class="spacer"></span>
+            <button class="icon-button" id="app-reload" type="button" title="Reload the app" aria-label="Reload the app"></button>
+          </div>
+          <iframe class="app-frame" id="app-frame" title="App"></iframe>
+        </section>
+
+        <section class="no-token" id="no-token" hidden>
+          <div class="no-token-card">
+            <h1>Open the shell from your computer</h1>
+            <p>This page needs the key that <code>webapps-shell</code> gives the browser it opens.</p>
+            <p>Run <code>webapps-shell open</code>, or click the app's icon, and the shell opens here with it.</p>
+          </div>
+        </section>
+      </main>
+
+      <div
+        class="resizer"
+        id="resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-controls="panel"
+        aria-label="Resize the sidebar"
+        tabindex="0"
+      ></div>
+
+      <aside class="sidebar" id="sidebar" aria-label="Sidebar">
+        <div class="panel" id="panel">
+          <!-- Chat -->
+          <section class="pane" id="pane-chat" role="tabpanel" aria-labelledby="tab-chat" hidden>
+            <header class="pane-head">
+              <h2>Chat</h2>
+              <div class="segmented" id="runtime-picker" role="radiogroup" aria-label="Agent"></div>
+              <button class="icon-button" id="chat-new" type="button" title="New conversation" aria-label="New conversation"></button>
+            </header>
+            <p class="runtime-note" id="runtime-note" hidden></p>
+            <div class="messages" id="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
+            <section class="held" id="held" aria-label="Waiting for you" hidden>
+              <h3 class="decided-head">Waiting for you</h3>
+              <div class="cards" id="held-cards"></div>
+              <p class="error-line" id="held-error" role="alert" hidden></p>
+            </section>
+            <div class="status-line" id="chat-status" aria-live="polite" hidden>
+              <span class="pulse" aria-hidden="true"></span><span id="chat-status-text"></span>
+            </div>
+            <form class="composer" id="composer">
+              <label class="visually-hidden" for="chat-input">Message</label>
+              <textarea id="chat-input" rows="2" placeholder="Ask the agent…" autocomplete="off"></textarea>
+              <button class="send" id="chat-send" type="submit" title="Send (Enter)" aria-label="Send"></button>
+              <button class="send stop" id="chat-stop" type="button" title="Stop" aria-label="Stop" hidden></button>
+            </form>
+          </section>
+
+          <!-- Activity -->
+          <section class="pane" id="pane-activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
+            <header class="pane-head">
+              <h2>Activity</h2>
+              <span class="muted small" id="activity-updated"></span>
+            </header>
+            <ol class="activity" id="activity-list"></ol>
+            <p class="empty small" id="activity-empty" hidden>Nothing has happened yet.</p>
+            <p class="error-line" id="activity-error" role="alert" hidden></p>
+          </section>
+        </div>
+
+        <nav class="rail" aria-label="Sidebar tabs">
+          <div class="rail-tabs" id="rail-tabs" role="tablist" aria-orientation="vertical" aria-label="Sidebar">
+            <button class="rail-tab" id="tab-chat" role="tab" data-tab="chat" aria-controls="pane-chat" type="button">
+              <span class="rail-label">Chat</span><span class="badge" id="badge-chat" hidden></span>
+            </button>
+            <button class="rail-tab" id="tab-activity" role="tab" data-tab="activity" aria-controls="pane-activity" type="button">
+              <span class="rail-label">Activity</span>
+            </button>
+          </div>
+          <span class="spacer"></span>
+          <button class="icon-button rail-toggle" id="sidebar-toggle" type="button" aria-controls="panel"></button>
+        </nav>
+      </aside>
+    </div>
+  </body>
+</html>

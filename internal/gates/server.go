@@ -1,0 +1,782 @@
+// Package gates serves the graph over MCP and holds every call that leaves
+// the computer in its gates: the outbox, where the request waits until an
+// approver sends it, and the inbox, where the answer waits until they deliver
+// it, with the standing rules that decide matching calls and the approvals API.
+package gates
+
+// The graph served with the official MCP Go SDK.
+//
+// Every node is registered as an SDK tool, for every client alike; nothing
+// depends on who the client is. The SDK handles both protocol revisions
+// (2025-11-25 sessions and 2026-07-28 stateless requests), server/discover,
+// subscriptions/listen, list-changed notifications, caching fields and
+// multi round-trip requests (falling back to classic elicitation for older
+// clients). This file adds only what the graph needs on top:
+//
+//   - node attachments rendered as MCP primitives (resources, resource
+//     links, prompts, input_required confirmation)
+//   - extensions, offered to clients that declare them: Skills
+//     (skills/list, skills/get), MCP Apps (_meta.ui + ui:// resources) and
+//     Tasks (resultType "task", tasks/get, tasks/cancel)
+//   - graph_* tools: ordinary tools for finding and calling nodes by name
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/matapao/webapps-shell/internal/graph"
+)
+
+const (
+	extTasks  = "io.modelcontextprotocol/tasks"
+	extSkills = "io.modelcontextprotocol/skills"
+	extUI     = "io.modelcontextprotocol/ui"
+	listTTLMs = 60000
+)
+
+// Server is the graph served over MCP, each call that leaves held in the
+// gates, and the approvals API that decides them.
+type Server struct {
+	g          *graph.Graph
+	server     *mcp.Server
+	maxChars   int
+	graphTools bool
+	results    resultStore
+	key        []byte // signs requestState
+	mu         sync.Mutex
+	registered map[string]bool
+	// ownDiscovery names the nodes whose discovery a connection of an app
+	// runs itself as it is placed: the graph file's startup pass leaves them.
+	ownDiscovery sync.Map
+
+	boxes *boxStore
+	askIn string // which boxes a client that declares elicitation is asked about in its own UI: outbox | both | none
+	// callers, when set, says who an approvals request is from instead: ""
+	// for the person, or the one app whose page it is, which sees and decides
+	// only its own calls; ok is false for anyone else.
+	callers  func(*http.Request) (app string, ok bool)
+	instance string // names this server in call chains
+}
+
+// Options are how a server serves its graph.
+type Options struct {
+	MaxChars   int    // the longest text in one result; graph_result pages through the rest
+	GraphTools bool   // offer graph_find, graph_describe, graph_call, graph_run and graph_result
+	AskIn      string // which boxes a client that declares elicitation is asked about: none (the default), outbox or both
+}
+
+// NewServer serves the graph g.
+func NewServer(g *graph.Graph, o Options) (*Server, error) {
+	boxes, err := newBoxStore(g.Rules())
+	if err != nil {
+		return nil, err
+	}
+	k := make([]byte, 32)
+	_, _ = rand.Read(k)
+	askIn := o.AskIn
+	if askIn == "" {
+		askIn = "none"
+	}
+	s := &Server{g: g, maxChars: o.MaxChars, graphTools: o.GraphTools, key: k, registered: map[string]bool{}, boxes: boxes, askIn: askIn, instance: randID()[:8]}
+	s.boxes.instance = s.instance
+	s.server = mcp.NewServer(&mcp.Implementation{Name: "webapps-shell", Title: "WebApps Shell", Version: graph.Version}, &mcp.ServerOptions{
+		Instructions: s.instructions(),
+		Capabilities: s.capabilities(),
+		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
+			if c.TTLMs == 0 {
+				c.TTLMs = listTTLMs
+			}
+		},
+	})
+	s.server.AddReceivingMiddleware(s.extensionMiddleware)
+	s.registerStatic()
+	s.syncTools()
+	g.OnChange(func(string) { s.syncTools() })
+	return s, nil
+}
+
+// Routes serves MCP at /mcp and the approvals API.
+//
+// One server, two HTTP handlers: requests that declare protocol 2026-07-28
+// go to the stateless handler that revision requires; all others get
+// sessions, so older clients keep server-to-client requests such as
+// elicitation. The client's own declaration decides, nothing else.
+func (s *Server) Routes(mux *http.ServeMux) {
+	getServer := func(*http.Request) *mcp.Server { return s.server }
+	stateless := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true})
+	sessions := mcp.NewStreamableHTTPHandler(getServer, nil)
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Mcp-Protocol-Version") >= "2026-07-28" || r.Header.Get("Mcp-Method") != "" {
+			stateless.ServeHTTP(w, r)
+			return
+		}
+		sessions.ServeHTTP(w, r)
+	})
+	s.approvalRoutes(mux)
+}
+
+// RunStdio serves MCP over stdin and stdout, for a client that started the
+// server itself, until it ends.
+func (s *Server) RunStdio(ctx context.Context) error {
+	return s.server.Run(ctx, &mcp.StdioTransport{})
+}
+
+// Graph is the graph the server serves.
+func (s *Server) Graph() *graph.Graph { return s.g }
+
+// LoadRules reads the rules approvers added earlier from file, and keeps
+// saving them there.
+func (s *Server) LoadRules(file string) error { return s.boxes.LoadRules(file) }
+
+// KeepLog appends every decision and rule change to file, one JSON object per
+// line.
+func (s *Server) KeepLog(file string) error { return s.boxes.KeepLog(file) }
+
+// SetCallers says who each approvals request is from (callers, above).
+func (s *Server) SetCallers(f func(*http.Request) (app string, ok bool)) { s.callers = f }
+
+// OnDecision sets what is told of each decision as it is made: the item as
+// decided. It is told with the boxes locked, so it must not call back.
+func (s *Server) OnDecision(fn func(BoxItem)) {
+	s.boxes.mu.Lock()
+	s.boxes.decided = fn
+	s.boxes.mu.Unlock()
+}
+
+// Held is a snapshot of the held call of that id.
+func (s *Server) Held(id string) (Held, bool) { return s.boxes.Held(id) }
+
+// Settled records the person's word on whether a call cut off as it went
+// arrived. Nothing is sent.
+func (s *Server) Settled(id string, arrived bool) (BoxItem, bool) {
+	return s.boxes.Settled(id, arrived)
+}
+
+// ClaimDiscovery says that whoever placed the node (an app's connection) runs
+// its discovery itself, so the graph file's startup pass leaves it.
+func (s *Server) ClaimDiscovery(name string) { s.ownDiscovery.Store(name, true) }
+
+// ------------------------------------------------------ what's offered ---
+
+func (s *Server) attachments() (skills, ui, prompts bool) {
+	for _, name := range s.g.Names() {
+		if at := s.g.Node(name).Attach; at != nil {
+			skills = skills || at.Skill != nil
+			ui = ui || at.UI != nil
+			prompts = prompts || at.Prompt != nil
+		}
+	}
+	return
+}
+
+func (s *Server) capabilities() *mcp.ServerCapabilities {
+	c := &mcp.ServerCapabilities{
+		Tools:     &mcp.ToolCapabilities{ListChanged: true},
+		Resources: &mcp.ResourceCapabilities{ListChanged: true},
+	}
+	skills, ui, prompts := s.attachments()
+	tasks := true // held calls become tasks for clients that declare the extension
+	if prompts {
+		c.Prompts = &mcp.PromptCapabilities{ListChanged: true}
+	}
+	ext := map[string]any{}
+	if tasks {
+		ext[extTasks] = map[string]any{}
+	}
+	if skills {
+		ext[extSkills] = map[string]any{}
+	}
+	if ui {
+		ext[extUI] = map[string]any{}
+	}
+	if len(ext) > 0 {
+		c.Extensions = ext
+	}
+	return c
+}
+
+func (s *Server) instructions() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Tool graph %q. A tool's name is a set of terms that says what it is (shop_orders_get = {shop, orders, get}); any order of the terms names the same tool. ", s.g.Name())
+	b.WriteString("Calling a tool returns data or makes more tools available; the result says which. ")
+	fmt.Fprintf(&b, "Entry points: %s.", strings.Join(s.g.Roots(), ", "))
+	if s.graphTools {
+		b.WriteString("\n\ngraph_find, graph_describe, graph_call, graph_run and graph_result are ordinary tools for finding, reading and calling tools by name.")
+	}
+	if extra := s.g.Instructions(); extra != "" {
+		b.WriteString("\n\n" + extra)
+	}
+	text := b.String()
+	if len(text) > 4000 {
+		text = text[:4000]
+	}
+	return text
+}
+
+func hasExt(caps *mcp.ClientCapabilities, id string) bool {
+	if caps == nil || caps.Extensions == nil {
+		return false
+	}
+	_, ok := caps.Extensions[id]
+	return ok
+}
+
+// --------------------------------------------------------- registering ---
+
+func (s *Server) annotationsOf(n *graph.Node) *mcp.ToolAnnotations {
+	t := &mcp.ToolAnnotations{}
+	t.ReadOnlyHint = n.Annotations["readOnlyHint"] == true
+	t.IdempotentHint = n.Annotations["idempotentHint"] == true
+	if v, ok := n.Annotations["destructiveHint"].(bool); ok {
+		t.DestructiveHint = &v
+	}
+	if v, ok := n.Annotations["openWorldHint"].(bool); ok {
+		t.OpenWorldHint = &v
+	} else {
+		ext := s.g.External(n) // the zone, in the protocol's own words
+		t.OpenWorldHint = &ext
+	}
+	return t
+}
+
+func uiURI(n *graph.Node) string { return "ui://webapps-shell/" + n.Name }
+
+// Tool is the node as an MCP tool.
+func (s *Server) Tool(n *graph.Node) *mcp.Tool {
+	desc := n.Description
+	if desc == "" {
+		desc = n.Title
+	}
+	t := &mcp.Tool{Name: n.Name, Title: n.Title, Description: desc, InputSchema: n.InputSchema, Annotations: s.annotationsOf(n)}
+	if n.OutputSchema != nil {
+		t.OutputSchema = n.OutputSchema
+	}
+	if n.Attach != nil && n.Attach.UI != nil {
+		t.Meta = mcp.Meta{"ui": map[string]any{"resourceUri": uiURI(n)}} // removed for clients without the Apps extension
+	}
+	return t
+}
+
+var graphToolKeys = map[string]bool{"find_graph": true, "describe_graph": true, "call_graph": true, "graph_run": true, "graph_result": true}
+
+// syncTools registers every node as a tool and removes tools whose node is gone.
+// The SDK sends the list-changed notifications.
+func (s *Server) syncTools() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	present := map[string]bool{}
+	for _, name := range s.g.Names() {
+		n := s.g.Node(name)
+		if s.graphTools && graphToolKeys[n.Key()] {
+			continue
+		}
+		present[name] = true
+		if !s.registered[name] {
+			s.server.AddTool(s.Tool(n), s.nodeHandler(name))
+			s.registered[name] = true
+			s.registerAttachments(n)
+		}
+	}
+	var gone []string
+	for name := range s.registered {
+		if !present[name] && !strings.HasPrefix(name, "graph_") {
+			gone = append(gone, name)
+			delete(s.registered, name)
+		}
+	}
+	if len(gone) > 0 {
+		s.server.RemoveTools(gone...)
+	}
+}
+
+func strProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
+}
+
+func (s *Server) registerStatic() {
+	if s.graphTools {
+		no := false
+		ro := &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &no}
+		call := map[string]any{"type": "object", "properties": map[string]any{"name": strProp("Tool name; any order of its terms"),
+			"arguments": map[string]any{"type": "object", "description": "Arguments matching the tool's input schema"}}, "required": []string{"name"}}
+		yes := true
+		defs := []*mcp.Tool{
+			{Name: "graph_find", Title: "Find tools", Annotations: ro,
+				Description: "Find tools by terms. A tool's name is a set of terms; names containing every term come first, then the closest matches by name and description. No terms lists the entry points.",
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terms": strProp("For example \"order refund\""),
+					"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}}}},
+			{Name: "graph_describe", Title: "Describe a tool", Annotations: ro,
+				Description: "The MCP contract of one tool: description, input schema, output schema and annotations.",
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{"name": strProp("Tool name")}, "required": []string{"name"}}},
+			{Name: "graph_call", Title: "Call a read-only tool by name", Annotations: ro, InputSchema: call,
+				Description: "Call a tool marked read-only, by name. Any other tool: graph_run, or call it directly."},
+			{Name: "graph_run", Title: "Call any tool by name", InputSchema: call,
+				Annotations: &mcp.ToolAnnotations{DestructiveHint: &yes, OpenWorldHint: &yes},
+				Description: "Call any tool by name, including ones that change things."},
+			{Name: "graph_result", Title: "Read more of a result", Annotations: ro,
+				Description: "Continue reading a result that was cut off.",
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{"id": strProp("Result id, e.g. r3"),
+					"offset": map[string]any{"type": "integer", "minimum": 0}}, "required": []string{"id"}}},
+		}
+		for _, t := range defs {
+			s.server.AddTool(t, s.graphHandler(t.Name))
+			s.registered[t.Name] = true
+		}
+	}
+	s.server.AddResourceTemplate(&mcp.ResourceTemplate{URITemplate: "webapps-shell://node/{name}", Name: "tool-contract", Title: "Tool contract",
+		Description: "The MCP contract of any tool, by name", MIMEType: "text/markdown"}, s.readContract)
+	for _, r := range s.g.Roots() {
+		n := s.g.Node(r)
+		s.server.AddResource(&mcp.Resource{URI: "webapps-shell://node/" + r, Name: r, Title: n.Title, Description: "Contract of " + r, MIMEType: "text/markdown"}, s.readContract)
+	}
+	if s.hasSkills() {
+		if err := mcp.AddReceivingCustomMethod(s.server, "skills/list", s.skillsList); err != nil {
+			panic(err)
+		}
+		if err := mcp.AddReceivingCustomMethod(s.server, "skills/get", s.skillsGet); err != nil {
+			panic(err)
+		}
+	}
+	{ // always: held calls become tasks for clients that declare the extension
+		for _, m := range []string{"tasks/get", "tasks/cancel"} {
+			method := m
+			if err := mcp.AddReceivingCustomMethod(s.server, method, func(ctx context.Context, ss *mcp.ServerSession, p *taskParams) (*taskResult, error) {
+				return s.taskMethod(method, p)
+			}); err != nil {
+				panic(err)
+			}
+		}
+	}
+}
+
+// registerAttachments turns a node's attachments into resources and prompts.
+func (s *Server) registerAttachments(n *graph.Node) {
+	at := n.Attach
+	if at == nil {
+		return
+	}
+	for _, r := range at.Resources {
+		ar := r
+		s.server.AddResource(&mcp.Resource{URI: s.resourceURI(n, ar), Name: ar.Name, Title: ar.Title, Description: ar.Description, MIMEType: mimeOf(ar)},
+			func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+				text, ok := readText(ar.Text, ar.File)
+				if !ok {
+					return nil, mcp.ResourceNotFoundError(req.Params.URI)
+				}
+				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: mimeOf(ar), Text: text}}}, nil
+			})
+	}
+	if at.UI != nil {
+		ui := at.UI
+		s.server.AddResource(&mcp.Resource{URI: uiURI(n), Name: n.Name + "-view", Title: ui.Title, MIMEType: "text/html;profile=mcp-app"},
+			func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+				html, ok := readText(ui.HTML, ui.File)
+				if !ok {
+					return nil, mcp.ResourceNotFoundError(req.Params.URI)
+				}
+				return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/html;profile=mcp-app", Text: html}}}, nil
+			})
+	}
+	if at.Skill != nil {
+		for uri, text := range skillFiles(at.Skill) {
+			content := text
+			s.server.AddResource(&mcp.Resource{URI: uri, Name: strings.TrimPrefix(uri, "skill://"), MIMEType: "text/markdown", Size: int64(len(content))},
+				func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+					return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: content}}}, nil
+				})
+		}
+	}
+	if at.Prompt != nil {
+		p := at.Prompt
+		name := p.Name
+		if name == "" {
+			name = n.Name
+		}
+		var args []*mcp.PromptArgument
+		for _, x := range p.Arguments {
+			args = append(args, &mcp.PromptArgument{Name: x.Name, Description: x.Description, Required: x.Required})
+		}
+		s.server.AddPrompt(&mcp.Prompt{Name: name, Title: p.Title, Description: p.Description, Arguments: args},
+			func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+				for _, x := range p.Arguments {
+					if x.Required && req.Params.Arguments[x.Name] == "" {
+						return nil, fmt.Errorf("missing argument: %s", x.Name)
+					}
+				}
+				text := promptParam.ReplaceAllStringFunc(p.Template, func(m string) string {
+					if v, ok := req.Params.Arguments[m[1:len(m)-1]]; ok {
+						return v
+					}
+					return m
+				})
+				return &mcp.GetPromptResult{Description: p.Description,
+					Messages: []*mcp.PromptMessage{{Role: "user", Content: &mcp.TextContent{Text: text}}}}, nil
+			})
+	}
+}
+
+// ------------------------------------------------------------ handlers ---
+
+func argsOf(raw json.RawMessage) map[string]any {
+	m := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &m)
+	}
+	return m
+}
+
+func (s *Server) nodeHandler(name string) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		n := s.g.Node(name)
+		if n == nil {
+			return ErrorResult("%s is no longer in the graph.", name), nil
+		}
+		return s.Deliver(s.run(req, n, argsOf(req.Params.Arguments))), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+	}
+}
+
+func (s *Server) graphHandler(tool string) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args := argsOf(req.Params.Arguments)
+		switch tool {
+		case "graph_find":
+			terms, _ := args["terms"].(string)
+			limit, _ := args["limit"].(float64)
+			return s.find(terms, int(limit)), nil
+		case "graph_describe":
+			name, _ := args["name"].(string)
+			return s.describe(name), nil
+		case "graph_result":
+			id, _ := args["id"].(string)
+			off, _ := args["offset"].(float64)
+			if h, ok := s.boxes.Held(id); ok {
+				if !h.Done {
+					return TextResult(fmt.Sprintf("%s is still held: %s. Nothing reaches you until an approver decides.", id, h.Stage)), nil
+				}
+				return s.Deliver(h.Final), nil
+			}
+			return s.page(id, int(off)), nil
+		}
+		name, _ := args["name"].(string)
+		n := s.g.Node(name)
+		if n == nil {
+			return s.notFound(name), nil
+		}
+		if tool == "graph_call" && !n.ReadOnly() {
+			return ErrorResult("%s is not marked read-only; use graph_run or call it directly.", n.Name), nil
+		}
+		inner, _ := args["arguments"].(map[string]any)
+		if inner == nil {
+			inner = map[string]any{}
+		}
+		return s.Deliver(s.run(req, n, inner)), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+	}
+}
+
+// TextResult is a tool's answer of text.
+func TextResult(text string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
+}
+
+// ErrorResult is a tool's answer that it failed, and why.
+func ErrorResult(format string, a ...any) *mcp.CallToolResult {
+	r := TextResult(fmt.Sprintf(format, a...))
+	r.IsError = true
+	return r
+}
+
+func (s *Server) render(n *graph.Node, out *graph.Outcome) *mcp.CallToolResult {
+	text := out.Text
+	if strings.TrimSpace(text) == "" {
+		text = "(empty result)"
+	}
+	res := TextResult(text) // cut on delivery, after the inbox
+	if m, ok := out.Data.(map[string]any); ok {
+		if b, _ := json.Marshal(m); len(b) <= s.maxChars {
+			res.StructuredContent = m
+		}
+	}
+	if n.Attach != nil {
+		for _, ar := range n.Attach.Resources {
+			res.Content = append(res.Content, &mcp.ResourceLink{URI: s.resourceURI(n, ar), Name: ar.Name, Title: ar.Title, Description: ar.Description, MIMEType: mimeOf(ar)})
+		}
+	}
+	return res
+}
+
+func (s *Server) readContract(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	name := strings.TrimPrefix(req.Params.URI, "webapps-shell://node/")
+	n := s.g.Node(name)
+	if n == nil {
+		return nil, mcp.ResourceNotFoundError(req.Params.URI)
+	}
+	return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: s.describeText(n)}}}, nil
+}
+
+// ---------------------------------------------------------- extensions ---
+
+// extensionMiddleware keeps extension-only content away from clients that
+// did not declare the extension, and runs Tasks for clients that did.
+func (s *Server) extensionMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		switch method {
+		case "tools/call":
+			if r, ok := req.(*mcp.CallToolRequest); ok && hasExt(r.ClientCapabilities(), extTasks) && r.Params.RequestState == "" {
+				if n := s.g.Node(r.Params.Name); n != nil {
+					planned, err := s.g.Plan(n, argsOf(r.Params.Arguments))
+					if err == nil && planned != nil {
+						gated := s.g.External(n) && !s.canAsk(r)
+						if gated || (!s.g.External(n) && n.Attach != nil && n.Attach.Task) {
+							if refused := s.enter(r, n, planned); refused != nil {
+								return refused, nil
+							}
+							return s.startTask(r, n, planned), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+						}
+					}
+				}
+			}
+		case "tools/list":
+			res, err := next(ctx, method, req)
+			r, ok := req.(*mcp.ListToolsRequest)
+			lt, isList := res.(*mcp.ListToolsResult)
+			if err != nil || !ok || !isList || hasExt(r.ClientCapabilities(), extUI) {
+				return res, err
+			}
+			out := *lt
+			out.Tools = make([]*mcp.Tool, len(lt.Tools))
+			for i, t := range lt.Tools {
+				if _, has := t.Meta["ui"]; has {
+					c := *t
+					c.Meta = nil
+					t = &c
+				}
+				out.Tools[i] = t
+			}
+			return &out, nil
+		case "resources/list":
+			res, err := next(ctx, method, req)
+			r, ok := req.(*mcp.ListResourcesRequest)
+			lr, isList := res.(*mcp.ListResourcesResult)
+			if err != nil || !ok || !isList {
+				return res, err
+			}
+			ui, skills := hasExt(r.ClientCapabilities(), extUI), hasExt(r.ClientCapabilities(), extSkills)
+			out := *lr
+			out.Resources = nil
+			for _, x := range lr.Resources {
+				if (strings.HasPrefix(x.URI, "ui://") && !ui) || (strings.HasPrefix(x.URI, "skill://") && !skills) {
+					continue
+				}
+				out.Resources = append(out.Resources, x)
+			}
+			return &out, nil
+		}
+		return next(ctx, method, req)
+	}
+}
+
+// -------------------------------------------------------------- tasks ---
+
+// Tasks are a view of held calls, for clients that declare the extension.
+
+type taskParams struct {
+	mcp.ParamsBase
+	TaskID         string         `json:"taskId"`
+	InputResponses map[string]any `json:"inputResponses,omitempty"`
+}
+
+type taskResult struct {
+	mcp.ResultBase
+	ResultType     string              `json:"resultType,omitempty"`
+	TaskID         string              `json:"taskId"`
+	Status         string              `json:"status"`
+	StatusMessage  string              `json:"statusMessage,omitempty"`
+	CreatedAt      string              `json:"createdAt"`
+	LastUpdatedAt  string              `json:"lastUpdatedAt"`
+	TTLMs          int                 `json:"ttlMs"`
+	PollIntervalMs int                 `json:"pollIntervalMs,omitempty"`
+	Result         *mcp.CallToolResult `json:"result,omitempty"`
+}
+
+func (s *Server) taskView(id, resultType string) (*taskResult, error) {
+	h, ok := s.boxes.Held(id)
+	if !ok {
+		return nil, fmt.Errorf("unknown task %q", id)
+	}
+	t := &taskResult{ResultType: resultType, TaskID: h.ID, Status: "working", StatusMessage: h.Node + ": " + h.Stage,
+		CreatedAt: h.Created.UTC().Format(time.RFC3339), LastUpdatedAt: h.Updated.UTC().Format(time.RFC3339), TTLMs: 3600000, PollIntervalMs: 1000}
+	if h.Done {
+		t.Status, t.Result = "completed", s.Deliver(h.Final)
+	}
+	return t, nil
+}
+
+// startTask holds a call as a task: a gated call the client cannot be asked
+// about, or an internal call on a node that asks to run as a task.
+func (s *Server) startTask(req *mcp.CallToolRequest, n *graph.Node, r *graph.Request) *taskResult {
+	var h *Held
+	if s.g.External(n) {
+		r.AskedBy = askedBy(req)
+		h = s.Start(n, r, "")
+	} else {
+		h = s.boxes.newHeld(n.Name)
+		s.boxes.set(h, "running", nil)
+		go func() { s.boxes.set(h, "done", s.direct(n, r)) }()
+	}
+	t, _ := s.taskView(h.ID, "task")
+	return t
+}
+
+// taskMethod serves tasks/get and tasks/cancel. Cancelling
+// declines whatever the call waits on: a caller can always stop its own call,
+// never approve it.
+func (s *Server) taskMethod(method string, p *taskParams) (*taskResult, error) {
+	h, ok := s.boxes.Held(p.TaskID)
+	if !ok {
+		return nil, fmt.Errorf("unknown task %q", p.TaskID)
+	}
+	if method == "tasks/cancel" && h.Waiting != "" {
+		_, _ = s.boxes.Decide(h.Waiting, false, "the caller (cancelled)", "", nil)
+	}
+	return s.taskView(h.ID, "complete")
+}
+
+// ------------------------------------------------------------- skills ---
+
+func (s *Server) hasSkills() bool { skills, _, _ := s.attachments(); return skills }
+
+func skillFiles(s *graph.AttachedSkill) map[string]string {
+	root := "skill://" + s.Name + "/"
+	files := map[string]string{root + "SKILL.md": fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", s.Name, s.Description, strings.TrimSpace(s.Body))}
+	for path, text := range s.Files {
+		files[root+strings.TrimLeft(path, "/")] = text
+	}
+	return files
+}
+
+type skillEntry struct {
+	URI         string            `json:"uri"`
+	Frontmatter map[string]string `json:"frontmatter"`
+	Resources   []map[string]any  `json:"resources"`
+}
+
+type skillsListResult struct {
+	mcp.ResultBase
+	Skills []skillEntry `json:"skills"`
+}
+
+type skillGetParams struct {
+	mcp.ParamsBase
+	URI string `json:"uri"`
+}
+
+type skillGetResult struct {
+	mcp.ResultBase
+	Skill skillEntry `json:"skill"`
+}
+
+func (s *Server) skillEntries() []skillEntry {
+	var out []skillEntry
+	for _, name := range s.g.Names() {
+		n := s.g.Node(name)
+		if n.Attach == nil || n.Attach.Skill == nil {
+			continue
+		}
+		files := skillFiles(n.Attach.Skill)
+		uris := make([]string, 0, len(files))
+		for u := range files {
+			uris = append(uris, u)
+		}
+		sort.Strings(uris)
+		var manifest []map[string]any
+		for _, u := range uris {
+			sum := sha256.Sum256([]byte(files[u]))
+			manifest = append(manifest, map[string]any{"uri": u, "digest": "sha256:" + hex.EncodeToString(sum[:]), "size": len(files[u])})
+		}
+		s := n.Attach.Skill
+		out = append(out, skillEntry{URI: "skill://" + s.Name + "/SKILL.md",
+			Frontmatter: map[string]string{"name": s.Name, "description": s.Description}, Resources: manifest})
+	}
+	return out
+}
+
+func (s *Server) skillsList(_ context.Context, _ *mcp.ServerSession, _ *mcp.ParamsBase) (*skillsListResult, error) {
+	return &skillsListResult{Skills: s.skillEntries()}, nil
+}
+
+func (s *Server) skillsGet(_ context.Context, _ *mcp.ServerSession, p *skillGetParams) (*skillGetResult, error) {
+	for _, s := range s.skillEntries() {
+		if s.URI == p.URI {
+			return &skillGetResult{Skill: s}, nil
+		}
+	}
+	return nil, fmt.Errorf("unknown skill %q", p.URI)
+}
+
+// ------------------------------------------------------------ helpers ---
+
+// promptParam is a {name} in a prompt's template.
+var promptParam = regexp.MustCompile(`\{([^}]+)\}`)
+
+func joinText(r *mcp.CallToolResult) string {
+	var sb strings.Builder
+	for _, ct := range r.Content {
+		if t, ok := ct.(*mcp.TextContent); ok {
+			sb.WriteString(t.Text)
+		} else {
+			fmt.Fprintf(&sb, "[%T content]", ct)
+		}
+	}
+	return sb.String()
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+func randID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func mimeOf(r *graph.AttachedResource) string {
+	if r.MimeType != "" {
+		return r.MimeType
+	}
+	return "text/markdown"
+}
+
+func (s *Server) resourceURI(n *graph.Node, r *graph.AttachedResource) string {
+	if r.URI != "" {
+		return r.URI
+	}
+	return "webapps-shell://node/" + n.Name + "/" + strings.Join(graph.Terms(r.Name), "-")
+}
+
+func readText(text, file string) (string, bool) {
+	if file != "" {
+		b, err := os.ReadFile(file) //nolint:gosec // a file the graph's owner named for a node
+		if err != nil {
+			return "", false
+		}
+		return string(b), true
+	}
+	return text, true
+}

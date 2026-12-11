@@ -1,0 +1,264 @@
+package agentruntimes
+
+// The harness a turn's runtime runs in: the shell starts its official command
+// headless, as it is, with the prompt on stdin, adds its MCP server to the
+// runtime's harness and nothing else (Claude Code's --mcp-config and
+// --allowedTools mcp__webapps-shell, Codex's -c mcp_servers.webapps-shell.url),
+// and reads its events, JSON lines, as they come. What has quotes or many lines
+// (Claude Code's MCP config and instructions) goes in a file the command reads,
+// so the arguments pass any launcher unchanged, npm's .cmd ones on Windows too.
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// turnRuntimes is the turn API's name for each runtime.
+var turnRuntimes = map[string]string{"claude-code": "claude", "codex": "codex"}
+
+// ForTurn is the runtime the turn API names: claude-code or codex.
+func ForTurn(name string) (Runtime, bool) {
+	key, ok := turnRuntimes[name]
+	if !ok {
+		return Runtime{}, false
+	}
+	return Lookup(key)
+}
+
+// Headless is one headless run of a runtime, for a turn or an ask of one.
+type Headless struct {
+	Runtime      string // the turn API's name: claude-code | codex
+	Dir          string // the folder it works in
+	Prompt       string
+	Instructions []string
+	Session      string // the session it goes on in, or ""
+	Model        string
+	MCPURL       string            // the shell's MCP server for it
+	OnSession    func(id string)   // told its session, as it starts
+	OnActivity   func(text string) // told what it does, a line at a time
+}
+
+// Result is how a headless run ended.
+type Result struct {
+	OK        bool
+	Text, Err string
+}
+
+// args is how the shell starts each runtime headless for a turn: its
+// program's arguments, the prompt on stdin, its events as JSON lines. files is
+// a folder of the run's own for what the runtime reads from a file.
+func (h Headless) args(files string) ([]string, error) {
+	for _, v := range []string{h.Model, h.Session} {
+		if v != "" && !plainID.MatchString(v) {
+			return nil, fmt.Errorf("%q isn't a model or session the shell passes on", v)
+		}
+	}
+	switch h.Runtime {
+	case "codex":
+		// A value -c can't read as TOML is a string: the address, unquoted.
+		args := []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps-shell.url=" + h.MCPURL}
+		if h.Model != "" {
+			args = append(args, "-m", h.Model)
+		}
+		if h.Session != "" {
+			args = append(args, "resume", h.Session)
+		}
+		return append(args, "-"), nil
+	default:
+		cfg, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"webapps-shell": map[string]any{"type": "http", "url": h.MCPURL}}})
+		mcpFile := filepath.Join(files, "mcp.json")
+		if err := os.WriteFile(mcpFile, cfg, 0o600); err != nil {
+			return nil, err
+		}
+		args := []string{"-p", "--output-format", "stream-json", "--verbose",
+			"--mcp-config", mcpFile, "--allowedTools", "mcp__webapps-shell"}
+		if len(h.Instructions) > 0 {
+			instructions := filepath.Join(files, "instructions.md")
+			if err := os.WriteFile(instructions, []byte(strings.Join(h.Instructions, "\n\n")), 0o600); err != nil {
+				return nil, err
+			}
+			args = append(args, "--append-system-prompt-file", instructions)
+		}
+		if h.Model != "" {
+			args = append(args, "--model", h.Model)
+		}
+		if h.Session != "" {
+			args = append(args, "--resume", h.Session)
+		}
+		return args, nil
+	}
+}
+
+// Run runs the runtime to its end, telling what it does as it goes.
+func (h Headless) Run(ctx context.Context) Result {
+	rt, _ := ForTurn(h.Runtime)
+	prog, err := rt.Locate()
+	if err != nil {
+		return Result{Err: err.Error()}
+	}
+	prompt := h.Prompt
+	if h.Runtime == "codex" && len(h.Instructions) > 0 && h.Session == "" {
+		prompt = strings.Join(append(append([]string{}, h.Instructions...), h.Prompt), "\n\n")
+	}
+	files := ""
+	if h.Runtime != "codex" { // Claude Code reads its MCP config and instructions from files of the run
+		if files, err = os.MkdirTemp("", "webapps-shell-run-"); err != nil {
+			return Result{Err: err.Error()}
+		}
+		defer func() { _ = os.RemoveAll(files) }()
+	}
+	argv, err := h.args(files)
+	if err != nil {
+		return Result{Err: err.Error()}
+	}
+	cmd, err := Command(ctx, h.Dir, prog, argv...)
+	if err != nil {
+		return Result{Err: rt.Name + ": " + err.Error()}
+	}
+	cmd.Stdin = strings.NewReader(prompt)
+	cmd.Env = os.Environ()
+	var stderr strings.Builder
+	cmd.Stderr = &limited{&stderr, 8000}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return Result{Err: err.Error()}
+	}
+	if err := cmd.Start(); err != nil {
+		return Result{Err: rt.Name + ": " + err.Error()}
+	}
+	var end Result
+	var last string
+	sc := bufio.NewScanner(out)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	for sc.Scan() {
+		var ev map[string]any
+		if json.Unmarshal(sc.Bytes(), &ev) != nil {
+			continue
+		}
+		h.readEvent(ev, &end, &last)
+	}
+	werr := Ended(cmd, cmd.Wait())
+	switch {
+	case ctx.Err() == context.Canceled:
+		return Result{Text: last, Err: "Stopped"}
+	case ctx.Err() != nil:
+		return Result{Text: last, Err: rt.Name + " didn't end in time"}
+	case end.OK || end.Err != "":
+		if end.Text == "" {
+			end.Text = last
+		}
+		return end
+	case werr != nil:
+		return Result{Text: last, Err: fmt.Sprintf("%s: %v: %s", rt.Name, werr, clip(strings.TrimSpace(stderr.String()), 600))}
+	}
+	return Result{OK: true, Text: last}
+}
+
+// readEvent reads one line of a runtime's JSON events.
+func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
+	str := func(m map[string]any, k string) string { s, _ := m[k].(string); return s }
+	say := func(s string) {
+		if s = strings.TrimSpace(s); s != "" && h.OnActivity != nil {
+			h.OnActivity(clip(firstLine(s), 200))
+		}
+	}
+	if h.Runtime == "codex" {
+		item, _ := ev["item"].(map[string]any)
+		switch str(ev, "type") {
+		case "thread.started":
+			if id := str(ev, "thread_id"); id != "" && h.OnSession != nil {
+				h.OnSession(id)
+			}
+		case "item.started":
+			switch str(item, "type") {
+			case "command_execution":
+				say(str(item, "command"))
+			case "mcp_tool_call":
+				say(str(item, "tool"))
+			}
+		case "item.completed":
+			if str(item, "type") == "agent_message" {
+				*last = str(item, "text")
+				say(*last)
+			}
+		case "turn.completed":
+			end.OK, end.Text = true, *last
+		case "turn.failed":
+			e, _ := ev["error"].(map[string]any)
+			end.Err = str(e, "message")
+		case "error":
+			if end.Err == "" {
+				end.Err = str(ev, "message")
+			}
+		}
+		return
+	}
+	switch str(ev, "type") {
+	case "system":
+		if str(ev, "subtype") == "init" && h.OnSession != nil {
+			if id := str(ev, "session_id"); id != "" {
+				h.OnSession(id)
+			}
+		}
+	case "assistant":
+		msg, _ := ev["message"].(map[string]any)
+		parts, _ := msg["content"].([]any)
+		for _, p := range parts {
+			c, _ := p.(map[string]any)
+			switch str(c, "type") {
+			case "text":
+				*last = str(c, "text")
+				say(*last)
+			case "tool_use":
+				say(strings.TrimPrefix(str(c, "name"), "mcp__webapps-shell__"))
+			}
+		}
+	case "result":
+		text := str(ev, "result")
+		if ev["is_error"] == true || (str(ev, "subtype") != "success" && str(ev, "subtype") != "") {
+			end.Err = text
+			if end.Err == "" {
+				end.Err = str(ev, "subtype")
+			}
+			return
+		}
+		end.OK, end.Text = true, text
+	}
+}
+
+// limited keeps the first n bytes written to b.
+type limited struct {
+	b *strings.Builder
+	n int
+}
+
+func (l *limited) Write(p []byte) (int, error) {
+	if room := l.n - l.b.Len(); room > 0 {
+		if len(p) > room {
+			l.b.Write(p[:room])
+		} else {
+			l.b.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}

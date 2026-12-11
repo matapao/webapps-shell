@@ -1,0 +1,5 @@
+.DS_Store
+/webapps-shell
+/webapps-shell.exe
+/dist/
+/node_modules/

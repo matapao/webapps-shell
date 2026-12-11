@@ -63,7 +63,8 @@ shell's API for itself alone:
 - `/shell/apps/<id>/state`: its one JSON document, saved over the revision it read (`ETag`, `If-Match`).
 - `/shell/turns`: a turn of the person's agent in one of its folders, as a stream of events, with the tools the app
   names, functions its page answers, and other agents the turn may ask. The shell adds its MCP server to the agent and
-  sets nothing else: how the agent works is its own settings.
+  leaves out the person's own MCP servers, connectors and plugins, so an app's turn has only the tools the shell gives
+  it; it sets nothing else: how the agent works is its own settings.
 - `/shell/folders/<app>/<folder>`: its folders' files.
 - `/shell/connections`: its own MCP servers and HTTP APIs, with keys and sign-in (OAuth with PKCE, client
   credentials, refresh token or login) the shell keeps and never shows.

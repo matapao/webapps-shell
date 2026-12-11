@@ -339,7 +339,8 @@ func TestShellTurn(t *testing.T) {
 	}
 	waitFile(t, filepath.Join(out, "ready"))
 	args := waitFile(t, filepath.Join(out, "args"))
-	for _, want := range []string{"--mcp-config", "--allowedTools\nmcp__webapps-shell", "--append-system-prompt-file"} {
+	// Its MCP server, and none of the person's own (--strict-mcp-config).
+	for _, want := range []string{"--mcp-config", "--strict-mcp-config", "--allowedTools\nmcp__webapps-shell", "--append-system-prompt-file"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("args lack %q:\n%s", want, args)
 		}
@@ -351,8 +352,8 @@ func TestShellTurn(t *testing.T) {
 	if got := waitFile(t, filepath.Join(out, "instructions")); got != "Be brief." {
 		t.Fatalf("instructions: %q", got)
 	}
-	// The shell adds its MCP server to the harness and nothing else of its own.
-	for _, not := range []string{"--permission-mode", "--strict-mcp-config", "--sandbox"} {
+	// The shell adds nothing else of its own to the harness.
+	for _, not := range []string{"--permission-mode", "--sandbox"} {
 		if strings.Contains(args, not) {
 			t.Fatalf("args have %q:\n%s", not, args)
 		}

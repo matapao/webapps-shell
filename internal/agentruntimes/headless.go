@@ -4,7 +4,12 @@ package agentruntimes
 // headless, as it is, with the prompt on stdin, adds its MCP server to the
 // runtime's harness and nothing else (Claude Code's --mcp-config and
 // --allowedTools mcp__webapps-shell, Codex's -c mcp_servers.webapps-shell.url
-// and its default_tools_approval_mode=approve),
+// and its default_tools_approval_mode=approve), and keeps every other MCP
+// server and connector of the person's out of the turn: an app's turn has the
+// tools the shell gives it, never what the person set up for their own use
+// (Claude Code's --strict-mcp-config, which leaves out their claude.ai
+// connectors too; Codex's --ignore-user-config, its config.toml with its MCP
+// servers and plugins, and features.apps=false, their ChatGPT apps),
 // and reads its events, JSON lines, as they come. What has quotes or many lines
 // (Claude Code's MCP config and instructions) goes in a file the command reads,
 // so the arguments pass any launcher unchanged, npm's .cmd ones on Windows too.
@@ -64,8 +69,8 @@ func (h Headless) args(files string) ([]string, error) {
 		// A value -c can't read as TOML is a string: the address and the mode, unquoted. The server's tools are
 		// approved in Codex as Claude Code's --allowedTools allows them: headless, Codex refuses a tool it would
 		// ask about, and the shell's own gates hold whatever asks first.
-		args := []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps-shell.url=" + h.MCPURL,
-			"-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve"}
+		args := []string{"exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-c", "features.apps=false",
+			"-c", "mcp_servers.webapps-shell.url=" + h.MCPURL, "-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve"}
 		if h.Model != "" {
 			args = append(args, "-m", h.Model)
 		}
@@ -80,7 +85,7 @@ func (h Headless) args(files string) ([]string, error) {
 			return nil, err
 		}
 		args := []string{"-p", "--output-format", "stream-json", "--verbose",
-			"--mcp-config", mcpFile, "--allowedTools", "mcp__webapps-shell"}
+			"--mcp-config", mcpFile, "--strict-mcp-config", "--allowedTools", "mcp__webapps-shell"}
 		if len(h.Instructions) > 0 {
 			instructions := filepath.Join(files, "instructions.md")
 			if err := os.WriteFile(instructions, []byte(strings.Join(h.Instructions, "\n\n")), 0o600); err != nil {

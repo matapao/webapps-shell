@@ -20,7 +20,7 @@ func TestHeadlessArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"-p", "--output-format", "stream-json", "--verbose", "--mcp-config", filepath.Join(files, "mcp.json"),
-		"--allowedTools", "mcp__webapps-shell", "--append-system-prompt-file", filepath.Join(files, "instructions.md"),
+		"--strict-mcp-config", "--allowedTools", "mcp__webapps-shell", "--append-system-prompt-file", filepath.Join(files, "instructions.md"),
 		"--model", "m-1", "--resume", "s-1"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("claude: %q", args)
@@ -35,7 +35,8 @@ func TestHeadlessArguments(t *testing.T) {
 
 	h.Runtime = "codex"
 	args, _ = h.args(files)
-	want = []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps-shell.url=http://127.0.0.1:1/mcp/turn/k",
+	want = []string{"exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-c", "features.apps=false",
+		"-c", "mcp_servers.webapps-shell.url=http://127.0.0.1:1/mcp/turn/k",
 		"-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve", "-m", "m-1", "resume", "s-1", "-"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("codex: %q", args)

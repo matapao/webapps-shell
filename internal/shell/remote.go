@@ -16,6 +16,7 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -46,6 +47,7 @@ const (
 	codeLen      = 8                                  // 40 bits, for 5 minutes, once: no guessing reaches one
 	deviceCookie = "__Host-webapps-device"
 	deviceLife   = 30 * 24 * time.Hour
+	pendingLife  = 10 * time.Minute // a device not approved by then goes, and pairs again
 	pairPath     = "/.webapps/pair"
 	waitPath     = "/.webapps/wait" // a waiting device hears here the moment it is decided
 	keepAlive    = 25 * time.Second // a stream's comment, so no proxy on the way takes it for idle
@@ -62,8 +64,9 @@ type RemoteConf struct {
 type Device struct {
 	ID       string    `json:"id"`
 	App      string    `json:"app"`
-	Name     string    `json:"name"`           // its browser, as it said
-	Hash     string    `json:"hash,omitempty"` // of its secret; the secret is the device's alone
+	Name     string    `json:"name"`            // its browser, as it said
+	Label    string    `json:"label,omitempty"` // what the person called it, on the device
+	Hash     string    `json:"hash,omitempty"`  // of its secret; the secret is the device's alone
 	Added    time.Time `json:"added"`
 	Seen     time.Time `json:"seen,omitzero"`
 	Approved bool      `json:"approved"`
@@ -103,6 +106,23 @@ type remote struct {
 	conns   map[net.Conn]string // a device's open connections -> the device
 	live    map[string]int      // device -> its open connections
 	ring    chan struct{}       // closed, and made anew, as anything the person sees changes
+}
+
+// gone says whether a device is no longer one: past its life, or not approved
+// in time.
+func gone(d *Device) bool {
+	age := time.Since(d.Added)
+	return age > deviceLife || (!d.Approved && age > pendingLife)
+}
+
+// confirmCode is what a device that asks to connect shows, and the person
+// enters on this computer to approve it: so the device approved is the one in
+// front of them, not whoever else got hold of the one-time code.
+func (rm *remote) confirmCode(id string) string {
+	m := hmac.New(sha256.New, []byte(rm.s.token))
+	m.Write([]byte("confirm:" + id))
+	n := binary.BigEndian.Uint32(m.Sum(nil)) % 1_000_000
+	return fmt.Sprintf("%03d %03d", n/1000, n%1000)
 }
 
 // changedLocked tells whoever waits on ring (a stream) that something changed.
@@ -187,6 +207,11 @@ func RemoteJoin(data string, conf RemoteConf, credsFile string) (RemoteConf, err
 
 func (rm *remote) saveLocked() error {
 	rm.changedLocked()
+	for id, d := range rm.devices {
+		if gone(d) {
+			delete(rm.devices, id)
+		}
+	}
 	st := remoteState{Off: rm.off, On: rm.on, Devices: make([]*Device, 0, len(rm.devices))}
 	for _, d := range rm.devices {
 		st.Devices = append(st.Devices, d)
@@ -404,7 +429,8 @@ func (rm *remote) handler(next http.Handler) http.Handler {
 			devicePage(w, http.StatusUnauthorized, pageWords(r).scan, "", false)
 			return
 		case !d.Approved:
-			devicePage(w, http.StatusForbidden, pageWords(r).waiting, "", true)
+			devicePage(w, http.StatusForbidden, rm.fill(pageWords(r).waiting, app),
+				`<p class="confirm">`+rm.confirmCode(d.ID)+`</p>`, true)
 			return
 		}
 		rm.attach(r, d.ID)
@@ -534,7 +560,7 @@ func (rm *remote) deviceOf(r *http.Request, app string) *Device {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	d := rm.devices[id]
-	if d == nil || d.App != app || time.Since(d.Added) > deviceLife { // paired again after deviceLife
+	if d == nil || d.App != app || gone(d) {
 		return nil
 	}
 	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(d.Hash)) != 1 {
@@ -573,14 +599,17 @@ func (rm *remote) pair(w http.ResponseWriter, r *http.Request, app string) {
 		if len(code) != codeLen || strings.Trim(code, codeLetters) != "" {
 			code = ""
 		}
-		devicePage(w, 200, words.pair, `<form method="post" action="`+pairPath+`"><input name="code" autocomplete="one-time-code" autocapitalize="characters" maxlength="8" value="`+html.EscapeString(code)+`"> <button>`+words.pairButton+`</button></form>`, false)
+		devicePage(w, 200, rm.fill(words.pair, app), `<form method="post" action="`+pairPath+`">`+
+			`<label>`+words.label+` <input name="name" maxlength="40" autocomplete="off"></label>`+
+			`<label>`+words.codeLabel+` <input name="code" class="code" autocomplete="one-time-code" autocapitalize="characters" maxlength="8" value="`+html.EscapeString(code)+`"></label>`+
+			`<button>`+words.pairButton+`</button></form>`, false)
 	case http.MethodPost:
 		if o := r.Header.Get("Origin"); o != "" && o != "https://"+strings.ToLower(r.TLS.ServerName) {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
 			return
 		}
 		code := strings.ToUpper(strings.TrimSpace(r.PostFormValue("code")))
-		id, secret, err := rm.redeem(app, code, r.UserAgent())
+		id, secret, err := rm.redeem(app, code, r.UserAgent(), r.PostFormValue("name"))
 		if err != nil {
 			devicePage(w, http.StatusForbidden, words.badCode, "", false)
 			return
@@ -610,7 +639,7 @@ func (rm *remote) newCode(app string) pairCode {
 }
 
 // redeem uses app's code: a new device for app, waiting, and its secret.
-func (rm *remote) redeem(app, code, agent string) (id, secret string, err error) {
+func (rm *remote) redeem(app, code, agent, label string) (id, secret string, err error) {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	pc, ok := rm.codes[app]
@@ -623,7 +652,11 @@ func (rm *remote) redeem(app, code, agent string) (id, secret string, err error)
 	if len(agent) > 160 {
 		agent = agent[:160]
 	}
-	rm.devices[id] = &Device{ID: id, App: app, Name: agent, Hash: hex.EncodeToString(sum[:]), Added: time.Now()}
+	label = strings.Join(strings.Fields(label), " ")
+	if r := []rune(label); len(r) > 40 {
+		label = string(r[:40])
+	}
+	rm.devices[id] = &Device{ID: id, App: app, Name: agent, Label: label, Hash: hex.EncodeToString(sum[:]), Added: time.Now()}
 	return id, secret, rm.saveLocked()
 }
 
@@ -651,6 +684,9 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 	defer rm.mu.Unlock()
 	byApp := map[string][]*Device{}
 	for _, d := range rm.devices {
+		if gone(d) {
+			continue
+		}
 		cp := *d
 		cp.Hash, cp.Live = "", rm.live[d.ID] > 0
 		byApp[d.App] = append(byApp[d.App], &cp)
@@ -778,8 +814,22 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			"qr": "data:image/png;base64," + base64.StdEncoding.EncodeToString(png.PNG()),
 		})
 	}))
+	// Approved with the code the device shows: the person has it in front of them.
 	mux.HandleFunc("POST /shell/remote/devices/{d}/approve", joined(func(w http.ResponseWriter, r *http.Request) {
-		s.remote.change(w, r.PathValue("d"), func(rm *remote, d *Device) { d.Approved = true })
+		var body struct {
+			Code string `json:"code"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&body); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		rm, id := s.remote, r.PathValue("d")
+		digits := strings.Join(strings.Fields(body.Code), "")
+		if subtle.ConstantTimeCompare([]byte(digits), []byte(strings.ReplaceAll(rm.confirmCode(id), " ", ""))) != 1 {
+			writeJSON(w, 403, map[string]any{"error": "that isn't the code the device shows"})
+			return
+		}
+		rm.change(w, id, func(rm *remote, d *Device) { d.Approved = true })
 	}))
 	mux.HandleFunc("DELETE /shell/remote/devices/{d}", joined(func(w http.ResponseWriter, r *http.Request) {
 		s.remote.change(w, r.PathValue("d"), func(rm *remote, d *Device) {
@@ -792,7 +842,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 func (rm *remote) change(w http.ResponseWriter, id string, f func(*remote, *Device)) {
 	rm.mu.Lock()
 	d := rm.devices[id]
-	if d == nil {
+	if d == nil || gone(d) {
 		rm.mu.Unlock()
 		writeJSON(w, 404, map[string]any{"error": "no such device"})
 		return
@@ -810,17 +860,29 @@ func (rm *remote) change(w http.ResponseWriter, id string, f func(*remote, *Devi
 // ------------------------------------------------- the device's pages ---
 
 type deviceWords struct {
-	scan, waiting, pair, pairButton, badCode string
+	scan, waiting, pair, label, codeLabel, pairButton, badCode string
 }
 
-// pageWords are the device's pages' words, in its browser's language.
+// fill puts the app's and this computer's names in words, as text.
+func (rm *remote) fill(words, app string) string {
+	name := app
+	if a, ok := rm.s.installed(app); ok && a.Name != "" {
+		name = a.Name
+	}
+	return strings.NewReplacer("{app}", html.EscapeString(name), "{shell}", html.EscapeString(rm.s.namer.Name())).Replace(words)
+}
+
+// pageWords are the device's pages' words, in its browser's language: {app}
+// and {shell} are filled in (fill).
 func pageWords(r *http.Request) deviceWords {
 	al := strings.ToLower(r.Header.Get("Accept-Language"))
 	if strings.HasPrefix(al, "nn") {
 		return deviceWords{
 			scan:       "Skann koden i WebApps for å kople til denne eininga.",
-			waiting:    "Ventar på at du godkjenner denne eininga i WebApps …",
-			pair:       "Kople til denne eininga med eingongskoden frå WebApps.",
+			waiting:    "På <strong>{shell}</strong>: skriv inn denne koden for å godkjenne eininga. Kjem ikkje koden fram der, så godkjenn ikkje.",
+			pair:       "Kople denne eininga til <strong>{app}</strong> på <strong>{shell}</strong>, med eingongskoden derifrå.",
+			label:      "Kva kallar du eininga?",
+			codeLabel:  "Eingongskode",
 			pairButton: "Kople til",
 			badCode:    "Koden verkar ikkje: han er brukt, gått ut eller feil. Lag ein ny i WebApps.",
 		}
@@ -828,16 +890,20 @@ func pageWords(r *http.Request) deviceWords {
 	if strings.HasPrefix(al, "nb") || strings.HasPrefix(al, "no") {
 		return deviceWords{
 			scan:       "Skann koden i WebApps for å koble til denne enheten.",
-			waiting:    "Venter på at du godkjenner denne enheten i WebApps …",
-			pair:       "Koble til denne enheten med engangskoden fra WebApps.",
+			waiting:    "På <strong>{shell}</strong>: skriv inn denne koden for å godkjenne enheten. Kommer ikke koden fram der, så ikke godkjenn.",
+			pair:       "Koble denne enheten til <strong>{app}</strong> på <strong>{shell}</strong>, med engangskoden derfra.",
+			label:      "Hva kaller du enheten?",
+			codeLabel:  "Engangskode",
 			pairButton: "Koble til",
 			badCode:    "Koden virker ikke: den er brukt, utløpt eller feil. Lag en ny i WebApps.",
 		}
 	}
 	return deviceWords{
 		scan:       "Scan the code in WebApps to connect this device.",
-		waiting:    "Waiting for you to approve this device in WebApps…",
-		pair:       "Connect this device with the one-time code from WebApps.",
+		waiting:    "On <strong>{shell}</strong>, enter this code to approve this device. If it doesn't ask for one there, don't approve it.",
+		pair:       "Connect this device to <strong>{app}</strong> on <strong>{shell}</strong>, with the one-time code from there.",
+		label:      "What do you call this device?",
+		codeLabel:  "One-time code",
 		pairButton: "Connect",
 		badCode:    "That code doesn't work: it's used, expired or wrong. Make a new one in WebApps.",
 	}
@@ -858,6 +924,6 @@ func devicePage(w http.ResponseWriter, status int, text, form string, wait bool)
 	w.Header().Set("Content-Security-Policy", csp)
 	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">%s<title>WebApps</title>
-<style>body{font:17px/1.5 system-ui,sans-serif;max-width:28rem;margin:18vh auto;padding:0 1.5rem;color:#222}input,button{font:inherit;padding:.5rem .75rem}input{letter-spacing:.2em;width:9ch;text-transform:uppercase}</style></head>
+<style>body{font:17px/1.5 system-ui,sans-serif;max-width:28rem;margin:18vh auto;padding:0 1.5rem;color:#222}input,button{font:inherit;padding:.5rem .75rem}form{display:flex;flex-direction:column;gap:.9rem;align-items:flex-start}label{display:flex;flex-direction:column;gap:.3rem}.code{letter-spacing:.2em;width:14ch;text-transform:uppercase}.confirm{font:600 2.4rem/1.2 ui-monospace,monospace;letter-spacing:.12em}</style></head>
 <body><p>%s</p>%s</body></html>`, head, text, form)
 }

@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"html"
 	"io"
 	"math/big"
 	"net"
@@ -192,13 +193,18 @@ func TestRemoteDevice(t *testing.T) {
 		t.Fatalf("referrer policy %q", h.Get("Referrer-Policy"))
 	}
 	// The link shows the code; only the person's tap uses it.
-	if st, b, _ := r.get("GET", pairPath+"?code="+code, "", map[string]string{"Accept-Language": "nb-NO"}); st != 200 || !strings.Contains(b, `value="`+code+`"`) || !strings.Contains(b, "Koble til") {
+	// It says what it connects to: the app, on this computer by its name.
+	if st, b, _ := r.get("GET", pairPath+"?code="+code, "", map[string]string{"Accept-Language": "nb-NO"}); st != 200 || !strings.Contains(b, `value="`+code+`"`) ||
+		!strings.Contains(b, "Koble til") || !strings.Contains(b, "<strong>"+html.EscapeString(r.s.namer.Name())+"</strong>") {
 		t.Fatalf("the code's page: %d %s", st, b)
 	}
-	if st := r.pair(code); st != 303 {
+	// The device names itself as the person calls it.
+	if st, _, _ := r.get("POST", pairPath, url.Values{"code": {code}, "name": {"  Kari's   <b>tablet</b> "}}.Encode(),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + remoteName}); st != 303 {
 		t.Fatalf("pairing: %d", st)
 	}
-	if st, b, _ := r.get("GET", "/", "", nil); st != 403 || !strings.Contains(b, "Waiting") {
+	// Waiting, it shows the code the person enters on this computer.
+	if st, b, _ := r.get("GET", "/", "", nil); st != 403 || !strings.Contains(b, "enter this code") {
 		t.Fatalf("paired, waiting: %d %s", st, b)
 	}
 	if st := r.pair(code); st != 403 {
@@ -221,16 +227,30 @@ func TestRemoteDevice(t *testing.T) {
 			dev = a.Devices[0]
 		}
 	}
-	if dev == nil {
+	if dev == nil || dev.Label != "Kari's <b>tablet</b>" {
 		t.Fatalf("no waiting device, or the used code still live: %s", b)
+	}
+	confirm := r.s.remote.confirmCode(dev.ID)
+	if _, page, _ := r.get("GET", "/", "", nil); !strings.Contains(page, `<p class="confirm">`+confirm+`</p>`) {
+		t.Fatalf("the waiting page doesn't show %s: %s", confirm, page)
 	}
 	if res, _ := r.do("GET", "/shell/remote", "", r.as("demo", nil)); res.StatusCode != 404 {
 		t.Fatalf("an app reading the devices: %d", res.StatusCode)
 	}
-	if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", "", r.as("demo", nil)); res.StatusCode != 404 {
+	body := `{"code":"` + confirm + `"}`
+	if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", body, r.as("demo", nil)); res.StatusCode != 404 {
 		t.Fatalf("an app approving a device: %d", res.StatusCode)
 	}
-	if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", "", nil); res.StatusCode != 204 {
+	// Approving takes the code the device shows; no code, or another, approves nothing.
+	for _, wrong := range []string{`{}`, `{"code":""}`, `{"code":"000 000"}`, `{"code":"` + r.s.remote.confirmCode("other") + `"}`} {
+		if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", wrong, nil); res.StatusCode != 403 && res.StatusCode != 400 {
+			t.Fatalf("approving with %s: %d", wrong, res.StatusCode)
+		}
+	}
+	if st, _, _ := r.get("GET", "/", "", nil); st != 403 {
+		t.Fatalf("approved by a wrong code: %d", st)
+	}
+	if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", `{"code":"`+strings.ReplaceAll(confirm, " ", "")+`"}`, nil); res.StatusCode != 204 {
 		t.Fatalf("approving: %d", res.StatusCode)
 	}
 
@@ -427,7 +447,7 @@ func TestRemotePush(t *testing.T) {
 		id = k
 	}
 	r.s.remote.mu.Unlock()
-	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", "", nil); res.StatusCode != 204 {
+	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 204 {
 		t.Fatal("approving")
 	}
 	if d := device(); d != "decided" {
@@ -477,5 +497,31 @@ func TestRemotePush(t *testing.T) {
 			break
 		}
 		person()
+	}
+}
+
+// A device not approved within pendingLife is no longer one: it pairs again.
+func TestRemotePendingExpires(t *testing.T) {
+	r := newRemote(t)
+	_, _ = r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, nil)
+	code, _ := r.code()
+	if r.pair(code) != 303 {
+		t.Fatal("pairing")
+	}
+	r.s.remote.mu.Lock()
+	var id string
+	for k, d := range r.s.remote.devices {
+		id = k
+		d.Added = d.Added.Add(-pendingLife - time.Second)
+	}
+	r.s.remote.mu.Unlock()
+	if st, _, _ := r.get("GET", "/", "", nil); st != 401 {
+		t.Fatalf("a device past its time to be approved: %d", st)
+	}
+	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 404 {
+		t.Fatalf("approving it late: %d", res.StatusCode)
+	}
+	if _, b := r.do("GET", "/shell/remote", "", nil); strings.Contains(b, id) {
+		t.Fatalf("still listed: %s", b)
 	}
 }

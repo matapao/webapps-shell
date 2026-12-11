@@ -13,6 +13,8 @@ import { w } from "./words.js";
 interface Device {
   id: string;
   name: string;
+  /** What the person called it, on the device. */
+  label?: string;
   added: string;
   seen?: string;
   approved: boolean;
@@ -58,10 +60,19 @@ function deviceLabel(ua: string): string {
   return [device, browser].filter(Boolean).join(", ") || ua.slice(0, 60) || w("remoteUnknown");
 }
 
+/** What went wrong last, shown in the settings and the menu until the next change goes through. */
+let error = "";
+
 /** The error line: its words, or hidden. */
 function showError(text = ""): void {
+  error = text;
   $("remote-error").textContent = text;
   $("remote-error").hidden = !text;
+  const line = document.querySelector("#remote-menu .error-line");
+  if (line) {
+    line.textContent = text;
+    (line as HTMLElement).hidden = !text;
+  }
 }
 
 /** A change the person makes; what it changed comes back on the stream. */
@@ -93,11 +104,34 @@ async function addDevice(app: string): Promise<void> {
   render(last);
 }
 
+/** A device's name: what the person called it, or its browser. */
+function nameOf(d: Device): string {
+  return d.label || deviceLabel(d.name);
+}
+
+/** Approve and Decline for a device asking to connect: approving takes the code the device shows. */
+function decide(d: Device): HTMLElement {
+  const path = "/shell/remote/devices/" + encodeURIComponent(d.id);
+  const code = h("input", { type: "text", class: "remote-confirm", inputmode: "numeric", autocomplete: "off", maxlength: 7,
+    placeholder: "000 000", "aria-label": w("remoteCodeLabel"), dataset: { device: d.id } });
+  const approve = (): void => void act(path + "/approve", "POST", { code: code.value });
+  code.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") approve();
+  });
+  return h(
+    "span",
+    { class: "remote-device-actions" },
+    code,
+    h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: approve }),
+    h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE") }),
+  );
+}
+
 function deviceRow(d: Device): HTMLElement {
   const path = "/shell/remote/devices/" + encodeURIComponent(d.id);
   const encryption = d.pq ? w("remotePQ") : w("remoteClassic");
   let status: (Node | string)[];
-  if (!d.approved) status = [w("remoteWaiting")];
+  if (!d.approved) status = [w("remoteEnterCode")];
   else if (d.connected) status = [h("span", { class: "remote-dot", "aria-hidden": "true" }), w("remoteLive"), " · ", encryption];
   else if (d.seen) status = [w("remoteSeen"), " ", timeEl(d.seen), " · ", encryption];
   else status = [w("remoteNotSeen")];
@@ -107,19 +141,14 @@ function deviceRow(d: Device): HTMLElement {
     h(
       "span",
       { class: "remote-device-text" },
-      h("strong", { text: deviceLabel(d.name), title: d.name }),
+      h("strong", { text: nameOf(d), title: d.name }),
+      d.label ? h("span", { class: "muted small", text: deviceLabel(d.name) }) : null,
       h("span", { class: "muted small remote-device-status" }, status),
     ),
-    h(
-      "span",
-      { class: "remote-device-actions" },
-      d.approved
-        ? h("button", { type: "button", class: "button", text: w("remoteForget"), onclick: () => void act(path, "DELETE") })
-        : [
-            h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: () => void act(path + "/approve", "POST") }),
-            h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE") }),
-          ],
-    ),
+    d.approved
+      ? h("span", { class: "remote-device-actions" },
+          h("button", { type: "button", class: "button", text: w("remoteForget"), onclick: () => void act(path, "DELETE") }))
+      : decide(d),
   );
 }
 
@@ -183,7 +212,6 @@ function renderMenu(r: Remote): void {
   const status = !r.on ? w("remoteStatusOff") : r.connected ? w("remoteStatusOn") : w("remoteStatusOffline");
   const asking = apps.flatMap((a) => (a.on ? a.devices.filter((d) => !d.approved).map((d) => ({ a, d })) : []));
   const live = apps.flatMap((a) => (a.on ? a.devices.filter((d) => d.connected).map((d) => ({ a, d })) : []));
-  const device = (path: string) => "/shell/remote/devices/" + encodeURIComponent(path);
   const parts: (HTMLElement | null)[] = [
     menuSwitch(w("remoteTitle"), status.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on })),
     apps.length
@@ -193,18 +221,18 @@ function renderMenu(r: Remote): void {
       : null,
     asking.length
       ? h("section", null, h("h3", { text: w("remoteAsking") }),
-          asking.map(({ a, d }) => h("div", { class: "remote-menu-device" },
-            h("span", null, h("strong", { text: deviceLabel(d.name), title: d.name }), h("span", { class: "muted small", text: a.name || a.id })),
-            h("span", { class: "remote-device-actions" },
-              h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: () => void act(device(d.id) + "/approve", "POST") }),
-              h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(device(d.id), "DELETE") })))))
+          asking.map(({ a, d }) => h("div", { class: "remote-menu-device asking" },
+            h("span", null, h("strong", { text: nameOf(d), title: d.name }),
+              h("span", { class: "muted small", text: (a.name || a.id) + " · " + w("remoteEnterCode") })),
+            decide(d))))
       : null,
     live.length
       ? h("section", null, h("h3", { text: w("remoteLive") }),
           live.map(({ a, d }) => h("div", { class: "remote-menu-device" },
-            h("span", null, h("strong", null, h("span", { class: "remote-dot", "aria-hidden": "true" }), deviceLabel(d.name)),
+            h("span", null, h("strong", null, h("span", { class: "remote-dot", "aria-hidden": "true" }), nameOf(d)),
               h("span", { class: "muted small", text: a.name || a.id })))))
       : null,
+    h("p", { class: "error-line", role: "alert", text: error, hidden: !error }),
     h("a", { class: "remote-menu-link", href: "#settings", text: w("remoteMenuSettings"), onclick: () => menu.hidePopover() }),
   ];
   menu.replaceChildren(...parts.filter((p) => p !== null));
@@ -237,6 +265,13 @@ function renderStatus(r: Remote): void {
 
 function render(r: Remote): void {
   last = r;
+  // A code the person is typing stays as it is, where it is, whatever comes.
+  const typed = new Map<string, string>();
+  let focused = "";
+  for (const el of document.querySelectorAll<HTMLInputElement>("input.remote-confirm")) {
+    if (el.value) typed.set((el.closest("#remote-menu") ? "menu:" : "page:") + el.dataset["device"], el.value);
+    if (el === document.activeElement) focused = (el.closest("#remote-menu") ? "menu:" : "page:") + el.dataset["device"];
+  }
   renderStatus(r);
   renderMenu(r);
   const list = $("remote-apps");
@@ -253,6 +288,11 @@ function render(r: Remote): void {
   const apps = r.on ? (r.apps ?? []) : [];
   for (const [id, c] of shown) if (apps.find((a) => a.id === id)?.code !== c.code) shown.delete(id);
   list.replaceChildren(...apps.map(appBlock));
+  for (const el of document.querySelectorAll<HTMLInputElement>("input.remote-confirm")) {
+    const key = (el.closest("#remote-menu") ? "menu:" : "page:") + el.dataset["device"];
+    el.value = typed.get(key) ?? "";
+    if (key === focused) el.focus();
+  }
 }
 
 /** Hears the shell's remote devices while the page shows; again a moment after the stream breaks. */

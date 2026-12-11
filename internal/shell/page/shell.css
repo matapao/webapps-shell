@@ -1838,3 +1838,19 @@ body.resizing .app-frame {
   color: var(--accent);
   text-decoration: none;
 }
+
+.remote-confirm {
+  width: 11ch;
+  min-height: 36px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: 600 15px/1 ui-monospace, monospace;
+  letter-spacing: 0.08em;
+}
+
+.remote-menu-device.asking {
+  flex-wrap: wrap;
+}

@@ -5,7 +5,8 @@ export const icons = {
     activity: svg('<path d="M3 12h4l2.5-6 5 12 2.5-6h4"/>'),
     grid: svg('<rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/>'),
     reload: svg('<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/>'),
-    settings: svg('<circle cx="12" cy="12" r="3"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7"/>'),
+    // A gear.
+    settings: svg('<path d="M18.65 9.24L18.88 9.87L21.36 10.39L21.36 13.61L18.88 14.13L18.65 14.76L18.37 15.36L19.76 17.48L17.48 19.76L15.36 18.37L14.76 18.65L14.13 18.88L13.61 21.36L10.39 21.36L9.87 18.88L9.24 18.65L8.64 18.37L6.52 19.76L4.24 17.48L5.63 15.36L5.35 14.76L5.12 14.13L2.64 13.61L2.64 10.39L5.12 9.87L5.35 9.24L5.63 8.64L4.24 6.52L6.52 4.24L8.64 5.63L9.24 5.35L9.87 5.12L10.39 2.64L13.61 2.64L14.13 5.12L14.76 5.35L15.36 5.63L17.48 4.24L19.76 6.52L18.37 8.64z"/><circle cx="12" cy="12" r="3"/>'),
     split: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M12 4.5v15"/>'),
     alone: svg('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
     // The layouts of a split, drawn as they lay the panes out.

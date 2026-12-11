@@ -15,32 +15,36 @@
       <!-- The icons: the page's home. Each is a link, so a click opens the app here, Cmd or Ctrl and click opens it in
            a new tab, and the browser's own menu has the rest. -->
       <section class="home" id="home" aria-labelledby="home-title" hidden>
-        <header class="home-bar">
-          <h1 class="home-title" id="home-title">WebApps</h1>
-          <nav class="home-nav" aria-label="WebApps">
-            <a class="pill" id="to-chat" href="#chat"><span id="to-chat-label">Chat</span><span class="badge" id="badge-chat" hidden></span></a>
+        <header class="bar">
+          <h1 class="bar-title" id="home-title">WebApps</h1>
+          <nav class="bar-nav">
+            <a class="pill" id="to-chat" href="#chat"><span id="to-chat-label">Chat</span><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
             <a class="pill" id="to-settings" href="#settings"><span id="to-settings-label">Settings</span></a>
           </nav>
         </header>
-        <!-- The first time it opens: the name the person calls it, which its icon on the computer takes too. -->
-        <form class="welcome" id="welcome" hidden>
-          <h2 id="welcome-title">Welcome</h2>
-          <label class="muted" for="welcome-name" id="welcome-text"></label>
-          <span class="name-field">
-            <input type="text" id="welcome-name" maxlength="60" autocomplete="off" required />
-            <button type="submit" class="button primary" id="welcome-save">Save</button>
-            <button type="button" class="button" id="welcome-keep"></button>
-          </span>
-          <p class="error-line" id="welcome-error" role="alert" hidden></p>
-        </form>
-        <div class="home-apps">
-          <ul class="app-grid" id="app-grid" aria-labelledby="home-title"></ul>
-          <div class="empty" id="apps-empty" hidden>
-            <p><strong>No apps installed yet.</strong></p>
-            <p class="muted">Install one with <code>webapps-shell install &lt;folder&gt;</code>; it appears here.</p>
-          </div>
-          <p class="error-line" id="apps-error" role="alert" hidden></p>
-        </div>
+        <main class="home-main">
+          <!-- The first time it opens: the name the person calls it, which its icon on the computer takes too. -->
+          <form class="welcome" id="welcome" aria-labelledby="welcome-title" hidden>
+            <h2 id="welcome-title">Welcome</h2>
+            <label for="welcome-name" id="welcome-text"></label>
+            <span class="name-field">
+              <input type="text" id="welcome-name" maxlength="60" autocomplete="off" required />
+              <button type="submit" class="button primary" id="welcome-save">Save</button>
+              <button type="button" class="button" id="welcome-keep"></button>
+            </span>
+            <p class="error-line" id="welcome-error" role="alert" hidden></p>
+          </form>
+          <!-- The apps' sheet reaches the foot of the page, however few apps there are. -->
+          <section class="home-apps" aria-labelledby="apps-title">
+            <h2 class="home-apps-title" id="apps-title">Apps</h2>
+            <ul class="app-grid" id="app-grid" aria-labelledby="apps-title"></ul>
+            <div class="empty" id="apps-empty" hidden>
+              <p><strong id="apps-none">No apps installed yet.</strong></p>
+              <p class="muted" id="apps-how"></p>
+            </div>
+            <p class="error-line" id="apps-error" role="alert" hidden></p>
+          </section>
+        </main>
       </section>
 
       <!-- One app or the chat alone, filling the page, or a split of them (stage.ts). -->
@@ -71,17 +75,19 @@
       </main>
 
       <section class="settings" id="settings" aria-labelledby="settings-title" hidden>
-        <nav class="corner-nav" aria-label="WebApps">
-          <a class="pill" id="settings-home" href="#"><span id="settings-home-label">Apps</span></a>
-        </nav>
+        <header class="bar">
+          <h1 class="bar-title" id="settings-title">Settings</h1>
+          <nav class="bar-nav">
+            <a class="pill" id="settings-home" href="#"><span id="settings-home-label">Apps</span></a>
+          </nav>
+        </header>
         <div class="settings-body">
-          <h1 id="settings-title">Settings</h1>
           <section class="settings-block" aria-labelledby="name-title">
             <header class="settings-head"><h2 id="name-title">Name</h2></header>
             <form class="name-row" id="name-form">
               <span>
-                <label for="name-input"><strong>What you call it on this computer</strong></label>
-                <span class="muted">Its icon in your apps, the Start menu or your applications menu takes this name, and so does this tab.</span>
+                <label for="name-input"><strong id="name-label">What you call it on this computer</strong></label>
+                <span class="muted" id="name-help">Its icon in your apps, the Start menu or your applications menu takes this name, and so does this tab.</span>
               </span>
               <span class="name-field">
                 <input type="text" id="name-input" maxlength="60" autocomplete="off" required />
@@ -96,8 +102,8 @@
             <label class="switch-row">
               <input type="checkbox" id="split-on" />
               <span>
-                <strong>Show apps side by side</strong>
-                <span class="muted">Point at the top right corner of an open app for its menu: <em>Split</em> puts another app or the chat beside it, and the lines between them drag. Each split is an address of its own, to bookmark or open in a new tab.</span>
+                <strong id="split-label">Show apps side by side</strong>
+                <span class="muted" id="split-help"></span>
               </span>
             </label>
           </section>

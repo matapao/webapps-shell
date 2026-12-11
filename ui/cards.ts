@@ -152,7 +152,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     badge.hidden = n === 0;
     badge.textContent = n > 99 ? "99+" : String(n);
     const link = $("to-chat");
-    link.setAttribute("aria-label", n ? `${w("chat")}, ${n}` : w("chat"));
+    link.setAttribute("aria-label", n ? `${w("chat")}, ${w("waiting", String(n))}` : w("chat"));
     if (visible()) render();
     onPending(n);
   }

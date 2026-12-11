@@ -188,7 +188,7 @@ const splitOn = (): boolean => prefs.get("split") === true;
 function tileFor(app: App): HTMLElement {
   const letter = h("span", { class: "app-letter", text: (app.name || app.id || "?").trim().charAt(0).toUpperCase() });
   letter.style.setProperty("--hue", String(hue(app.id)));
-  const art = h("span", { class: "app-art" }, letter);
+  const art = h("span", { class: "app-art", "aria-hidden": "true" }, letter);
   if (app.icon) {
     const img = h("img", { src: app.icon, alt: "", width: 64, height: 64, loading: "lazy", draggable: "false" });
     img.addEventListener("load", () => art.classList.add("has-image"));
@@ -229,7 +229,7 @@ async function loadApps(): Promise<void> {
     $("apps-error").hidden = true;
   } catch (err) {
     if (errorStatus(err) === 401) return;
-    $("apps-error").textContent = "Couldn't read the installed apps: " + errorMessage(err);
+    $("apps-error").textContent = w("appsError") + errorMessage(err);
     $("apps-error").hidden = false;
   }
   renderApps();
@@ -238,7 +238,7 @@ async function loadApps(): Promise<void> {
 
 // -------------------------------------------------------------- activity ---
 
-const KIND_LABEL: Record<string, string> = { turn: "Turn", decision: "Decision", call: "Call" };
+const KIND_LABEL: Record<string, string> = { turn: w("kindTurn"), decision: w("kindDecision"), call: w("kindCall") };
 let activityTimer = 0;
 let activityBusy = false;
 
@@ -295,7 +295,7 @@ function renderActivity(items: readonly ActivityItem[]): void {
     }
   } else refreshTimes(list);
   $("activity-empty").hidden = sorted.length > 0;
-  $("activity-updated").textContent = "Updated every 3 s";
+  $("activity-updated").textContent = w("activityEvery");
 }
 
 function ms(iso: string): number {
@@ -327,6 +327,15 @@ async function start(): Promise<void> {
   $("to-settings-label").textContent = w("settings");
   $("settings-home-label").textContent = w("apps");
   $("settings-title").textContent = w("settings");
+  $("apps-title").textContent = w("apps");
+  for (const [id, key] of [
+    ["name-title", "nameTitle"], ["name-label", "nameLabel"], ["name-help", "nameHelp"], ["name-save", "save"],
+    ["split-title", "splitTitle"], ["split-label", "splitLabel"], ["split-help", "splitHelp"],
+    ["activity-title", "activity"], ["activity-empty", "activityNone"],
+  ] as const) $(id).textContent = w(key);
+  $("apps-none").textContent = w("appsNone");
+  const [before, after] = w("appsHow").split("{name}");
+  $("apps-how").replaceChildren(before ?? "", h("code", { text: "webapps-shell install <folder>" }), after ?? "");
   $("welcome-title").textContent = w("welcome");
   $("welcome-text").textContent = w("nameIt");
   $("welcome-save").textContent = w("save");

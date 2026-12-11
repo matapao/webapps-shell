@@ -36,7 +36,7 @@ func TestHeadlessArguments(t *testing.T) {
 	h.Runtime = "codex"
 	args, _ = h.args(files)
 	want = []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps-shell.url=http://127.0.0.1:1/mcp/turn/k",
-		"-m", "m-1", "resume", "s-1", "-"}
+		"-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve", "-m", "m-1", "resume", "s-1", "-"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("codex: %q", args)
 	}

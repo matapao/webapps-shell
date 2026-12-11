@@ -3,7 +3,8 @@ package agentruntimes
 // The harness a turn's runtime runs in: the shell starts its official command
 // headless, as it is, with the prompt on stdin, adds its MCP server to the
 // runtime's harness and nothing else (Claude Code's --mcp-config and
-// --allowedTools mcp__webapps-shell, Codex's -c mcp_servers.webapps-shell.url),
+// --allowedTools mcp__webapps-shell, Codex's -c mcp_servers.webapps-shell.url
+// and its default_tools_approval_mode=approve),
 // and reads its events, JSON lines, as they come. What has quotes or many lines
 // (Claude Code's MCP config and instructions) goes in a file the command reads,
 // so the arguments pass any launcher unchanged, npm's .cmd ones on Windows too.
@@ -60,8 +61,11 @@ func (h Headless) args(files string) ([]string, error) {
 	}
 	switch h.Runtime {
 	case "codex":
-		// A value -c can't read as TOML is a string: the address, unquoted.
-		args := []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps-shell.url=" + h.MCPURL}
+		// A value -c can't read as TOML is a string: the address and the mode, unquoted. The server's tools are
+		// approved in Codex as Claude Code's --allowedTools allows them: headless, Codex refuses a tool it would
+		// ask about, and the shell's own gates hold whatever asks first.
+		args := []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps-shell.url=" + h.MCPURL,
+			"-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve"}
 		if h.Model != "" {
 			args = append(args, "-m", h.Model)
 		}

@@ -1,6 +1,6 @@
 name: Installers
-# The Windows and Linux installers, and those of a demo app that carry it, built, then installed and run on each system
-# they are for. A v* tag makes a draft
+# The Windows and Linux installers of WebApps, and those of a demo app that carry it, built, then installed and run on
+# each system they are for: WebApps' own, then the app's over it, which updates that WebApps and adds the app to it. A v* tag makes a draft
 # release of them with build provenance; the macOS package is built on a Mac (installers/build.sh macos) and added to
 # the draft before it is published (README.md, Installers).
 on:
@@ -84,39 +84,36 @@ jobs:
         run: |
           $setup = Get-ChildItem dist -Filter "*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
           Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
-          $dir = Join-Path $env:LOCALAPPDATA 'Programs\WebApps Shell'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\WebApps'
           if (-not (Test-Path (Join-Path $dir 'webapps-shell.exe'))) { throw "not installed in $dir" }
-          $link = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\WebApps Shell.lnk'
+          $link = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\WebApps.lnk'
           if (-not (Test-Path $link)) { throw "no Start menu shortcut at $link" }
           "dir=$dir" >> $env:GITHUB_ENV
       - name: Run it
         shell: bash
         run: installers/smoke.sh "$dir/webapps-shell.exe"
-      - name: Uninstall, silently
-        shell: pwsh
-        run: |
-          Start-Process -Wait -FilePath (Join-Path $env:dir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
-          if (Test-Path (Join-Path $env:dir 'webapps-shell.exe')) { throw 'still installed' }
-      - name: An app's own setup, installed silently
+      - name: An app's own setup, installed silently over it
         shell: pwsh
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           $setup = Get-ChildItem carried -Filter "demo-*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
           Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
-          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Demo'
-          if (-not (Test-Path (Join-Path $dir 'apps\demo\app.json'))) { throw "the app isn't carried in $dir" }
-          $link = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Demo.lnk'
-          if (-not (Test-Path $link)) { throw "no Start menu shortcut at $link" }
-          "appdir=$dir" >> $env:GITHUB_ENV
+          if (-not (Test-Path (Join-Path $env:dir 'apps\demo\app.json'))) { throw "the app isn't carried in $env:dir" }
+          # One WebApps, updated: one uninstaller, one Start menu entry, and none of the app's own.
+          if (Test-Path (Join-Path $env:dir 'unins001.exe')) { throw 'a second WebApps' }
+          $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+          if (-not (Test-Path (Join-Path $programs 'WebApps.lnk'))) { throw 'no Start menu shortcut of WebApps' }
+          if (Test-Path (Join-Path $programs 'Demo.lnk')) { throw "a Start menu shortcut of the app's own" }
       - name: Run it, with the app it carries
         shell: bash
-        run: SHIPPED=demo installers/smoke.sh "$appdir/webapps-shell.exe"
-      - name: Uninstall the app's setup, silently
+        run: SHIPPED=demo installers/smoke.sh "$dir/webapps-shell.exe"
+      - name: Uninstall, silently
         shell: pwsh
         run: |
-          Start-Process -Wait -FilePath (Join-Path $env:appdir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
-          if (Test-Path (Join-Path $env:appdir 'apps')) { throw 'still installed' }
+          Start-Process -Wait -FilePath (Join-Path $env:dir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
+          if (Test-Path (Join-Path $env:dir 'webapps-shell.exe')) { throw 'still installed' }
+          if (Test-Path (Join-Path $env:dir 'apps')) { throw 'what it carries is still there' }
 
   linux:
     name: Linux ${{ matrix.arch }}, installed and run
@@ -141,24 +138,26 @@ jobs:
         with:
           name: carried
           path: carried
-      - name: Install, run, uninstall
+      - name: Install and run
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           sh dist/webapps-shell-*-linux-"$ARCH".run --yes
           test -f ~/.local/share/applications/webapps-shell.desktop
           installers/smoke.sh ~/.local/bin/webapps-shell
-          sh dist/webapps-shell-*-linux-"$ARCH".run --uninstall --yes
-          test ! -e ~/.local/bin/webapps-shell
-      - name: An app's own installer, installed, run and uninstalled
+      - name: An app's own installer over it, run, and uninstalled
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           sh carried/demo-*-linux-"$ARCH".run --yes
-          grep -q '^Exec=.* open -app demo$' ~/.local/share/applications/demo.desktop
-          SHIPPED=demo installers/smoke.sh ~/.local/opt/demo/webapps-shell
+          test -f ~/.local/opt/webapps-shell/apps/demo/app.json
+          # One WebApps, updated: its one menu entry opens WebApps, and the app has none of its own.
+          grep -q '^Exec=.* open$' ~/.local/share/applications/webapps-shell.desktop
+          test ! -e ~/.local/share/applications/demo.desktop
+          SHIPPED=demo installers/smoke.sh ~/.local/bin/webapps-shell
           sh carried/demo-*-linux-"$ARCH".run --uninstall --yes
-          test ! -e ~/.local/opt/demo
+          test ! -e ~/.local/bin/webapps-shell
+          test ! -e ~/.local/opt/webapps-shell
 
   release:
     name: Draft release

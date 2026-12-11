@@ -92,7 +92,7 @@ func NewServer(g *graph.Graph, o Options) (*Server, error) {
 	}
 	s := &Server{g: g, maxChars: o.MaxChars, graphTools: o.GraphTools, key: k, registered: map[string]bool{}, boxes: boxes, askIn: askIn, instance: randID()[:8]}
 	s.boxes.instance = s.instance
-	s.server = mcp.NewServer(&mcp.Implementation{Name: "webapps-shell", Title: "WebApps Shell", Version: graph.Version}, &mcp.ServerOptions{
+	s.server = mcp.NewServer(&mcp.Implementation{Name: "webapps-shell", Title: "WebApps", Version: graph.Version}, &mcp.ServerOptions{
 		Instructions: s.instructions(),
 		Capabilities: s.capabilities(),
 		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {

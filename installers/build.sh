@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Builds WebApps Shell's installers into dist/, or, with APP, an app's own installers, which install the shell with
-# that app and open it:
+# Builds the installers of WebApps, the shell, into dist/, or, with APP, an app's own installers. Each installs
+# WebApps, or updates the WebApps already there, the one app the person opens; an app's own installer carries the
+# app too, which WebApps adds to the apps it has as it starts, and opens it once installed where it can (Windows):
 #   <file>-<version>-macos-universal.pkg                    (pkgbuild + productbuild)
 #   <file>-<version>-windows-{x64,arm64}-setup.exe          (Inno Setup, run under wine in Docker)
 #   <file>-<version>-linux-{amd64,arm64}.run                (self-extracting shell script)
-# <file> is webapps-shell, or the app's id. Runs on macOS with Go, python3, the Xcode command line tools (lipo,
+# <file> and <version> are webapps-shell and VERSION, or the app's id and version. Runs on macOS with Go, python3, the Xcode command line tools (lipo,
 # pkgbuild, productbuild, iconutil, sips) and Docker; windows and linux also run on Linux with Go, python3 and Docker,
 # with the icons made on macOS (the icons target).
 #
@@ -13,10 +14,9 @@
 #   installers/build.sh icons              icon-256.png and icon.ico into ICONS, from its icon.svg (macOS)
 # Environment:
 #   APP        an app's folder, as `webapps-shell install` takes it: the installers carry it in apps/ beside the
-#              program, are named after it and open it, at its version and with its icon
-#   VERSION    (0.1.0, or the app's), BUNDLE_ID (local.webapps-shell, or local.<the app's id>)
-#   ICONS      a folder with icon.svg (macOS) or icon-256.png and icon.ico (without sips): installers/icon, or with
-#              APP, the app's icon (macOS) and nothing else
+#              program and are named after it, at its version
+#   VERSION    WebApps' own (0.1.0); BUNDLE_ID (local.webapps-shell)
+#   ICONS      a folder with icon.svg (macOS) or icon-256.png and icon.ico (without sips): installers/icon
 #   INNO_IMAGE (the Inno Setup image, pinned), SRC (the Go source to build, default: this repository), DIST (dist/)
 set -euo pipefail
 
@@ -29,23 +29,23 @@ APP="${APP:-}"
 TARGETS=("$@")
 [ ${#TARGETS[@]} -gt 0 ] || TARGETS=(macos windows linux)
 
-# What the installers are of: the shell, or an app with it.
-NAME="WebApps Shell" FILE=webapps-shell OPEN=open SVG="" CROP=1 ABOUT="an app that opens your local web apps in your browser"
+# What is installed is WebApps, whichever installer it is: its name, its bundle, its folder and its menu entries are
+# the same, so an installer updates the WebApps already there. Its icon opens WebApps (OPEN); an app's installer
+# opens the app in it once installed (FIRST). CARRIES says in the installers' words what it carries.
+NAME=WebApps OPEN=open VERSION="${VERSION:-0.1.0}"
+FILE=webapps-shell FILE_VERSION="$VERSION" FIRST=open CARRIES="" APP_NAME=WebApps
 if [ -n "$APP" ]; then
 	APP="$(cd "$APP" && pwd)"
 	manifest() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$APP/app.json" "$1"; }
 	FILE="$(manifest id)"
-	NAME="$(manifest name)"
-	VERSION="${VERSION:-$(manifest version)}"
-	OPEN="open -app $FILE"
-	SVG="$APP/$(manifest icon)"
-	CROP=0 # an app's icon is its own, edge to edge
-	ABOUT="with WebApps Shell, which runs it and opens it in your browser"
+	FILE_VERSION="$(manifest version)"
+	APP_NAME="$(manifest name)"
+	FIRST="open -app $FILE"
+	CARRIES="$APP_NAME"
 fi
-VERSION="${VERSION:-0.1.0}"
-BUNDLE_ID="${BUNDLE_ID:-local.$FILE}"
+BUNDLE_ID="${BUNDLE_ID:-local.webapps-shell}"
 ICONS="${ICONS:-$HERE/icon}"
-[ -n "$SVG" ] || SVG="$ICONS/icon.svg"
+SVG="$ICONS/icon.svg"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/webapps-shell-installers.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -84,12 +84,8 @@ if command -v sips >/dev/null; then
 	say "Icons"
 	sips -s format png "$SVG" --out "$WORK/icon-src.png" >/dev/null
 	png "$WORK/icon-src.png" 1024 "$WORK/icon-1024.png"
-	if [ "$CROP" = 1 ]; then
-		# The shell's Windows and Linux icons go edge to edge: crop away the macOS-style margin.
-		sips -c 824 824 "$WORK/icon-1024.png" --out "$WORK/icon-square.png" >/dev/null
-	else
-		cp "$WORK/icon-1024.png" "$WORK/icon-square.png"
-	fi
+	# The Windows and Linux icons go edge to edge: crop away the macOS-style margin.
+	sips -c 824 824 "$WORK/icon-1024.png" --out "$WORK/icon-square.png" >/dev/null
 fi
 
 # make_ico OUT PNG...: an .ico of PNG images (Windows Vista and later read PNG entries).
@@ -127,7 +123,12 @@ build_macos() {
 	ship "$app/Contents/Helpers"
 	fill "$HERE/macos/launcher.sh" "$app/Contents/MacOS/$NAME" "OPEN=$OPEN"
 	chmod 755 "$app/Contents/MacOS/$NAME"
-	local subs=("NAME=$NAME" "BUNDLE_ID=$BUNDLE_ID" "VERSION=$VERSION" "MIN_MACOS=$min" "FILE=$FILE" "ABOUT=$ABOUT")
+	local with="" added=""
+	if [ -n "$CARRIES" ]; then
+		with=", with <b>$CARRIES</b> in it"
+		added="<p>$CARRIES is in it: open $NAME, then $CARRIES. If $NAME was already installed, it is updated and $CARRIES added to the apps it has.</p>"
+	fi
+	local subs=("NAME=$NAME" "BUNDLE_ID=$BUNDLE_ID" "VERSION=$VERSION" "MIN_MACOS=$min" "FILE=$FILE" "WITH=$with" "ADDED=$added")
 	fill "$HERE/macos/Info.plist" "$app/Contents/Info.plist" "${subs[@]}"
 	plutil -lint "$app/Contents/Info.plist" >/dev/null
 	local set="$WORK/AppIcon.iconset" s page
@@ -142,14 +143,16 @@ build_macos() {
 	say "macOS: package"
 	pkgbuild --analyze --root "$root" "$WORK/component.plist" >/dev/null
 	plutil -replace 0.BundleIsRelocatable -bool false "$WORK/component.plist"
+	# Whichever installer it is, it puts its WebApps in place, with what it carries, even over a newer one.
+	plutil -replace 0.BundleIsVersionChecked -bool false "$WORK/component.plist"
 	mkdir -p "$WORK/mac-pkgs"
 	pkgbuild --root "$root" --component-plist "$WORK/component.plist" --identifier "$BUNDLE_ID" \
 		--version "$VERSION" --install-location /Applications "$WORK/mac-pkgs/$FILE.pkg" >/dev/null
 	fill "$HERE/macos/distribution.xml" "$WORK/distribution.xml" "${subs[@]}"
 	for page in welcome conclusion; do fill "$HERE/macos/resources/$page.html" "$WORK/mac-res/$page.html" "${subs[@]}"; done
 	productbuild --distribution "$WORK/distribution.xml" --resources "$WORK/mac-res" \
-		--package-path "$WORK/mac-pkgs" "$DIST/$FILE-$VERSION-macos-universal.pkg" >/dev/null
-	echo "$DIST/$FILE-$VERSION-macos-universal.pkg"
+		--package-path "$WORK/mac-pkgs" "$DIST/$FILE-$FILE_VERSION-macos-universal.pkg" >/dev/null
+	echo "$DIST/$FILE-$FILE_VERSION-macos-universal.pkg"
 }
 
 build_windows() {
@@ -171,8 +174,8 @@ build_windows() {
 		cp "$stage/icon.ico" "$stage/$arch/"
 		ship "$stage/$arch"
 		docker run --rm --platform linux/amd64 -v "$stage:/work" -w /work "$INNO_IMAGE" \
-			/Qp "/DArch=$arch" "/DVersion=$VERSION" "/DStage=$arch" "/DTitle=$NAME" "/DStem=$FILE" \
-			"/DOpenArgs=$OPEN" webapps-shell.iss
+			/Qp "/DArch=$arch" "/DVersion=$VERSION" "/DFileVersion=$FILE_VERSION" "/DStage=$arch" "/DStem=$FILE" \
+			"/DFirstArgs=$FIRST" "/DFirstTitle=$APP_NAME" webapps-shell.iss
 	done
 	cp "$stage"/out/*.exe "$DIST/"
 	ls "$stage/out" | sed "s|^|$DIST/|"
@@ -184,12 +187,13 @@ build_linux() {
 	if [ -f "$WORK/icon-square.png" ]; then png "$WORK/icon-square.png" 256 "$WORK/icon-256.png"; else cp "$ICONS/icon-256.png" "$WORK/"; fi
 	for arch in amd64 arm64; do
 		say "Linux $arch: the self-extracting installer of $NAME"
-		local payload="$WORK/linux-$arch" run="$DIST/$FILE-$VERSION-linux-$arch.run"
+		local payload="$WORK/linux-$arch" run="$DIST/$FILE-$FILE_VERSION-linux-$arch.run"
 		mkdir -p "$payload"
 		gobuild linux "$arch" "$payload/webapps-shell"
 		cp "$WORK/icon-256.png" "$payload/icon.png"
 		ship "$payload"
-		fill "$HERE/linux/installer.sh" "$run" "VERSION=$VERSION" "ARCH=$arch" "NAME=$NAME" "FILE=$FILE" "OPEN=$OPEN"
+		fill "$HERE/linux/installer.sh" "$run" "VERSION=$VERSION" "ARCH=$arch" "NAME=$NAME" "FILE=$FILE" \
+			"FILE_VERSION=$FILE_VERSION" "OPEN=$OPEN" "CARRIES=$CARRIES"
 		(cd "$payload" && COPYFILE_DISABLE=1 tar -czf - --no-xattrs "${ROOT_OWNED[@]}" ./*) >>"$run"
 		chmod 755 "$run"
 		echo "$run"

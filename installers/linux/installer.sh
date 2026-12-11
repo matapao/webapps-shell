@@ -1,24 +1,24 @@
 #!/bin/sh
-# @NAME@ for Linux: a self-extracting installer for one user (no root), of WebApps Shell or an app with it.
+# @NAME@ for Linux: a self-extracting installer for one user (no root), of WebApps, or of WebApps with an app.
 # build.sh appends a gzipped tar (webapps-shell, icon.png and, for an app, apps/<its id>) after the __PAYLOAD__ line.
 #
-#   sh @FILE@-<version>-linux-<arch>.run             install, step by step
-#   sh @FILE@-<version>-linux-<arch>.run --yes       install with the defaults, asking nothing
-#   sh @FILE@-<version>-linux-<arch>.run --dir DIR   install the program in DIR
-#   sh @FILE@-<version>-linux-<arch>.run --uninstall remove it again
+#   sh @FILE@-@FILE_VERSION@-linux-<arch>.run             install, step by step
+#   sh @FILE@-@FILE_VERSION@-linux-<arch>.run --yes       install with the defaults, asking nothing
+#   sh @FILE@-@FILE_VERSION@-linux-<arch>.run --dir DIR   install the program in DIR
+#   sh @FILE@-@FILE_VERSION@-linux-<arch>.run --uninstall remove it again
 set -eu
 
 VERSION="@VERSION@"
 ARCH="@ARCH@"
 NAME="@NAME@"
-FILE="@FILE@"
 OPEN="@OPEN@"
-DIR="$HOME/.local/opt/$FILE"
+CARRIES="@CARRIES@" # the app an app's own installer carries, or nothing
+# Whichever installer it is, WebApps is installed in one place, so an installer updates the WebApps already there.
+DIR="$HOME/.local/opt/webapps-shell"
 BIN_DIR="$HOME/.local/bin"
-LINK="$BIN_DIR/webapps-shell" # the shell's own installer adds the command; an app's installer, its menu entry alone
-[ "$FILE" = webapps-shell ] || LINK=""
+LINK="$BIN_DIR/webapps-shell"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-DESKTOP="$APPS_DIR/$FILE.desktop"
+DESKTOP="$APPS_DIR/webapps-shell.desktop"
 DATA="${XDG_CONFIG_HOME:-$HOME/.config}/webapps-shell"
 
 YES=0
@@ -73,19 +73,19 @@ do_uninstall() {
 	elif [ -L "$LINK" ]; then
 		DIR="$(dirname "$(readlink "$LINK")")"
 	fi
-	if [ ! -e "$DIR/webapps-shell" ] && [ ! -e "$DESKTOP" ] && { [ -z "$LINK" ] || [ ! -L "$LINK" ]; }; then
+	if [ ! -e "$DIR/webapps-shell" ] && [ ! -e "$DESKTOP" ] && [ ! -L "$LINK" ]; then
 		echo "$NAME isn't installed for this user (nothing at $DIR or $DESKTOP)."
 		exit 0
 	fi
 	echo "This removes:"
 	echo "  $DIR"
-	[ -z "$LINK" ] || echo "  $LINK"
+	echo "  $LINK"
 	echo "  $DESKTOP"
-	echo "It stops WebApps Shell first if it is running. Your data in $DATA is kept."
+	echo "It stops $NAME first if it is running. Your data in $DATA, with its apps, is kept."
 	confirm "Remove $NAME?" || { echo "Nothing removed."; exit 1; }
 	pkill -u "$(id -u)" -x webapps-shell 2>/dev/null || true
 	rm -f "$DESKTOP"
-	if [ -n "$LINK" ] && [ -L "$LINK" ]; then rm -f "$LINK"; fi
+	if [ -L "$LINK" ]; then rm -f "$LINK"; fi
 	rm -rf "$DIR/apps"
 	rm -f "$DIR/webapps-shell" "$DIR/icon.png" "$DIR/uninstall.sh"
 	rmdir "$DIR" 2>/dev/null || echo "Kept $DIR: it holds files the installer didn't put there."
@@ -106,14 +106,15 @@ do_install() {
 
 	step "1. Welcome"
 	echo "This installs $NAME $VERSION for you ($(id -un)) only. No root, nothing starts at login."
-	echo "Opening it starts WebApps Shell on this computer only (127.0.0.1) and opens $NAME in your browser."
+	[ -z "$CARRIES" ] || echo "With $CARRIES, which $NAME adds to the apps it has as it starts. If $NAME is installed, it is updated."
+	echo "Opening it starts $NAME on this computer only (127.0.0.1) and opens it in your browser."
 
 	step "2. Where"
 	DIR="$(ask "Install the program in" "$DIR")"
 	case "$DIR" in /*) ;; *) DIR="$PWD/$DIR" ;; esac
 	echo "It will add:"
 	echo "  $DIR/                 the program (webapps-shell), its icon and what it carries"
-	[ -z "$LINK" ] || echo "  $LINK   a link to it, to run it as \"webapps-shell\""
+	echo "  $LINK   a link to it, to run it as \"webapps-shell\""
 	echo "  $DESKTOP"
 	echo "                        the menu entry, which runs \"webapps-shell $OPEN\""
 
@@ -135,11 +136,9 @@ do_install() {
 	sed '/^__PAYLOAD__$/q' "$0" >"$DIR/uninstall.sh"
 	chmod 755 "$DIR/uninstall.sh"
 	echo "  program  $DIR/webapps-shell"
-	if [ -n "$LINK" ]; then
-		mkdir -p "$BIN_DIR"
-		ln -sfn "$DIR/webapps-shell" "$LINK"
-		echo "  link     $LINK"
-	fi
+	mkdir -p "$BIN_DIR"
+	ln -sfn "$DIR/webapps-shell" "$LINK"
+	echo "  link     $LINK"
 	cat >"$DESKTOP" <<EOF_DESKTOP
 [Desktop Entry]
 Type=Application
@@ -154,15 +153,12 @@ EOF_DESKTOP
 	echo "  menu     $DESKTOP"
 
 	step "5. Done"
-	if [ -n "$LINK" ]; then
-		echo "$NAME is installed. Open it from your applications menu, or run: webapps-shell open"
-		case ":$PATH:" in
-		*":$BIN_DIR:"*) ;;
-		*) echo "($BIN_DIR isn't on your PATH; run it as $LINK open, or add that folder to PATH.)" ;;
-		esac
-	else
-		echo "$NAME is installed. Open it from your applications menu, or run: \"$DIR/webapps-shell\" $OPEN"
-	fi
+	echo "$NAME is installed. Open it from your applications menu, or run: webapps-shell open"
+	[ -z "$CARRIES" ] || echo "$CARRIES is in it: open $NAME, then $CARRIES."
+	case ":$PATH:" in
+	*":$BIN_DIR:"*) ;;
+	*) echo "($BIN_DIR isn't on your PATH; run it as $LINK open, or add that folder to PATH.)" ;;
+	esac
 	echo "To uninstall: sh \"$DIR/uninstall.sh\" --uninstall  (or run this installer with --uninstall)"
 }
 

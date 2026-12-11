@@ -85,7 +85,7 @@ function route() {
 }
 /** The tab's title and icon: the app's own when one app fills the page. */
 function setTitle() {
-    let base = "webapps-shell";
+    let base = "WebApps";
     let favicon = "/shell/icon.svg";
     if (view.kind === "settings")
         base = "Settings";

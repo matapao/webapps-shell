@@ -16,15 +16,17 @@ macOS, Windows and Linux.
 ## Install
 
 Download the installer for your system from the [latest release](https://github.com/matapao/webapps-shell/releases/latest),
-run it, then open **WebApps Shell** from your apps: it starts the shell and opens it in your browser.
+run it, then open **WebApps** from your apps: it starts the shell and opens it in your browser, with your apps' icons.
 
-- **macOS** (`.pkg`): installs `WebApps Shell.app` in `~/Applications`, or `/Applications` for every user.
-- **Windows** (`-setup.exe`, x64 or arm64): installs per user in `%LocalAppData%\Programs\WebApps Shell`, with a Start
-  menu entry; no administrator. Silent: `/VERYSILENT /SUPPRESSMSGBOXES`.
+- **macOS** (`.pkg`): installs `WebApps.app` in `~/Applications`, or `/Applications` for every user.
+- **Windows** (`-setup.exe`, x64 or arm64): installs per user in `%LocalAppData%\Programs\WebApps`, with a Start menu
+  entry; no administrator. Silent: `/VERYSILENT /SUPPRESSMSGBOXES`.
 - **Linux** (`.run`, amd64 or arm64): `sh webapps-shell-*.run` installs in `~/.local/opt/webapps-shell`, with
   `~/.local/bin/webapps-shell` and a menu entry; `--yes` asks nothing, `--uninstall` removes it.
 
-Nothing starts at login, and uninstalling keeps your data. The installers aren't signed yet, so Gatekeeper and
+An app may have installers of its own (`APP=<its folder> installers/build.sh`): each installs WebApps, or updates the
+WebApps already there, with the app in it, which WebApps adds to the apps it has as it starts; the person opens WebApps,
+then the app. Nothing starts at login, and uninstalling keeps your data. The installers aren't signed yet, so Gatekeeper and
 SmartScreen warn on the first run. Windows and Linux installers carry GitHub's build provenance
 (`gh attestation verify FILE --repo matapao/webapps-shell`).
 

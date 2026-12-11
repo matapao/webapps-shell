@@ -1,9 +1,11 @@
-; WebApps Shell for Windows, or an app with it: a per-user wizard installer (no administrator needed).
+; WebApps for Windows, or an app's own installer of it: a per-user wizard installer (no administrator needed). Either
+; installs WebApps, or updates the WebApps already there (one AppId), and its Start menu entry opens WebApps.
 ; build.sh compiles it once per architecture:
-;   iscc /DArch=x64 /DVersion=0.1.0 /DStage=x64 /DTitle="WebApps Shell" /DStem=webapps-shell /DOpenArgs=open webapps-shell.iss
-; Stage: the folder with webapps-shell.exe, icon.ico and, for an app, apps\<its id>. Title, Stem and OpenArgs: what is
-; installed, its files' and its entries' name, and what its icon runs (open, or open -app <its id>).
-; Steps: Welcome, Select Destination, Ready, Installing, Finished (with "Open <Title>").
+;   iscc /DArch=x64 /DVersion=0.1.0 /DStage=x64 /DStem=webapps-shell /DFirstArgs=open /DFirstTitle=WebApps webapps-shell.iss
+; Stage: the folder with webapps-shell.exe, icon.ico and, for an app, apps\<its id>, which WebApps adds to the apps it
+; has as it starts. Stem and FileVersion: the setup's file name (webapps-shell, or the app's id and version). FirstArgs
+; and FirstTitle: what the Finished page opens (open, or open -app <its id>), and its name.
+; Steps: Welcome, Select Destination, Ready, Installing, Finished (with "Open <FirstTitle>").
 
 #ifndef Arch
   #define Arch "x64"
@@ -14,15 +16,19 @@
 #ifndef Stage
   #define Stage "."
 #endif
-#ifndef Title
-  #define Title "WebApps Shell"
+#ifndef FileVersion
+  #define FileVersion Version
 #endif
 #ifndef Stem
   #define Stem "webapps-shell"
 #endif
-#ifndef OpenArgs
-  #define OpenArgs "open"
+#ifndef FirstArgs
+  #define FirstArgs "open"
 #endif
+#ifndef FirstTitle
+  #define FirstTitle "WebApps"
+#endif
+#define Title "WebApps"
 #if Arch == "arm64"
   #define Allowed "arm64"
 #else
@@ -30,7 +36,7 @@
 #endif
 
 [Setup]
-AppId={#Stem}
+AppId=webapps-shell
 AppName={#Title}
 AppVersion={#Version}
 AppVerName={#Title} {#Version}
@@ -52,10 +58,10 @@ CloseApplications=force
 Compression=lzma2/max
 SolidCompression=yes
 OutputDir=out
-OutputBaseFilename={#Stem}-{#Version}-windows-{#Arch}-setup
+OutputBaseFilename={#Stem}-{#FileVersion}-windows-{#Arch}-setup
 
 [InstallDelete]
-; An app it carried before goes, so what it carries now is all there is.
+; What an installer carried before goes, so what this one carries is all there is; what WebApps added stays in it.
 Type: filesandordirs; Name: "{app}\apps"
 
 [Files]
@@ -65,12 +71,12 @@ Source: "{#Stage}\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\apps\*"; DestDir: "{app}\apps"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
-; The shortcut runs "webapps-shell.exe open" (or "open -app <id>"): start the shell if it isn't running, then open it
-; in the browser. Its console window starts minimized, since it only waits for the shell to answer.
-Name: "{autoprograms}\{#Title}"; Filename: "{app}\webapps-shell.exe"; Parameters: "{#OpenArgs}"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized
+; The shortcut runs "webapps-shell.exe open": start WebApps if it isn't running, then open it in the browser. Its
+; console window starts minimized, since it only waits for WebApps to answer.
+Name: "{autoprograms}\{#Title}"; Filename: "{app}\webapps-shell.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized
 
 [Run]
-Filename: "{app}\webapps-shell.exe"; Parameters: "{#OpenArgs}"; Description: "Open {#Title}"; Flags: postinstall nowait skipifsilent runminimized
+Filename: "{app}\webapps-shell.exe"; Parameters: "{#FirstArgs}"; Description: "Open {#FirstTitle}"; Flags: postinstall nowait skipifsilent runminimized
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\apps"

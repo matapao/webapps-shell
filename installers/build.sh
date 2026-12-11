@@ -125,7 +125,8 @@ build_windows() {
 }
 
 build_linux() {
-	local arch
+	local arch ROOT_OWNED=(--uid 0 --gid 0) # the payload's files as root's: bsdtar's words, and GNU tar's
+	if tar --version 2>/dev/null | grep -q GNU; then ROOT_OWNED=(--owner=0 --group=0 --numeric-owner); fi
 	if [ -f "$WORK/icon-square.png" ]; then png "$WORK/icon-square.png" 256 "$WORK/icon-256.png"; else cp "$HERE/icon/icon-256.png" "$WORK/"; fi
 	for arch in amd64 arm64; do
 		say "Linux $arch: self-extracting installer"
@@ -134,7 +135,7 @@ build_linux() {
 		gobuild linux "$arch" "$payload/webapps-shell"
 		cp "$WORK/icon-256.png" "$payload/icon.png"
 		sed -e "s/@VERSION@/$VERSION/g" -e "s/@ARCH@/$arch/g" "$HERE/linux/installer.sh" >"$run"
-		COPYFILE_DISABLE=1 tar -czf - --no-xattrs --uid 0 --gid 0 -C "$payload" webapps-shell icon.png >>"$run"
+		COPYFILE_DISABLE=1 tar -czf - --no-xattrs "${ROOT_OWNED[@]}" -C "$payload" webapps-shell icon.png >>"$run"
 		chmod 755 "$run"
 		echo "dist/$(basename "$run")"
 	done

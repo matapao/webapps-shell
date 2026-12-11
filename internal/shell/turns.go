@@ -343,6 +343,12 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 			ts.s.reinstalled(spec.Make) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 		}
 	}
+	// What the turn wrote in the app's folders, or in the app it made, is kept where the app is kept.
+	if spec.Make != "" {
+		ts.s.storage.changed(spec.Make)
+	} else {
+		ts.s.storage.changed(spec.App)
+	}
 	ended(res.OK, res.Text, res.Err)
 }
 

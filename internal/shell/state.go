@@ -19,8 +19,9 @@ import (
 const maxState = 64 << 20
 
 type appState struct {
-	mu   sync.Mutex
-	file string
+	mu    sync.Mutex
+	file  string
+	saved func() // after each save
 }
 
 // read is the document and its revision: null before anything was saved.
@@ -85,6 +86,9 @@ func (s *appState) put(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, rev, _ = s.read()
+	if s.saved != nil {
+		s.saved()
+	}
 	w.Header().Set("ETag", rev)
 	w.WriteHeader(204)
 }

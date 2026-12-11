@@ -13,6 +13,7 @@ import { setupBoxes } from "./cards.js";
 import { CHAT, hashOf, makeKey, makeOf, viewOf, type View } from "./layout.js";
 import { setupStage, type Stage } from "./stage.js";
 import { makeMaker, type Maker } from "./maker.js";
+import { openStorage } from "./storage.js";
 
 /** An installed app (shell.AppInfo). */
 interface App {
@@ -453,7 +454,17 @@ async function start(): Promise<void> {
     void saveName();
   });
 
-  stage = setupStage({ apps: () => apps, splitOn, go, maker: makerFor });
+  stage = setupStage({
+    apps: () => apps,
+    splitOn,
+    go,
+    maker: makerFor,
+    storage: (id) =>
+      openStorage(id, apps.find((a) => a.id === id)?.name ?? id, () => {
+        stage?.reload(id);
+        makers.get(id)?.changed();
+      }),
+  });
   const chatVisible = (): boolean => !stopped && !!stage?.hasChat() && document.visibilityState === "visible";
   const boxes = setupBoxes({ visible: chatVisible, onPending: setPendingTotal, isStopped: () => stopped });
   const chat = setupChat({ isStopped: () => stopped });

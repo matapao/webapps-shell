@@ -5,7 +5,7 @@
 // is and looks like is the person's and their agent's.
 import { w } from "./words.js";
 import { api, errorMessage, isRecord, listIn, text } from "./api.js";
-import { h, icon, clear, timeEl, refreshTimes } from "./dom.js";
+import { h, icon, clear, timeEl, refreshTimes, fullTime } from "./dom.js";
 import { icons } from "./icons.js";
 import { Conversation, conversationDom } from "./chat.js";
 const WIDTHS = [
@@ -135,7 +135,7 @@ export function makeMaker(id, o) {
     // ----------------------------------------------------------- versions ---
     /** A version's line as the person reads it: the shell's own (revisions.go) in the page's words, theirs as written. */
     function said(message) {
-        const m = /^(Made|Installed|A copy of|Back to:) (.+)$/s.exec(message);
+        const m = /^(Made|Installed|A copy of|Back to:|From the folder:) (.+)$/s.exec(message);
         if (message === "As it was")
             return w("vAsWas");
         if (message === "Before going back")
@@ -149,6 +149,8 @@ export function makeMaker(id, o) {
             return w("vInstalled", rest);
         if (m[1] === "A copy of")
             return w("aCopy", rest);
+        if (m[1] === "From the folder:")
+            return w("vFromFolder", fullTime(rest));
         return w("vBack", said(rest));
     }
     async function loadVersions() {
@@ -312,6 +314,10 @@ export function makeMaker(id, o) {
                     renderVersions(panels.get("history") ?? h("div"));
             }
             refreshTimes(side);
+        },
+        changed() {
+            reload();
+            void loadVersions();
         },
     };
 }

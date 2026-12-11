@@ -38,8 +38,8 @@ Stop it afterwards.
 - `internal/graph`: the tools and the services behind them.
 - `internal/agentruntimes`: Claude Code and Codex, and how a turn runs one.
 - `internal/gates`: the MCP server, and the outbox, inbox and rules every call goes through.
-- `internal/shell`: the server, apps and their versions (git), turns, connections, sign-in, the name, remote devices,
-  public names, and the page.
+- `internal/shell`: the server, apps, their versions (git) and storage, turns, connections, sign-in, the name, remote
+  devices, public names, and the page.
 - `internal/tunnel`: a byte stream over NATS subjects, and the gateway that passes a device's TLS to its host unread.
 - `internal/rooms`: an app's pages' rooms, live messaging as CloudEvents; it knows no app.
 - `ui/`: the page's TypeScript, built into `internal/shell/page/js/` (committed).

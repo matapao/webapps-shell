@@ -6,7 +6,7 @@
 
 import { w } from "./words.js";
 import { api, errorMessage, isRecord, listIn, text } from "./api.js";
-import { h, icon, clear, timeEl, refreshTimes } from "./dom.js";
+import { h, icon, clear, timeEl, refreshTimes, fullTime } from "./dom.js";
 import { icons } from "./icons.js";
 import { Conversation, conversationDom } from "./chat.js";
 
@@ -54,6 +54,8 @@ export interface Maker {
   el: HTMLElement;
   /** It came on screen, or its app changed. */
   shown: () => void;
+  /** Its app's files changed under it: the app and its versions are loaded anew. */
+  changed: () => void;
 }
 
 const WIDTHS = [
@@ -196,7 +198,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
 
   /** A version's line as the person reads it: the shell's own (revisions.go) in the page's words, theirs as written. */
   function said(message: string): string {
-    const m = /^(Made|Installed|A copy of|Back to:) (.+)$/s.exec(message);
+    const m = /^(Made|Installed|A copy of|Back to:|From the folder:) (.+)$/s.exec(message);
     if (message === "As it was") return w("vAsWas");
     if (message === "Before going back") return w("vBeforeBack");
     if (!m) return message;
@@ -204,6 +206,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
     if (m[1] === "Made") return w("vMade", rest);
     if (m[1] === "Installed") return w("vInstalled", rest);
     if (m[1] === "A copy of") return w("aCopy", rest);
+    if (m[1] === "From the folder:") return w("vFromFolder", fullTime(rest));
     return w("vBack", said(rest));
   }
 
@@ -393,6 +396,10 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
         if (tab === "history") renderVersions(panels.get("history") ?? h("div"));
       }
       refreshTimes(side);
+    },
+    changed() {
+      reload();
+      void loadVersions();
     },
   };
 }

@@ -2335,3 +2335,126 @@ body.resizing .maker-frame {
     border-color: Highlight;
   }
 }
+
+/* An app's storage: where else it is kept, and each time it was kept there, to bring back. */
+.storage-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+}
+
+.storage-frame {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 22px;
+}
+
+.storage-dialog h2 {
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.storage-dialog .storage-form {
+  padding: 0;
+}
+
+.storage-body,
+.storage-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.storage-places {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.storage-places legend {
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+
+.storage-place {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.storage-place:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.storage-place input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.storage-place > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.storage-other {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.storage-other[hidden] {
+  display: none;
+}
+
+.storage-dialog input[type="text"] {
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.storage-warning[hidden] {
+  display: none;
+}
+
+.storage-kept h3 {
+  margin-bottom: 4px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.storage-kept-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.storage-kept-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+}
+
+.storage-kept-list small {
+  color: var(--muted);
+}

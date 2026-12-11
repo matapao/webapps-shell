@@ -12,6 +12,7 @@ import { setupBoxes } from "./cards.js";
 import { CHAT, hashOf, makeKey, makeOf, viewOf } from "./layout.js";
 import { setupStage } from "./stage.js";
 import { makeMaker } from "./maker.js";
+import { openStorage } from "./storage.js";
 const prefs = {
     /** The preference saved under key, or undefined when there is none. */
     get(key) {
@@ -405,7 +406,16 @@ async function start() {
         e.preventDefault();
         void saveName();
     });
-    stage = setupStage({ apps: () => apps, splitOn, go, maker: makerFor });
+    stage = setupStage({
+        apps: () => apps,
+        splitOn,
+        go,
+        maker: makerFor,
+        storage: (id) => openStorage(id, apps.find((a) => a.id === id)?.name ?? id, () => {
+            stage?.reload(id);
+            makers.get(id)?.changed();
+        }),
+    });
     const chatVisible = () => !stopped && !!stage?.hasChat() && document.visibilityState === "visible";
     const boxes = setupBoxes({ visible: chatVisible, onPending: setPendingTotal, isStopped: () => stopped });
     const chat = setupChat({ isStopped: () => stopped });

@@ -55,6 +55,13 @@ a version: **Changes** shows what changed in its files, and **History** goes bac
 you your own copy of any app, its history and all, to change as you like; **Lock** keeps an app as it is. An app opened
 from the home is changed from its corner menu.
 
+An app is always on your computer. Its corner menu's **Storage** also keeps it in a folder you choose: a disk, or a
+folder Google Drive, iCloud Drive, OneDrive, Dropbox or Jottacloud keeps in step, found by name. After each change the
+app is kept there again, its files, its document and its folders, and **Bring back** puts it back as it was any time
+it was kept. The folder holds plain files, each stored once by its content's SHA-256 under
+`WebApps/<app>/files/`, and one JSON list per time kept under `WebApps/<app>/kept/`; nothing there is changed after
+it is written, so a folder synced between computers never holds half of anything.
+
 Or ask for one in the chat, or in the Claude Code or Codex you already use once WebApps is added to it:
 
 ```sh

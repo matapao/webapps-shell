@@ -93,6 +93,7 @@ func (s *shell) installApp(folder string) (AppInfo, error) {
 		return app, err
 	}
 	s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("Installed %s %s from %s", app.Name, app.Version, folder)})
+	s.storage.changed(app.ID)
 	if err := s.placeApp(app); err != nil {
 		s.note(activity{Kind: "turn", App: app.ID, Text: "Its graph couldn't be added: " + err.Error()})
 	}

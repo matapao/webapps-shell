@@ -146,6 +146,10 @@ export function setupStage(o) {
         // An app is changed in its maker, by the person's own agent.
         if (chatOn && key !== CHAT && !makeOf(key))
             items.push(link("#make=" + encodeURIComponent(key), icons.pencil, w("change", appName(key))));
+        const storage = o.storage;
+        const app = makeOf(key) || key;
+        if (storage && key !== CHAT)
+            items.push(button(icons.storage, w("storageOf", appName(app)), () => storage(app)));
         const others = [...o.apps().map((a) => a.id), ...(chatOn ? [CHAT] : [])].filter((k) => !v.panes.includes(k));
         if (o.splitOn() && n < MAX_PANES && others.length)
             items.push(splitButton(key, v, others));
@@ -234,6 +238,16 @@ export function setupStage(o) {
             waiting = on;
             for (const c of stage.querySelectorAll(".corner"))
                 c.classList.toggle("attention", on);
+        },
+        reload(app) {
+            const frame = slots.get(app)?.querySelector("iframe.app-frame");
+            const url = o.apps().find((a) => a.id === app)?.url;
+            if (!frame || !url)
+                return;
+            // Its address with a query of its own, so even the same address loads anew.
+            const at = url.indexOf("#");
+            const base = at < 0 ? url : url.slice(0, at);
+            frame.src = base + (base.includes("?") ? "&" : "?") + "v=" + Date.now() + (at < 0 ? "" : url.slice(at));
         },
     };
 }

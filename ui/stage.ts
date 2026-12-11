@@ -27,6 +27,8 @@ export interface StageOptions {
   chat?: boolean;
   /** An app's maker, kept while the page is. */
   maker: (app: string) => HTMLElement;
+  /** Opens where an app is kept: on a public home, nowhere. */
+  storage?: (app: string) => void;
 }
 
 export interface Stage {
@@ -36,6 +38,8 @@ export interface Stage {
   hasChat: () => boolean;
   /** Marks each pane's corner while something waits for the person. */
   attention: (on: boolean) => void;
+  /** Loads an app's pane anew: it changed under it. */
+  reload: (app: string) => void;
 }
 
 const LAYOUT_ICON: Record<Layout, string> = { cols: icons.cols, rows: icons.rows, grid: icons.grid2, main: icons.main };
@@ -167,6 +171,9 @@ export function setupStage(o: StageOptions): Stage {
     if (chatOn && n === 1 && key !== CHAT && !o.splitOn()) items.push(link("#chat", icons.chat, w("chat")));
     // An app is changed in its maker, by the person's own agent.
     if (chatOn && key !== CHAT && !makeOf(key)) items.push(link("#make=" + encodeURIComponent(key), icons.pencil, w("change", appName(key))));
+    const storage = o.storage;
+    const app = makeOf(key) || key;
+    if (storage && key !== CHAT) items.push(button(icons.storage, w("storageOf", appName(app)), () => storage(app)));
     const others = [...o.apps().map((a) => a.id), ...(chatOn ? [CHAT] : [])].filter((k) => !v.panes.includes(k));
     if (o.splitOn() && n < MAX_PANES && others.length) items.push(splitButton(key, v, others));
     if (n > 1) {
@@ -258,6 +265,15 @@ export function setupStage(o: StageOptions): Stage {
     attention(on) {
       waiting = on;
       for (const c of stage.querySelectorAll(".corner")) c.classList.toggle("attention", on);
+    },
+    reload(app) {
+      const frame = slots.get(app)?.querySelector<HTMLIFrameElement>("iframe.app-frame");
+      const url = o.apps().find((a) => a.id === app)?.url;
+      if (!frame || !url) return;
+      // Its address with a query of its own, so even the same address loads anew.
+      const at = url.indexOf("#");
+      const base = at < 0 ? url : url.slice(0, at);
+      frame.src = base + (base.includes("?") ? "&" : "?") + "v=" + Date.now() + (at < 0 ? "" : url.slice(at));
     },
   };
 }

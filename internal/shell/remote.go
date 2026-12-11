@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -48,6 +49,7 @@ const (
 	deviceCookie = "__Host-webapps-device"
 	deviceLife   = 30 * 24 * time.Hour
 	pendingLife  = 10 * time.Minute // a device not approved by then goes, and pairs again
+	hubCA        = "hub-ca.pem"     // the hub's own CA, when join was given one
 	pairPath     = "/.webapps/pair"
 	waitPath     = "/.webapps/wait" // a waiting device hears here the moment it is decided
 	keepAlive    = 25 * time.Second // a stream's comment, so no proxy on the way takes it for idle
@@ -223,11 +225,21 @@ func openRemote(s *shell) (*remote, error) {
 
 // RemoteJoin keeps the hub's address, the apps' names and this shell's
 // credentials, for the shell to connect as it starts. The shell's name at the
-// hub is its credentials' user.
-func RemoteJoin(data string, conf RemoteConf, credsFile string) (RemoteConf, error) {
+// hub is its credentials' user. caFile, if given, is the hub's own CA: then it
+// alone is trusted for the hub's TLS, not the system's.
+func RemoteJoin(data string, conf RemoteConf, credsFile, caFile string) (RemoteConf, error) {
 	creds, err := os.ReadFile(credsFile) //nolint:gosec // the file the person names
 	if err != nil {
 		return conf, err
+	}
+	var ca []byte
+	if caFile != "" {
+		if ca, err = os.ReadFile(caFile); err != nil { //nolint:gosec // the file the person names
+			return conf, err
+		}
+		if !x509.NewCertPool().AppendCertsFromPEM(ca) {
+			return conf, fmt.Errorf("%s: no PEM certificate", caFile)
+		}
 	}
 	tok, err := jwt.ParseDecoratedJWT(creds)
 	if err != nil {
@@ -246,6 +258,15 @@ func RemoteJoin(data string, conf RemoteConf, credsFile string) (RemoteConf, err
 		return conf, err
 	}
 	if err := writeAtomic(filepath.Join(dir, "host.creds"), creds); err != nil {
+		return conf, err
+	}
+	pin := filepath.Join(dir, hubCA)
+	if ca == nil {
+		err = os.Remove(pin)
+	} else {
+		err = writeAtomic(pin, ca)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return conf, err
 	}
 	b, _ := json.MarshalIndent(conf, "", "  ")
@@ -325,10 +346,14 @@ func (rm *remote) connect(ctx context.Context) error {
 		rm.changedLocked()
 		rm.mu.Unlock()
 	}
-	nc, err := nats.Connect(rm.conf.Hub, nats.UserCredentials(filepath.Join(rm.dir, "host.creds")),
+	opts := []nats.Option{nats.UserCredentials(filepath.Join(rm.dir, "host.creds")),
 		nats.MaxReconnects(-1), nats.Name("webapps-shell"), nats.RetryOnFailedConnect(true),
 		nats.ConnectHandler(status), nats.ReconnectHandler(status),
-		nats.DisconnectErrHandler(func(c *nats.Conn, _ error) { status(c) }))
+		nats.DisconnectErrHandler(func(c *nats.Conn, _ error) { status(c) })}
+	if pin := filepath.Join(rm.dir, hubCA); exists(pin) {
+		opts = append(opts, nats.RootCAs(pin)) // the hub's own CA, and no other
+	}
+	nc, err := nats.Connect(rm.conf.Hub, opts...)
 	if err != nil {
 		return err
 	}

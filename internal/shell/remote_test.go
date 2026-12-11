@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"html"
 	"io"
 	"math/big"
@@ -46,7 +47,19 @@ func newRemote(t *testing.T) *remoteEnv {
 		t.Fatal(err)
 	}
 
-	ns, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	// The hub, its TLS from a CA of its own, which the shell and the gateway
+	// pin.
+	dir := t.TempDir()
+	hubKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	hubTmpl := &x509.Certificate{SerialNumber: big.NewInt(9), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, IsCA: true,
+		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		NotBefore:   time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	hubDer, _ := x509.CreateCertificate(rand.Reader, hubTmpl, hubTmpl, &hubKey.PublicKey, hubKey)
+	caFile := filepath.Join(dir, "hub-ca.pem")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hubDer}), 0o600)
+	ns, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, TLS: true,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{hubDer}, PrivateKey: hubKey}}, MinVersion: tls.VersionTLS12}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +71,6 @@ func newRemote(t *testing.T) *remoteEnv {
 
 	// The shell's credentials: a user named as the host (the test server
 	// checks none, as the hub checks them).
-	dir := t.TempDir()
 	akp, _ := nkeys.CreateAccount()
 	ukp, _ := nkeys.CreateUser()
 	upub, _ := ukp.PublicKey()
@@ -82,7 +94,8 @@ func newRemote(t *testing.T) *remoteEnv {
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
 
-	conf, err := RemoteJoin(e.data, RemoteConf{Hub: ns.ClientURL(), Names: map[string]string{remoteName: "demo"}}, credsFile)
+	hubURL := strings.Replace(ns.ClientURL(), "nats://", "tls://", 1)
+	conf, err := RemoteJoin(e.data, RemoteConf{Hub: hubURL, Names: map[string]string{remoteName: "demo"}}, credsFile, caFile)
 	if err != nil || conf.Host != "h1testhost" {
 		t.Fatalf("join: %v %+v", err, conf)
 	}
@@ -96,7 +109,7 @@ func newRemote(t *testing.T) *remoteEnv {
 		t.Fatal(err)
 	}
 
-	gw, err := nats.Connect(ns.ClientURL(), nats.CustomInboxPrefix("_INBOX.gateway"))
+	gw, err := nats.Connect(hubURL, nats.CustomInboxPrefix("_INBOX.gateway"), nats.RootCAs(caFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,8 +376,11 @@ func TestRemoteJoinAndBadState(t *testing.T) {
 	creds, _ := jwt.FormatUserConfig(ujwt, seed)
 	file := filepath.Join(t.TempDir(), "x.creds")
 	_ = os.WriteFile(file, creds, 0o600)
-	if _, err := RemoteJoin(e.data, RemoteConf{Hub: "nats://127.0.0.1:1", Names: map[string]string{"a.test": "demo"}}, file); err == nil {
+	if _, err := RemoteJoin(e.data, RemoteConf{Hub: "nats://127.0.0.1:1", Names: map[string]string{"a.test": "demo"}}, file, ""); err == nil {
 		t.Fatal("joined as a name that isn't a host's")
+	}
+	if _, err := RemoteJoin(e.data, RemoteConf{Hub: "nats://127.0.0.1:1", Names: map[string]string{"a.test": "demo"}}, file, file); err == nil {
+		t.Fatal("joined with a CA that is no certificate")
 	}
 	dir := remoteDir(e.data)
 	_ = os.MkdirAll(dir, 0o700)

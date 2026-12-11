@@ -151,14 +151,19 @@ func gateway(args []string) error {
 	listen := fs.String("listen", ":443", "the public address devices connect to")
 	hub := fs.String("hub", "", "the NATS hub's URL")
 	creds := fs.String("creds", "", "the gateway's NATS credentials file")
+	ca := fs.String("ca", "", "the hub's own CA (PEM): trusted alone for the hub's TLS")
 	routes := map[string]string{}
 	pairs(fs, "route", "NAME=HOST: a name and the host it routes to (again for more)", routes)
 	_ = fs.Parse(reorder(args))
 	if *hub == "" || *creds == "" || len(routes) == 0 {
-		return fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE -route NAME=HOST [-listen :443]")
+		return fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE -route NAME=HOST [-ca FILE] [-listen :443]")
 	}
-	nc, err := nats.Connect(*hub, nats.UserCredentials(*creds), nats.CustomInboxPrefix("_INBOX.gateway"),
-		nats.MaxReconnects(-1), nats.Name("gateway"), nats.RetryOnFailedConnect(true))
+	opts := []nats.Option{nats.UserCredentials(*creds), nats.CustomInboxPrefix("_INBOX.gateway"),
+		nats.MaxReconnects(-1), nats.Name("gateway"), nats.RetryOnFailedConnect(true)}
+	if *ca != "" {
+		opts = append(opts, nats.RootCAs(*ca))
+	}
+	nc, err := nats.Connect(*hub, opts...)
 	if err != nil {
 		return err
 	}
@@ -178,15 +183,16 @@ func remoteJoin(args []string) error {
 	fs := flag.NewFlagSet("remote join", flag.ExitOnError)
 	data := fs.String("data", shell.DefaultData(), "the shell's data folder")
 	creds := fs.String("creds", "", "this shell's NATS credentials file (its user is its name at the hub)")
+	ca := fs.String("ca", "", "the hub's own CA (PEM): trusted alone for the hub's TLS")
 	var conf shell.RemoteConf
 	fs.StringVar(&conf.Hub, "hub", "", "the NATS hub's URL")
 	conf.Names = map[string]string{}
 	pairs(fs, "name", "NAME=APP: the name an app is reached by (again for more)", conf.Names)
 	_ = fs.Parse(reorder(args))
 	if conf.Hub == "" || *creds == "" || len(conf.Names) == 0 {
-		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE -name NAME=APP [-data D]")
+		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE -name NAME=APP [-ca FILE] [-data D]")
 	}
-	got, err := shell.RemoteJoin(*data, conf, *creds)
+	got, err := shell.RemoteJoin(*data, conf, *creds, *ca)
 	if err != nil {
 		return err
 	}

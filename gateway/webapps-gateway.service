@@ -1,0 +1,34 @@
+# The gateway for remote devices (webapps-shell gateway) on a Linux machine beside its NATS hub: devices' TLS comes in
+# on 443 and goes, unread, to the host its name routes to. Its own user, that may bind 443 and read its two files.
+# /etc/webapps-gateway holds gateway.creds (its NATS credentials) and hub-ca.pem (the hub's own CA); a route is added
+# with another -route.
+[Unit]
+Description=webapps-shell gateway
+After=network-online.target nats-server.service
+Wants=network-online.target
+
+[Service]
+User=webapps-gw
+Group=webapps-gw
+ExecStart=/usr/local/bin/webapps-shell gateway -listen :443 -hub tls://127.0.0.1:4222 -ca /etc/webapps-gateway/hub-ca.pem -creds /etc/webapps-gateway/gateway.creds -route test.webapps.sh=b71q8ezk
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -37,9 +37,12 @@ gateway passes its bytes over a NATS hub without reading them, and nothing is ke
 icon in the top bar) shows whether the computer is at the hub; off, nothing listens for other devices at all.
 
 ```sh
-webapps-shell remote join -hub wss://HUB -creds this-shell.creds -name NAME=APP  # the name the app is reached by
-webapps-shell gateway -hub nats://HUB -creds gateway.creds -route NAME=HOST       # the public gateway (gateway/)
+webapps-shell remote join -hub tls://HUB:4222 -ca hub-ca.pem -creds this-shell.creds -name NAME=APP  # the app's name
+webapps-shell gateway -hub tls://HUB:4222 -ca hub-ca.pem -creds gateway.creds -route NAME=HOST       # the public gateway
 ```
+
+With `-ca`, the hub's own CA is the only one trusted for its TLS. `gateway/webapps-gateway.service` runs the gateway
+on a Linux machine beside its hub.
 
 ## Make an app
 

@@ -641,7 +641,7 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	if strings.Join(names, ",") != "install_app,list_apps,permission" {
+	if strings.Join(names, ",") != "app_api,install_app,list_apps,permission" {
 		t.Fatalf("the chat's tools: %v", names)
 	}
 

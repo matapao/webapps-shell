@@ -38,19 +38,22 @@ Stop it afterwards.
 - `internal/graph`: the tools and the services behind them.
 - `internal/agentruntimes`: Claude Code and Codex, and how a turn runs one.
 - `internal/gates`: the MCP server, and the outbox, inbox and rules every call goes through.
-- `internal/shell`: the server, apps, turns, connections, sign-in, the name, and the page.
+- `internal/shell`: the server, apps and their versions (git), turns, connections, sign-in, the name, and the page.
 - `ui/`: the page's TypeScript, built into `internal/shell/page/js/` (committed).
 - `installers/`: every installer installs WebApps, or updates the one there; an app's carries the app.
 
 ## Rules
 
-- Only the standard library and the MCP Go SDK; the page uses no library.
+- Only the standard library, the MCP Go SDK and, for apps' versions, go-git (`github.com/go-git/go-git/v5`, on this
+  computer only); the page uses no library.
 - An app's turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. The chat is
   the person's own Claude Code or Codex as they set it up, with the shell's MCP server added. No sandbox,
   permission mode or wrapper of a harness.
 - An app reaches only its own: its origin, token, tools, connections, folders and document.
 - Secrets are never shown, logged or put in a request the person approves.
-- Nothing here names a particular app.
+- Nothing here names a particular app, or shapes one: what WebApps tells an agent is what an app can use, never how it
+  looks.
+- The page's words are for anyone, of any trade: plain words in English, bokmål and nynorsk (`ui/words.ts`).
 - No Markdown but README.md and AGENTS.md.
 - CI actions are pinned by full commit, with least permissions and a time limit.
 

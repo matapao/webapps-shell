@@ -25,4 +25,10 @@ export const icons = {
   cross: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   newChat: svg('<path d="M12 5v14M5 12h14"/>'),
   chevron: svg('<path d="m9 6 6 6-6 6"/>'),
+  // A window with its right side as a panel.
+  panel: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M14.5 4.5v15"/>'),
+  lock: svg('<rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>'),
+  // Two sheets: a copy.
+  copy: svg('<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>'),
+  pencil: svg('<path d="M15.5 5.5l3 3L8 19H5v-3z"/><path d="M13.5 7.5l3 3"/>'),
 } satisfies Record<string, string>;

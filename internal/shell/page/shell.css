@@ -1652,3 +1652,484 @@ body.resizing .app-frame {
   padding: 0 18px;
   font-size: 14px;
 }
+
+/* --------------------------------------------------------------- make --- */
+
+/* The last tile on the home makes a new app: a button that looks as the apps do, its icon a plus on a dashed square. */
+.make-tile {
+  width: 100%;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+
+.make-art {
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: none;
+}
+
+.make-art::after {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.make-art .icon {
+  width: 36px;
+  height: 36px;
+}
+
+/* A locked app: a small lock on its icon's corner. */
+.app-lock {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.app-lock svg {
+  width: 14px;
+  height: 14px;
+}
+
+.make-dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+}
+
+.make-dialog::backdrop {
+  background: rgb(10 14 20 / 45%);
+}
+
+.make-dialog form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 22px;
+}
+
+.make-dialog h2 {
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.make-dialog input {
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.dialog-actions .button {
+  min-height: 44px;
+}
+
+/* An app's maker: the app as it is now fills it, and the panel (chat, changes, history) is on its right. When the pane
+   is narrow, the panel lies over the app, and its button in the bar hides it. */
+.slot-maker > .maker {
+  height: 100%;
+}
+
+.maker {
+  container: maker / inline-size;
+  position: relative;
+  display: flex;
+  height: 100%;
+  background: var(--bg);
+}
+
+.maker-view {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.maker-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--bar-h);
+  padding: 0 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.maker-bar .segmented {
+  margin-left: 0;
+}
+
+.maker-bar-gap {
+  flex: 1;
+}
+
+.maker-frame-box {
+  --frame-w: 100%;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  justify-content: center;
+  overflow: auto;
+}
+
+.maker-frame {
+  display: block;
+  width: var(--frame-w);
+  max-width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--surface);
+}
+
+.maker-frame-box.framed {
+  padding: 16px;
+}
+
+.maker-frame-box.framed .maker-frame {
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+}
+
+body.resizing .maker-frame {
+  pointer-events: none;
+}
+
+.maker-side {
+  flex: none;
+  width: clamp(320px, 34%, 440px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+}
+
+.maker-side[hidden] {
+  display: none;
+}
+
+.maker-head {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 10px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.maker-names {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.maker-title {
+  font-size: 15px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.maker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.maker-actions .button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+}
+
+.maker-actions .button[aria-pressed="true"] {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn-text);
+}
+
+.maker-head .error-line {
+  flex-basis: 100%;
+}
+
+.maker-tabs {
+  flex: none;
+  display: flex;
+  gap: 2px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.maker-tab {
+  min-height: 44px;
+  margin-bottom: -1px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.maker-tab:hover,
+.maker-tab[aria-selected="true"] {
+  color: var(--text);
+}
+
+.maker-tab[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+}
+
+.maker-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.maker-panel[hidden] {
+  display: none;
+}
+
+.panel-chat {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.panel-changes,
+.panel-history {
+  padding: 12px 14px;
+}
+
+.conv {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.conv-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 0 12px;
+}
+
+.conv-head .segmented {
+  margin-left: 0;
+  margin-right: auto;
+}
+
+@container maker (width < 720px) {
+  .maker-side {
+    position: absolute;
+    inset: var(--bar-h) 0 0 auto;
+    z-index: 2;
+    width: min(380px, 100%);
+    box-shadow: var(--shadow-lg);
+  }
+}
+
+/* Its versions, the newest first. */
+.versions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.version {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.version.current {
+  border-color: var(--accent);
+}
+
+.version-text {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.tag {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.version-meta,
+.changes-head .muted {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.version-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.version-actions .button {
+  min-height: 36px;
+}
+
+.counts {
+  display: inline-flex;
+  gap: 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.counts .plus {
+  color: var(--ok);
+}
+
+.counts .minus {
+  color: var(--danger);
+}
+
+/* What a version changed: each file, and its lines, each keeping its + or −. */
+.changes-head {
+  margin-bottom: 10px;
+}
+
+.changes-head h3 {
+  font-size: 14px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.files {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.file {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.file-sum {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px;
+  background: var(--surface-2);
+  cursor: pointer;
+}
+
+.file-status {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-3);
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.status-added {
+  background: color-mix(in srgb, var(--ok) 18%, var(--surface));
+}
+
+.status-removed {
+  background: color-mix(in srgb, var(--danger) 16%, var(--surface));
+}
+
+.file-path {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.file-note {
+  padding: 8px 10px;
+}
+
+.diff {
+  margin: 0;
+  padding: 6px 0;
+  overflow-x: auto;
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.diff-line {
+  display: block;
+  padding: 0 10px;
+  white-space: pre;
+}
+
+.diff-line.add {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+
+.diff-line.del {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.diff-line.hunk {
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+@media (forced-colors: active) {
+  .maker-tab[aria-selected="true"] {
+    border-bottom-color: Highlight;
+  }
+
+  .version.current {
+    border-color: Highlight;
+  }
+}

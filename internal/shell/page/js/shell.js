@@ -1,14 +1,16 @@
-// The shell's page: its icons (home), one app or the chat filling the page, a
-// split of them, and the settings, each at an address of its own (layout.ts),
-// so the browser's history, tabs, windows and bookmarks do the rest.
+// The shell's page: its icons (home), one app, an app's maker or the chat
+// filling the page, a split of them, and the settings, each at an address of
+// its own (layout.ts), so the browser's history, tabs, windows and bookmarks
+// do the rest.
 import { w, lang } from "./words.js";
-import { api, errorMessage, errorStatus, listIn, takeToken, forgetToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
+import { api, errorMessage, errorStatus, isRecord, listIn, text, takeToken, forgetToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
 import { icons } from "./icons.js";
-import { setupChat, chatShown } from "./chat.js";
+import { setupChat } from "./chat.js";
 import { setupBoxes } from "./cards.js";
-import { CHAT, hashOf, viewOf } from "./layout.js";
+import { CHAT, hashOf, makeKey, makeOf, viewOf } from "./layout.js";
 import { setupStage } from "./stage.js";
+import { makeMaker } from "./maker.js";
 const prefs = {
     /** The preference saved under key, or undefined when there is none. */
     get(key) {
@@ -61,7 +63,7 @@ function route() {
         return;
     let v = viewOf(location.hash);
     if (v.kind === "panes") {
-        const known = v.panes.filter((k) => k === CHAT || apps.some((a) => a.id === k));
+        const known = v.panes.filter((k) => k === CHAT || apps.some((a) => a.id === (makeOf(k) || k)));
         if (known.length < v.panes.length) {
             if (!appsLoaded)
                 return; // the list hasn't arrived yet
@@ -71,14 +73,19 @@ function route() {
             return;
         }
     }
+    const cameHome = v.kind === "home" && view.kind !== "home";
     view = v;
     // Back on the home: the apps as they are now, one an agent installed meanwhile too.
-    if (v.kind === "home" && appsLoaded)
+    if (cameHome && appsLoaded)
         void loadApps();
     $("home").hidden = v.kind !== "home";
     $("settings").hidden = v.kind !== "settings";
-    if (v.kind === "panes")
+    if (v.kind === "panes") {
         stage?.show(v);
+        for (const k of v.panes)
+            if (makeOf(k))
+                makers.get(makeOf(k))?.shown();
+    }
     else
         stage?.hide();
     if (v.kind === "settings") {
@@ -149,8 +156,8 @@ function setTitle() {
         base = w("settings");
     else if (view.kind === "panes") {
         const panes = view.panes;
-        base = panes.map((k) => (k === CHAT ? "Chat" : apps.find((a) => a.id === k)?.name || k)).join(" · ");
-        const only = panes.length === 1 ? apps.find((a) => a.id === panes[0]) : undefined;
+        base = panes.map(paneName).join(" · ");
+        const only = panes.length === 1 ? apps.find((a) => a.id === (makeOf(panes[0] ?? "") || panes[0])) : undefined;
         if (only?.icon)
             favicon = only.icon;
     }
@@ -158,6 +165,14 @@ function setTitle() {
     const link = $("favicon", HTMLLinkElement);
     if (link.getAttribute("href") !== favicon)
         link.href = favicon;
+}
+/** A pane's name: the chat, an app, or an app being made. */
+function paneName(k) {
+    if (k === CHAT)
+        return w("chat");
+    const made = makeOf(k);
+    const name = (id) => apps.find((a) => a.id === id)?.name || id;
+    return made ? w("making", name(made)) : name(k);
 }
 let pendingTotal = 0;
 function setPendingTotal(n) {
@@ -171,6 +186,8 @@ function tileFor(app) {
     const letter = h("span", { class: "app-letter", text: (app.name || app.id || "?").trim().charAt(0).toUpperCase() });
     letter.style.setProperty("--hue", String(hue(app.id)));
     const art = h("span", { class: "app-art", "aria-hidden": "true" }, letter);
+    if (app.locked)
+        art.append(h("span", { class: "app-lock" }, icon(icons.lock)));
     if (app.icon) {
         const img = h("img", { src: app.icon, alt: "", width: 64, height: 64, loading: "lazy", draggable: "false" });
         img.addEventListener("load", () => art.classList.add("has-image"));
@@ -191,10 +208,59 @@ function renderApps() {
     for (const app of apps) {
         // A plain link: a click opens the app in this tab, Cmd or Ctrl and click (or the middle button) in a new one,
         // and the browser's own menu offers a new window, copying the address, and the rest.
-        const link = h("a", { class: "app-tile", href: "#app=" + encodeURIComponent(app.id), title: app.version ? `${app.name} ${app.version}` : app.name }, tileFor(app), h("span", { class: "app-name", text: app.name || app.id }));
+        const link = h("a", { class: "app-tile", href: "#app=" + encodeURIComponent(app.id), title: app.version ? `${app.name} ${app.version}` : app.name }, tileFor(app), h("span", { class: "app-name", text: app.name || app.id }), app.locked ? h("span", { class: "visually-hidden", text: ", " + w("locked") }) : null);
         grid.append(h("li", {}, link));
     }
+    // The last tile makes a new app, with the person's own agent.
+    const make = h("button", { class: "app-tile make-tile", type: "button", onclick: openMake }, h("span", { class: "app-art make-art", "aria-hidden": "true" }, icon(icons.newChat)), h("span", { class: "app-name", text: w("make") }));
+    grid.append(h("li", {}, make));
     $("apps-empty").hidden = apps.length > 0;
+}
+// ----------------------------------------------------------------- make ---
+/** The dialog that asks a new app's name, and makes it. */
+function openMake() {
+    const dialog = $("make-dialog", HTMLDialogElement);
+    $("make-name", HTMLInputElement).value = "";
+    $("make-error").hidden = true;
+    dialog.showModal();
+}
+async function makeApp() {
+    const name = $("make-name", HTMLInputElement).value.trim();
+    if (!name)
+        return;
+    const start = $("make-start", HTMLButtonElement);
+    start.disabled = true;
+    try {
+        const got = await api("/shell/apps/new", { method: "POST", body: { name } });
+        const id = isRecord(got) ? text(got.id) : "";
+        await loadApps();
+        $("make-dialog", HTMLDialogElement).close();
+        if (id)
+            go({ kind: "panes", layout: "cols", panes: [makeKey(id)], sizes: [100] });
+    }
+    catch (err) {
+        $("make-error").textContent = w("makeError") + errorMessage(err);
+        $("make-error").hidden = false;
+    }
+    finally {
+        start.disabled = false;
+    }
+}
+const makers = new Map();
+/** An app's maker, made the first time it shows and kept while the page is. */
+function makerFor(id) {
+    let m = makers.get(id);
+    if (!m) {
+        m = makeMaker(id, {
+            app: () => apps.find((a) => a.id === id),
+            nameOf: (other) => apps.find((a) => a.id === other)?.name || other,
+            isStopped: () => stopped,
+            appsChanged: loadApps,
+            open: (hash) => go(viewOf(hash)),
+        });
+        makers.set(id, m);
+    }
+    return m.el;
 }
 async function loadApps() {
     try {
@@ -294,6 +360,15 @@ async function start() {
     $("apps-none").textContent = w("appsNone");
     const [before, after] = w("appsHow").split("{name}");
     $("apps-how").replaceChildren(before ?? "", h("code", { text: "webapps-shell install <folder>" }), after ?? "");
+    $("make-title").textContent = w("make");
+    $("make-name-label").textContent = w("makeName");
+    $("make-start").textContent = w("makeStart");
+    $("make-cancel").textContent = w("cancel");
+    $("make-cancel").addEventListener("click", () => $("make-dialog", HTMLDialogElement).close());
+    $("make-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        void makeApp();
+    });
     $("welcome-title").textContent = w("welcome");
     $("welcome-text").textContent = w("nameIt");
     $("welcome-save").textContent = w("save");
@@ -312,7 +387,7 @@ async function start() {
         e.preventDefault();
         void saveName();
     });
-    stage = setupStage({ apps: () => apps, splitOn, go });
+    stage = setupStage({ apps: () => apps, splitOn, go, maker: makerFor });
     const chatVisible = () => !stopped && !!stage?.hasChat() && document.visibilityState === "visible";
     const boxes = setupBoxes({ visible: chatVisible, onPending: setPendingTotal, isStopped: () => stopped });
     const chat = setupChat({ isStopped: () => stopped });
@@ -320,7 +395,7 @@ async function start() {
         void pollActivity();
         boxes.viewChanged();
         if (chatVisible())
-            chatShown();
+            chat.shown();
     });
     document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") {

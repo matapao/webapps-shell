@@ -53,6 +53,8 @@ type turnSpec struct {
 		Name string `json:"name,omitempty"`
 	} `json:"files,omitempty"`
 	Keep bool `json:"keep,omitempty"`
+	// Make: the app the shell's own turn changes, in the app's own folder; each turn that changed it is a revision.
+	Make string `json:"make,omitempty"`
 }
 
 type funcSpec struct {
@@ -180,6 +182,18 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	if len(theirs) > 0 {
 		return nil, fmt.Errorf("these tools are another app's: %s", strings.Join(theirs, ", "))
 	}
+	if spec.Make != "" {
+		if spec.App != "shell" {
+			return nil, errors.New("only WebApps' own turns make apps")
+		}
+		if _, ok := ts.s.installed(spec.Make); !ok {
+			return nil, errors.New("no such app")
+		}
+		if metaOf(ts.s.data, spec.Make).Locked {
+			return nil, errLocked
+		}
+		spec.Folder = "make:" + spec.Make
+	}
 	if spec.Folder == "" {
 		spec.Folder = "none"
 	}
@@ -217,8 +231,12 @@ var errBusy = errors.New("a turn of the app already works in that folder")
 // run is the turn, start to end.
 func (ts *turns) run(ctx context.Context, t *turn) {
 	spec := t.spec
+	revision := "" // a maker's turn that changed its app: the revision it made
 	ended := func(ok bool, text, failure string) {
 		data := map[string]any{"ok": ok, "text": text}
+		if revision != "" {
+			data["revision"] = revision
+		}
 		if t.session != "" && spec.Folder != "none" {
 			data["session"] = t.session
 		}
@@ -242,19 +260,26 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	}
 	dir := ""
 	var err error
-	if spec.Folder == "none" {
+	switch {
+	case spec.Make != "":
+		dir = appDir(ts.s.data, spec.Make)
+	case spec.Folder == "none":
 		tmp, terr := os.MkdirTemp("", "webapps-shell-turn-")
 		dir, err = tmp, terr
 		if err == nil {
 			defer func() { _ = os.RemoveAll(tmp) }()
 		}
-	} else {
+	default:
 		dir, err = ts.s.folder(spec.App, spec.Folder, true)
 	}
 	if err != nil {
 		t.emit("turn", map[string]any{"turn": t.ID})
 		ended(false, "", err.Error())
 		return
+	}
+	before := "" // a maker's app's newest revision as the turn starts
+	if spec.Make != "" {
+		before = head(ts.s.data, spec.Make)
 	}
 	origin := &graph.Origin{App: spec.App, Folder: spec.Folder, Turn: t.ID}
 	// The shell's own chat is the person's own Claude Code or Codex, as they set it up: none of the graph's tools
@@ -305,6 +330,19 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 			}
 		},
 		OnActivity: t.say}.Run(ctx)
+	if spec.Make != "" {
+		// What the turn changed in the app, kept as a revision with the person's words.
+		var err error
+		if revision, err = commitApp(ts.s.data, spec.Make, clip(firstLine(spec.Prompt), 72)); err != nil {
+			t.say("Its changes couldn't be kept as a revision: " + err.Error())
+		}
+		if now := head(ts.s.data, spec.Make); revision == "" && now != before {
+			revision = now // the agent installed it itself (install_app): its revision is the turn's
+		}
+		if revision != "" {
+			ts.s.reinstalled(spec.Make) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		}
+	}
 	ended(res.OK, res.Text, res.Err)
 }
 

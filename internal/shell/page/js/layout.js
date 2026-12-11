@@ -1,9 +1,14 @@
-// What the page shows, as its address says it: the icons, one app or the chat
-// alone, the settings, or a split of apps and the chat. Every view is an
+// What the page shows, as its address says it: the icons, one app, an app's
+// maker or the chat alone, the settings, or a split of them. Every view is an
 // address (its fragment), so the browser's Back, Forward, bookmarks, new tabs
 // and windows work on it; nothing here touches the DOM.
 /** The chat, as a pane of a split. No app's id starts with a colon. */
 export const CHAT = ":chat";
+/** An app's maker, as a pane: its app, as it is made, beside a conversation with the person's agent. */
+const MAKE = ":make=";
+export const makeKey = (app) => MAKE + app;
+/** The app a pane makes, or "" when it is no maker. */
+export const makeOf = (key) => (key.startsWith(MAKE) ? key.slice(MAKE.length) : "");
 /** How a split is laid out: side by side, stacked, a grid, or one large beside a column. */
 export const LAYOUTS = ["cols", "rows", "grid", "main"];
 const isLayout = (v) => LAYOUTS.some((l) => l === v);
@@ -21,6 +26,9 @@ export function viewOf(hash) {
     const app = params.get("app");
     if (app)
         return { kind: "panes", layout: "cols", panes: [app], sizes: [100] };
+    const make = params.get("make");
+    if (make)
+        return { kind: "panes", layout: "cols", panes: [makeKey(make)], sizes: [100] };
     const split = params.get("split");
     if (split !== null) {
         const layout = isLayout(split) ? split : "cols";
@@ -32,17 +40,22 @@ export function viewOf(hash) {
     }
     return { kind: "home" };
 }
-/** The fragment of a view, without its #. One pane is #app=… or #chat; more are #split=…&p=…&s=…. */
+/** The fragment of a view, without its #. One pane is #app=…, #make=… or #chat; more are #split=…&p=…&s=…. */
 export function hashOf(v) {
     if (v.kind === "home")
         return "";
     if (v.kind === "settings")
         return "settings";
     const [only] = v.panes;
-    if (v.panes.length === 1 && only !== undefined)
-        return only === CHAT ? "chat" : "app=" + encodeURIComponent(only);
+    if (v.panes.length === 1 && only !== undefined) {
+        if (only === CHAT)
+            return "chat";
+        if (makeOf(only))
+            return "make=" + encodeURIComponent(makeOf(only));
+        return "app=" + encodeURIComponent(only);
+    }
     const p = new URLSearchParams({ split: v.layout, p: v.panes.join(","), s: v.sizes.map((n) => Math.round(n * 10) / 10).join(",") });
-    return p.toString().replace(/%2C/g, ",").replace(/%3A/g, ":");
+    return p.toString().replace(/%2C/g, ",").replace(/%3A/g, ":").replace(/%3D/g, "=");
 }
 const inRange = (x) => Number.isFinite(x) && x >= MIN && x <= 100 - MIN;
 /** Shares of a whole: each at least MIN, together 100. */

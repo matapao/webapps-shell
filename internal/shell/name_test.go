@@ -143,3 +143,21 @@ func TestShellName(t *testing.T) {
 		t.Fatal("an app named it")
 	}
 }
+
+// An app's folder is one plain name, never a path.
+func TestFolderNames(t *testing.T) {
+	s := &shell{data: t.TempDir()}
+	for _, name := range []string{"goal-1", "Mappe på Sogn", "a.b"} {
+		if _, err := s.folder("demo", name, false); err != nil {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b", strings.Repeat("x", 129)} {
+		if _, err := s.folder("demo", name, false); err == nil {
+			t.Errorf("%q was taken", name)
+		}
+	}
+	if _, err := s.folder("../x", "goal-1", false); err == nil {
+		t.Error("an app that isn't one")
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -447,7 +448,7 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 		r.mu.Unlock()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if why != "" {
-			_, _ = fmt.Fprintf(w, "<!doctype html><title>Not signed in</title><p>The sign-in didn't end with a token: %s</p><p>Close this tab and try again.</p>", htmlEscape(why)) //nolint:gosec // why is HTML-escaped
+			_, _ = fmt.Fprintf(w, "<!doctype html><title>Not signed in</title><p>The sign-in didn't end with a token: %s</p><p>Close this tab and try again.</p>", html.EscapeString(why))
 		} else {
 			_, _ = fmt.Fprint(w, "<!doctype html><title>Signed in</title><p>Signed in. You can close this tab.</p><script>window.close()</script>")
 		}
@@ -501,8 +502,4 @@ func (r *registry) SignOut(c *connection) {
 			_, _, _ = send(req)
 		}
 	}()
-}
-
-func htmlEscape(s string) string {
-	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(s)
 }

@@ -62,6 +62,9 @@ type funcSpec struct {
 	Input       map[string]any `json:"input"`
 }
 
+// maxAsks is the most asks a turn has running at once, whatever its app asks for.
+const maxAsks = 64
+
 type turnGraph struct {
 	Entry    string      `json:"entry"`
 	Nodes    []graphNode `json:"nodes"`
@@ -188,7 +191,7 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	t.cond = sync.NewCond(&t.mu)
 	most := 4
 	if spec.Graph != nil && spec.Graph.MostAsks > 0 {
-		most = spec.Graph.MostAsks
+		most = min(spec.Graph.MostAsks, maxAsks)
 	}
 	t.asks = make(chan struct{}, most)
 	ctx, cancel := context.WithTimeout(ts.base, 3*time.Hour)
@@ -241,9 +244,10 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	dir := ""
 	var err error
 	if spec.Folder == "none" {
-		dir, err = os.MkdirTemp("", "webapps-shell-turn-")
+		tmp, terr := os.MkdirTemp("", "webapps-shell-turn-")
+		dir, err = tmp, terr
 		if err == nil {
-			defer func() { _ = os.RemoveAll(dir) }()
+			defer func() { _ = os.RemoveAll(tmp) }()
 		}
 	} else {
 		dir, err = ts.s.folder(spec.App, spec.Folder, true)
@@ -518,8 +522,9 @@ func (ts *turns) askNode(ctx context.Context, t *turn, origin *graph.Origin, n g
 	defer stop()
 	dir, err := ts.s.folder(t.spec.App, t.spec.Folder, true)
 	if t.spec.Folder == "none" || err != nil {
-		dir, _ = os.MkdirTemp("", "webapps-shell-ask-")
-		defer func() { _ = os.RemoveAll(dir) }()
+		tmp, _ := os.MkdirTemp("", "webapps-shell-ask-")
+		dir = tmp
+		defer func() { _ = os.RemoveAll(tmp) }()
 	}
 	runtime := t.spec.Runtime
 	if _, ok := agentruntimes.ForTurn(n.Run.Runtime); ok {

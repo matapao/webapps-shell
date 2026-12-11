@@ -96,6 +96,10 @@ type Grant struct {
 
 var appID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
+// folderName is what an app's folder may be named: one plain name, never a
+// path ("." and ".." are refused besides).
+var folderName = regexp.MustCompile(`^[^/\\\x00]{1,128}$`)
+
 // DefaultData is where the shell keeps its data when not told: the person's
 // config folder, and on Windows their local one, which never roams to a
 // network folder (an agent's folder there wouldn't start in cmd.exe).
@@ -422,10 +426,10 @@ func (s *shell) Runtimes(ctx context.Context) []runtimeStatus {
 
 // folder is an app's folder on disk, made when asked to.
 func (s *shell) folder(app, name string, make bool) (string, error) {
-	if !appID.MatchString(app) && app != "shell" {
+	if !appID.MatchString(app) { // the shell's own ("shell") is one too
 		return "", errors.New("no such app")
 	}
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || len(name) > 128 {
+	if !folderName.MatchString(name) || name == "." || name == ".." {
 		return "", errors.New("a folder is named by one plain name")
 	}
 	dir := filepath.Join(s.data, "folders", app, name)

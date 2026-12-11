@@ -17,12 +17,15 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
-	"unicode"
 	"unicode/utf8"
 )
+
+// fileName is what a file's name may be on every system the shell runs on.
+var fileName = regexp.MustCompile(`^[^/\\:*?"<>|\p{Cc}]+$`)
 
 // DefaultName is the shell's name until the person names it.
 const DefaultName = "WebApps"
@@ -76,10 +79,8 @@ func checkName(name string) (string, error) {
 	if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
 		return "", errors.New("the name starts or ends with a dot")
 	}
-	for _, r := range name {
-		if unicode.IsControl(r) || strings.ContainsRune(`/\:*?"<>|`, r) {
-			return "", fmt.Errorf("the name has %q, which a file's name can't have", r)
-		}
+	if !fileName.MatchString(name) {
+		return "", errors.New(`the name has / \ : * ? " < > | or a control character, which a file's name can't have`)
 	}
 	return name, nil
 }

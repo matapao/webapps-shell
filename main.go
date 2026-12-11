@@ -40,11 +40,15 @@ func main() {
 		fs := flag.NewFlagSet("open", flag.ExitOnError)
 		addr := fs.String("addr", "127.0.0.1:8099", "the shell's address")
 		data := fs.String("data", shell.DefaultData(), "the shell's data folder")
+		app := fs.String("app", "", "the id of an installed app to open, in place of the shell's first page")
 		_ = fs.Parse(args)
 		if err := os.MkdirAll(*data, 0o700); err != nil {
 			log.Fatal(err)
 		}
-		if err := shell.Open(context.Background(), *addr, *data); err != nil {
+		if _, err := shell.InstallShipped(*data); err != nil { // for a shell that is running already
+			log.Fatal(err)
+		}
+		if err := shell.Open(context.Background(), *addr, *data, *app); err != nil {
 			log.Fatal(err)
 		}
 		return

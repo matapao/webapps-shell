@@ -313,6 +313,46 @@ func Install(data, src string) (AppInfo, error) {
 	return app, os.Rename(tmp, dest)
 }
 
+// InstallShipped installs each app shipped beside the program, in apps/ next
+// to it (an installer that carries an app puts it there), that isn't installed
+// at the version shipped; and says which it installed.
+func InstallShipped(data string) ([]AppInfo, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	if real, err := filepath.EvalSymlinks(self); err == nil {
+		self = real
+	}
+	return installFrom(data, filepath.Join(filepath.Dir(self), "apps"))
+}
+
+func installFrom(data, shipped string) ([]AppInfo, error) {
+	entries, err := os.ReadDir(shipped)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var done []AppInfo
+	for _, e := range entries {
+		src := filepath.Join(shipped, e.Name())
+		app, err := readApp(src)
+		if !e.IsDir() || err != nil {
+			continue
+		}
+		if have, err := readApp(filepath.Join(data, "apps", app.ID)); err == nil && have.Version == app.Version {
+			continue
+		}
+		if app, err = Install(data, src); err != nil {
+			return done, err
+		}
+		done = append(done, app)
+	}
+	return done, nil
+}
+
 func (s *shell) state(id string) *appState {
 	if !appID.MatchString(id) {
 		return nil

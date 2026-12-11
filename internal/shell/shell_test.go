@@ -618,3 +618,42 @@ func TestShellChatSeesNoAppTool(t *testing.T) {
 		t.Fatalf("the chat's tools: %v of %v", got, g.Names())
 	}
 }
+
+// An app shipped beside the program is installed once at each version it is
+// shipped at, and a folder that isn't an app is passed over.
+func TestShippedApps(t *testing.T) {
+	shipped, data := t.TempDir(), t.TempDir()
+	ship := func(version, page string) {
+		dir := filepath.Join(shipped, "desk")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{"app.json": `{"id":"desk","name":"Desk","version":"` + version + `"}`, "index.html": page} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(shipped, "notes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	page := func() string {
+		b, _ := os.ReadFile(filepath.Join(data, "apps", "desk", "index.html")) //nolint:gosec // the test's own temporary folder
+		return string(b)
+	}
+	if got, err := installFrom(data, filepath.Join(shipped, "none")); err != nil || len(got) != 0 {
+		t.Fatalf("no shipped folder: %v %v", got, err)
+	}
+	ship("1.0.0", "one")
+	if got, err := installFrom(data, shipped); err != nil || len(got) != 1 || got[0].ID != "desk" || page() != "one" {
+		t.Fatalf("first: %v %v %q", got, err, page())
+	}
+	ship("1.0.0", "changed, same version")
+	if got, _ := installFrom(data, shipped); len(got) != 0 || page() != "one" {
+		t.Fatalf("same version installed again: %v %q", got, page())
+	}
+	ship("1.1.0", "two")
+	if got, _ := installFrom(data, shipped); len(got) != 1 || page() != "two" {
+		t.Fatalf("new version: %v %q", got, page())
+	}
+}

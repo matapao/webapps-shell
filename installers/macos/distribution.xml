@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>WebApps Shell</title>
+    <title>@NAME@</title>
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
@@ -19,5 +19,5 @@
     <choice id="@BUNDLE_ID@" visible="false">
         <pkg-ref id="@BUNDLE_ID@"/>
     </choice>
-    <pkg-ref id="@BUNDLE_ID@" version="@VERSION@" onConclusion="none">webapps-shell.pkg</pkg-ref>
+    <pkg-ref id="@BUNDLE_ID@" version="@VERSION@" onConclusion="none">@FILE@.pkg</pkg-ref>
 </installer-gui-script>

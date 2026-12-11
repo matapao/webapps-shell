@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +39,9 @@ func Serve(ctx context.Context, o Options) error {
 	ctx, stop := context.WithCancel(ctx) // however it ends, its turns end with it
 	defer stop()
 	if err := os.MkdirAll(o.Data, 0o700); err != nil {
+		return err
+	}
+	if _, err := InstallShipped(o.Data); err != nil { // before the apps' graphs are placed
 		return err
 	}
 	if o.Rules == "" {
@@ -114,7 +118,7 @@ func Serve(ctx context.Context, o Options) error {
 
 // Open makes sure a shell answers at addr, starting one in the background
 // when none does, and opens its page in the person's browser.
-func Open(ctx context.Context, addr, data string) error {
+func Open(ctx context.Context, addr, data, app string) error {
 	up := func() bool {
 		req, err := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/shell/index.html", nil)
 		if err != nil {
@@ -157,16 +161,20 @@ func Open(ctx context.Context, addr, data string) error {
 	if err != nil {
 		return err
 	}
-	return browse(ctx, "http://"+addr+"/#token="+tok)
+	page := "http://" + addr + "/#token=" + tok
+	if app != "" {
+		page += "&app=" + url.QueryEscape(app)
+	}
+	return browse(ctx, page)
 }
 
-func browse(ctx context.Context, url string) error {
+func browse(ctx context.Context, page string) error {
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.CommandContext(ctx, "open", url).Run() //nolint:gosec // the shell's own address, opened in the person's browser
+		return exec.CommandContext(ctx, "open", page).Run() //nolint:gosec // the shell's own address, opened in the person's browser
 	case "windows":
-		return exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", url).Run() //nolint:gosec // the shell's own address, as above
+		return exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", page).Run() //nolint:gosec // the shell's own address, as above
 	default:
-		return exec.CommandContext(ctx, "xdg-open", url).Run() //nolint:gosec // the shell's own address, as above
+		return exec.CommandContext(ctx, "xdg-open", page).Run() //nolint:gosec // the shell's own address, as above
 	}
 }

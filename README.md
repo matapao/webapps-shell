@@ -31,7 +31,7 @@ SmartScreen warn on the first run. Windows and Linux installers carry GitHub's b
 ## Use
 
 ```sh
-webapps-shell open                  # start it if it isn't running, and open it
+webapps-shell open                  # start it if it isn't running, and open it (-app <id>: that app)
 webapps-shell install ./some-app    # a folder with its app.json
 webapps-shell serve                 # in the foreground: -addr (127.0.0.1:8099), -data, -graph, -stdio
 webapps-shell runtimes              # which agents are installed and signed in
@@ -80,6 +80,7 @@ go build .                          # the program
 go test ./...                       # its tests
 npm ci && npm run build             # the page, from ui/ into internal/shell/page/js/
 installers/build.sh                 # the installers, into dist/ (macOS on a Mac; Windows and Linux on Linux too)
+APP=./some-app installers/build.sh  # an app's own: named after it, they install the shell with it and open it
 ```
 
 AGENTS.md has the checks and rules for changing it.

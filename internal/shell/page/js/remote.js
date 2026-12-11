@@ -85,6 +85,44 @@ function appBlock(a) {
             : h("p", { class: "muted small", text: w("remoteNone") }))
         : null);
 }
+/** A switch of the menu's: its words, checked or not, and what flipping it does. */
+function menuSwitch(label, sub, checked, flip) {
+    return h("label", { class: "remote-menu-switch" }, h("span", null, h("strong", { text: label }), sub ? h("span", { class: "muted small", text: sub }) : null), h("input", { type: "checkbox", role: "switch", checked, onchange: (e) => flip(e.target.checked) }));
+}
+/** The top bar's menu, as a computer's Wi-Fi menu: the switch, each app's, devices asking to connect, and those connected. */
+function renderMenu(r) {
+    const menu = $("remote-menu");
+    if (!r.joined) {
+        menu.replaceChildren();
+        return;
+    }
+    const apps = r.on ? (r.apps ?? []) : [];
+    const status = !r.on ? w("remoteStatusOff") : r.connected ? w("remoteStatusOn") : w("remoteStatusOffline");
+    const asking = apps.flatMap((a) => (a.on ? a.devices.filter((d) => !d.approved).map((d) => ({ a, d })) : []));
+    const live = apps.flatMap((a) => (a.on ? a.devices.filter((d) => d.connected).map((d) => ({ a, d })) : []));
+    const device = (path) => "/shell/remote/devices/" + encodeURIComponent(path);
+    const parts = [
+        menuSwitch(w("remoteTitle"), status.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on })),
+        apps.length
+            ? h("section", null, h("h3", { text: w("apps") }), apps.map((a) => menuSwitch(a.name || a.id, a.on ? a.names.join(", ") : w("remoteOff"), a.on, (on) => void act("/shell/remote/apps/" + encodeURIComponent(a.id), "PUT", { on }))))
+            : null,
+        asking.length
+            ? h("section", null, h("h3", { text: w("remoteAsking") }), asking.map(({ a, d }) => h("div", { class: "remote-menu-device" }, h("span", null, h("strong", { text: deviceLabel(d.name), title: d.name }), h("span", { class: "muted small", text: a.name || a.id })), h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: () => void act(device(d.id) + "/approve", "POST") }), h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(device(d.id), "DELETE") })))))
+            : null,
+        live.length
+            ? h("section", null, h("h3", { text: w("remoteLive") }), live.map(({ a, d }) => h("div", { class: "remote-menu-device" }, h("span", null, h("strong", null, h("span", { class: "remote-dot", "aria-hidden": "true" }), deviceLabel(d.name)), h("span", { class: "muted small", text: a.name || a.id })))))
+            : null,
+        h("a", { class: "remote-menu-link", href: "#settings", text: w("remoteMenuSettings"), onclick: () => menu.hidePopover() }),
+    ];
+    menu.replaceChildren(...parts.filter((p) => p !== null));
+}
+/** Opens the menu under its sign in the top bar, its right edge with the sign's. */
+function placeMenu() {
+    const at = $("to-remote").getBoundingClientRect();
+    const menu = $("remote-menu");
+    menu.style.top = `${at.bottom + 8}px`;
+    menu.style.right = `${Math.max(8, window.innerWidth - at.right)}px`;
+}
 /** The top bar's sign of it, as a computer's Wi-Fi: on and connected, connecting, or off; and devices asking to connect. */
 function renderStatus(r) {
     const pill = $("to-remote");
@@ -102,6 +140,7 @@ function renderStatus(r) {
 function render(r) {
     last = r;
     renderStatus(r);
+    renderMenu(r);
     const list = $("remote-apps");
     $("remote-master").hidden = !r.joined;
     if (!r.joined) {
@@ -165,6 +204,10 @@ export function setupRemote() {
             listening?.abort();
             listening = null;
         }
+    });
+    $("remote-menu").addEventListener("beforetoggle", (e) => {
+        if (e.newState === "open")
+            placeMenu();
     });
     setInterval(() => refreshTimes($("remote-apps")), 30000); // "last seen" ages
     void listen();

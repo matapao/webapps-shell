@@ -19,7 +19,9 @@
           <h1 class="visually-hidden" id="home-title">WebApps</h1>
           <nav class="bar-nav">
             <a class="pill" id="to-chat" href="#chat"><span id="to-chat-label">Chat</span><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
-            <a class="pill icon-only remote-pill" id="to-remote" href="#settings" hidden></a>
+            <!-- Remote devices, as a computer's Wi-Fi menu: its sign here, and a click opens its menu (remote.ts). -->
+            <button class="pill icon-only remote-pill" id="to-remote" type="button" popovertarget="remote-menu" aria-haspopup="true" hidden></button>
+            <div class="remote-menu" id="remote-menu" popover></div>
             <a class="pill" id="to-settings" href="#settings"><span id="to-settings-label">Settings</span></a>
           </nav>
         </header>

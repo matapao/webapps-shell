@@ -1764,3 +1764,77 @@ body.resizing .app-frame {
   display: flex;
   gap: 8px;
 }
+
+/* The top bar's menu of remote devices, as a computer's Wi-Fi menu (a popover under its sign). */
+.remote-pill {
+  cursor: pointer;
+  font: inherit;
+}
+
+.remote-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(340px, calc(100vw - 16px));
+  max-height: calc(100vh - 90px);
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 8px 28px rgb(16 24 40 / 18%);
+}
+
+.remote-menu section {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.remote-menu h3 {
+  margin: 4px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.remote-menu-switch,
+.remote-menu-device {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px;
+  border-radius: 6px;
+}
+
+.remote-menu-switch {
+  cursor: pointer;
+}
+
+.remote-menu-switch:hover {
+  background: var(--surface-3);
+}
+
+.remote-menu-switch > span,
+.remote-menu-device > span:first-child {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.remote-menu-device strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.remote-menu-link {
+  display: block;
+  margin-top: 6px;
+  padding: 10px 8px 4px;
+  border-top: 1px solid var(--border);
+  color: var(--accent);
+  text-decoration: none;
+}

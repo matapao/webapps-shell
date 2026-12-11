@@ -77,15 +77,48 @@ function route() {
         stage?.show(v);
     else
         stage?.hide();
-    if (v.kind === "settings")
+    if (v.kind === "settings") {
         $("split-on", HTMLInputElement).checked = splitOn();
+        $("name-input", HTMLInputElement).value = shellName;
+        $("name-saved").textContent = "";
+    }
     setTitle();
     for (const fn of viewListeners)
         fn();
 }
 /** The tab's title and icon: the app's own when one app fills the page. */
+/** What the person calls the shell on this computer (/shell/name). */
+let shellName = "WebApps";
+async function loadName() {
+    try {
+        const got = (await api("/shell/name"));
+        if (typeof got?.name === "string" && got.name)
+            shellName = got.name;
+    }
+    catch {
+        // The name stays WebApps until it can be read.
+    }
+    setTitle();
+}
+async function saveName() {
+    const input = $("name-input", HTMLInputElement);
+    $("name-error").hidden = true;
+    $("name-saved").textContent = "";
+    try {
+        const got = (await api("/shell/name", { method: "PUT", body: { name: input.value } }));
+        if (typeof got?.name === "string")
+            shellName = got.name;
+        input.value = shellName;
+        $("name-saved").textContent = "Saved.";
+        setTitle();
+    }
+    catch (err) {
+        $("name-error").textContent = "Couldn't rename it: " + errorMessage(err);
+        $("name-error").hidden = false;
+    }
+}
 function setTitle() {
-    let base = "WebApps";
+    let base = shellName;
     let favicon = "/shell/icon.svg";
     if (view.kind === "settings")
         base = "Settings";
@@ -227,6 +260,10 @@ async function start() {
     $("split-on").addEventListener("change", () => {
         prefs.set("split", $("split-on", HTMLInputElement).checked);
     });
+    $("name-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        void saveName();
+    });
     stage = setupStage({ apps: () => apps, splitOn, go });
     const chatVisible = () => !stopped && !!stage?.hasChat() && document.visibilityState === "visible";
     const boxes = setupBoxes({ visible: chatVisible, onPending: setPendingTotal, isStopped: () => stopped });
@@ -250,6 +287,10 @@ async function start() {
             void loadApps();
     });
     route();
+    void loadName().then(() => {
+        if (view.kind === "settings")
+            $("name-input", HTMLInputElement).value = shellName;
+    });
     void loadApps();
     void boxes.poll();
     chat.start();

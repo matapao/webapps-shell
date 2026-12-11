@@ -61,6 +61,21 @@
         </nav>
         <div class="settings-body">
           <h1 id="settings-title">Settings</h1>
+          <section class="settings-block" aria-labelledby="name-title">
+            <header class="settings-head"><h2 id="name-title">Name</h2></header>
+            <form class="name-row" id="name-form">
+              <span>
+                <label for="name-input"><strong>What you call it on this computer</strong></label>
+                <span class="muted">Its icon in your apps, the Start menu or your applications menu takes this name, and so does this tab.</span>
+              </span>
+              <span class="name-field">
+                <input type="text" id="name-input" maxlength="60" autocomplete="off" required />
+                <button type="submit" class="button primary" id="name-save">Save</button>
+              </span>
+              <span class="muted small" id="name-saved" role="status"></span>
+            </form>
+            <p class="error-line" id="name-error" role="alert" hidden></p>
+          </section>
           <section class="settings-block" aria-labelledby="split-title">
             <header class="settings-head"><h2 id="split-title">Split screen</h2></header>
             <label class="switch-row">

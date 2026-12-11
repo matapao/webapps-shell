@@ -77,6 +77,10 @@ func Serve(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	// The person's name for it, given again to what an installer made anew.
+	if err := s.namer.Apply(); err != nil {
+		log.Printf("its name, %q, isn't given: %v", s.namer.Name(), err)
+	}
 
 	mux := http.NewServeMux()
 	srv.Routes(mux)

@@ -533,6 +533,37 @@ body.resizing .app-frame {
   margin-top: 3px;
 }
 
+.name-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.name-row > span:first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.name-field {
+  display: flex;
+  gap: 8px;
+}
+
+.name-field input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: inherit;
+}
+
 .switch-row > span {
   display: flex;
   flex-direction: column;

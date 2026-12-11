@@ -80,7 +80,19 @@ Filename: "{app}\webapps-shell.exe"; Parameters: "{#FirstArgs}"; Description: "O
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\apps"
+Type: files; Name: "{app}\start-menu-name"
 
 [UninstallRun]
 ; Stop the shell if it is running, so its program can be removed. Your data in %LocalAppData%\webapps-shell is kept.
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM webapps-shell.exe"; Flags: runhidden; RunOnceId: "StopShell"
+
+[Code]
+// The person may have given WebApps a name of their own (its settings), which its Start menu entry took: the program
+// keeps that name in start-menu-name beside it, and the entry goes with the rest.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Name: AnsiString;
+begin
+  if (CurUninstallStep = usUninstall) and LoadStringFromFile(ExpandConstant('{app}\start-menu-name'), Name) then
+    DeleteFile(ExpandConstant('{autoprograms}\') + Trim(UTF8Decode(Name)) + '.lnk');
+end;

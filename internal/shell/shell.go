@@ -60,6 +60,8 @@ type shell struct {
 	rmu     sync.Mutex
 	rtCache []runtimeStatus
 	rtAt    time.Time
+
+	namer *namer
 }
 
 // activity is one thing that happened, for the person.
@@ -117,7 +119,7 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 			return nil, err
 		}
 	}
-	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, states: map[string]*appState{}}
+	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, states: map[string]*appState{}, namer: newNamer(data)}
 	tok, err := readToken(data)
 	if err != nil {
 		return nil, err
@@ -456,6 +458,7 @@ func inside(dir, rel string) (string, error) {
 
 // Routes serves the shell's page, the apps, and the shell's API.
 func (s *shell) Routes(mux *http.ServeMux) {
+	s.nameRoutes(mux)
 	page, _ := fs.Sub(pageFiles, "page")
 	files := http.FileServer(http.FS(page))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {

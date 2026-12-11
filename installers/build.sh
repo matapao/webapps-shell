@@ -142,7 +142,8 @@ build_macos() {
 
 	say "macOS: package"
 	pkgbuild --analyze --root "$root" "$WORK/component.plist" >/dev/null
-	plutil -replace 0.BundleIsRelocatable -bool false "$WORK/component.plist"
+	# An update goes where WebApps is, by its bundle id, whatever the person named it (its folder's name).
+	plutil -replace 0.BundleIsRelocatable -bool true "$WORK/component.plist"
 	# Whichever installer it is, it puts its WebApps in place, with what it carries, even over a newer one.
 	plutil -replace 0.BundleIsVersionChecked -bool false "$WORK/component.plist"
 	mkdir -p "$WORK/mac-pkgs"

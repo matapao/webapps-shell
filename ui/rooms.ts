@@ -64,7 +64,6 @@ export interface Welcome {
   resume: string;
   you: Member;
   members: Member[];
-  limits: { bytes: number; state: number; perSecond: number };
 }
 
 export interface LinkOptions {
@@ -73,7 +72,7 @@ export interface LinkOptions {
   role?: string;
   name?: string;
   observer?: boolean;
-  /** Seconds the link lasts (at most 30 minutes). */
+  /** Seconds the link lasts. */
   ttl?: number;
   /** The page it opens: this page by default. */
   page?: string;

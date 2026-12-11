@@ -21,7 +21,6 @@ import (
 
 	"github.com/cloudevents/sdk-go/v2/event"
 	"github.com/coder/websocket"
-	"golang.org/x/time/rate"
 )
 
 // Close codes: RFC 6455's, and the rooms' own.
@@ -37,31 +36,22 @@ const (
 // Protocol is the WebSocket subprotocol a page's socket asks for.
 const Protocol = "webapps.rooms.v1"
 
-// Limits: what one room, app and socket may take.
+// Times, and what keeps a room flowing: no caps on a message's size, a socket's
+// rate, rooms or places, as an app's own pages are trusted with their rooms.
 const (
-	maxMessage      = 64 << 10 // a message's bytes, JSON or binary
-	maxState        = 4 << 10  // a member's state, a room's meta
-	maxRoomsPerApp  = 256
-	maxOpensPerConn = 8
-	maxParticipants = 64
-	maxObservers    = 16
-	maxGrace        = 10 * time.Minute
-	defaultGrace    = 90 * time.Second
-	leaderGrace     = 2500 * time.Millisecond // a leader away this long hands on
-	idleRoom        = 20 * time.Minute        // a room with nobody connected this long ends
-	unjoined        = 2 * time.Minute         // and one nobody joined, this long
-	roomLife        = 12 * time.Hour
-	ticketLife      = 5 * time.Minute
-	maxTicketLife   = 30 * time.Minute
-	wrongPerConn    = 10  // wrong codes a socket may try
-	wrongPerApp     = 120 // and all of an app's in a minute
-	perSecond       = 240 // messages a socket may send in a second
-	queued          = 512 // messages waiting for a slow reader, past which it goes
-	behind          = 32  // messages waiting, past which a droppable one isn't sent
-	keepAlive       = 25 * time.Second
-	writeWait       = 10 * time.Second // a reader that stopped reading goes
-	codeLetters     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-	codeLen         = 5
+	defaultGrace = 90 * time.Second
+	leaderGrace  = 2500 * time.Millisecond // a leader away this long hands on
+	idleRoom     = 20 * time.Minute        // a room with nobody connected this long ends
+	unjoined     = 2 * time.Minute         // and one nobody joined, this long
+	ticketLife   = 5 * time.Minute
+	wrongPerConn = 10  // wrong codes a socket may try
+	wrongPerApp  = 120 // and all of an app's in a minute
+	queued       = 512 // messages waiting for a slow reader, past which it goes
+	behind       = 32  // messages waiting, past which a droppable one isn't sent
+	keepAlive    = 25 * time.Second
+	writeWait    = 10 * time.Second // a reader that stopped reading goes
+	codeLetters  = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	codeLen      = 5
 )
 
 // Manager holds every app's rooms, in memory alone.
@@ -148,11 +138,11 @@ func (m *Manager) Serve(w http.ResponseWriter, r *http.Request, app, origin stri
 		_ = ws.Close(websocket.StatusProtocolError, "subprotocol "+Protocol+" only")
 		return
 	}
-	ws.SetReadLimit(maxMessage + 1024)
+	ws.SetReadLimit(-1) // a message of any size
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer cancel()
 	c := &client{m: m, app: app, origin: origin, ws: ws, out: make(chan frame, queued), done: make(chan struct{}),
-		source: "/apps/" + app + "/rooms", rate: rate.NewLimiter(perSecond, perSecond)}
+		source: "/apps/" + app + "/rooms"}
 	go c.writer(ctx)
 	code, reason := c.reader(ctx)
 	c.left() // away at once: the close's own handshake may take a while
@@ -190,10 +180,7 @@ type client struct {
 	// The manager's lock guards these.
 	room  *room
 	me    *member
-	opens int
 	wrong int
-
-	rate *rate.Limiter // the messages it may send
 }
 
 // send queues a frame: a reader too slow to take it goes.
@@ -264,9 +251,6 @@ func (c *client) reader(ctx context.Context) (websocket.StatusCode, string) {
 		typ, msg, err := c.ws.Read(ctx)
 		if err != nil {
 			return CloseNormal, "" // what the peer did wrong, the library has answered
-		}
-		if !c.rate.Allow() {
-			return ClosePolicy, "too many messages"
 		}
 		if typ == websocket.MessageBinary {
 			if err := c.binary(msg); err != nil {
@@ -359,8 +343,8 @@ func (c *client) handle(e event.Event) {
 			return
 		}
 		state, err := jsonData(e)
-		if err != nil || len(state) > maxState {
-			c.fail(e, "invalid", "a state is JSON, at most 4 KiB")
+		if err != nil {
+			c.fail(e, "invalid", "a state is JSON")
 			return
 		}
 		c.me.state = state
@@ -422,25 +406,17 @@ func (c *client) openLocked(e event.Event) {
 		}
 	}
 	a := c.m.app(c.app)
-	if len(a.rooms) >= maxRoomsPerApp || c.opens >= maxOpensPerConn {
-		c.fail(e, "full", "no more rooms now")
-		return
-	}
-	if len(d.Meta) > maxState {
-		c.fail(e, "too-big", "meta is at most 4 KiB")
-		return
-	}
 	r := &room{id: newID(6), app: c.app, owner: newID(24), invite: newID(24), participants: 8, observers: 4,
 		listed: d.Listed, open: d.Open, meta: d.Meta, grace: defaultGrace, members: map[int]*member{},
 		tickets: map[string]ticket{}, created: time.Now(), empty: time.Now()}
 	if d.Participants > 0 {
-		r.participants = min(d.Participants, maxParticipants)
+		r.participants = d.Participants
 	}
 	if d.Observers != nil {
-		r.observers = max(0, min(*d.Observers, maxObservers))
+		r.observers = max(0, *d.Observers)
 	}
 	if d.Grace > 0 {
-		r.grace = min(time.Duration(d.Grace)*time.Second, maxGrace)
+		r.grace = time.Duration(d.Grace) * time.Second
 	}
 	if d.Code {
 		for {
@@ -452,7 +428,6 @@ func (c *client) openLocked(e event.Event) {
 		a.codes[r.code] = r
 	}
 	a.rooms[r.id] = r
-	c.opens++
 	c.sendEvent(c.answer(e, TypeOpened, map[string]string{"room": r.id, "owner": r.owner, "invite": r.invite, "code": r.code}))
 }
 
@@ -656,7 +631,6 @@ func (c *client) welcomeLocked(e event.Event) {
 		"room": r.id, "code": r.code, "meta": r.meta, "leader": r.leader, "resume": me.resume,
 		"you":     memberView{N: me.n, Name: me.name, Role: me.role, Observer: me.observer, Connected: true},
 		"members": r.view(),
-		"limits":  map[string]int{"bytes": maxMessage, "state": maxState, "perSecond": perSecond},
 	}))
 }
 
@@ -705,10 +679,6 @@ func (r *room) targets(to string, from int) ([]*member, error) {
 func (c *client) sendLocked(e event.Event) {
 	if c.me == nil {
 		c.fail(e, "not-joined", "join a room first")
-		return
-	}
-	if len(e.Data()) > maxMessage {
-		c.fail(e, "too-big", "a message is at most 64 KiB")
 		return
 	}
 	to, err := c.room.targets(toOf(e), c.me.n)
@@ -796,11 +766,7 @@ func (c *client) linkLocked(e event.Event) {
 	}
 	life := ticketLife
 	if d.TTL > 0 {
-		life = min(time.Duration(d.TTL)*time.Second, maxTicketLife)
-	}
-	if len(r.tickets) >= 64 {
-		c.fail(e, "full", "too many links waiting")
-		return
+		life = time.Duration(d.TTL) * time.Second
 	}
 	t := newID(18)
 	until := time.Now().Add(life)
@@ -824,10 +790,6 @@ func (c *client) metaLocked(e event.Event) {
 		}
 	} else if c.me == nil || r.leader != c.me.n {
 		c.fail(e, "forbidden", "the room's opener or leader sets its meta")
-		return
-	}
-	if len(d.Meta) > maxState {
-		c.fail(e, "too-big", "meta is at most 4 KiB")
 		return
 	}
 	r.meta = d.Meta
@@ -952,8 +914,6 @@ func (m *Manager) sweep() {
 				switch {
 				case len(r.members) == 0 && now.Sub(r.empty) > unjoined, !r.empty.IsZero() && now.Sub(r.empty) > idleRoom:
 					m.endLocked(r, "idle")
-				case now.Sub(r.created) > roomLife:
-					m.endLocked(r, "expired")
 				}
 			}
 		}

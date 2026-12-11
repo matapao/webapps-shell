@@ -76,7 +76,7 @@ func dial(t *testing.T, url string) *peer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ws.SetReadLimit(1 << 20)
+	ws.SetReadLimit(-1)
 	t.Cleanup(func() { _ = ws.CloseNow() })
 	return &peer{t: t, ws: ws}
 }
@@ -189,12 +189,35 @@ func TestHandshake(t *testing.T) {
 	}
 }
 
-func TestTooBig(t *testing.T) {
-	_, url := serve(t)
-	p := dial(t, url)
-	p.frame(websocket.MessageBinary, make([]byte, maxMessage+2048))
-	if code := p.closed(); code != CloseTooBig {
-		t.Fatalf("close %d", code)
+// TestNoCaps: a message of any size, and as many rooms, places and messages
+// as an app's pages ask for.
+func TestNoCaps(t *testing.T) {
+	_, addr := serve(t)
+	a := dial(t, addr)
+	for range 20 {
+		opened(t, a, nil)
+	}
+	room := opened(t, a, map[string]any{"participants": 100, "observers": 100})
+	a.send(TypeJoin, map[string]any{"room": room.Room, "owner": room.Owner})
+	a.next(TypeWelcome)
+	a.next(TypeMembers)
+	b := dial(t, addr)
+	b.send(TypeJoin, map[string]any{"room": room.Room, "invite": room.Invite})
+	b.next(TypeWelcome)
+	b.next(TypeMembers)
+	a.next(TypeMembers)
+
+	big := make([]byte, 3+(4<<20))
+	big[0] = 1 // channel 1, to everyone, reliable
+	a.frame(websocket.MessageBinary, big)
+	if op, got := b.msg(); op != websocket.MessageBinary || len(got) != len(big) {
+		t.Fatalf("big binary: %d, %d bytes", op, len(got))
+	}
+	for range 1000 {
+		a.send(TypeSend, 1)
+	}
+	for range 1000 {
+		b.next(TypeMessage)
 	}
 }
 
@@ -427,16 +450,9 @@ func TestTickets(t *testing.T) {
 	}
 }
 
-func TestLimits(t *testing.T) {
+func TestWrongCodes(t *testing.T) {
 	_, addr := serve(t)
 	p := dial(t, addr)
-	for range maxOpensPerConn {
-		opened(t, p, nil)
-	}
-	p.send(TypeOpen, nil)
-	if _, d := p.next(TypeError); d.Code != "full" {
-		t.Fatalf("opens: %v", d)
-	}
 	p.send(TypeSend, 1)
 	if _, d := p.next(TypeError); d.Code != "not-joined" {
 		t.Fatalf("send: %v", d)
@@ -454,15 +470,6 @@ func TestLimits(t *testing.T) {
 	}
 	if code := q.closed(); code != ClosePolicy {
 		t.Fatalf("closed: %d", code)
-	}
-
-	// Too many messages a second.
-	r := dial(t, addr)
-	for range perSecond + 10 {
-		r.send(TypeList, nil)
-	}
-	if code := r.closed(); code != ClosePolicy {
-		t.Fatalf("flood: %d", code)
 	}
 }
 

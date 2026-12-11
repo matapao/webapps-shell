@@ -48,9 +48,6 @@ type conn struct {
 }
 
 func newConn(nc *nats.Conn, out string, in *nats.Subscription, first []byte) *conn {
-	// What waits unread is bounded: past it the stream loses bytes, and the TLS
-	// on it ends the connection, rather than memory growing.
-	_ = in.SetPendingLimits(4096, 64<<20)
 	return &conn{nc: nc, out: out, in: in, buf: first}
 }
 

@@ -50,7 +50,7 @@ Stop it afterwards.
 - Only the standard library, the MCP Go SDK and `golang.org/x/oauth2` (sign-in); for apps' versions go-git
   (`github.com/go-git/go-git/v5`, on this computer only); for remote devices also NATS's Go client (with its jwt and
   nkeys), `golang.org/x/crypto` (ACME) and `rsc.io/qr` (nats-server in tests only); for rooms
-  `github.com/coder/websocket`, CloudEvents' Go SDK (`github.com/cloudevents/sdk-go/v2`) and `golang.org/x/time/rate`.
+  `github.com/coder/websocket` and CloudEvents' Go SDK (`github.com/cloudevents/sdk-go/v2`).
   Where a maintained, standard library does a job, use it rather than writing your own. The page uses no library.
 - An app's turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. The chat is
   the person's own Claude Code or Codex as they set it up, with the shell's MCP server added. No sandbox,

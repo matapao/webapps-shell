@@ -90,6 +90,11 @@ type AppInfo struct {
 	// HTTPS: the addresses the app's page may reach through the shell, each
 	// one exact address and method, by the app's name for it.
 	HTTPS []Grant `json:"https,omitempty"`
+	// Sandboxed: the app's folders whose pages are content it hosts and
+	// doesn't trust (a game, a document): each is served sandboxed, its own
+	// opaque origin, which the app's own pages alone may frame and which may
+	// read its folder's files.
+	Sandboxed []string `json:"sandboxed,omitempty"`
 }
 
 // Grant is one address an app may reach: its own plumbing (a licence, its
@@ -220,6 +225,17 @@ func (s *shell) installed(id string) (AppInfo, bool) {
 	return app, err == nil && app.ID == id
 }
 
+// sandboxed says whether p, a path of app's, is in one of its sandboxed folders.
+func sandboxed(app AppInfo, p string) bool {
+	p = path.Clean("/" + p)
+	for _, f := range app.Sandboxed {
+		if strings.HasPrefix(p, app.URL+f+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func readApp(dir string) (AppInfo, error) {
 	var app AppInfo
 	b, err := os.ReadFile(filepath.Join(dir, "app.json")) //nolint:gosec // an app's manifest, in the folder the person installs from or the shell's own
@@ -237,6 +253,11 @@ func readApp(dir string) (AppInfo, error) {
 	}
 	if app.Name == "" {
 		app.Name = app.ID
+	}
+	for _, f := range app.Sandboxed {
+		if !folderName.MatchString(f) || f == "." || f == ".." {
+			return app, fmt.Errorf("app.json: sandboxed %q must be one of its folders, by its name", f)
+		}
 	}
 	app.URL = "/apps/" + app.ID + "/"
 	if app.Icon != "" {
@@ -480,6 +501,7 @@ func inside(dir, rel string) (string, error) {
 func (s *shell) Routes(mux *http.ServeMux) {
 	s.nameRoutes(mux)
 	mux.HandleFunc("GET "+roomsPath, s.roomsSocket)
+	mux.HandleFunc("GET "+roomsModule, roomsClient)
 	page, _ := fs.Sub(pageFiles, "page")
 	files := http.FileServer(http.FS(page))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -503,6 +525,12 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-cache")
+		if app, ok := s.installed(id); ok && sandboxed(app, r.URL.Path) {
+			h := w.Header()
+			h.Set("Content-Security-Policy", "sandbox allow-scripts allow-pointer-lock; frame-ancestors 'self'")
+			h.Set("Access-Control-Allow-Origin", "*") // its pages' origin is opaque: what they load is read across origins
+			h.Set("Cross-Origin-Resource-Policy", "cross-origin")
+		}
 		http.StripPrefix("/apps/"+id, http.FileServer(http.Dir(filepath.Join(s.data, "apps", id)))).ServeHTTP(w, r)
 	})
 	mux.HandleFunc("GET /apps/{id}", func(w http.ResponseWriter, r *http.Request) {

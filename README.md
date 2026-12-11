@@ -59,7 +59,8 @@ codex mcp add webapps --url http://127.0.0.1:8099/mcp
 The agent writes the app's folder and installs it with the `install_app` tool.
 
 An app is a folder of static files with an `app.json` (`id`, `name`, `version`, `icon`; optionally `graph`, its tools,
-and `https`, the addresses its page may reach). Its page gets an origin and a token of its own, and this API:
+`https`, the addresses its page may reach, and `sandboxed`, its folders of content it hosts but doesn't trust, served
+sandboxed for its own pages to frame). Its page gets an origin and a token of its own, and this API:
 
 - `/shell/apps/<id>/state`: its JSON document
 - `/shell/turns`: tasks run by the person's agent, with the app's tools
@@ -69,7 +70,8 @@ and `https`, the addresses its page may reach). Its page gets an origin and a to
 - `/.webapps/rooms`: a WebSocket (subprotocol `webapps.rooms.v1`) to its rooms, where its pages meet live, here, on
   other devices and on a public name: members in roles the app names, a leader, messages to everyone, the leader or
   one member, each member's state, and joining by invite, link, QR or short code. Every message is a
-  [CloudEvent](https://cloudevents.io) in its JSON format; binary messages are `[channel][to][bytes]`.
+  [CloudEvent](https://cloudevents.io) in its JSON format; binary messages are `[channel][to][bytes]`. Its client:
+  `import { connect } from "/.webapps/rooms.js"`.
 
 ## Build
 

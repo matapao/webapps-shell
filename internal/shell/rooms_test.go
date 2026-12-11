@@ -3,8 +3,11 @@ package shell
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -76,6 +79,22 @@ func hear(t *testing.T, ws *websocket.Conn, want string) heard {
 	}
 }
 
+// client checks the rooms' client is served at url.
+func client(t *testing.T, c *http.Client, url string) {
+	t.Helper()
+	req, _ := http.NewRequestWithContext(t.Context(), "GET", url, nil)
+	res, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	b, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 200 || !strings.Contains(string(b), "export async function connect") ||
+		!strings.HasPrefix(res.Header.Get("Content-Type"), "text/javascript") {
+		t.Fatalf("%s: %d %s", url, res.StatusCode, res.Header.Get("Content-Type"))
+	}
+}
+
 // An app's pages meet in its rooms however they reach the shell: here on
 // its own origin, on an approved device, on its public name; and no other
 // origin's page, or another app's, gets in.
@@ -95,6 +114,7 @@ func TestRooms(t *testing.T) {
 	if _, st := roomsAt(t, local, "ws://127.0.0.1:"+port+"/.webapps/rooms", "http://127.0.0.1:"+port); st != 404 {
 		t.Fatalf("the shell's own page: %d", st)
 	}
+	client(t, local, demo+roomsModule)
 	screen, _ := roomsAt(t, local, "ws://demo.localhost:"+port+"/.webapps/rooms", demo)
 	opened := say(t, screen, rooms.TypeOpen, map[string]any{"code": true}, rooms.TypeOpened)
 	say(t, screen, rooms.TypeJoin, map[string]any{"room": opened.Room, "owner": opened.Owner, "observer": true}, rooms.TypeWelcome)
@@ -130,6 +150,7 @@ func TestRooms(t *testing.T) {
 			t.Fatalf("a device's socket from %q: %d", o, st)
 		}
 	}
+	client(t, &device, "https://"+remoteName+roomsModule)
 	pad, _ := roomsAt(t, &device, wss, "https://"+remoteName)
 	say(t, pad, rooms.TypeJoin, map[string]any{"code": opened.Code, "role": "pad"}, rooms.TypeWelcome)
 	hear(t, screen, rooms.TypeMembers)
@@ -151,6 +172,10 @@ func TestRooms(t *testing.T) {
 	if _, st := roomsAt(t, &device, "wss://"+homeName+roomsPath, "https://"+homeName); st != 404 {
 		t.Fatalf("the home's socket: %d", st)
 	}
+	client(t, &device, "https://"+pubName+roomsModule)
+	if st, _, _ := r.fetch("GET", homeName, roomsModule); st != 404 {
+		t.Fatalf("the home's client: %d", st)
+	}
 	visitor, _ := roomsAt(t, &device, pubWS, "https://"+pubName)
 	o := say(t, visitor, rooms.TypeOpen, map[string]any{"listed": true}, rooms.TypeOpened)
 	// The other app's rooms are its own: the demo's code opens nothing here.
@@ -158,5 +183,37 @@ func TestRooms(t *testing.T) {
 	got := say(t, visitor, rooms.TypeList, nil, rooms.TypeRooms)
 	if len(got.Rooms) != 1 || got.Rooms[0].Room != o.Room {
 		t.Fatalf("its list: %v", got)
+	}
+}
+
+// An app's sandboxed folders are served as content it doesn't trust: their
+// own opaque origin, framed by the app's pages alone, their files readable
+// from it; the app's other files as they were.
+func TestSandboxed(t *testing.T) {
+	e := newShell(t)
+	installAnother(t, e, `{"id":"host","name":"Host","sandboxed":["game"]}`)
+	dir := filepath.Join(e.data, "apps", "host", "game")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{filepath.Join(dir, "a.js"), filepath.Join(e.data, "apps", "host", "b.js")} {
+		if err := os.WriteFile(f, []byte("<p>x</p>"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host := map[string]string{"Host": strings.TrimPrefix(e.s.appOrigin("host"), "http://")}
+	res, _ := e.do("GET", "/apps/host/game/a.js", "", host)
+	if res.StatusCode != 200 || res.Header.Get("Content-Security-Policy") != "sandbox allow-scripts allow-pointer-lock; frame-ancestors 'self'" ||
+		res.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("sandboxed: %d %v", res.StatusCode, res.Header)
+	}
+	if res, _ := e.do("GET", "/apps/host/b.js", "", host); res.StatusCode != 200 || res.Header.Get("Access-Control-Allow-Origin") != "" ||
+		strings.Contains(res.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("its own page: %d %v", res.StatusCode, res.Header)
+	}
+	src := t.TempDir()
+	_ = os.WriteFile(filepath.Join(src, "app.json"), []byte(`{"id":"bad","sandboxed":["../x"]}`), 0o600)
+	if _, err := Install(e.data, src); err == nil {
+		t.Fatal("a sandboxed folder outside the app")
 	}
 }

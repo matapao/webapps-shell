@@ -558,7 +558,7 @@ func (rm *remote) handler(next http.Handler) http.Handler {
 		// alone, which only the app's page on the device has. Its rooms'
 		// socket, which a browser opens with no token, from its page alone.
 		p := path.Clean("/" + r.URL.Path)
-		if p != "/apps/"+app && !strings.HasPrefix(p, "/apps/"+app+"/") && r.URL.Path != roomsPath &&
+		if p != "/apps/"+app && !strings.HasPrefix(p, "/apps/"+app+"/") && p != roomsPath && p != roomsModule &&
 			subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 			http.Error(w, "only the app's page asks this", http.StatusUnauthorized)
 			return

@@ -83,7 +83,7 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 	case !home && p == "/":
 		http.Redirect(w, r, "/apps/"+app+"/", http.StatusFound)
 		return
-	case !home && (p == "/apps/"+app || strings.HasPrefix(p, "/apps/"+app+"/")):
+	case !home && (p == "/apps/"+app || strings.HasPrefix(p, "/apps/"+app+"/") || p == roomsModule):
 		// Opened from the home, in its frame, or on its own.
 		fa := "'self'"
 		if rm.conf.Home != "" {

@@ -33,6 +33,7 @@ const (
 	TypeClose = "webapps.room.close" // end a room
 	TypeLeave = "webapps.room.leave" // leave it
 	TypeQR    = "webapps.qr"         // a QR code of a link of this app's own
+	TypeTime  = "webapps.time"       // the rooms' clock, in ms since the epoch, as {time}
 )
 
 // The types a page hears.

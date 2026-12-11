@@ -39,6 +39,7 @@ type data struct {
 		Observer   bool
 	}
 	Rooms []struct{ Room string }
+	Time  int64
 }
 
 // peer is a page's socket, as a test drives it.
@@ -407,6 +408,12 @@ func TestTickets(t *testing.T) {
 	q.send(TypeJoin, map[string]any{"room": id, "ticket": ticket})
 	if _, d := q.next(TypeError); d.Code != "expired" {
 		t.Fatalf("ticket twice: %v", d)
+	}
+
+	// The rooms' clock.
+	q.send(TypeTime, nil)
+	if _, d := q.next(TypeTime); d.Time < time.Now().Add(-time.Minute).UnixMilli() {
+		t.Fatalf("time: %v", d.Time)
 	}
 
 	// A QR code of this app's own links alone.

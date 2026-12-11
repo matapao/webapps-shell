@@ -13,7 +13,10 @@ import (
 	"rsc.io/qr"
 )
 
-const roomsPath = "/.webapps/rooms"
+const (
+	roomsPath   = "/.webapps/rooms"    // a page's socket
+	roomsModule = "/.webapps/rooms.js" // its client, which the page imports
+)
 
 // pageOriginKey is the origin a page that reached the shell through the
 // gateway has: its links are of it.
@@ -35,6 +38,20 @@ func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
 		page = "http://" + strings.ToLower(r.Host)
 	}
 	s.rooms.Serve(w, r, app, page)
+}
+
+// roomsClient serves the rooms' client to any app's page.
+func roomsClient(w http.ResponseWriter, r *http.Request) {
+	b, err := pageFiles.ReadFile("page/js/rooms.js")
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/javascript; charset=utf-8")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(b)
 }
 
 // qrImage is a QR code of text, as a PNG data URL.

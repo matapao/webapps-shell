@@ -390,6 +390,8 @@ func (c *client) handle(e event.Event) {
 			m.removeLocked(r, me)
 		}
 		c.sendEvent(c.answer(e, TypeOK, nil))
+	case TypeTime:
+		c.sendEvent(c.answer(e, TypeTime, map[string]int64{"time": time.Now().UnixMilli()}))
 	case TypeQR:
 		var d struct{ Text string }
 		_ = json.Unmarshal(e.Data(), &d)

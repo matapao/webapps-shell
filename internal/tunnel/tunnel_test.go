@@ -94,7 +94,7 @@ func TestHTTPSThroughTunnel(t *testing.T) {
 	var curve tls.CurveID
 	client := &http.Client{Transport: &http.Transport{
 		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			c, err := Dial(ctx, gw, "h1")
+			c, err := Dial(ctx, gw, "h1", nil)
 			if err != nil {
 				return nil, err
 			}
@@ -139,7 +139,7 @@ func TestDialRefused(t *testing.T) {
 	gw := connect()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := Dial(ctx, gw, "nobody"); err == nil {
+	if _, err := Dial(ctx, gw, "nobody", nil); err == nil {
 		t.Fatal("a stream to a host that isn't there")
 	}
 	host := connect()
@@ -149,6 +149,50 @@ func TestDialRefused(t *testing.T) {
 	res, err := gw.Request("tunnel.h2.open", []byte("../x"), 2*time.Second)
 	if err != nil || string(res.Data) != "bad open" {
 		t.Fatalf("bad open answered %v %v", res, err)
+	}
+}
+
+// The bytes Dial sends with the open are the host's first to read, before
+// what is written after; and the host's answer comes back.
+func TestFirstBytes(t *testing.T) {
+	connect := hub(t)
+	host, gw := connect(), connect()
+	ln, err := Listen(host, "h3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			got <- err.Error()
+			return
+		}
+		b := make([]byte, 5)
+		_, _ = io.ReadFull(c, b)
+		_, _ = c.Write([]byte("back"))
+		rest := make([]byte, 5)
+		_, _ = io.ReadFull(c, rest)
+		got <- string(b) + "|" + string(rest)
+		_ = c.Close()
+	}()
+	c, err := Dial(ctx, gw, "h3", []byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	b := make([]byte, 4)
+	if _, err := io.ReadFull(c, b); err != nil || string(b) != "back" {
+		t.Fatalf("answer %q %v", b, err)
+	}
+	if _, err := c.Write([]byte("world")); err != nil {
+		t.Fatal(err)
+	}
+	if s := <-got; s != "hello|world" {
+		t.Fatalf("the host read %q", s)
 	}
 }
 

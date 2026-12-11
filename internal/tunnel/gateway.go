@@ -62,15 +62,12 @@ func pass(ctx context.Context, c net.Conn, nc *nats.Conn, routes map[string]stri
 	}
 	_ = c.SetReadDeadline(time.Time{})
 	dctx, cancel := context.WithTimeout(ctx, hello)
-	t, err := Dial(dctx, nc, host)
+	t, err := Dial(dctx, nc, host, read)
 	cancel()
 	if err != nil {
 		return
 	}
 	defer func() { _ = t.Close() }()
-	if _, err := t.Write(read); err != nil {
-		return
-	}
 	done := make(chan struct{}, 2)
 	go func() { _, _ = io.Copy(t, c); done <- struct{}{} }()
 	go func() { _, _ = io.Copy(c, t); done <- struct{}{} }()

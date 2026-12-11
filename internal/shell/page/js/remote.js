@@ -97,7 +97,7 @@ function deviceRow(d) {
 }
 function appBlock(a) {
     const code = shown.get(a.id);
-    return h("li", { class: "remote-app" }, h("label", { class: "switch-row" }, h("input", { type: "checkbox", checked: a.on,
+    return h("li", { class: "remote-app" }, h("label", { class: "switch-row" }, h("input", { type: "checkbox", checked: a.on, "data-key": "app:" + a.id,
         onchange: (e) => void act("/shell/remote/apps/" + encodeURIComponent(a.id), "PUT", { on: e.target.checked }) }), h("span", null, h("strong", { text: a.name || a.id }), h("span", { class: "muted small", text: a.on ? a.names.join(", ") : w("remoteOff") }))), a.on
         ? h("div", { class: "remote-body" }, code
             ? h("div", { class: "remote-code" }, h("img", { src: code.qr, alt: code.link, width: 220, height: 220 }), h("span", null, h("code", { class: "remote-letters", text: code.code }), h("span", { class: "muted small" }, w("remoteScan"), " ", timeEl(code.until), ".")))
@@ -107,8 +107,8 @@ function appBlock(a) {
         : null);
 }
 /** A switch of the menu's: its words, checked or not, and what flipping it does. */
-function menuSwitch(label, sub, checked, flip) {
-    return h("label", { class: "remote-menu-switch" }, h("span", null, h("strong", { text: label }), sub ? h("span", { class: "muted small", text: sub }) : null), h("input", { type: "checkbox", role: "switch", checked, onchange: (e) => flip(e.target.checked) }));
+function menuSwitch(key, label, sub, checked, flip) {
+    return h("label", { class: "remote-menu-switch" }, h("span", null, h("strong", { text: label }), sub ? h("span", { class: "muted small", text: sub }) : null), h("input", { type: "checkbox", role: "switch", checked, "data-key": key, onchange: (e) => flip(e.target.checked) }));
 }
 /** The top bar's menu, as a computer's Wi-Fi menu: the switch, each app's, devices asking to connect, and those connected. */
 function renderMenu(r) {
@@ -122,9 +122,9 @@ function renderMenu(r) {
     const asking = apps.flatMap((a) => (a.on ? a.devices.filter((d) => !d.approved).map((d) => ({ a, d })) : []));
     const live = apps.flatMap((a) => (a.on ? a.devices.filter((d) => d.connected).map((d) => ({ a, d })) : []));
     const parts = [
-        menuSwitch(w("remoteTitle"), status.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on })),
+        menuSwitch("on", w("remoteTitle"), status.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on })),
         apps.length
-            ? h("section", null, h("h3", { text: w("apps") }), apps.map((a) => menuSwitch(a.name || a.id, a.on ? a.names.join(", ") : w("remoteOff"), a.on, (on) => void act("/shell/remote/apps/" + encodeURIComponent(a.id), "PUT", { on }))))
+            ? h("section", null, h("h3", { text: w("apps") }), apps.map((a) => menuSwitch("app:" + a.id, a.name || a.id, a.on ? a.names.join(", ") : w("remoteOff"), a.on, (on) => void act("/shell/remote/apps/" + encodeURIComponent(a.id), "PUT", { on }))))
             : null,
         asking.length
             ? h("section", null, h("h3", { text: w("remoteAsking") }), asking.map(({ a, d }) => h("div", { class: "remote-menu-device asking" }, h("span", null, h("strong", { text: nameOf(d), title: d.name }), h("span", { class: "muted small", text: (a.name || a.id) + " · " + w("remoteEnterCode") })), decide(d))))
@@ -160,15 +160,14 @@ function renderStatus(r) {
 }
 function render(r) {
     last = r;
-    // A code the person is typing stays as it is, where it is, whatever comes.
+    // A code the person is typing stays as it is, and what has the keyboard keeps it, whatever comes.
     const typed = new Map();
-    let focused = "";
     for (const el of document.querySelectorAll("input.remote-confirm")) {
         if (el.value)
-            typed.set((el.closest("#remote-menu") ? "menu:" : "page:") + el.dataset["device"], el.value);
-        if (el === document.activeElement)
-            focused = (el.closest("#remote-menu") ? "menu:" : "page:") + el.dataset["device"];
+            typed.set(keyOf(el), el.value);
     }
+    const active = document.activeElement;
+    const focused = active instanceof HTMLInputElement && active.closest("#remote-menu, #remote-apps") ? keyOf(active) : "";
     renderStatus(r);
     renderMenu(r);
     const list = $("remote-apps");
@@ -187,12 +186,19 @@ function render(r) {
         if (apps.find((a) => a.id === id)?.code !== c.code)
             shown.delete(id);
     list.replaceChildren(...apps.map(appBlock));
-    for (const el of document.querySelectorAll("input.remote-confirm")) {
-        const key = (el.closest("#remote-menu") ? "menu:" : "page:") + el.dataset["device"];
-        el.value = typed.get(key) ?? "";
-        if (key === focused)
-            el.focus();
+    for (const el of document.querySelectorAll("input.remote-confirm"))
+        el.value = typed.get(keyOf(el)) ?? "";
+    if (focused) {
+        for (const el of document.querySelectorAll("#remote-menu input, #remote-apps input")) {
+            if (keyOf(el) === focused)
+                el.focus();
+        }
     }
+}
+/** Which input this is, in the menu or on the page, as each render makes it anew. */
+function keyOf(el) {
+    const where = el.closest("#remote-menu") ? "menu:" : "page:";
+    return where + (el.dataset["key"] ?? "device:" + (el.dataset["device"] ?? ""));
 }
 /** Hears the shell's remote devices while the page shows; again a moment after the stream breaks. */
 async function listen() {

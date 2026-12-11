@@ -192,6 +192,13 @@ func TestRemoteDevice(t *testing.T) {
 	if _, _, h := r.get("GET", pairPath, "", nil); h.Get("Referrer-Policy") != "same-origin" {
 		t.Fatalf("referrer policy %q", h.Get("Referrer-Policy"))
 	}
+	// Without the live code, the page names neither this computer nor the app.
+	for _, q := range []string{"", "?code=AAAAAAAA"} {
+		if st, b, _ := r.get("GET", pairPath+q, "", nil); st != 200 || strings.Contains(b, "<strong>") ||
+			!strings.Contains(b, "Connect this device, with") {
+			t.Fatalf("the page without the code%s: %d %s", q, st, b)
+		}
+	}
 	// The link shows the code; only the person's tap uses it.
 	// It says what it connects to: the app, on this computer by its name.
 	if st, b, _ := r.get("GET", pairPath+"?code="+code, "", map[string]string{"Accept-Language": "nb-NO"}); st != 200 || !strings.Contains(b, `value="`+code+`"`) ||
@@ -479,13 +486,23 @@ func TestRemotePush(t *testing.T) {
 	if st, _, _ := r.get("GET", "/apps/demo/", "", nil); st != 200 {
 		t.Fatalf("on again: %d", st)
 	}
+	// Off and on again at once: one connection to the hub, which serves.
+	for _, on := range []string{"false", "true", "false", "true"} {
+		if res, _ := r.do("PUT", "/shell/remote", `{"on":`+on+`}`, nil); res.StatusCode != 204 {
+			t.Fatalf("switching %s: %d", on, res.StatusCode)
+		}
+	}
+	r.device.CloseIdleConnections()
+	if st, _, _ := r.get("GET", "/apps/demo/", "", nil); st != 200 {
+		t.Fatalf("switched quickly, on: %d", st)
+	}
 
 	// Forgotten: its connection goes with it.
 	until(t, person, `"pq":true,"connected":true`)
 	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 204 {
 		t.Fatal("forgetting")
 	}
-	d := until(t, person, `"devices":[]`)
+	d := until(t, person, `"names":["`+remoteName+`"],"devices":[]`)
 	if strings.Contains(d, `"pq":true,"connected":true`) {
 		t.Fatalf("still connected: %s", d)
 	}
@@ -508,13 +525,22 @@ func TestRemotePendingExpires(t *testing.T) {
 	if r.pair(code) != 303 {
 		t.Fatal("pairing")
 	}
+	person := stream(t, http.DefaultClient, r.base+"/shell/remote/events", map[string]string{"Authorization": "Bearer " + r.token})
+	until(t, person, `"approved":false`)
+	device := stream(t, r.device, "https://"+remoteName+waitPath, nil)
 	r.s.remote.mu.Lock()
 	var id string
 	for k, d := range r.s.remote.devices {
 		id = k
 		d.Added = d.Added.Add(-pendingLife - time.Second)
 	}
+	r.s.remote.expireLocked() // as if the time had passed: it goes now
 	r.s.remote.mu.Unlock()
+	// Both hear it go: the person's list, and the device waiting.
+	until(t, person, `"names":["`+remoteName+`"],"devices":[]`)
+	if d := device(); d != "decided" {
+		t.Fatalf("the waiting device heard %q", d)
+	}
 	if st, _, _ := r.get("GET", "/", "", nil); st != 401 {
 		t.Fatalf("a device past its time to be approved: %d", st)
 	}

@@ -4,8 +4,10 @@
 // which only the host ends: the gateway and the NATS server carry ciphertext.
 //
 // Subjects, for a host named h and a stream s: the gateway asks tunnel.h.open
-// with s, then sends on tunnel.h.s.up, and hears on tunnel.h.s.down. An empty
-// message ends a direction.
+// with s and the stream's first bytes (the device's TLS hello, so the host's
+// answer comes with the open's, a round trip sooner), then sends on
+// tunnel.h.s.up, and hears on tunnel.h.s.down. An empty message ends a
+// direction.
 package tunnel
 
 import (
@@ -45,11 +47,11 @@ type conn struct {
 	closed   bool
 }
 
-func newConn(nc *nats.Conn, out string, in *nats.Subscription) *conn {
+func newConn(nc *nats.Conn, out string, in *nats.Subscription, first []byte) *conn {
 	// What waits unread is bounded: past it the stream loses bytes, and the TLS
 	// on it ends the connection, rather than memory growing.
 	_ = in.SetPendingLimits(4096, 64<<20)
-	return &conn{nc: nc, out: out, in: in}
+	return &conn{nc: nc, out: out, in: in, buf: first}
 }
 
 func (c *conn) Read(p []byte) (int, error) {
@@ -138,15 +140,16 @@ func (c *conn) SetReadDeadline(t time.Time) error {
 }
 func (c *conn) SetWriteDeadline(time.Time) error { return nil }
 
-// Dial opens a stream to host.
-func Dial(ctx context.Context, nc *nats.Conn, host string) (net.Conn, error) {
+// Dial opens a stream to host, its first bytes sent with the open: the host
+// reads them first. What else is written goes once the host has the stream.
+func Dial(ctx context.Context, nc *nats.Conn, host string, first []byte) (net.Conn, error) {
 	s := nuid.Next()
 	prefix := "tunnel." + host + "." + s
 	in, err := nc.SubscribeSync(prefix + ".down")
 	if err != nil {
 		return nil, err
 	}
-	res, err := nc.RequestWithContext(ctx, "tunnel."+host+".open", []byte(s))
+	res, err := nc.RequestWithContext(ctx, "tunnel."+host+".open", append([]byte(s), first...))
 	if err == nil && string(res.Data) != "ok" {
 		err = errors.New("host refused: " + string(res.Data))
 	}
@@ -154,7 +157,7 @@ func Dial(ctx context.Context, nc *nats.Conn, host string) (net.Conn, error) {
 		_ = in.Unsubscribe()
 		return nil, err
 	}
-	return newConn(nc, prefix+".up", in), nil
+	return newConn(nc, prefix+".up", in, nil), nil
 }
 
 // Listener is a host's end: each stream a gateway opens is a connection.
@@ -182,18 +185,17 @@ func Listen(nc *nats.Conn, host string) (*Listener, error) {
 }
 
 func (l *Listener) opened(m *nats.Msg) {
-	stream := string(m.Data)
-	if !validStream(stream) {
+	if len(m.Data) < streamLen || !validStream(string(m.Data[:streamLen])) {
 		_ = m.Respond([]byte("bad open"))
 		return
 	}
-	prefix := "tunnel." + l.host + "." + stream
+	prefix := "tunnel." + l.host + "." + string(m.Data[:streamLen])
 	in, err := l.nc.SubscribeSync(prefix + ".up")
 	if err != nil {
 		_ = m.Respond([]byte("no stream"))
 		return
 	}
-	c := newConn(l.nc, prefix+".down", in)
+	c := newConn(l.nc, prefix+".down", in, m.Data[streamLen:])
 	if err := m.Respond([]byte("ok")); err != nil {
 		_ = c.Close()
 		return
@@ -224,9 +226,12 @@ func (l *Listener) Close() error {
 
 func (l *Listener) Addr() net.Addr { return addr("tunnel." + l.host) }
 
+// streamLen is a stream id's length: a NUID's.
+const streamLen = 22
+
 // validStream is a stream id as Dial makes them: a NUID, 22 of 0-9, A-Z, a-z.
 func validStream(s string) bool {
-	if len(s) != 22 {
+	if len(s) != streamLen {
 		return false
 	}
 	for _, r := range s {

@@ -160,7 +160,7 @@ function appBlock(a: RemoteApp): HTMLElement {
     h(
       "label",
       { class: "switch-row" },
-      h("input", { type: "checkbox", checked: a.on,
+      h("input", { type: "checkbox", checked: a.on, "data-key": "app:" + a.id,
         onchange: (e: Event) => void act("/shell/remote/apps/" + encodeURIComponent(a.id), "PUT",
           { on: (e.target as HTMLInputElement).checked }) }),
       h("span", null, h("strong", { text: a.name || a.id }),
@@ -192,12 +192,12 @@ function appBlock(a: RemoteApp): HTMLElement {
 }
 
 /** A switch of the menu's: its words, checked or not, and what flipping it does. */
-function menuSwitch(label: string, sub: string, checked: boolean, flip: (on: boolean) => void): HTMLElement {
+function menuSwitch(key: string, label: string, sub: string, checked: boolean, flip: (on: boolean) => void): HTMLElement {
   return h(
     "label",
     { class: "remote-menu-switch" },
     h("span", null, h("strong", { text: label }), sub ? h("span", { class: "muted small", text: sub }) : null),
-    h("input", { type: "checkbox", role: "switch", checked, onchange: (e: Event) => flip((e.target as HTMLInputElement).checked) }),
+    h("input", { type: "checkbox", role: "switch", checked, "data-key": key, onchange: (e: Event) => flip((e.target as HTMLInputElement).checked) }),
   );
 }
 
@@ -213,10 +213,10 @@ function renderMenu(r: Remote): void {
   const asking = apps.flatMap((a) => (a.on ? a.devices.filter((d) => !d.approved).map((d) => ({ a, d })) : []));
   const live = apps.flatMap((a) => (a.on ? a.devices.filter((d) => d.connected).map((d) => ({ a, d })) : []));
   const parts: (HTMLElement | null)[] = [
-    menuSwitch(w("remoteTitle"), status.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on })),
+    menuSwitch("on", w("remoteTitle"), status.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on })),
     apps.length
       ? h("section", null, h("h3", { text: w("apps") }),
-          apps.map((a) => menuSwitch(a.name || a.id, a.on ? a.names.join(", ") : w("remoteOff"), a.on,
+          apps.map((a) => menuSwitch("app:" + a.id, a.name || a.id, a.on ? a.names.join(", ") : w("remoteOff"), a.on,
             (on) => void act("/shell/remote/apps/" + encodeURIComponent(a.id), "PUT", { on }))))
       : null,
     asking.length
@@ -265,13 +265,13 @@ function renderStatus(r: Remote): void {
 
 function render(r: Remote): void {
   last = r;
-  // A code the person is typing stays as it is, where it is, whatever comes.
+  // A code the person is typing stays as it is, and what has the keyboard keeps it, whatever comes.
   const typed = new Map<string, string>();
-  let focused = "";
   for (const el of document.querySelectorAll<HTMLInputElement>("input.remote-confirm")) {
-    if (el.value) typed.set((el.closest("#remote-menu") ? "menu:" : "page:") + el.dataset["device"], el.value);
-    if (el === document.activeElement) focused = (el.closest("#remote-menu") ? "menu:" : "page:") + el.dataset["device"];
+    if (el.value) typed.set(keyOf(el), el.value);
   }
+  const active = document.activeElement;
+  const focused = active instanceof HTMLInputElement && active.closest("#remote-menu, #remote-apps") ? keyOf(active) : "";
   renderStatus(r);
   renderMenu(r);
   const list = $("remote-apps");
@@ -288,11 +288,18 @@ function render(r: Remote): void {
   const apps = r.on ? (r.apps ?? []) : [];
   for (const [id, c] of shown) if (apps.find((a) => a.id === id)?.code !== c.code) shown.delete(id);
   list.replaceChildren(...apps.map(appBlock));
-  for (const el of document.querySelectorAll<HTMLInputElement>("input.remote-confirm")) {
-    const key = (el.closest("#remote-menu") ? "menu:" : "page:") + el.dataset["device"];
-    el.value = typed.get(key) ?? "";
-    if (key === focused) el.focus();
+  for (const el of document.querySelectorAll<HTMLInputElement>("input.remote-confirm")) el.value = typed.get(keyOf(el)) ?? "";
+  if (focused) {
+    for (const el of document.querySelectorAll<HTMLInputElement>("#remote-menu input, #remote-apps input")) {
+      if (keyOf(el) === focused) el.focus();
+    }
   }
+}
+
+/** Which input this is, in the menu or on the page, as each render makes it anew. */
+function keyOf(el: HTMLInputElement): string {
+  const where = el.closest("#remote-menu") ? "menu:" : "page:";
+  return where + (el.dataset["key"] ?? "device:" + (el.dataset["device"] ?? ""));
 }
 
 /** Hears the shell's remote devices while the page shows; again a moment after the stream breaks. */

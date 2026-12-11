@@ -103,6 +103,8 @@ type remote struct {
 	codes   map[string]pairCode // app -> its one live code
 	nc      *nats.Conn
 	stop    context.CancelFunc  // ends the connection to the hub; nil while there is none
+	stopped chan struct{}       // closed once the connection stop ends has closed
+	expire  *time.Timer         // at the next device's end: it goes, and the person sees it go
 	conns   map[net.Conn]string // a device's open connections -> the device
 	live    map[string]int      // device -> its open connections
 	ring    chan struct{}       // closed, and made anew, as anything the person sees changes
@@ -131,13 +133,55 @@ func (rm *remote) changedLocked() {
 	rm.ring = make(chan struct{})
 }
 
-// closeLocked closes the open connections of the devices which says.
+// closeLocked closes the open connections of the devices which says (and of
+// any no longer one), after the lock: closing a TLS connection writes to it.
 func (rm *remote) closeLocked(which func(*Device) bool) {
+	var cs []net.Conn
 	for c, id := range rm.conns {
 		if d := rm.devices[id]; d == nil || which(d) {
-			_ = c.Close()
+			cs = append(cs, c)
 		}
 	}
+	if len(cs) > 0 {
+		go func() {
+			for _, c := range cs {
+				_ = c.Close()
+			}
+		}()
+	}
+}
+
+// ends is when d is no longer a device (gone).
+func ends(d *Device) time.Time {
+	if !d.Approved {
+		return d.Added.Add(pendingLife)
+	}
+	return d.Added.Add(deviceLife)
+}
+
+// expireLocked sets the timer for the next device to go: then it goes, its
+// connections close, and the person and a waiting device hear it.
+func (rm *remote) expireLocked() {
+	var next time.Time
+	for _, d := range rm.devices {
+		if t := ends(d); next.IsZero() || t.Before(next) {
+			next = t
+		}
+	}
+	if rm.expire != nil {
+		rm.expire.Stop()
+		rm.expire = nil
+	}
+	if next.IsZero() {
+		return
+	}
+	rm.expire = time.AfterFunc(time.Until(next)+time.Second, func() {
+		rm.mu.Lock()
+		defer rm.mu.Unlock()
+		if err := rm.saveLocked(); err != nil {
+			log.Printf("remote devices: %v", err)
+		}
+	})
 }
 
 func remoteDir(data string) string { return filepath.Join(data, "remote") }
@@ -171,6 +215,9 @@ func openRemote(s *shell) (*remote, error) {
 	for _, d := range st.Devices {
 		rm.devices[d.ID] = d
 	}
+	rm.mu.Lock()
+	rm.expireLocked()
+	rm.mu.Unlock()
 	return rm, nil
 }
 
@@ -212,6 +259,8 @@ func (rm *remote) saveLocked() error {
 			delete(rm.devices, id)
 		}
 	}
+	rm.closeLocked(func(*Device) bool { return false }) // those of devices just gone
+	rm.expireLocked()
 	st := remoteState{Off: rm.off, On: rm.on, Devices: make([]*Device, 0, len(rm.devices))}
 	for _, d := range rm.devices {
 		st.Devices = append(st.Devices, d)
@@ -314,14 +363,16 @@ func (rm *remote) connect(ctx context.Context) error {
 			}
 		}}
 	ctx, stop := context.WithCancel(ctx)
+	stopped := make(chan struct{})
 	rm.mu.Lock()
-	rm.nc, rm.stop = nc, stop
+	rm.nc, rm.stop, rm.stopped = nc, stop, stopped
 	rm.changedLocked()
 	rm.mu.Unlock()
 	go func() {
 		<-ctx.Done()
 		_ = hs.Close()
 		nc.Close()
+		close(stopped)
 	}()
 	go func() {
 		if err := hs.Serve(tls.NewListener(ln, tc)); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -332,16 +383,17 @@ func (rm *remote) connect(ctx context.Context) error {
 	return nil
 }
 
-// disconnect leaves the hub: no device's connection stays, and nothing
-// listens. switching is held.
+// disconnect leaves the hub, and returns once it has: no device's connection
+// stays, and nothing listens. switching is held.
 func (rm *remote) disconnect() {
 	rm.mu.Lock()
-	stop := rm.stop
-	rm.nc, rm.stop = nil, nil
+	stop, stopped := rm.stop, rm.stopped
+	rm.nc, rm.stop, rm.stopped = nil, nil, nil
 	rm.changedLocked()
 	rm.mu.Unlock()
 	if stop != nil {
 		stop()
+		<-stopped
 		log.Printf("remote devices: off, not at the hub")
 	}
 }
@@ -349,20 +401,26 @@ func (rm *remote) disconnect() {
 type connKey struct{}
 
 // attach counts the request's connection as the device's: it is connected.
-func (rm *remote) attach(r *http.Request, id string) {
+// False when the device was forgotten, or its app turned off, since it was
+// read: the request goes no further.
+func (rm *remote) attach(r *http.Request, id string) bool {
 	c, _ := r.Context().Value(connKey{}).(net.Conn)
-	if c == nil {
-		return
-	}
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
+	if d := rm.devices[id]; d == nil || gone(d) || !d.Approved || !rm.on[d.App] {
+		return false
+	}
+	if c == nil {
+		return true
+	}
 	if _, ok := rm.conns[c]; ok {
-		return
+		return true
 	}
 	rm.conns[c] = id
 	if rm.live[id]++; rm.live[id] == 1 {
 		rm.changedLocked()
 	}
+	return true
 }
 
 func (rm *remote) detach(c net.Conn) {
@@ -433,7 +491,10 @@ func (rm *remote) handler(next http.Handler) http.Handler {
 				`<p class="confirm">`+rm.confirmCode(d.ID)+`</p>`, true)
 			return
 		}
-		rm.attach(r, d.ID)
+		if !rm.attach(r, d.ID) {
+			devicePage(w, http.StatusUnauthorized, pageWords(r).scan, "", false)
+			return
+		}
 		rm.saw(d, r.TLS.CurveID)
 		token := rm.deviceToken(d.ID)
 		if r.URL.Path == "/" {
@@ -473,7 +534,10 @@ func (rm *remote) wait(w http.ResponseWriter, r *http.Request, app string, d *De
 	events(w, r, func() (string, <-chan struct{}, bool) {
 		rm.mu.Lock()
 		defer rm.mu.Unlock()
-		if d == nil || !rm.on[app] || rm.devices[d.ID] == nil || rm.devices[d.ID].Approved {
+		if d == nil {
+			return "decided", nil, true
+		}
+		if kept := rm.devices[d.ID]; kept == nil || gone(kept) || kept.Approved || !rm.on[app] {
 			return "decided", nil, true
 		}
 		return "", rm.ring, false
@@ -537,12 +601,14 @@ func (n noStore) Write(b []byte) (int, error) {
 	return n.ResponseWriter.Write(b)
 }
 
-// Flush passes a stream's events on as they come (the API's server-sent events).
-func (n noStore) Flush() {
-	if f, ok := n.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+// FlushError passes a stream's events on as they come (the API's server-sent
+// events), no-store too when it is what sends the header.
+func (n noStore) FlushError() error {
+	n.Header().Set("Cache-Control", "no-store")
+	return http.NewResponseController(n.ResponseWriter).Flush()
 }
+
+func (n noStore) Flush() { _ = n.FlushError() }
 
 func (n noStore) Unwrap() http.ResponseWriter { return n.ResponseWriter } // http.ResponseController's deadlines
 
@@ -599,7 +665,13 @@ func (rm *remote) pair(w http.ResponseWriter, r *http.Request, app string) {
 		if len(code) != codeLen || strings.Trim(code, codeLetters) != "" {
 			code = ""
 		}
-		devicePage(w, 200, rm.fill(words.pair, app), `<form method="post" action="`+pairPath+`">`+
+		// This computer's and the app's names are for whoever has its live
+		// code: the page itself is anyone's to ask for.
+		text := words.pairPlain
+		if rm.codeLive(app, code) {
+			text = rm.fill(words.pair, app)
+		}
+		devicePage(w, 200, text, `<form method="post" action="`+pairPath+`">`+
 			`<label>`+words.label+` <input name="name" maxlength="40" autocomplete="off"></label>`+
 			`<label>`+words.codeLabel+` <input name="code" class="code" autocomplete="one-time-code" autocapitalize="characters" maxlength="8" value="`+html.EscapeString(code)+`"></label>`+
 			`<button>`+words.pairButton+`</button></form>`, false)
@@ -636,6 +708,14 @@ func (rm *remote) newCode(app string) pairCode {
 	rm.changedLocked()
 	rm.mu.Unlock()
 	return pc
+}
+
+// codeLive says whether code is app's live one-time code, leaving it unused.
+func (rm *remote) codeLive(app, code string) bool {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	pc, ok := rm.codes[app]
+	return ok && code != "" && time.Now().Before(pc.until) && subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) == 1
 }
 
 // redeem uses app's code: a new device for app, waiting, and its secret.
@@ -750,8 +830,13 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		err := rm.saveLocked()
 		rm.mu.Unlock()
 		if err == nil && body.On {
-			err = rm.connect(rm.ctx) //nolint:contextcheck // the hub's connection lasts as the shell does, not as this request
-
+			if err = rm.connect(rm.ctx); err != nil { //nolint:contextcheck // the hub's connection lasts as the shell does, not as this request
+				// Not at the hub: the switch says so, to be tried again.
+				rm.mu.Lock()
+				rm.off = true
+				_ = rm.saveLocked()
+				rm.mu.Unlock()
+			}
 		}
 		if !body.On {
 			rm.disconnect()
@@ -860,7 +945,7 @@ func (rm *remote) change(w http.ResponseWriter, id string, f func(*remote, *Devi
 // ------------------------------------------------- the device's pages ---
 
 type deviceWords struct {
-	scan, waiting, pair, label, codeLabel, pairButton, badCode string
+	scan, waiting, pair, pairPlain, label, codeLabel, pairButton, badCode string
 }
 
 // fill puts the app's and this computer's names in words, as text.
@@ -881,6 +966,7 @@ func pageWords(r *http.Request) deviceWords {
 			scan:       "Skann koden i WebApps for å kople til denne eininga.",
 			waiting:    "På <strong>{shell}</strong>: skriv inn denne koden for å godkjenne eininga. Kjem ikkje koden fram der, så godkjenn ikkje.",
 			pair:       "Kople denne eininga til <strong>{app}</strong> på <strong>{shell}</strong>, med eingongskoden derifrå.",
+			pairPlain:  "Kople denne eininga til, med eingongskoden frå WebApps.",
 			label:      "Kva kallar du eininga?",
 			codeLabel:  "Eingongskode",
 			pairButton: "Kople til",
@@ -892,6 +978,7 @@ func pageWords(r *http.Request) deviceWords {
 			scan:       "Skann koden i WebApps for å koble til denne enheten.",
 			waiting:    "På <strong>{shell}</strong>: skriv inn denne koden for å godkjenne enheten. Kommer ikke koden fram der, så ikke godkjenn.",
 			pair:       "Koble denne enheten til <strong>{app}</strong> på <strong>{shell}</strong>, med engangskoden derfra.",
+			pairPlain:  "Koble til denne enheten, med engangskoden fra WebApps.",
 			label:      "Hva kaller du enheten?",
 			codeLabel:  "Engangskode",
 			pairButton: "Koble til",
@@ -902,6 +989,7 @@ func pageWords(r *http.Request) deviceWords {
 		scan:       "Scan the code in WebApps to connect this device.",
 		waiting:    "On <strong>{shell}</strong>, enter this code to approve this device. If it doesn't ask for one there, don't approve it.",
 		pair:       "Connect this device to <strong>{app}</strong> on <strong>{shell}</strong>, with the one-time code from there.",
+		pairPlain:  "Connect this device, with the one-time code from WebApps.",
 		label:      "What do you call this device?",
 		codeLabel:  "One-time code",
 		pairButton: "Connect",

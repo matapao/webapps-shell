@@ -16,7 +16,7 @@
            a new tab, and the browser's own menu has the rest. -->
       <section class="home" id="home" aria-labelledby="home-title" hidden>
         <header class="bar">
-          <h1 class="bar-title" id="home-title">WebApps</h1>
+          <h1 class="visually-hidden" id="home-title">WebApps</h1>
           <nav class="bar-nav">
             <a class="pill" id="to-chat" href="#chat"><span id="to-chat-label">Chat</span><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
             <a class="pill" id="to-settings" href="#settings"><span id="to-settings-label">Settings</span></a>
@@ -34,9 +34,10 @@
             </span>
             <p class="error-line" id="welcome-error" role="alert" hidden></p>
           </form>
-          <!-- The apps' sheet reaches the foot of the page, however few apps there are. -->
+          <!-- The apps' sheet reaches the foot of the page, however few apps there are. Its heading, as the page's, is
+               for screen readers: the page shows the name in its tab, and the computer on its icon. -->
           <section class="home-apps" aria-labelledby="apps-title">
-            <h2 class="home-apps-title" id="apps-title">Apps</h2>
+            <h2 class="visually-hidden" id="apps-title">Apps</h2>
             <ul class="app-grid" id="app-grid" aria-labelledby="apps-title"></ul>
             <div class="empty" id="apps-empty" hidden>
               <p><strong id="apps-none">No apps installed yet.</strong></p>

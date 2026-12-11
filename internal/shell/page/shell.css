@@ -193,6 +193,7 @@ select {
 }
 
 .bar-nav {
+  margin-left: auto;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
@@ -266,17 +267,11 @@ select {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  padding: 24px clamp(12px, 3vw, 32px) 48px;
+  padding: clamp(20px, 4vw, 36px) clamp(12px, 3vw, 32px) 48px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-bottom: 0;
   border-radius: 20px 20px 0 0;
-}
-
-.home-apps-title {
-  font-size: 15px;
-  font-weight: 650;
-  color: var(--muted);
 }
 
 .app-grid {

@@ -35,8 +35,9 @@ export function setupStage(o) {
                 class: "app-frame",
                 src: app?.url ?? "about:blank",
                 title: app?.name || key,
-                // An app may fill the screen, and take a gamepad or play sound, as it can in a tab of its own.
-                allow: "fullscreen; gamepad; autoplay; screen-wake-lock",
+                // An app may fill the screen, take a gamepad, play sound, copy to the clipboard and share, as it can in a tab
+                // of its own.
+                allow: "fullscreen; gamepad; autoplay; screen-wake-lock; clipboard-write; web-share",
             }));
         }
         slots.set(key, slot);

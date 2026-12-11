@@ -30,6 +30,9 @@ func main() {
 	}
 	switch cmd {
 	case "runtimes":
+		if err := agentruntimes.UseLoginPath(context.Background()); err != nil {
+			log.Print(err)
+		}
 		url := "http://127.0.0.1:8099/mcp"
 		if len(args) > 0 {
 			url = args[0]
@@ -66,6 +69,9 @@ func main() {
 		fmt.Printf("installed %s %s (restart the shell to add its graph)\n", app.Name, app.Version)
 		return
 	case "serve":
+		if err := agentruntimes.UseLoginPath(context.Background()); err != nil { // before anything finds or starts a runtime
+			log.Print(err)
+		}
 	default:
 		log.Fatalf("unknown command %q: serve, open, install or runtimes", cmd) //nolint:gosec // %q quotes the word, so it can't forge a line
 	}

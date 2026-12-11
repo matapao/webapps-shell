@@ -37,7 +37,9 @@ webapps-shell serve                 # in the foreground: -addr (127.0.0.1:8099),
 webapps-shell runtimes              # which agents are installed and signed in
 ```
 
-The shell listens on 127.0.0.1 only and prints its address with a token, which only the person's browser is given.
+The shell listens on 127.0.0.1 only and prints its address with a token, which only the person's browser is given. It finds
+Claude Code and Codex on the PATH of the person's own shell (asked once as it starts, for an icon's start gets the
+system's folders alone), then where their installers put them.
 
 ## Apps
 

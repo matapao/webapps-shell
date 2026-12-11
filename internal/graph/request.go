@@ -69,7 +69,7 @@ type Origin struct{ App, Folder, Turn string }
 // already in its own chain would loop, and a chain longer than MaxDepth is
 // refused. Each entry is "<server instance>/<node>".
 const (
-	ChainMeta   = "sh.webapps/chain"
+	ChainMeta   = "webapps/chain"
 	ChainHeader = "Webapps-Shell-Chain"
 	MaxDepth    = 8
 )

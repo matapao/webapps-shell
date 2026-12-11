@@ -22,5 +22,6 @@
     "erasableSyntaxOnly": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["*.ts"]
+  "include": ["*.ts"],
+  "exclude": ["rooms.ts"]
 }

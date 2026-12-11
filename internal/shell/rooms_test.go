@@ -154,7 +154,7 @@ func TestRooms(t *testing.T) {
 	pad, _ := roomsAt(t, &device, wss, "https://"+remoteName)
 	say(t, pad, rooms.TypeJoin, map[string]any{"code": opened.Code, "role": "pad"}, rooms.TypeWelcome)
 	hear(t, screen, rooms.TypeMembers)
-	if err := pad.Write(t.Context(), websocket.MessageBinary, []byte{0, 255, 7}); err != nil {
+	if err := pad.Write(t.Context(), websocket.MessageBinary, []byte{0, 255, 0, 7}); err != nil {
 		t.Fatal(err)
 	}
 	// Its QR codes are of its own name's links.

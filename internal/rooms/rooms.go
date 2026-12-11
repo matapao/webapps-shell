@@ -41,7 +41,7 @@ const Protocol = "webapps.rooms.v1"
 const (
 	maxMessage      = 64 << 10 // a message's bytes, JSON or binary
 	maxState        = 4 << 10  // a member's state, a room's meta
-	maxRoomsPerApp  = 32
+	maxRoomsPerApp  = 256
 	maxOpensPerConn = 8
 	maxParticipants = 64
 	maxObservers    = 16
@@ -57,6 +57,7 @@ const (
 	wrongPerApp     = 120 // and all of an app's in a minute
 	perSecond       = 240 // messages a socket may send in a second
 	queued          = 512 // messages waiting for a slow reader, past which it goes
+	behind          = 32  // messages waiting, past which a droppable one isn't sent
 	keepAlive       = 25 * time.Second
 	writeWait       = 10 * time.Second // a reader that stopped reading goes
 	codeLetters     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -727,10 +728,12 @@ func (c *client) sendLocked(e event.Event) {
 }
 
 // binary is a binary message: its channel, whom it is for (0 everyone, 255
-// the leader, else a member's number), and its bytes, which pass as they are.
+// the leader, else a member's number), its flags (1: droppable, as a
+// stream's frames are, for a reader already behind) and its bytes, which pass
+// as they are.
 func (c *client) binary(msg []byte) error {
-	if len(msg) < 2 {
-		return errors.New("a binary message starts with its channel and whom it is for")
+	if len(msg) < 3 {
+		return errors.New("a binary message starts with its channel, whom it is for and its flags")
 	}
 	c.m.mu.Lock()
 	defer c.m.mu.Unlock()
@@ -752,7 +755,11 @@ func (c *client) binary(msg []byte) error {
 	out := make([]byte, len(msg))
 	copy(out, msg)
 	out[1] = byte(c.me.n) //nolint:gosec // G115: a member's number is 1 to 253
+	droppable := msg[2]&1 != 0
 	for _, me := range targets {
+		if droppable && len(me.c.out) > behind {
+			continue
+		}
 		me.c.send(frame{typ: websocket.MessageBinary, b: out})
 	}
 	return nil

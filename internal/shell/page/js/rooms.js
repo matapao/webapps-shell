@@ -2,13 +2,37 @@
 // `import { connect } from "/.webapps/rooms.js"`, to meet its other pages
 // live, on this computer, on other devices and on a public name alike. One
 // socket a page; every message a CloudEvent in its JSON format; binary
-// messages [channel][to or from][bytes]. It knows no app: what roles,
+// messages [channel][to or from][flags][bytes], flags 1 droppable. It knows no app: what roles,
 // messages and states mean is the app's.
+var __classPrivateFieldSet = (this && this.__classPrivateFieldSet) || function (receiver, state, value, kind, f) {
+    if (kind === "m") throw new TypeError("Private method is not writable");
+    if (kind === "a" && !f) throw new TypeError("Private accessor was defined without a setter");
+    if (typeof state === "function" ? receiver !== state || !f : !state.has(receiver)) throw new TypeError("Cannot write private member to an object whose class did not declare it");
+    return (kind === "a" ? f.call(receiver, value) : f ? f.value = value : state.set(receiver, value)), value;
+};
+var __classPrivateFieldGet = (this && this.__classPrivateFieldGet) || function (receiver, state, kind, f) {
+    if (kind === "a" && !f) throw new TypeError("Private accessor was defined without a getter");
+    if (typeof state === "function" ? receiver !== state || !f : !state.has(receiver)) throw new TypeError("Cannot read private member from an object whose class did not declare it");
+    return kind === "m" ? f : kind === "a" ? f.call(receiver) : f ? f.value : state.get(receiver);
+};
+var __rest = (this && this.__rest) || function (s, e) {
+    var t = {};
+    for (var p in s) if (Object.prototype.hasOwnProperty.call(s, p) && e.indexOf(p) < 0)
+        t[p] = s[p];
+    if (s != null && typeof Object.getOwnPropertySymbols === "function")
+        for (var i = 0, p = Object.getOwnPropertySymbols(s); i < p.length; i++) {
+            if (e.indexOf(p[i]) < 0 && Object.prototype.propertyIsEnumerable.call(s, p[i]))
+                t[p[i]] = s[p[i]];
+        }
+    return t;
+};
+var _Rooms_instances, _Rooms_url, _Rooms_WS, _Rooms_ws, _Rooms_pending, _Rooms_handlers, _Rooms_rejoin, _Rooms_ended, _Rooms_tries, _Rooms_emit, _Rooms_heard, _Rooms_lost, _Rooms_send, _Rooms_ask;
 const PROTOCOL = "webapps.rooms.v1";
 const PATH = "/.webapps/rooms";
+/** Bytes waiting to go, past which a droppable message isn't sent. */
+const BEHIND = 16 << 10;
 /** A failed request: the rooms' code for why, and their words. */
 export class RoomsError extends Error {
-    code;
     constructor(code, message) {
         super(message);
         this.code = code;
@@ -18,20 +42,23 @@ let seq = 0;
 const nextID = () => `${Date.now().toString(36)}-${(++seq).toString(36)}`;
 /** The rooms of this page's app, on one socket. */
 export class Rooms {
-    #url;
-    #ws = null;
-    #pending = new Map();
-    #handlers = new Map();
-    #rejoin = null;
-    #ended = false;
-    #tries = 0;
-    /** This page's place, once joined. */
-    you = null;
-    room = "";
-    leader = 0;
-    members = [];
-    constructor(url) {
-        this.#url = url;
+    constructor(url, WS = WebSocket) {
+        _Rooms_instances.add(this);
+        _Rooms_url.set(this, void 0);
+        _Rooms_WS.set(this, void 0);
+        _Rooms_ws.set(this, null);
+        _Rooms_pending.set(this, new Map());
+        _Rooms_handlers.set(this, new Map());
+        _Rooms_rejoin.set(this, null);
+        _Rooms_ended.set(this, false);
+        _Rooms_tries.set(this, 0);
+        /** This page's place, once joined. */
+        this.you = null;
+        this.room = "";
+        this.leader = 0;
+        this.members = [];
+        __classPrivateFieldSet(this, _Rooms_url, url, "f");
+        __classPrivateFieldSet(this, _Rooms_WS, WS, "f");
     }
     /** Whether this page leads its room. */
     get leading() {
@@ -39,154 +66,48 @@ export class Rooms {
     }
     /** Calls fn on each event of type; what it returns stops that. */
     on(type, fn) {
-        let set = this.#handlers.get(type);
+        let set = __classPrivateFieldGet(this, _Rooms_handlers, "f").get(type);
         if (!set)
-            this.#handlers.set(type, (set = new Set()));
+            __classPrivateFieldGet(this, _Rooms_handlers, "f").set(type, (set = new Set()));
         set.add(fn);
         return () => set.delete(fn);
-    }
-    #emit(type, e) {
-        for (const fn of this.#handlers.get(type) ?? [])
-            fn(e);
     }
     /** Opens the socket: resolves once it is open. */
     start() {
         return new Promise((resolve, reject) => {
-            const ws = new WebSocket(this.#url, PROTOCOL);
+            const ws = new (__classPrivateFieldGet(this, _Rooms_WS, "f"))(__classPrivateFieldGet(this, _Rooms_url, "f"), PROTOCOL);
             ws.binaryType = "arraybuffer";
             let opened = false;
             ws.onopen = () => {
                 opened = true;
-                this.#tries = 0;
-                this.#ws = ws;
-                this.#emit("connection", { connected: true });
+                __classPrivateFieldSet(this, _Rooms_tries, 0, "f");
+                __classPrivateFieldSet(this, _Rooms_ws, ws, "f");
+                __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "connection", { connected: true });
                 resolve();
             };
-            ws.onmessage = (ev) => this.#heard(ev.data);
+            ws.onmessage = (ev) => __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_heard).call(this, ev.data);
             ws.onclose = (ev) => {
                 if (!opened) {
                     reject(new RoomsError("unreachable", "the rooms can't be reached"));
                     return;
                 }
-                this.#lost(ev.code, ev.reason);
+                __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_lost).call(this, ev.code, ev.reason);
             };
-        });
-    }
-    #heard(raw) {
-        if (raw instanceof ArrayBuffer) {
-            const b = new Uint8Array(raw);
-            if (b.length >= 2)
-                this.#emit("bytes", { channel: b[0] ?? 0, from: b[1] ?? 0, bytes: b.subarray(2) });
-            return;
-        }
-        let e;
-        try {
-            e = JSON.parse(String(raw));
-        }
-        catch {
-            return;
-        }
-        const waiting = e.inreplyto === undefined ? undefined : this.#pending.get(e.inreplyto);
-        if (waiting && e.inreplyto !== undefined) {
-            this.#pending.delete(e.inreplyto);
-            if (e.type === "webapps.room.error") {
-                const d = (e.data ?? {});
-                waiting.reject(new RoomsError(d.code ?? "error", d.message ?? "refused"));
-            }
-            else {
-                waiting.resolve(e.data);
-            }
-            return;
-        }
-        const d = (e.data ?? {});
-        switch (e.type) {
-            case "webapps.room.message":
-                this.#emit("message", {
-                    from: e.from ?? 0,
-                    to: e.to ?? "all",
-                    channel: e.channel ?? 0,
-                    data: e.data,
-                    type: e.type,
-                    id: e.id,
-                });
-                break;
-            case "webapps.room.members":
-                this.members = d["members"] ?? [];
-                this.leader = Number(d["leader"] ?? 0);
-                this.#emit("members", { members: this.members, leader: this.leader });
-                break;
-            case "webapps.room.leader":
-                this.leader = Number(d["leader"] ?? 0);
-                this.#emit("leader", { leader: this.leader });
-                break;
-            case "webapps.room.state":
-                this.#emit("state", { from: e.from ?? 0, data: e.data });
-                break;
-            case "webapps.room.closed":
-                this.#rejoin = null;
-                this.#emit("closed", { reason: String(d["reason"] ?? "") });
-                break;
-        }
-    }
-    // The socket went: every request fails, and unless the room ended or the
-    // page left, it connects again and takes its place back.
-    #lost(code, reason) {
-        this.#ws = null;
-        for (const p of this.#pending.values())
-            p.reject(new RoomsError("disconnected", reason || "the connection went"));
-        this.#pending.clear();
-        this.#emit("connection", { connected: false, code, reason });
-        if (code === 4002) {
-            this.#rejoin = null;
-            this.#emit("closed", { reason: reason || "ended" });
-        }
-        if (this.#ended || code === 4001 || code === 1008)
-            return;
-        const wait = Math.min(10_000, 250 * 2 ** this.#tries++);
-        setTimeout(() => {
-            this.start()
-                .then(async () => {
-                const again = this.#rejoin;
-                if (again)
-                    await this.join(again).catch(() => this.#emit("closed", { reason: "expired" }));
-            })
-                .catch(() => this.#lost(1006, ""));
-        }, wait);
-    }
-    #send(type, data, ext = {}) {
-        const ws = this.#ws;
-        if (!ws || ws.readyState !== WebSocket.OPEN)
-            throw new RoomsError("disconnected", "not connected");
-        const e = { specversion: "1.0", type, source: location.pathname, id: nextID(), ...ext };
-        if (data !== undefined)
-            e.data = data;
-        ws.send(JSON.stringify(e));
-        return e.id;
-    }
-    #ask(type, data) {
-        return new Promise((resolve, reject) => {
-            try {
-                const id = this.#send(type, data);
-                this.#pending.set(id, { resolve: (d) => resolve(d), reject });
-            }
-            catch (err) {
-                reject(err);
-            }
         });
     }
     /** Opens a room; join it (with its owner) to be in it. */
     open(o = {}) {
-        return this.#ask("webapps.room.open", o);
+        return __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.open", o);
     }
     /** Joins a room: one a socket. */
     async join(o) {
-        const w = await this.#ask("webapps.room.join", o);
+        const w = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.join", o);
         this.you = w.you;
         this.room = w.room;
         this.leader = w.leader;
         this.members = w.members;
         // Coming back is as this member, whatever it first joined with.
-        this.#rejoin = { room: w.room, resume: w.resume };
+        __classPrivateFieldSet(this, _Rooms_rejoin, { room: w.room, resume: w.resume }, "f");
         return w;
     }
     /** A message to everyone else, the leader or one member, as JSON. */
@@ -196,75 +117,199 @@ export class Rooms {
             ext.to = String(o.to);
         if (o.channel)
             ext.channel = o.channel;
-        this.#send("webapps.room.send", data, ext);
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_send).call(this, "webapps.room.send", data, ext);
     }
-    /** Bytes to everyone else, the leader or one member, as they are. */
+    /**
+     * Bytes to everyone else, the leader or one member, as they are. Droppable
+     * ones (a stream's, which the next replaces) are left out for a reader
+     * already behind, and not sent while this socket is: it says whether it sent.
+     */
     sendBytes(bytes, o = {}) {
-        const ws = this.#ws;
+        var _a;
+        const ws = __classPrivateFieldGet(this, _Rooms_ws, "f");
         if (!ws || ws.readyState !== WebSocket.OPEN)
-            return;
-        const frame = new Uint8Array(bytes.length + 2);
-        frame[0] = o.channel ?? 0;
+            return false;
+        if (o.droppable && ws.bufferedAmount > BEHIND)
+            return false;
+        const frame = new Uint8Array(bytes.length + 3);
+        frame[0] = (_a = o.channel) !== null && _a !== void 0 ? _a : 0;
         frame[1] = o.to === "leader" ? 255 : typeof o.to === "number" ? o.to : 0;
-        frame.set(bytes, 2);
+        frame[2] = o.droppable ? 1 : 0;
+        frame.set(bytes, 3);
         ws.send(frame);
+        return true;
+    }
+    /** The bytes this socket has yet to send. */
+    get buffered() {
+        var _a;
+        var _b;
+        return (_b = (_a = __classPrivateFieldGet(this, _Rooms_ws, "f")) === null || _a === void 0 ? void 0 : _a.bufferedAmount) !== null && _b !== void 0 ? _b : 0;
     }
     /** This member's state: everyone hears it, and members() shows it. */
     state(data) {
-        this.#send("webapps.room.state", data);
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_send).call(this, "webapps.room.state", data);
     }
     /** A link that joins the room once, as the role given: the opener's or the leader's to make. */
     async link(o = {}) {
-        const { page, ...rest } = o;
-        const l = await this.#ask("webapps.room.link", rest);
-        const base = new URL(page ?? location.pathname + location.search, location.href);
+        const { page } = o, rest = __rest(o, ["page"]);
+        const l = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.link", rest);
+        const base = new URL(page !== null && page !== void 0 ? page : location.pathname + location.search, location.href);
         base.hash = `webapps.room=${encodeURIComponent(l.room)}&webapps.ticket=${encodeURIComponent(l.ticket)}`;
-        return { ...l, url: base.href };
+        return Object.assign(Object.assign({}, l), { url: base.href });
     }
     /** A QR code of a link of this app's own, as a PNG data URL. */
     async qr(text) {
-        const d = await this.#ask("webapps.qr", { text });
+        const d = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.qr", { text });
         return d.qr;
     }
     /** The rooms' clock: its time in ms since the epoch, and the round trip it was read over. */
     async time() {
         const sent = performance.now();
-        const d = await this.#ask("webapps.time");
+        const d = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.time");
         const rtt = performance.now() - sent;
         return { time: d.time + rtt / 2, rtt };
     }
     /** The app's listed rooms, newest first. */
     async list() {
-        const d = await this.#ask("webapps.room.list");
+        const d = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.list");
         return d.rooms;
     }
     /** Sets a room's meta: its opener (with owner) or its leader. */
     async meta(meta, o = {}) {
-        await this.#ask("webapps.room.meta", { ...o, meta });
+        await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.meta", Object.assign(Object.assign({}, o), { meta }));
     }
     /** Ends a room: its opener's. */
     async close(room, owner) {
-        await this.#ask("webapps.room.close", { room, owner });
+        await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.close", { room, owner });
     }
     /** Leaves the room this page is in. */
     async leave() {
-        this.#rejoin = null;
+        __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
         this.you = null;
         this.room = "";
-        await this.#ask("webapps.room.leave");
+        await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.leave");
     }
     /** Closes the socket for good. */
     end() {
-        this.#ended = true;
-        this.#rejoin = null;
-        this.#ws?.close(1000);
+        var _a;
+        __classPrivateFieldSet(this, _Rooms_ended, true, "f");
+        __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
+        (_a = __classPrivateFieldGet(this, _Rooms_ws, "f")) === null || _a === void 0 ? void 0 : _a.close(1000);
     }
 }
-/** Connects this page to its app's rooms. */
-export async function connect() {
+_Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap(), _Rooms_pending = new WeakMap(), _Rooms_handlers = new WeakMap(), _Rooms_rejoin = new WeakMap(), _Rooms_ended = new WeakMap(), _Rooms_tries = new WeakMap(), _Rooms_instances = new WeakSet(), _Rooms_emit = function _Rooms_emit(type, e) {
+    var _a;
+    for (const fn of (_a = __classPrivateFieldGet(this, _Rooms_handlers, "f").get(type)) !== null && _a !== void 0 ? _a : [])
+        fn(e);
+}, _Rooms_heard = function _Rooms_heard(raw) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q;
+    if (raw instanceof ArrayBuffer) {
+        const b = new Uint8Array(raw);
+        if (b.length >= 3)
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "bytes", {
+                channel: (_a = b[0]) !== null && _a !== void 0 ? _a : 0,
+                from: (_b = b[1]) !== null && _b !== void 0 ? _b : 0,
+                droppable: (((_c = b[2]) !== null && _c !== void 0 ? _c : 0) & 1) === 1,
+                bytes: b.subarray(3),
+            });
+        return;
+    }
+    let e;
+    try {
+        e = JSON.parse(String(raw));
+    }
+    catch (_r) {
+        return;
+    }
+    const waiting = e.inreplyto === undefined ? undefined : __classPrivateFieldGet(this, _Rooms_pending, "f").get(e.inreplyto);
+    if (waiting && e.inreplyto !== undefined) {
+        __classPrivateFieldGet(this, _Rooms_pending, "f").delete(e.inreplyto);
+        if (e.type === "webapps.room.error") {
+            const d = ((_d = e.data) !== null && _d !== void 0 ? _d : {});
+            waiting.reject(new RoomsError((_e = d.code) !== null && _e !== void 0 ? _e : "error", (_f = d.message) !== null && _f !== void 0 ? _f : "refused"));
+        }
+        else {
+            waiting.resolve(e.data);
+        }
+        return;
+    }
+    const d = ((_g = e.data) !== null && _g !== void 0 ? _g : {});
+    switch (e.type) {
+        case "webapps.room.message":
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "message", {
+                from: (_h = e.from) !== null && _h !== void 0 ? _h : 0,
+                to: (_j = e.to) !== null && _j !== void 0 ? _j : "all",
+                channel: (_k = e.channel) !== null && _k !== void 0 ? _k : 0,
+                data: e.data,
+                type: e.type,
+                id: e.id,
+            });
+            break;
+        case "webapps.room.members":
+            this.members = (_l = d["members"]) !== null && _l !== void 0 ? _l : [];
+            this.leader = Number((_m = d["leader"]) !== null && _m !== void 0 ? _m : 0);
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "members", { members: this.members, leader: this.leader });
+            break;
+        case "webapps.room.leader":
+            this.leader = Number((_o = d["leader"]) !== null && _o !== void 0 ? _o : 0);
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "leader", { leader: this.leader });
+            break;
+        case "webapps.room.state":
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "state", { from: (_p = e.from) !== null && _p !== void 0 ? _p : 0, data: e.data });
+            break;
+        case "webapps.room.closed":
+            __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "closed", { reason: String((_q = d["reason"]) !== null && _q !== void 0 ? _q : "") });
+            break;
+    }
+}, _Rooms_lost = function _Rooms_lost(code, reason) {
+    var _a, _b;
+    __classPrivateFieldSet(this, _Rooms_ws, null, "f");
+    for (const p of __classPrivateFieldGet(this, _Rooms_pending, "f").values())
+        p.reject(new RoomsError("disconnected", reason || "the connection went"));
+    __classPrivateFieldGet(this, _Rooms_pending, "f").clear();
+    __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "connection", { connected: false, code, reason });
+    if (code === 4002) {
+        __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "closed", { reason: reason || "ended" });
+    }
+    if (__classPrivateFieldGet(this, _Rooms_ended, "f") || code === 4001 || code === 1008)
+        return;
+    const wait = Math.min(10000, 250 * 2 ** (__classPrivateFieldSet(this, _Rooms_tries, (_b = __classPrivateFieldGet(this, _Rooms_tries, "f"), _a = _b++, _b), "f"), _a));
+    setTimeout(() => {
+        this.start()
+            .then(async () => {
+            const again = __classPrivateFieldGet(this, _Rooms_rejoin, "f");
+            if (again)
+                await this.join(again).catch(() => __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "closed", { reason: "expired" }));
+        })
+            .catch(() => __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_lost).call(this, 1006, ""));
+    }, wait);
+}, _Rooms_send = function _Rooms_send(type, data, ext = {}) {
+    const ws = __classPrivateFieldGet(this, _Rooms_ws, "f");
+    if (!ws || ws.readyState !== WebSocket.OPEN)
+        throw new RoomsError("disconnected", "not connected");
+    const e = Object.assign({ specversion: "1.0", type, source: location.pathname, id: nextID() }, ext);
+    if (data !== undefined)
+        e.data = data;
+    ws.send(JSON.stringify(e));
+    return e.id;
+}, _Rooms_ask = function _Rooms_ask(type, data) {
+    return new Promise((resolve, reject) => {
+        try {
+            const id = __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_send).call(this, type, data);
+            __classPrivateFieldGet(this, _Rooms_pending, "f").set(id, { resolve: (d) => resolve(d), reject });
+        }
+        catch (err) {
+            reject(err);
+        }
+    });
+};
+/** Connects this page to its app's rooms: by the page's WebSocket, or WS. */
+export async function connect(o = {}) {
     const url = new URL(PATH, location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    const r = new Rooms(url.href);
+    const r = new Rooms(url.href, o.WebSocket);
     await r.start();
     return r;
 }

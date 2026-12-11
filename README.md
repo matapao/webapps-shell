@@ -70,7 +70,8 @@ sandboxed for its own pages to frame). Its page gets an origin and a token of it
 - `/.webapps/rooms`: a WebSocket (subprotocol `webapps.rooms.v1`) to its rooms, where its pages meet live, here, on
   other devices and on a public name: members in roles the app names, a leader, messages to everyone, the leader or
   one member, each member's state, and joining by invite, link, QR or short code. Every message is a
-  [CloudEvent](https://cloudevents.io) in its JSON format; binary messages are `[channel][to][bytes]`. Its client:
+  [CloudEvent](https://cloudevents.io) in its JSON format; binary messages are `[channel][to][flags][bytes]`, flags 1
+  for a droppable one, which a reader already behind doesn't get. Its client:
   `import { connect } from "/.webapps/rooms.js"`.
 
 ## Build

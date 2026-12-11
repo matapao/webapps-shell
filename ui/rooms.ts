@@ -2,11 +2,13 @@
 // `import { connect } from "/.webapps/rooms.js"`, to meet its other pages
 // live, on this computer, on other devices and on a public name alike. One
 // socket a page; every message a CloudEvent in its JSON format; binary
-// messages [channel][to or from][bytes]. It knows no app: what roles,
+// messages [channel][to or from][flags][bytes], flags 1 droppable. It knows no app: what roles,
 // messages and states mean is the app's.
 
 const PROTOCOL = "webapps.rooms.v1";
 const PATH = "/.webapps/rooms";
+/** Bytes waiting to go, past which a droppable message isn't sent. */
+const BEHIND = 16 << 10;
 
 /** Who a message is for: everyone else, the leader, or a member's number. */
 export type To = "all" | "leader" | number;
@@ -109,7 +111,12 @@ export interface Bytes {
   from: number;
   channel: number;
   bytes: Uint8Array;
+  /** Sent droppable: a reader behind may not have had the ones before. */
+  droppable: boolean;
 }
+
+/** A WebSocket class: the page's own, or one in its place (a network simulator). */
+export type WebSocketClass = new (url: string, protocols?: string | string[]) => WebSocket;
 
 /** A failed request: the rooms' code for why, and their words. */
 export class RoomsError extends Error {
@@ -154,6 +161,7 @@ const nextID = (): string => `${Date.now().toString(36)}-${(++seq).toString(36)}
 /** The rooms of this page's app, on one socket. */
 export class Rooms {
   #url: string;
+  #WS: WebSocketClass;
   #ws: WebSocket | null = null;
   #pending = new Map<string, Pending>();
   #handlers = new Map<keyof Events, Set<(e: never) => void>>();
@@ -167,8 +175,9 @@ export class Rooms {
   leader = 0;
   members: Member[] = [];
 
-  constructor(url: string) {
+  constructor(url: string, WS: WebSocketClass = WebSocket) {
     this.#url = url;
+    this.#WS = WS;
   }
 
   /** Whether this page leads its room. */
@@ -191,7 +200,7 @@ export class Rooms {
   /** Opens the socket: resolves once it is open. */
   start(): Promise<void> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.#url, PROTOCOL);
+      const ws = new this.#WS(this.#url, PROTOCOL);
       ws.binaryType = "arraybuffer";
       let opened = false;
       ws.onopen = () => {
@@ -215,7 +224,13 @@ export class Rooms {
   #heard(raw: unknown): void {
     if (raw instanceof ArrayBuffer) {
       const b = new Uint8Array(raw);
-      if (b.length >= 2) this.#emit("bytes", { channel: b[0] ?? 0, from: b[1] ?? 0, bytes: b.subarray(2) });
+      if (b.length >= 3)
+        this.#emit("bytes", {
+          channel: b[0] ?? 0,
+          from: b[1] ?? 0,
+          droppable: ((b[2] ?? 0) & 1) === 1,
+          bytes: b.subarray(3),
+        });
       return;
     }
     let e: Envelope;
@@ -334,15 +349,27 @@ export class Rooms {
     this.#send("webapps.room.send", data, ext);
   }
 
-  /** Bytes to everyone else, the leader or one member, as they are. */
-  sendBytes(bytes: Uint8Array, o: { to?: To; channel?: number } = {}): void {
+  /**
+   * Bytes to everyone else, the leader or one member, as they are. Droppable
+   * ones (a stream's, which the next replaces) are left out for a reader
+   * already behind, and not sent while this socket is: it says whether it sent.
+   */
+  sendBytes(bytes: Uint8Array, o: { to?: To; channel?: number; droppable?: boolean } = {}): boolean {
     const ws = this.#ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const frame = new Uint8Array(bytes.length + 2);
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (o.droppable && ws.bufferedAmount > BEHIND) return false;
+    const frame = new Uint8Array(bytes.length + 3);
     frame[0] = o.channel ?? 0;
     frame[1] = o.to === "leader" ? 255 : typeof o.to === "number" ? o.to : 0;
-    frame.set(bytes, 2);
+    frame[2] = o.droppable ? 1 : 0;
+    frame.set(bytes, 3);
     ws.send(frame);
+    return true;
+  }
+
+  /** The bytes this socket has yet to send. */
+  get buffered(): number {
+    return this.#ws?.bufferedAmount ?? 0;
   }
 
   /** This member's state: everyone hears it, and members() shows it. */
@@ -405,11 +432,11 @@ export class Rooms {
   }
 }
 
-/** Connects this page to its app's rooms. */
-export async function connect(): Promise<Rooms> {
+/** Connects this page to its app's rooms: by the page's WebSocket, or WS. */
+export async function connect(o: { WebSocket?: WebSocketClass } = {}): Promise<Rooms> {
   const url = new URL(PATH, location.href);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  const r = new Rooms(url.href);
+  const r = new Rooms(url.href, o.WebSocket);
   await r.start();
   return r;
 }

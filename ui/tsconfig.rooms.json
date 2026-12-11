@@ -1,0 +1,7 @@
+{
+  "//": "The rooms' client, which every app's page loads on any device: built for browsers as old as iOS 12's.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "target": "ES2017", "lib": ["ES2020", "DOM", "DOM.Iterable"] },
+  "include": ["rooms.ts"],
+  "exclude": []
+}

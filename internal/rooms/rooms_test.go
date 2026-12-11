@@ -289,14 +289,14 @@ func TestRoom(t *testing.T) {
 		t.Fatalf("bad to: %v", d)
 	}
 
-	// Binary: channel, whom for; the sender's number put in on the way.
-	b.frame(websocket.MessageBinary, []byte{3, 255, 0xAA, 0xBB})
-	if op, got := a.msg(); op != websocket.MessageBinary || string(got) != string([]byte{3, 3, 0xAA, 0xBB}) {
+	// Binary: channel, whom for, flags; the sender's number put in on the way.
+	b.frame(websocket.MessageBinary, []byte{3, 255, 0, 0xAA, 0xBB})
+	if op, got := a.msg(); op != websocket.MessageBinary || string(got) != string([]byte{3, 3, 0, 0xAA, 0xBB}) {
 		t.Fatalf("binary: %d %v", op, got)
 	}
-	a.frame(websocket.MessageBinary, []byte{1, 0, 9})
+	a.frame(websocket.MessageBinary, []byte{1, 0, 1, 9})
 	for _, p := range []*peer{b, c, screen} {
-		if op, got := p.msg(); op != websocket.MessageBinary || got[1] != 2 || got[2] != 9 {
+		if op, got := p.msg(); op != websocket.MessageBinary || got[1] != 2 || got[2] != 1 || got[3] != 9 {
 			t.Fatalf("binary to all: %d %v", op, got)
 		}
 	}
@@ -463,5 +463,33 @@ func TestLimits(t *testing.T) {
 	}
 	if code := r.closed(); code != ClosePolicy {
 		t.Fatalf("flood: %d", code)
+	}
+}
+
+// TestDroppable: a droppable binary message skips a reader already behind,
+// and a reliable one never does.
+func TestDroppable(t *testing.T) {
+	r := &room{members: map[int]*member{}}
+	reader := func(n, waiting int) *client {
+		c := &client{out: make(chan frame, queued), done: make(chan struct{})}
+		for range waiting {
+			c.out <- frame{}
+		}
+		r.members[n] = &member{n: n, c: c}
+		return c
+	}
+	sender := reader(1, 0)
+	sender.m, sender.room, sender.me = &Manager{}, r, r.members[1]
+	slow, fast := reader(2, behind+1), reader(3, 0)
+	for _, flags := range []byte{1, 0} {
+		if err := sender.binary([]byte{4, 0, flags, 9}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(slow.out) != behind+2 || len(fast.out) != 2 {
+		t.Fatalf("behind: %d, keeping up: %d", len(slow.out), len(fast.out))
+	}
+	if err := sender.binary([]byte{4, 0}); err == nil {
+		t.Fatal("a message without its flags")
 	}
 }

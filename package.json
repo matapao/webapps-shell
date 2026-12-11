@@ -6,8 +6,8 @@
     "node": ">=26"
   },
   "scripts": {
-    "build": "tsc -p ui",
-    "check": "tsc -p ui --noEmit"
+    "build": "tsc -p ui && tsc -p ui/tsconfig.rooms.json",
+    "check": "tsc -p ui --noEmit && tsc -p ui/tsconfig.rooms.json --noEmit"
   },
   "devDependencies": {
     "typescript": "7.0.2"

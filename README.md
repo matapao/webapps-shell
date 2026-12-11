@@ -5,7 +5,8 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/matapao/webapps-shell/badge)](https://scorecard.dev/viewer/?uri=github.com/matapao/webapps-shell)
 
 WebApps runs web apps on your own computer, in your browser, and lets them work with your Claude Code or Codex.
-Anything an app sends out waits for your OK first, unless a rule of yours allows it.
+Anything an app sends out waits for your OK first, unless a rule of yours allows it. Its chat is your own Claude Code
+or Codex, as you have set it up.
 
 ## Install
 
@@ -28,6 +29,15 @@ webapps-shell runtimes              # which agents are installed and signed in
 ```
 
 ## Make an app
+
+Ask for one in the chat, or in the Claude Code or Codex you already use once WebApps is added to it:
+
+```sh
+claude mcp add --transport http webapps-shell http://127.0.0.1:8099/mcp
+codex mcp add webapps-shell --url http://127.0.0.1:8099/mcp
+```
+
+The agent writes the app's folder and installs it with the `install_app` tool.
 
 An app is a folder of static files with an `app.json` (`id`, `name`, `version`, `icon`; optionally `graph`, its tools,
 and `https`, the addresses its page may reach). Its page gets an origin and a token of its own, and this API:

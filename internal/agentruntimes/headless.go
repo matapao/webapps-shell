@@ -1,18 +1,22 @@
 package agentruntimes
 
 // The harness a turn's runtime runs in: the shell starts its official command
-// headless, as it is, with the prompt on stdin, adds its MCP server to the
-// runtime's harness and nothing else (Claude Code's --mcp-config and
-// --allowedTools mcp__webapps-shell, Codex's -c mcp_servers.webapps-shell.url
-// and its default_tools_approval_mode=approve), and keeps every other MCP
-// server and connector of the person's out of the turn: an app's turn has the
-// tools the shell gives it, never what the person set up for their own use
-// (Claude Code's --strict-mcp-config, which leaves out their claude.ai
-// connectors too; Codex's --ignore-user-config, its config.toml with its MCP
-// servers and plugins, and features.apps=false, their ChatGPT apps),
-// and reads its events, JSON lines, as they come. What has quotes or many lines
-// (Claude Code's MCP config and instructions) goes in a file the command reads,
-// so the arguments pass any launcher unchanged, npm's .cmd ones on Windows too.
+// headless, as it is, with the prompt on stdin, and adds its MCP server to the
+// runtime's harness. An app's turn gets that and nothing else (Claude Code's
+// --mcp-config and --allowedTools mcp__webapps-shell, Codex's
+// -c mcp_servers.webapps-shell.url and its default_tools_approval_mode=approve):
+// every other MCP server and connector of the person's is kept out of it, as
+// the tools an app's turn has are the shell's to give, never what the person
+// set up for their own use (Claude Code's --strict-mcp-config, which leaves out
+// their claude.ai connectors too; Codex's --ignore-user-config, its config.toml
+// with its MCP servers and plugins, and features.apps=false, their ChatGPT
+// apps). The shell's own chat is the person's own Claude Code or Codex (Own):
+// their settings, permissions, MCP servers and plugins as they set them up,
+// with the shell's MCP server added; Claude Code asks its own permission
+// questions through PermissionTool. The shell reads the events, JSON lines, as
+// they come. What has quotes or many lines (Claude Code's MCP config and
+// instructions) goes in a file the command reads, so the arguments pass any
+// launcher unchanged, npm's .cmd ones on Windows too.
 
 import (
 	"bufio"
@@ -44,9 +48,13 @@ type Headless struct {
 	Instructions []string
 	Session      string // the session it goes on in, or ""
 	Model        string
-	MCPURL       string            // the shell's MCP server for it
-	OnSession    func(id string)   // told its session, as it starts
-	OnActivity   func(text string) // told what it does, a line at a time
+	MCPURL       string // the shell's MCP server for it
+	// Own: the person's own harness, as they set it up, for the shell's chat; not an app's turn.
+	Own bool
+	// PermissionTool: the MCP tool that answers Claude Code's permission questions, or "".
+	PermissionTool string
+	OnSession      func(id string)   // told its session, as it starts
+	OnActivity     func(text string) // told what it does, a line at a time
 }
 
 // Result is how a headless run ended.
@@ -69,8 +77,11 @@ func (h Headless) args(files string) ([]string, error) {
 		// A value -c can't read as TOML is a string: the address and the mode, unquoted. The server's tools are
 		// approved in Codex as Claude Code's --allowedTools allows them: headless, Codex refuses a tool it would
 		// ask about, and the shell's own gates hold whatever asks first.
-		args := []string{"exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-c", "features.apps=false",
-			"-c", "mcp_servers.webapps-shell.url=" + h.MCPURL, "-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve"}
+		args := []string{"exec", "--json", "--skip-git-repo-check"}
+		if !h.Own {
+			args = append(args, "--ignore-user-config", "-c", "features.apps=false")
+		}
+		args = append(args, "-c", "mcp_servers.webapps-shell.url="+h.MCPURL, "-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve")
 		if h.Model != "" {
 			args = append(args, "-m", h.Model)
 		}
@@ -84,8 +95,13 @@ func (h Headless) args(files string) ([]string, error) {
 		if err := os.WriteFile(mcpFile, cfg, 0o600); err != nil {
 			return nil, err
 		}
-		args := []string{"-p", "--output-format", "stream-json", "--verbose",
-			"--mcp-config", mcpFile, "--strict-mcp-config", "--allowedTools", "mcp__webapps-shell"}
+		args := []string{"-p", "--output-format", "stream-json", "--verbose", "--mcp-config", mcpFile}
+		if !h.Own {
+			args = append(args, "--strict-mcp-config", "--allowedTools", "mcp__webapps-shell")
+		}
+		if h.PermissionTool != "" {
+			args = append(args, "--permission-prompt-tool", h.PermissionTool)
+		}
 		if len(h.Instructions) > 0 {
 			instructions := filepath.Join(files, "instructions.md")
 			if err := os.WriteFile(instructions, []byte(strings.Join(h.Instructions, "\n\n")), 0o600); err != nil {

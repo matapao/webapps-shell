@@ -134,6 +134,10 @@ func (s *Server) RunStdio(ctx context.Context) error {
 	return s.server.Run(ctx, &mcp.StdioTransport{})
 }
 
+// AddTool adds a tool of the host's own to the server at /mcp, beside the
+// graph's.
+func (s *Server) AddTool(t *mcp.Tool, h mcp.ToolHandler) { s.server.AddTool(t, h) }
+
 // Graph is the graph the server serves.
 func (s *Server) Graph() *graph.Graph { return s.g }
 

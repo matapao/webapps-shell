@@ -45,7 +45,8 @@ Stop it afterwards.
 ## Rules
 
 - Only the standard library and the MCP Go SDK; the page uses no library.
-- A turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. No sandbox,
+- An app's turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. The chat is
+  the person's own Claude Code or Codex as they set it up, with the shell's MCP server added. No sandbox,
   permission mode or wrapper of a harness.
 - An app reaches only its own: its origin, token, tools, connections, folders and document.
 - Secrets are never shown, logged or put in a request the person approves.

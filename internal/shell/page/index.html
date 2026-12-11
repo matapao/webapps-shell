@@ -52,7 +52,7 @@
       <main class="stage" id="stage" hidden>
         <section class="pane" id="pane-chat" aria-label="Chat">
           <header class="pane-head">
-            <h2>Chat</h2>
+            <h2 id="chat-title">Chat</h2>
             <div class="segmented" id="runtime-picker" role="radiogroup" aria-label="Agent"></div>
             <button class="icon-button" id="chat-new" type="button" title="New conversation" aria-label="New conversation"></button>
           </header>
@@ -67,7 +67,7 @@
             <span class="pulse" aria-hidden="true"></span><span id="chat-status-text"></span>
           </div>
           <form class="composer" id="composer">
-            <label class="visually-hidden" for="chat-input">Message</label>
+            <label class="visually-hidden" for="chat-input" id="chat-input-label">Message</label>
             <textarea id="chat-input" rows="2" placeholder="Ask the agent…" autocomplete="off"></textarea>
             <button class="send" id="chat-send" type="submit" title="Send (Enter)" aria-label="Send"></button>
             <button class="send stop" id="chat-stop" type="button" title="Stop" aria-label="Stop" hidden></button>

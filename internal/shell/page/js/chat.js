@@ -1,5 +1,6 @@
-// The sidebar's chat: one conversation with Claude Code or Codex, kept in
-// sessionStorage, each message a turn (POST /shell/turns, read as a stream).
+// The chat: one conversation with the person's own Claude Code or Codex, as they set it up, kept in
+// sessionStorage, each message a turn (POST /shell/turns, read as a stream). Claude Code's own permission
+// questions come as calls of the turn's "permission" function, asked here and answered with the person's word.
 import { w } from "./words.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, stream, text } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
@@ -17,12 +18,12 @@ function load() {
         const s = JSON.parse(sessionStorage.getItem(KEY) || "null");
         // The page's own conversation, as save() wrote it.
         if (isRecord(s) && Array.isArray(s.messages))
-            return { runtime: "", sessions: {}, running: null, ...s };
+            return ({ runtime: "", sessions: {}, running: null, asks: [], ...s });
     }
     catch {
         // start afresh
     }
-    return { runtime: "", sessions: {}, messages: [], running: null };
+    return { runtime: "", sessions: {}, messages: [], running: null, asks: [] };
 }
 function save() {
     try {
@@ -73,9 +74,9 @@ function renderPicker() {
         });
         let mark = null;
         if (!r.installed)
-            mark = h("span", { class: "rt-mark off", title: "Not installed", text: "not installed" });
+            mark = h("span", { class: "rt-mark off", text: w("notInstalledMark") });
         else if (!r.signedIn)
-            mark = h("span", { class: "rt-mark warn", title: "Not signed in", text: "sign in" });
+            mark = h("span", { class: "rt-mark warn", text: w("signInMark") });
         picker.append(input, h("label", { for: id, title: r.version ? `${r.name} ${r.version}` : r.name }, r.name, mark));
     }
     const note = $("runtime-note");
@@ -83,22 +84,27 @@ function renderPicker() {
     const cur = runtimes.find((r) => r.runtime === state.runtime);
     note.className = "runtime-note";
     if (runtimesError) {
-        note.append("Couldn't read the agents: " + runtimesError);
+        note.append(w("agentsError") + runtimesError);
         note.classList.add("bad");
     }
     else if (!runtimes.length) {
-        note.append("No agents are known to the shell.");
+        note.append(w("noAgents"));
     }
     else if (cur && !cur.installed) {
-        note.append(`${cur.name} isn't installed. Run `, h("code", { text: cur.install }), " in a terminal, then send again.");
+        note.append(...withCode(w("notInstalled", cur.name), cur.install));
         note.classList.add("bad");
     }
     else if (cur && !cur.signedIn) {
-        note.append(`${cur.name} isn't signed in. Run `, h("code", { text: cur.login || "its login command" }), " in a terminal, then send again.");
+        note.append(...withCode(w("notSignedIn", cur.name), cur.login));
         note.classList.add("warn");
     }
     note.hidden = !note.firstChild;
     updateComposer();
+}
+/** A sentence with {code} in it, the code set as code. */
+function withCode(sentence, code) {
+    const [before = "", after = ""] = sentence.split("{code}");
+    return [before, h("code", { text: code }), after];
 }
 // ------------------------------------------------------------ messages ---
 function add(role, text, extra = {}) {
@@ -111,15 +117,59 @@ function renderMessages() {
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
     clear(list);
     if (!state.messages.length) {
-        list.append(h("div", { class: "chat-empty" }, h("p", { text: w("chatEmpty") }), h("p", { class: "muted small", text: w("chatEmptyMore") })));
+        list.append(h("div", { class: "chat-empty" }, h("p", { text: w("chatEmptyOwn") }), h("p", { class: "muted small", text: w("chatEmptyOwnMore") })));
     }
     for (const m of state.messages) {
-        const names = { user: "You", agent: nameOf(m.runtime), error: "Didn't finish", note: "" };
+        const names = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "" };
         const who = names[m.role] ?? "";
         list.append(h("div", { class: "msg " + m.role }, who || m.at ? h("div", { class: "msg-meta" }, who ? h("span", { text: who }) : null, m.at ? timeEl(m.at) : null) : null, h("div", { class: "msg-text", text: m.text })));
     }
-    if (atBottom || busy)
+    for (const a of state.asks)
+        list.append(askCard(a));
+    if (atBottom || busy || state.asks.length)
         list.scrollTop = list.scrollHeight;
+}
+/** A tool's name as the person reads it: an MCP server's tool without Claude Code's mcp__<server>__ before it. */
+function toolName(tool) {
+    if (!tool.startsWith("mcp__"))
+        return tool;
+    const rest = tool.slice(5);
+    const at = rest.indexOf("__");
+    return at < 0 ? rest : rest.slice(at + 2);
+}
+/** What a tool would do, as the person reads it: a command, a file, or its input. */
+function detailOf(input) {
+    if (isRecord(input)) {
+        for (const key of ["command", "file_path", "path", "url", "query"]) {
+            if (typeof input[key] === "string")
+                return input[key];
+        }
+    }
+    const all = JSON.stringify(input, null, 2) ?? "";
+    return all.length > 1200 ? all.slice(0, 1200) + "…" : all;
+}
+/** The agent's permission question, answered here: Allow or Deny. */
+function askCard(a) {
+    const title = h("p", { class: "ask-title", text: w("wantsToUse", nameOf(a.runtime)).replace("{tool}", toolName(a.tool)) });
+    title.id = "ask-" + a.id;
+    const detail = detailOf(a.input);
+    return h("div", { class: "ask-card", role: "group", "aria-labelledby": title.id }, title, detail ? h("pre", { class: "ask-detail", text: detail }) : null, h("div", { class: "ask-actions" }, h("button", { type: "button", class: "button primary", text: w("allow"), onclick: () => void answerAsk(a, true) }), h("button", { type: "button", class: "button", text: w("deny"), onclick: () => void answerAsk(a, false) })));
+}
+async function answerAsk(a, allow) {
+    const result = allow ? { behavior: "allow", updatedInput: isRecord(a.input) ? a.input : {} } : { behavior: "deny", message: "The person said no." };
+    state.asks = state.asks.filter((x) => x.id !== a.id);
+    try {
+        await api("/shell/turns/answer", { method: "POST", body: { id: a.id, result } });
+        add("note", w(allow ? "allowed" : "denied", toolName(a.tool)), { runtime: a.runtime });
+    }
+    catch (err) {
+        // The run ended, or the question was answered already: nothing waits on it.
+        if (errorStatus(err) !== 404)
+            add("error", errorMessage(err), { runtime: a.runtime });
+        else
+            renderMessages();
+    }
+    save();
 }
 function status(text) {
     $("chat-status").hidden = !text;
@@ -133,7 +183,7 @@ function updateComposer() {
     send.hidden = busy;
     $("chat-stop").hidden = !busy;
     send.disabled = blocked || !input.value.trim();
-    input.placeholder = blocked ? "Pick an agent that is ready" : `Ask ${nameOf(state.runtime)}…`;
+    input.placeholder = blocked ? w("pickReady") : w("askAgent", nameOf(state.runtime));
     $("chat-new", HTMLButtonElement).disabled = busy;
     for (const radio of $("runtime-picker").querySelectorAll("input"))
         radio.disabled = busy;
@@ -174,7 +224,7 @@ function endOf(d) {
 /** Reads one turn's stream until its done event, attaching again if it drops. */
 async function follow(open) {
     setBusy(true);
-    status("Starting…");
+    status(w("starting"));
     let finished = false;
     const onEvent = (ev) => {
         const running = state.running;
@@ -186,7 +236,7 @@ async function follow(open) {
         switch (ev.event) {
             case "turn":
                 running.turn = text(d.turn) || running.turn;
-                status("Working…");
+                status(w("working"));
                 break;
             case "session": {
                 const session = text(d.session);
@@ -200,17 +250,26 @@ async function follow(open) {
                 break;
             case "tool":
                 if (text(d.name))
-                    status("Used " + text(d.name));
+                    status(w("used", text(d.name)));
                 break;
             case "ask":
                 if (d.state === "started")
-                    status(`Asking ${text(d.node) || "another agent"}…`);
+                    status(w("asking", text(d.node) || w("anotherAgent")));
                 break;
-            case "call":
-                // The chat offers the agent no functions of its own.
-                if (d.id)
-                    api("/shell/turns/answer", { method: "POST", body: { id: d.id, error: "The shell's chat has no function " + text(d.name) } }).catch(() => { });
+            case "call": {
+                const id = text(d.id);
+                const args = isRecord(d.arguments) ? d.arguments : {};
+                if (id && d.name === "permission") {
+                    // Claude Code's own question: the person answers it here.
+                    if (!state.asks.some((a) => a.id === id))
+                        state.asks.push({ id, tool: text(args.tool_name) || "?", input: args.input, runtime: running.runtime });
+                    renderMessages();
+                }
+                else if (id) {
+                    api("/shell/turns/answer", { method: "POST", body: { id, error: "The chat has no function " + text(d.name) } }).catch(() => { });
+                }
                 break;
+            }
             case "done":
                 finished = true;
                 finish(endOf(d));
@@ -234,7 +293,7 @@ async function follow(open) {
             // The shell refused the turn, or no longer keeps it: nothing to attach to.
             if (code === 404 || (code !== 0 && !known)) {
                 finished = true;
-                finish({ ok: false, error: code === 404 && known ? "The turn is no longer kept by the shell." : errorMessage(err) });
+                finish({ ok: false, error: code === 404 && known ? w("turnGone") : errorMessage(err) });
                 break;
             }
         }
@@ -244,11 +303,11 @@ async function follow(open) {
         const turn = state.running?.turn;
         if (!turn || attempts >= 4) {
             finished = true;
-            finish({ ok: false, error: "Lost the connection to the turn." });
+            finish({ ok: false, error: w("lostConnection") });
             break;
         }
         attempts++;
-        status("Reconnecting…");
+        status(w("reconnecting"));
         await new Promise((resolve) => setTimeout(resolve, 600 * attempts));
         current = reattach(turn, state.running?.lastId || "0");
     }
@@ -262,12 +321,13 @@ function finish(d) {
     if (d.session)
         state.sessions[runtime] = d.session;
     state.running = null;
+    state.asks = []; // the run is over: nothing waits on them
     if (d.cancelled)
-        add("note", d.text ? "Stopped. " + d.text : "Stopped.", { runtime });
+        add("note", d.text ? w("stopped") + " " + d.text : w("stopped"), { runtime });
     else if (d.ok)
-        add("agent", d.text || "(no answer)", { runtime });
+        add("agent", d.text || w("noAnswer"), { runtime });
     else
-        add("error", d.error || d.text || "The turn failed.", { runtime });
+        add("error", d.error || d.text || w("didntFinish"), { runtime });
     save();
     setBusy(false);
 }
@@ -276,7 +336,7 @@ async function stop() {
         return;
     const turn = state.running?.turn;
     const button = $("chat-stop", HTMLButtonElement);
-    status("Stopping…");
+    status(w("stopping"));
     button.disabled = true;
     try {
         if (turn)
@@ -285,7 +345,7 @@ async function stop() {
             controller?.abort();
     }
     catch (err) {
-        status("Couldn't stop: " + errorMessage(err));
+        status(w("cantStop") + errorMessage(err));
     }
     finally {
         button.disabled = false;
@@ -310,6 +370,17 @@ export function chatShown() {
 }
 export function setupChat(opts) {
     isStopped = opts.isStopped;
+    for (const [id, key] of [
+        ["chat-new", "newConversation"],
+        ["chat-send", "send"],
+        ["chat-stop", "stop"],
+    ]) {
+        $(id).setAttribute("aria-label", w(key));
+        $(id).title = w(key);
+    }
+    $("chat-input-label").textContent = w("message");
+    $("runtime-picker").setAttribute("aria-label", w("agent"));
+    $("chat-title").textContent = w("chat");
     $("chat-send").append(icon(icons.send));
     $("chat-stop").append(icon(icons.stop));
     $("chat-new").append(icon(icons.newChat));
@@ -321,7 +392,7 @@ export function setupChat(opts) {
     $("chat-new").addEventListener("click", () => {
         if (busy)
             return;
-        state = { runtime: state.runtime, sessions: {}, messages: [], running: null };
+        state = { runtime: state.runtime, sessions: {}, messages: [], running: null, asks: [] };
         save();
         renderMessages();
         $("chat-input").focus();

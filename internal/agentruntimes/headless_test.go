@@ -48,6 +48,29 @@ func TestHeadlessArguments(t *testing.T) {
 	}
 }
 
+// The shell's own chat is the person's own harness: nothing of theirs is kept
+// out, and Claude Code's permission questions go to the shell's tool.
+func TestOwnHarness(t *testing.T) {
+	files := t.TempDir()
+	h := Headless{Runtime: "claude-code", MCPURL: "http://127.0.0.1:1/mcp/turn/k", Own: true, PermissionTool: "mcp__webapps-shell__permission"}
+	args, err := h.args(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-p", "--output-format", "stream-json", "--verbose", "--mcp-config", filepath.Join(files, "mcp.json"),
+		"--permission-prompt-tool", "mcp__webapps-shell__permission"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("claude: %q", args)
+	}
+	h.Runtime, h.PermissionTool = "codex", ""
+	args, _ = h.args(files)
+	want = []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps-shell.url=http://127.0.0.1:1/mcp/turn/k",
+		"-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve", "-"}
+	if !slices.Equal(args, want) {
+		t.Fatalf("codex: %q", args)
+	}
+}
+
 // A model or session is a plain id: one a runtime would read as a flag, or
 // cmd.exe as a command, is refused; and so is any argument cmd.exe would read
 // when the runtime is a .cmd.

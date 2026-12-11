@@ -93,6 +93,8 @@ function route(): void {
     }
   }
   view = v;
+  // Back on the home: the apps as they are now, one an agent installed meanwhile too.
+  if (v.kind === "home" && appsLoaded) void loadApps();
   $("home").hidden = v.kind !== "home";
   $("settings").hidden = v.kind !== "settings";
   if (v.kind === "panes") stage?.show(v);
@@ -238,7 +240,7 @@ async function loadApps(): Promise<void> {
 
 // -------------------------------------------------------------- activity ---
 
-const KIND_LABEL: Record<string, string> = { turn: w("kindTurn"), decision: w("kindDecision"), call: w("kindCall") };
+const KIND_LABEL: Record<string, string> = { turn: w("kindTurn"), decision: w("kindDecision"), call: w("kindCall"), app: w("kindApp") };
 let activityTimer = 0;
 let activityBusy = false;
 

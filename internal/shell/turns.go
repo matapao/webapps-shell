@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -258,10 +257,17 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		return
 	}
 	origin := &graph.Origin{App: spec.App, Folder: spec.Folder, Turn: t.ID}
-	if spec.App == "shell" {
-		// The shell's own chat: the shell's own tools, none of an app's, each
-		// asking the person first.
-		t.spec.Tools = ts.shellTools()
+	// The shell's own chat is the person's own Claude Code or Codex, as they set it up: none of the graph's tools
+	// (an app's are its own turns'), the shell's own (appTools), and Claude Code's permission questions asked of
+	// the person in the chat.
+	own := spec.App == "shell"
+	permissionTool := ""
+	if own {
+		t.spec.Tools = nil
+		if spec.Runtime == "claude-code" {
+			t.spec.Functions = append(t.spec.Functions, permissionFunc)
+			permissionTool = "mcp__webapps-shell__" + permissionFunc.Name
+		}
 	}
 	exposed, unavailable := ts.exposed(t)
 	turnEvent := map[string]any{"turn": t.ID}
@@ -274,7 +280,11 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		turnEvent["unavailable"] = unavailable
 	}
 	t.emit("turn", turnEvent)
-	key, stop := ts.serve(ts.server(t, origin, exposed, ""))
+	srv := ts.server(t, origin, exposed, "")
+	if own {
+		ts.s.addAppTools(srv) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+	}
+	key, stop := ts.serve(srv)
 	defer stop()
 	url := "http://" + ts.s.addr + "/mcp/turn/" + key
 	prompt := spec.Prompt
@@ -288,6 +298,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	}
 	res := agentruntimes.Headless{Runtime: spec.Runtime, Dir: dir, Prompt: prompt, Instructions: spec.Instructions,
 		Session: map[bool]string{true: "", false: spec.Session}[spec.Folder == "none"], Model: spec.Model, MCPURL: url,
+		Own: own, PermissionTool: permissionTool,
 		OnSession: func(id string) {
 			if spec.Folder != "none" {
 				t.emit("session", map[string]any{"session": id})
@@ -327,21 +338,13 @@ func (ts *turns) exposed(t *turn) (map[string]bool, []string) {
 	return out, missing
 }
 
-// shellTools are the graph's nodes no app brought, for the shell's chat,
-// each asking first: an app's tools are its own turns' alone.
-func (ts *turns) shellTools() []json.RawMessage {
-	g := ts.s.g
-	names := g.Names()
-	sort.Strings(names)
-	var out []json.RawMessage
-	for _, name := range names {
-		if n := g.Node(name); n != nil && g.AppOf(n) == "" {
-			b, _ := json.Marshal(map[string]string{"name": name, "mode": "ask"})
-			out = append(out, b)
-		}
-	}
-	return out
-}
+// permissionFunc answers Claude Code's permission questions in the shell's
+// chat (--permission-prompt-tool): the page asks the person, and answers
+// {"behavior": "allow", "updatedInput": …} or {"behavior": "deny", "message": …}.
+var permissionFunc = funcSpec{Name: "permission", Description: "Asks the person whether a tool may run.",
+	Input: map[string]any{"type": "object", "properties": map[string]any{
+		"tool_name": strProp("The tool"), "input": map[string]any{"type": "object", "description": "Its input"},
+	}, "required": []string{"tool_name", "input"}}}
 
 // maxWait is the longest a turn's tool call waits for the person, in
 // seconds: under the 300 an agent's harness waits on a quiet tool (Claude

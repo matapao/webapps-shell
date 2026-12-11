@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -586,37 +587,133 @@ func TestShellConnectionDiscoveredOnce(t *testing.T) {
 	}
 }
 
-// The shell's chat is given the shell's own tools and none of an app's: not
-// those its graph added, nor its connections' calls, nor what they found.
-func TestShellChatSeesNoAppTool(t *testing.T) {
-	srv := mcpStandIn()
-	t.Cleanup(srv.Close)
+// The shell's chat is the person's own Claude Code, as they set it up: none
+// of their servers or settings kept out, none of the graph's tools, the
+// shell's own (an app installed from a folder, live on the home), and its
+// permission questions asked of the person in the chat.
+func TestShellChatIsTheirOwnAgent(t *testing.T) {
+	out := standIn(t)
 	e := newShell(t)
-	g := e.s.g
-	if _, err := g.PutNode("clock_now", &graph.Node{Description: "The time."}, ""); err != nil {
+	if _, err := e.s.g.PutNode("clock_now", &graph.Node{Description: "The time."}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if res, body := e.do("POST", "/shell/connections", `{"app":"demo","id":"srv","kind":"mcp","url":"`+srv.URL+`","enabled":true}`, nil); res.StatusCode != 200 {
-		t.Fatalf("add: %d %s", res.StatusCode, body)
+	spec := `{"app":"shell","runtime":"claude-code","prompt":"Make me an app","folder":"chat"}`
+	req, err := http.NewRequestWithContext(t.Context(), "POST", e.base+"/shell/turns", strings.NewReader(spec))
+	if err != nil {
+		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for len(g.Names()) < 5 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond) // the server's tools, as they are found
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("start: %v %v", err, res)
 	}
-	if len(g.Names()) < 5 {
-		t.Fatalf("the server's tools weren't found: %v", g.Names())
+	defer func() { _ = res.Body.Close() }()
+	ch := make(chan sse, 64)
+	go readEvents(res.Body, ch)
+	waitFile(t, filepath.Join(out, "ready"))
+	args := waitFile(t, filepath.Join(out, "args"))
+	if !strings.Contains(args, "--mcp-config") || !strings.Contains(args, "--permission-prompt-tool\nmcp__webapps-shell__permission") {
+		t.Fatalf("args:\n%s", args)
 	}
-	var got []string
-	for _, raw := range e.s.turns.shellTools() {
-		var u struct{ Name, Mode string }
-		_ = json.Unmarshal(raw, &u)
-		if u.Mode != "ask" {
-			t.Fatalf("a chat tool that doesn't ask: %s", raw)
+	for _, not := range []string{"--strict-mcp-config", "--allowedTools", "--permission-mode"} {
+		if strings.Contains(args, not) {
+			t.Fatalf("args have %q:\n%s", not, args)
 		}
-		got = append(got, u.Name)
 	}
-	if strings.Join(got, ",") != "clock_now" {
-		t.Fatalf("the chat's tools: %v of %v", got, g.Names())
+
+	var cfg struct {
+		MCPServers map[string]struct{ URL string } `json:"mcpServers"`
+	}
+	_ = json.Unmarshal([]byte(waitFile(t, filepath.Join(out, "mcp.json"))), &cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := mcp.NewClient(&mcp.Implementation{Name: "stand-in", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: cfg.MCPServers["webapps-shell"].URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	tools, err := c.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, tool := range tools.Tools {
+		names = append(names, tool.Name)
+	}
+	slices.Sort(names)
+	if strings.Join(names, ",") != "install_app,list_apps,permission" {
+		t.Fatalf("the chat's tools: %v", names)
+	}
+
+	// An app it made, installed from its folder: on the home at once.
+	src := t.TempDir()
+	for name, body := range map[string]string{"app.json": `{"id":"notes","name":"Notes","version":"0.1.0"}`, "index.html": "<p>notes</p>"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "install_app", Arguments: map[string]any{"folder": src}})
+	if err != nil || r.IsError || !strings.Contains(textOf(r), "Installed Notes 0.1.0") {
+		t.Fatalf("install: %v %q", err, textOf(r))
+	}
+	if _, b := e.do("GET", "/shell/apps", "", nil); !strings.Contains(b, `"id":"notes"`) {
+		t.Fatalf("apps: %s", b)
+	}
+	if r, _ := c.CallTool(ctx, &mcp.CallToolParams{Name: "install_app", Arguments: map[string]any{"folder": "relative"}}); !r.IsError {
+		t.Fatalf("a relative folder installed: %q", textOf(r))
+	}
+
+	// Its permission question: the person answers it in the chat.
+	got := make(chan *mcp.CallToolResult, 1)
+	go func() {
+		r, _ := c.CallTool(ctx, &mcp.CallToolParams{Name: "permission", Arguments: map[string]any{"tool_name": "Bash", "input": map[string]any{"command": "ls"}}})
+		got <- r
+	}()
+	call := next(t, ch, "call")
+	if call.data["name"] != "permission" {
+		t.Fatalf("call: %v", call.data)
+	}
+	answer := fmt.Sprintf(`{"id":%q,"result":{"behavior":"allow","updatedInput":{"command":"ls"}}}`, call.data["id"])
+	if res, _ := e.do("POST", "/shell/turns/answer", answer, nil); res.StatusCode != 204 {
+		t.Fatalf("answer: %d", res.StatusCode)
+	}
+	if r := <-got; textOf(r) != `{"behavior":"allow","updatedInput":{"command":"ls"}}` {
+		t.Fatalf("permission: %q", textOf(r))
+	}
+
+	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Made it"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if done := next(t, ch, "done"); done.data["ok"] != true {
+		t.Fatalf("done: %v", done.data)
+	}
+}
+
+// No app may be the shell's own: its chat is the person's own agent.
+func TestNoAppIsTheShell(t *testing.T) {
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "app.json"), []byte(`{"id":"shell","name":"Mine now"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(t.TempDir(), src); err == nil {
+		t.Fatal(`an app installed as "shell"`)
+	}
+}
+
+// A Claude Code or Codex the person adds the shell to (/mcp) has the shell's
+// own tools beside the graph's.
+func TestOwnToolsAtMCP(t *testing.T) {
+	e := newShell(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := mcp.NewClient(&mcp.Implementation{Name: "stand-in", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: e.base + "/mcp"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	r, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "list_apps"})
+	if err != nil || r.IsError || !strings.Contains(textOf(r), "demo: Demo 1.0.0") {
+		t.Fatalf("list_apps: %v %q", err, textOf(r))
 	}
 }
 

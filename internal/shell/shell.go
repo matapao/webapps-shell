@@ -67,7 +67,7 @@ type shell struct {
 // activity is one thing that happened, for the person.
 type activity struct {
 	At     time.Time `json:"at"`
-	Kind   string    `json:"kind"` // turn | decision | call
+	Kind   string    `json:"kind"` // turn | decision | call | app
 	App    string    `json:"app,omitempty"`
 	Folder string    `json:"folder,omitempty"`
 	Text   string    `json:"text"`
@@ -75,12 +75,13 @@ type activity struct {
 
 // AppInfo is an installed app, as its app.json says.
 type AppInfo struct {
-	ID      string      `json:"id"`
-	Name    string      `json:"name"`
-	Version string      `json:"version,omitempty"`
-	Icon    string      `json:"icon,omitempty"`
-	URL     string      `json:"url"`
-	Graph   *graph.File `json:"graph,omitempty"`
+	ID          string      `json:"id"`
+	Name        string      `json:"name"`
+	Version     string      `json:"version,omitempty"`
+	Description string      `json:"description,omitempty"`
+	Icon        string      `json:"icon,omitempty"`
+	URL         string      `json:"url"`
+	Graph       *graph.File `json:"graph,omitempty"`
 	// HTTPS: the addresses the app's page may reach through the shell, each
 	// one exact address and method, by the app's name for it.
 	HTTPS []Grant `json:"https,omitempty"`
@@ -134,6 +135,7 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 		return nil, err
 	}
 	s.turns = newTurns(ctx, s)
+	s.addAppTools(srv) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 	srv.OnDecision(s.heard)
 	for _, app := range s.Apps() {
 		if err := s.placeApp(app); err != nil { //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
@@ -218,6 +220,9 @@ func readApp(dir string) (AppInfo, error) {
 	}
 	if !appID.MatchString(app.ID) {
 		return app, fmt.Errorf("app.json: id %q must be lowercase letters, digits and dashes", app.ID)
+	}
+	if app.ID == "shell" { // the shell's own: its chat is the person's own agent
+		return app, errors.New(`app.json: the id "shell" is WebApps' own`)
 	}
 	if app.Name == "" {
 		app.Name = app.ID

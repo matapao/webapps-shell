@@ -1611,3 +1611,44 @@ body.resizing .app-frame {
     outline-color: Highlight;
   }
 }
+
+/* --------------------------------------------------- the agent's asks --- */
+
+/* The agent's own permission question, in the conversation: what it wants to do, and the person's Allow or Deny. */
+.ask-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 4px 0 12px;
+  padding: 14px 16px;
+  background: linear-gradient(120deg, var(--accent-soft), var(--surface) 80%);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+
+.ask-title {
+  font-weight: 600;
+}
+
+.ask-detail {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px 10px;
+  background: var(--surface-3);
+  border-radius: var(--radius-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ask-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ask-actions .button {
+  min-height: 40px;
+  padding: 0 18px;
+  font-size: 14px;
+}

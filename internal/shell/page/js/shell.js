@@ -72,6 +72,9 @@ function route() {
         }
     }
     view = v;
+    // Back on the home: the apps as they are now, one an agent installed meanwhile too.
+    if (v.kind === "home" && appsLoaded)
+        void loadApps();
     $("home").hidden = v.kind !== "home";
     $("settings").hidden = v.kind !== "settings";
     if (v.kind === "panes")
@@ -210,7 +213,7 @@ async function loadApps() {
     route();
 }
 // -------------------------------------------------------------- activity ---
-const KIND_LABEL = { turn: w("kindTurn"), decision: w("kindDecision"), call: w("kindCall") };
+const KIND_LABEL = { turn: w("kindTurn"), decision: w("kindDecision"), call: w("kindCall"), app: w("kindApp") };
 let activityTimer = 0;
 let activityBusy = false;
 async function pollActivity() {

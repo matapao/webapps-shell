@@ -108,32 +108,45 @@ type boxStore struct {
 	fixed     []*graph.Rule // from the graph file
 	rules     []*graph.Rule // added by approvers
 	rulesFile string
-	log       *json.Encoder     // the decision log, when kept
+	log       string            // the decision log's file, when kept
 	instance  string            // which server run wrote a log line; item ids restart with each run
 	decided   func(BoxItem)     // told of each decision as it is made
 	onDeliver map[string]func() // inbox item -> what delivering it commits
 }
 
 // KeepLog appends every decision and rule change to file, one JSON object per
-// line. Nothing is ever rewritten, so it serves as the audit trail.
+// line. Nothing is ever rewritten, so it serves as the audit trail. The file is
+// opened for each line, so it is never held open between decisions.
 func (b *boxStore) KeepLog(file string) error {
-	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // the log file the shell's owner named
-	if err != nil {
+	if err := appendLine(file, nil); err != nil {
 		return err
 	}
 	b.mu.Lock()
-	b.log = json.NewEncoder(f)
+	b.log = file
 	b.mu.Unlock()
 	return nil
 }
 
 // record writes one event to the log; the caller holds the lock.
 func (b *boxStore) record(event string, v map[string]any) {
-	if b.log == nil {
+	if b.log == "" {
 		return
 	}
 	v["time"], v["event"], v["server"] = time.Now().UTC().Format(time.RFC3339Nano), event, b.instance
-	_ = b.log.Encode(v)
+	_ = appendLine(b.log, v)
+}
+
+// appendLine appends v to file as one line of JSON, creating the file; with v
+// nil it only makes sure the file can be written.
+func appendLine(file string, v any) error {
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // the log file the shell's owner named
+	if err != nil {
+		return err
+	}
+	if v != nil {
+		err = json.NewEncoder(f).Encode(v)
+	}
+	return errors.Join(err, f.Close())
 }
 
 func newBoxStore(fixed []graph.Rule) (*boxStore, error) {

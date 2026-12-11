@@ -103,6 +103,7 @@ build_macos() {
 build_windows() {
 	local stage="$WORK/win" arch goarch
 	mkdir -p "$stage/out"
+	chmod a+rwx "$stage/out" # the image runs Inno Setup as a user of its own, which writes the setups here
 	if [ -f "$WORK/icon-square.png" ]; then
 		for s in 16 24 32 48 64 256; do png "$WORK/icon-square.png" "$s" "$WORK/ico-$s.png"; done
 		make_ico "$stage/webapps-shell.ico" "$WORK"/ico-{16,24,32,48,64,256}.png
@@ -116,8 +117,6 @@ build_windows() {
 		mkdir -p "$stage/$arch"
 		gobuild windows "$goarch" "$stage/$arch/webapps-shell.exe"
 		cp "$stage/webapps-shell.ico" "$stage/$arch/"
-		# The image runs Inno Setup as a user of its own, which writes the setup into out/.
-		chmod -R a+rwX "$stage"
 		docker run --rm --platform linux/amd64 -v "$stage:/work" -w /work "$INNO_IMAGE" \
 			/Qp "/DArch=$arch" "/DVersion=$VERSION" "/DStage=$arch" webapps-shell.iss
 	done

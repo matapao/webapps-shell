@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -742,8 +743,7 @@ func TestRules(t *testing.T) {
 	if r.ID != "r-5" {
 		t.Fatalf("rule ids restart: %s", r.ID)
 	}
-	info, _ := os.Stat(file)
-	if info.Mode().Perm() != 0o600 {
+	if info, _ := os.Stat(file); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 { // Windows keeps no such mode
 		t.Fatalf("rules file mode %v", info.Mode())
 	}
 }

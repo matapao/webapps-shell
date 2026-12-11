@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -26,6 +27,9 @@ func must(t *testing.T, text, what string) {
 // An agent runtime behind a node: found on PATH, given the prompt on stdin,
 // in the mode and folder the approver saw. A stand-in "claude" plays it.
 func TestRuntimeBehindANode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in runtime is a shell script")
+	}
 	dir := t.TempDir()
 	script := "#!/bin/sh\necho \"args: $*\"\necho \"cwd: $(pwd)\"\necho \"prompt: $(cat)\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o755); err != nil { //nolint:gosec // the stand-in harness must be executable

@@ -1652,3 +1652,86 @@ body.resizing .app-frame {
   padding: 0 18px;
   font-size: 14px;
 }
+
+/* Remote devices (remote.ts) */
+.remote-apps,
+.remote-devices {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remote-app {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.remote-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 16px 6px;
+}
+
+.remote-body > .button {
+  align-self: flex-start;
+}
+
+.remote-code {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: center;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.remote-code img {
+  image-rendering: pixelated;
+  background: #fff;
+  border-radius: 6px;
+}
+
+.remote-code > span {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 18ch;
+}
+
+.remote-letters {
+  font-size: 28px;
+  letter-spacing: 0.2em;
+}
+
+.remote-device {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.remote-device.waiting {
+  border-color: var(--border-strong);
+}
+
+.remote-device-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.remote-device-actions {
+  display: flex;
+  gap: 8px;
+}

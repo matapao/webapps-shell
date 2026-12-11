@@ -99,6 +99,17 @@ func (s *shell) guard(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// personal is h for the person alone: an app is told there is no such page.
+func (s *shell) personal(h http.HandlerFunc) http.HandlerFunc {
+	return s.guard(func(w http.ResponseWriter, r *http.Request) {
+		if callerOf(r) != "" {
+			http.NotFound(w, r)
+			return
+		}
+		h(w, r)
+	})
+}
+
 // callerOf is who a guarded request is from: "" for the person.
 func callerOf(r *http.Request) string {
 	app, _ := r.Context().Value(callerKey{}).(string)

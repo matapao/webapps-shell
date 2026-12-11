@@ -1,0 +1,227 @@
+package tunnel
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+)
+
+// hub is a NATS server on 127.0.0.1 for one test, and a client of it.
+func hub(t *testing.T) func() *nats.Conn {
+	t.Helper()
+	s, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go s.Start()
+	if !s.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats server not ready")
+	}
+	t.Cleanup(s.Shutdown)
+	return func() *nats.Conn {
+		nc, err := nats.Connect(s.ClientURL())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(nc.Close)
+		return nc
+	}
+}
+
+// selfSigned is a certificate for name, and a pool that trusts it.
+func selfSigned(t *testing.T, name string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := x509.ParseCertificate(der)
+	pool := x509.NewCertPool()
+	pool.AddCert(c)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pool
+}
+
+// A device's HTTPS reaches the host's server through the tunnel whole, with a
+// post-quantum hybrid key exchange, and nothing on the subjects is plaintext.
+func TestHTTPSThroughTunnel(t *testing.T) {
+	connect := hub(t)
+	host, gw, spy := connect(), connect(), connect()
+	const name, secret = "app--h1.example.test", "the page only the host and the device read"
+
+	var mu sync.Mutex
+	var seen bytes.Buffer
+	if _, err := spy.Subscribe("tunnel.>", func(m *nats.Msg) { mu.Lock(); seen.Write(m.Data); mu.Unlock() }); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := Listen(host, "h1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, pool := selfSigned(t, name)
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, secret+strings.Repeat(".", 100_000)) // more than a chunk
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		_ = srv.Serve(tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}))
+	}()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var curve tls.CurveID
+	client := &http.Client{Transport: &http.Transport{
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			c, err := Dial(ctx, gw, "h1")
+			if err != nil {
+				return nil, err
+			}
+			tc := tls.Client(c, &tls.Config{ServerName: name, RootCAs: pool, MinVersion: tls.VersionTLS13})
+			if err := tc.HandshakeContext(ctx); err != nil {
+				return nil, err
+			}
+			curve = tc.ConnectionState().CurveID
+			return tc, nil
+		},
+	}}
+	t.Cleanup(client.CloseIdleConnections)
+	for i := range 3 { // a kept connection, used again
+		req, _ := http.NewRequestWithContext(context.Background(), "GET", "https://"+name+"/", nil)
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("get %d: %v", i, err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if !strings.HasPrefix(string(body), secret) || len(body) != len(secret)+100_000 {
+			t.Fatalf("get %d: body of %d bytes", i, len(body))
+		}
+	}
+	if curve != tls.X25519MLKEM768 {
+		t.Errorf("key exchange %v, want X25519MLKEM768", curve)
+	}
+	_ = spy.Flush()
+	mu.Lock()
+	defer mu.Unlock()
+	if seen.Len() < 100_000 {
+		t.Fatalf("the spy saw %d bytes: the stream didn't go over the subjects", seen.Len())
+	}
+	if bytes.Contains(seen.Bytes(), []byte(secret)) || bytes.Contains(seen.Bytes(), []byte("GET /")) {
+		t.Fatal("plaintext on the subjects")
+	}
+}
+
+// A host refuses an open it can't read; a host nobody serves gives no stream.
+func TestDialRefused(t *testing.T) {
+	connect := hub(t)
+	gw := connect()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := Dial(ctx, gw, "nobody"); err == nil {
+		t.Fatal("a stream to a host that isn't there")
+	}
+	host := connect()
+	if _, err := Listen(host, "h2"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := gw.Request("tunnel.h2.open", []byte("../x"), 2*time.Second)
+	if err != nil || string(res.Data) != "bad open" {
+		t.Fatalf("bad open answered %v %v", res, err)
+	}
+}
+
+// A device's TLS to the gateway's address reaches the host its name routes to,
+// whatever its case; a name with no route gets nothing.
+func TestGateway(t *testing.T) {
+	connect := hub(t)
+	host, gwc := connect(), connect()
+	const fixed = "gw.example.test"
+	ln, err := Listen(host, "h3h3h3h3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), DNSNames: []string{fixed, "other.example.test"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	leaf, _ := x509.ParseCertificate(der)
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	var hostsMu sync.Mutex
+	var hosts []string
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hostsMu.Lock()
+			hosts = append(hosts, r.Host)
+			hostsMu.Unlock()
+			_, _ = io.WriteString(w, "ok")
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		_ = srv.Serve(tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}))
+	}()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	pub, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() {
+		_ = Gateway(ctx, pub, gwc, map[string]string{fixed: "h3h3h3h3"})
+	}()
+	get := func(name string) (string, error) {
+		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", pub.Addr().String())
+			},
+		}}
+		defer client.CloseIdleConnections()
+		req, _ := http.NewRequestWithContext(context.Background(), "GET", "https://"+name+"/", nil)
+		res, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = res.Body.Close() }()
+		b, err := io.ReadAll(res.Body)
+		return string(b), err
+	}
+	for _, name := range []string{fixed, "GW.example.test"} {
+		if body, err := get(name); err != nil || body != "ok" {
+			t.Errorf("%s: %q %v", name, body, err)
+		}
+	}
+	hostsMu.Lock()
+	if strings.Join(hosts, " ") != fixed+" GW.example.test" {
+		t.Errorf("the host was asked for %v", hosts)
+	}
+	hostsMu.Unlock()
+	if body, err := get("other.example.test"); err == nil {
+		t.Errorf("a name with no route was answered: %q", body)
+	}
+}

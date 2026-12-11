@@ -248,18 +248,10 @@ func exists(p string) bool {
 
 // nameRoutes: the person's alone, never an app's.
 func (s *shell) nameRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /shell/name", s.guard(func(w http.ResponseWriter, r *http.Request) {
-		if callerOf(r) != "" {
-			http.NotFound(w, r)
-			return
-		}
+	mux.HandleFunc("GET /shell/name", s.personal(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"name": s.namer.Name(), "named": s.namer.Named()})
 	}))
-	mux.HandleFunc("PUT /shell/name", s.guard(func(w http.ResponseWriter, r *http.Request) {
-		if callerOf(r) != "" {
-			http.NotFound(w, r)
-			return
-		}
+	mux.HandleFunc("PUT /shell/name", s.personal(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Name string `json:"name"`
 		}

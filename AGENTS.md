@@ -38,13 +38,15 @@ Stop it afterwards.
 - `internal/graph`: the tools and the services behind them.
 - `internal/agentruntimes`: Claude Code and Codex, and how a turn runs one.
 - `internal/gates`: the MCP server, and the outbox, inbox and rules every call goes through.
-- `internal/shell`: the server, apps, turns, connections, sign-in, the name, and the page.
+- `internal/shell`: the server, apps, turns, connections, sign-in, the name, remote devices, and the page.
+- `internal/tunnel`: a byte stream over NATS subjects, and the gateway that passes a device's TLS to its host unread.
 - `ui/`: the page's TypeScript, built into `internal/shell/page/js/` (committed).
 - `installers/`: every installer installs WebApps, or updates the one there; an app's carries the app.
 
 ## Rules
 
-- Only the standard library and the MCP Go SDK; the page uses no library.
+- Only the standard library and the MCP Go SDK; for remote devices also NATS's Go client (with its jwt and nkeys),
+  `golang.org/x/crypto` (ACME) and `rsc.io/qr` (nats-server in tests only). The page uses no library.
 - An app's turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. The chat is
   the person's own Claude Code or Codex as they set it up, with the shell's MCP server added. No sandbox,
   permission mode or wrapper of a harness.
@@ -57,4 +59,4 @@ Stop it afterwards.
 ## Don't
 
 - Push, tag, release or change GitHub's settings: that is the owner's.
-- Add a dependency, hand-edit `internal/shell/page/js/`, or add a `//nolint` without the linter's name and why.
+- Add a dependency beyond those above, hand-edit `internal/shell/page/js/`, or add a `//nolint` without the linter's name and why.

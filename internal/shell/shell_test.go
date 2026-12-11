@@ -28,6 +28,7 @@ type shellEnv struct {
 	base  string
 	token string
 	data  string
+	h     http.Handler // the shell's own handler, as Serve makes it
 }
 
 // newShell serves a shell on a data folder of its own, with one app
@@ -76,11 +77,12 @@ func newShell(t *testing.T) *shellEnv {
 	mux := http.NewServeMux()
 	a.Routes(mux)
 	s.Routes(mux)
+	s.remoteRoutes(mux)
 	srv.Config.Handler = s.hosts(mux)
 	srv.Start()
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { stop(); s.turns.running.Wait() })
-	return &shellEnv{t: t, s: s, base: srv.URL, token: "shell-token", data: data}
+	return &shellEnv{t: t, s: s, base: srv.URL, token: "shell-token", data: data, h: srv.Config.Handler}
 }
 
 func obj(props ...string) map[string]any {

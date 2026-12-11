@@ -1,0 +1,31 @@
+# The gateway for remote devices: devices' TLS passes through unread (raw TCP, no Fly TLS) to the host each name
+# routes to, over the hub's subjects. It keeps nothing. Raw TCP on 443 needs addresses of the app's own: a dedicated
+# IPv4 and the free IPv6, not the shared IPv4.
+app = "nfabric-gw"
+primary_region = "arn"
+kill_timeout = 10
+
+[processes]
+  app = "-listen :8443 -hub nats://nfabric-hub.internal:4222 -creds /etc/gateway/gateway.creds -route nfabric-gw.fly.dev=b71q8ezk"
+
+[[services]]
+  internal_port = 8443
+  protocol = "tcp"
+  processes = ["app"]
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+  [[services.ports]]
+    port = 443
+  [services.concurrency]
+    type = "connections"
+    soft_limit = 2000
+    hard_limit = 4000
+
+[[files]]
+  guest_path = "/etc/gateway/gateway.creds"
+  secret_name = "GATEWAY_CREDS"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

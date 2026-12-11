@@ -28,6 +28,17 @@ webapps-shell install ./some-app    # add an app
 webapps-shell runtimes              # which agents are installed and signed in
 ```
 
+### Remote devices
+
+Another device can use an app from anywhere, in its browser: turn the app on in **Settings → Remote devices**, add
+the device with its one-time code (a QR), and approve it there. The device's TLS ends here, on this computer; a public
+gateway passes its bytes over a NATS hub without reading them, and nothing is kept on the way.
+
+```sh
+webapps-shell remote join -hub wss://HUB -creds this-shell.creds -name NAME=APP  # the name the app is reached by
+webapps-shell gateway -hub nats://HUB -creds gateway.creds -route NAME=HOST       # the public gateway (gateway/)
+```
+
 ## Make an app
 
 Ask for one in the chat, or in the Claude Code or Codex you already use once WebApps is added to it:

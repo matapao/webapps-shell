@@ -6,6 +6,8 @@
 //	webapps-shell install ./some-app    install a folder with its app.json
 //	webapps-shell serve                 serve in the foreground
 //	webapps-shell runtimes              which agents are installed and signed in
+//	webapps-shell remote join ...       reach apps from remote devices, through a hub
+//	webapps-shell gateway               pass remote devices' TLS to their hosts (run on a public server)
 package main
 
 import (
@@ -13,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -20,6 +23,8 @@ import (
 
 	"github.com/matapao/webapps-shell/internal/agentruntimes"
 	"github.com/matapao/webapps-shell/internal/shell"
+	"github.com/matapao/webapps-shell/internal/tunnel"
+	"github.com/nats-io/nats.go"
 )
 
 func main() {
@@ -68,12 +73,25 @@ func main() {
 		}
 		fmt.Printf("installed %s %s (restart the shell to add its graph)\n", app.Name, app.Version)
 		return
+	case "remote":
+		if len(args) == 0 || args[0] != "join" {
+			log.Fatal("usage: webapps-shell remote join -hub URL -creds FILE [-name NAME=APP] [-domain D] [-acme URL] [-cert F -key F]")
+		}
+		if err := remoteJoin(args[1:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	case "gateway":
+		if err := gateway(args); err != nil {
+			log.Fatal(err)
+		}
+		return
 	case "serve":
 		if err := agentruntimes.UseLoginPath(context.Background()); err != nil { // before anything finds or starts a runtime
 			log.Print(err)
 		}
 	default:
-		log.Fatalf("unknown command %q: serve, open, install or runtimes", cmd) //nolint:gosec // %q quotes the word, so it can't forge a line
+		log.Fatalf("unknown command %q: serve, open, install, runtimes, remote or gateway", cmd) //nolint:gosec // %q quotes the word, so it can't forge a line
 	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	var o shell.Options
@@ -112,4 +130,66 @@ func reorder(args []string) []string {
 		rest = append(rest, args[i])
 	}
 	return append(flags, rest...)
+}
+
+// pairs is a flag given again for each name=value, kept by its lower-case name.
+func pairs(fs *flag.FlagSet, flag, usage string, m map[string]string) {
+	fs.Func(flag, usage, func(v string) error {
+		name, value, ok := strings.Cut(v, "=")
+		if !ok || name == "" || value == "" {
+			return fmt.Errorf("want name=value, not %q", v)
+		}
+		m[strings.ToLower(name)] = value
+		return nil
+	})
+}
+
+// gateway serves remote devices on a public address: each device's TLS goes,
+// unread, to the host its name routes to, over the hub's subjects.
+func gateway(args []string) error {
+	fs := flag.NewFlagSet("gateway", flag.ExitOnError)
+	listen := fs.String("listen", ":443", "the public address devices connect to")
+	hub := fs.String("hub", "", "the NATS hub's URL")
+	creds := fs.String("creds", "", "the gateway's NATS credentials file")
+	routes := map[string]string{}
+	pairs(fs, "route", "NAME=HOST: a name and the host it routes to (again for more)", routes)
+	_ = fs.Parse(reorder(args))
+	if *hub == "" || *creds == "" || len(routes) == 0 {
+		return fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE -route NAME=HOST [-listen :443]")
+	}
+	nc, err := nats.Connect(*hub, nats.UserCredentials(*creds), nats.CustomInboxPrefix("_INBOX.gateway"),
+		nats.MaxReconnects(-1), nats.Name("gateway"), nats.RetryOnFailedConnect(true))
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", *listen)
+	if err != nil {
+		return err
+	}
+	log.Printf("gateway on %s: %d names", *listen, len(routes))
+	return tunnel.Gateway(ctx, ln, nc, routes)
+}
+
+// remoteJoin keeps the hub and this shell's credentials, for remote devices.
+func remoteJoin(args []string) error {
+	fs := flag.NewFlagSet("remote join", flag.ExitOnError)
+	data := fs.String("data", shell.DefaultData(), "the shell's data folder")
+	creds := fs.String("creds", "", "this shell's NATS credentials file (its user is its name at the hub)")
+	var conf shell.RemoteConf
+	fs.StringVar(&conf.Hub, "hub", "", "the NATS hub's URL")
+	conf.Names = map[string]string{}
+	pairs(fs, "name", "NAME=APP: the name an app is reached by (again for more)", conf.Names)
+	_ = fs.Parse(reorder(args))
+	if conf.Hub == "" || *creds == "" || len(conf.Names) == 0 {
+		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE -name NAME=APP [-data D]")
+	}
+	got, err := shell.RemoteJoin(*data, conf, *creds)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("joined %s as %s; restart the shell, then turn remote devices on for an app\n", got.Hub, got.Host)
+	return nil
 }

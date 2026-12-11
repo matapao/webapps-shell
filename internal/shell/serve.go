@@ -85,6 +85,14 @@ func Serve(ctx context.Context, o Options) error {
 	mux := http.NewServeMux()
 	srv.Routes(mux)
 	s.Routes(mux)
+	s.remoteRoutes(mux)
+	if s.remote != nil { // the hub, however slow, never holds the shell up
+		go func() {
+			if err := s.remote.start(ctx, s.hosts(mux)); err != nil {
+				log.Printf("remote devices not started: %v", err)
+			}
+		}()
+	}
 	done := make(chan error, 2)
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", o.Addr)
 	if err != nil {

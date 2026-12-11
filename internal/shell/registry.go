@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -172,11 +173,27 @@ func (r *registry) save() error {
 	if err != nil {
 		return err
 	}
-	tmp := r.file + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	return writeAtomic(r.file, b)
+}
+
+// writeAtomic writes a file whole or not at all: a crash midway leaves the one
+// before. CreateTemp makes it 0600.
+func writeAtomic(file string, b []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(file), "."+filepath.Base(file)+"-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, r.file)
+	_, err = tmp.Write(b)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), file)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // place puts a connection's client and nodes in the graph, and starts an MCP

@@ -1,0 +1,6 @@
+# The gateway image (gateway/Dockerfile) needs only the Go sources.
+*
+!go.mod
+!go.sum
+!main.go
+!internal

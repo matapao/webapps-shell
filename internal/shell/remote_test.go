@@ -1,0 +1,349 @@
+package shell
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/matapao/webapps-shell/internal/tunnel"
+	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
+)
+
+const remoteName = "gw.example.test"
+
+// remoteEnv is a shell joined to a hub on 127.0.0.1, with a gateway in front,
+// and a device's browser that reaches the gateway by remoteName.
+type remoteEnv struct {
+	*shellEnv
+	device *http.Client
+}
+
+func newRemote(t *testing.T) *remoteEnv {
+	t.Helper()
+	e := newShell(t)
+	installAnother(t, e, `{"id":"other","name":"Other"}`)
+	if err := os.WriteFile(filepath.Join(e.data, "apps", "other", "index.html"), []byte("<p>other</p>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ns, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ns.Start()
+	if !ns.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats server not ready")
+	}
+	t.Cleanup(ns.Shutdown)
+
+	// The shell's credentials: a user named as the host (the test server
+	// checks none, as the hub checks them).
+	dir := t.TempDir()
+	akp, _ := nkeys.CreateAccount()
+	ukp, _ := nkeys.CreateUser()
+	upub, _ := ukp.PublicKey()
+	uc := jwt.NewUserClaims(upub)
+	uc.Name = "h1testhost"
+	ujwt, err := uc.Encode(akp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed, _ := ukp.Seed()
+	creds, _ := jwt.FormatUserConfig(ujwt, seed)
+	credsFile := filepath.Join(dir, "host.creds")
+	_ = os.WriteFile(credsFile, creds, 0o600)
+
+	// A certificate for the name, and a device that trusts it.
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), DNSNames: []string{remoteName},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	leaf, _ := x509.ParseCertificate(der)
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+
+	conf, err := RemoteJoin(e.data, RemoteConf{Hub: ns.ClientURL(), Names: map[string]string{remoteName: "demo"}}, credsFile)
+	if err != nil || conf.Host != "h1testhost" {
+		t.Fatalf("join: %v %+v", err, conf)
+	}
+	if e.s.remote, err = openRemote(e.s); err != nil {
+		t.Fatal(err)
+	}
+	e.s.remote.tls = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MinVersion: tls.VersionTLS12}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := e.s.remote.start(ctx, e.h); err != nil {
+		t.Fatal(err)
+	}
+
+	gw, err := nats.Connect(ns.ClientURL(), nats.CustomInboxPrefix("_INBOX.gateway"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gw.Close)
+	pub, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = tunnel.Gateway(ctx, pub, gw, map[string]string{remoteName: "h1testhost"})
+	}()
+
+	jar, _ := cookiejar.New(nil)
+	device := &http.Client{Jar: jar, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse // the test follows what it means to
+	}, Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13},
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", pub.Addr().String())
+		},
+	}}
+	t.Cleanup(device.CloseIdleConnections)
+	return &remoteEnv{shellEnv: e, device: device}
+}
+
+// get is what the device gets at path, by the name or another host header.
+func (r *remoteEnv) get(method, path, body string, header map[string]string) (int, string, http.Header) {
+	r.t.Helper()
+	req, err := http.NewRequestWithContext(r.t.Context(), method, "https://"+remoteName+path, strings.NewReader(body))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	for k, v := range header {
+		if k == "Host" {
+			req.Host = v
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	res, err := r.device.Do(req)
+	if err != nil {
+		r.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	b, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(b), res.Header
+}
+
+func (r *remoteEnv) code() (code, link string) {
+	r.t.Helper()
+	res, b := r.do("POST", "/shell/remote/apps/demo/code", "", nil)
+	var c struct{ Code, Link, QR string }
+	if res.StatusCode != 200 || json.Unmarshal([]byte(b), &c) != nil || !strings.HasPrefix(c.QR, "data:image/png;base64,") {
+		r.t.Fatalf("a code: %d %s", res.StatusCode, b)
+	}
+	return c.Code, c.Link
+}
+
+func (r *remoteEnv) pair(code string) int {
+	r.t.Helper()
+	st, _, _ := r.get("POST", pairPath, url.Values{"code": {code}}.Encode(),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + remoteName})
+	return st
+}
+
+// A device reaches an app only once the person has turned it on, it has used
+// a one-time code, and the person has approved it; then it is the app's own
+// page, and nothing more: no other app, not the shell's page or its MCP.
+func TestRemoteDevice(t *testing.T) {
+	r := newRemote(t)
+
+	if st, _, _ := r.get("GET", "/", "", nil); st != 404 {
+		t.Fatalf("an app not turned on: %d", st)
+	}
+	if res, _ := r.do("POST", "/shell/remote/apps/demo/code", "", nil); res.StatusCode != 409 {
+		t.Fatalf("a code for an app not turned on: %d", res.StatusCode)
+	}
+	if res, _ := r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, r.as("demo", nil)); res.StatusCode != 404 {
+		t.Fatalf("an app turning itself on: %d", res.StatusCode)
+	}
+	if res, _ := r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, nil); res.StatusCode != 204 {
+		t.Fatalf("turning it on: %d", res.StatusCode)
+	}
+	if st, b, h := r.get("GET", "/", "", nil); st != 401 || !strings.Contains(b, "Scan the code") || !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatalf("no device yet: %d %s %v", st, b, h)
+	}
+
+	code, link := r.code()
+	if link != "https://"+remoteName+pairPath+"?code="+code {
+		t.Fatalf("link %s", link)
+	}
+	// Its pages keep the Origin a form's POST sends (no-referrer makes it null).
+	if _, _, h := r.get("GET", pairPath, "", nil); h.Get("Referrer-Policy") != "same-origin" {
+		t.Fatalf("referrer policy %q", h.Get("Referrer-Policy"))
+	}
+	// The link shows the code; only the person's tap uses it.
+	if st, b, _ := r.get("GET", pairPath+"?code="+code, "", map[string]string{"Accept-Language": "nb-NO"}); st != 200 || !strings.Contains(b, `value="`+code+`"`) || !strings.Contains(b, "Koble til") {
+		t.Fatalf("the code's page: %d %s", st, b)
+	}
+	if st := r.pair(code); st != 303 {
+		t.Fatalf("pairing: %d", st)
+	}
+	if st, b, _ := r.get("GET", "/", "", nil); st != 403 || !strings.Contains(b, "Waiting") {
+		t.Fatalf("paired, waiting: %d %s", st, b)
+	}
+	if st := r.pair(code); st != 403 {
+		t.Fatalf("a code used again: %d", st)
+	}
+
+	res, b := r.do("GET", "/shell/remote", "", nil)
+	var got struct {
+		Joined bool
+		Host   string
+		Apps   []remoteApp
+	}
+	_ = json.Unmarshal([]byte(b), &got)
+	if res.StatusCode != 200 || !got.Joined || got.Host != "h1testhost" || strings.Contains(b, `"hash":"`) {
+		t.Fatalf("the person's view: %d %s", res.StatusCode, b)
+	}
+	var dev *Device
+	for _, a := range got.Apps {
+		if a.ID == "demo" && len(a.Devices) == 1 && !a.Devices[0].Approved && a.Names[0] == remoteName && a.Code == "" {
+			dev = a.Devices[0]
+		}
+	}
+	if dev == nil {
+		t.Fatalf("no waiting device, or the used code still live: %s", b)
+	}
+	if res, _ := r.do("GET", "/shell/remote", "", r.as("demo", nil)); res.StatusCode != 404 {
+		t.Fatalf("an app reading the devices: %d", res.StatusCode)
+	}
+	if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", "", r.as("demo", nil)); res.StatusCode != 404 {
+		t.Fatalf("an app approving a device: %d", res.StatusCode)
+	}
+	if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", "", nil); res.StatusCode != 204 {
+		t.Fatalf("approving: %d", res.StatusCode)
+	}
+
+	// Approved: the app's page, with the device's token, and its API, as its
+	// own page has them.
+	st, _, h := r.get("GET", "/", "", nil)
+	loc, ok := strings.CutPrefix(h.Get("Location"), "/apps/demo/#token=")
+	if st != 302 || !ok || len(loc) != 64 {
+		t.Fatalf("its page's address: %d %q", st, h.Get("Location"))
+	}
+	token := map[string]string{"Authorization": "Bearer " + loc}
+	if st, b, h := r.get("GET", "/apps/demo/", "", nil); st != 200 || b != "<p>demo</p>" || h.Get("Cache-Control") != "no-store" {
+		t.Fatalf("its page: %d %q %v", st, b, h)
+	}
+	st, _, h = r.get("GET", "/shell/apps/demo/state", "", token)
+	if st != 200 || h.Get("ETag") == "" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Cache-Control") != "no-store" {
+		t.Fatalf("its document: %d %v", st, h)
+	}
+	if st, _, _ := r.get("PUT", "/shell/apps/demo/state", `{"n":1}`, map[string]string{"If-Match": h.Get("ETag"), "Origin": "https://" + remoteName, "Authorization": token["Authorization"]}); st != 204 {
+		t.Fatalf("its document saved: %d", st)
+	}
+	// Another site's link or page, which the device's cookie goes with, has no
+	// token: the API answers it nothing.
+	for _, bad := range []string{"", "Bearer " + r.s.appToken("demo"), "Bearer " + r.s.token, "Bearer remote"} {
+		if st, _, _ := r.get("GET", "/shell/apps/demo/state", "", map[string]string{"Authorization": bad}); st != 401 {
+			t.Fatalf("its API asked with %q: %d", bad, st)
+		}
+	}
+	for _, path := range []string{"/apps/other/", "/shell/apps/other/state", "/shell/index.html", "/mcp", "/rules", "/shell/remote", "/boxes/../mcp"} {
+		if st, _, _ := r.get("GET", path, "", token); st != 404 && st != 301 {
+			t.Fatalf("%s from a device: %d", path, st)
+		}
+	}
+	if st, _, _ := r.get("PUT", "/shell/apps/demo/state", `{}`, map[string]string{"Origin": "https://evil.example", "Authorization": token["Authorization"]}); st != 403 {
+		t.Fatalf("another site's page through the device: %d", st)
+	}
+	if st, _, _ := r.get("GET", "/apps/demo/", "", map[string]string{"Host": "other.example.test"}); st != 421 {
+		t.Fatalf("another name over the same TLS: %d", st)
+	}
+	r.s.remote.mu.Lock()
+	pq := r.s.remote.devices[dev.ID].PQ
+	r.s.remote.mu.Unlock()
+	if !pq {
+		t.Error("the device's TLS didn't use X25519MLKEM768")
+	}
+
+	// The state a restart reads again; the hash alone of the device's secret.
+	again, err := openRemote(r.s)
+	if err != nil || !again.on["demo"] || again.devices[dev.ID] == nil || !again.devices[dev.ID].Approved || again.devices[dev.ID].Hash == "" {
+		t.Fatalf("read again: %v %+v", err, again)
+	}
+
+	// Removed, or turned off: nothing.
+	if res, _ := r.do("DELETE", "/shell/remote/devices/"+dev.ID, "", nil); res.StatusCode != 204 {
+		t.Fatalf("removing: %d", res.StatusCode)
+	}
+	if st, _, _ := r.get("GET", "/shell/apps/demo/state", "", token); st != 401 {
+		t.Fatalf("a removed device: %d", st)
+	}
+	_, _ = r.do("PUT", "/shell/remote/apps/demo", `{"on":false}`, nil)
+	if st, _, _ := r.get("GET", "/", "", nil); st != 404 {
+		t.Fatalf("turned off: %d", st)
+	}
+}
+
+// One of another site's pages can't use a code; wrong codes take nothing from
+// the right one (40 bits, for 5 minutes: guessing reaches none); a new code
+// ends the one before.
+func TestRemoteCodes(t *testing.T) {
+	r := newRemote(t)
+	_, _ = r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, nil)
+	first, _ := r.code()
+	code, _ := r.code()
+	if r.pair(first) != 403 {
+		t.Fatal("a code after a newer one")
+	}
+	st, _, _ := r.get("POST", pairPath, url.Values{"code": {code}}.Encode(),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example"})
+	if st != 403 {
+		t.Fatalf("a code from another site's page: %d", st)
+	}
+	for range 20 {
+		if st := r.pair("AAAAAAAA"); st != 403 {
+			t.Fatalf("a wrong code: %d", st)
+		}
+	}
+	if st := r.pair(strings.ToLower(code)); st != 303 {
+		t.Fatalf("the code, after wrong ones: %d", st)
+	}
+}
+
+// A hub's user that is no host's name isn't joined; a state file that can't
+// be read leaves the shell serving, without remote devices.
+func TestRemoteJoinAndBadState(t *testing.T) {
+	e := newShell(t)
+	akp, _ := nkeys.CreateAccount()
+	ukp, _ := nkeys.CreateUser()
+	upub, _ := ukp.PublicKey()
+	uc := jwt.NewUserClaims(upub)
+	uc.Name = "Not.A.Host"
+	ujwt, _ := uc.Encode(akp)
+	seed, _ := ukp.Seed()
+	creds, _ := jwt.FormatUserConfig(ujwt, seed)
+	file := filepath.Join(t.TempDir(), "x.creds")
+	_ = os.WriteFile(file, creds, 0o600)
+	if _, err := RemoteJoin(e.data, RemoteConf{Hub: "nats://127.0.0.1:1", Names: map[string]string{"a.test": "demo"}}, file); err == nil {
+		t.Fatal("joined as a name that isn't a host's")
+	}
+	dir := remoteDir(e.data)
+	_ = os.MkdirAll(dir, 0o700)
+	_ = os.WriteFile(filepath.Join(dir, "remote.json"), []byte(`{"hub":"nats://127.0.0.1:1","host":"h1testhost"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{`), 0o600)
+	s, err := openShell(t.Context(), e.s.srv, e.data, e.s.addr)
+	if err != nil || s.remote != nil {
+		t.Fatalf("a bad state.json: %v, remote %v", err, s != nil && s.remote != nil)
+	}
+}

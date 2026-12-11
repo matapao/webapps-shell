@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path"
@@ -62,6 +63,8 @@ type shell struct {
 	rtAt    time.Time
 
 	namer *namer
+
+	remote *remote // nil until `remote join`
 }
 
 // activity is one thing that happened, for the person.
@@ -131,6 +134,10 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 	}
 	s.token = tok
 	srv.SetCallers(s.caller)
+	if s.remote, err = openRemote(s); err != nil {
+		log.Printf("remote devices are off: %v", err) // the shell serves on without them
+		s.remote = nil
+	}
 	if s.registry, err = openRegistry(srv, filepath.Join(data, "registry.json")); err != nil { //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 		return nil, err
 	}

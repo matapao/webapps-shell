@@ -1,0 +1,238 @@
+// Package tunnel carries a byte stream over NATS subjects, as a net.Conn on
+// both ends: a gateway opens a stream to a host (Dial), and the host takes it
+// as a connection of its listener (Listen). The bytes are a device's own TLS,
+// which only the host ends: the gateway and the NATS server carry ciphertext.
+//
+// Subjects, for a host named h and a stream s: the gateway asks tunnel.h.open
+// with s, then sends on tunnel.h.s.up, and hears on tunnel.h.s.down. An empty
+// message ends a direction.
+package tunnel
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
+)
+
+// chunk is the most a message carries: well within the server's payload.
+const chunk = 32 * 1024
+
+// addr is a tunnel's end, for net.Conn's addresses: the device's own is the
+// gateway's to know, never the host's.
+type addr string
+
+func (addr) Network() string  { return "nats" }
+func (a addr) String() string { return string(a) }
+
+// conn is one direction sent on `out` and the other heard on `in`.
+type conn struct {
+	nc  *nats.Conn
+	out string
+	in  *nats.Subscription
+
+	mu       sync.Mutex
+	buf      []byte
+	eof      bool
+	deadline time.Time
+	wake     context.CancelFunc
+	closed   bool
+}
+
+func newConn(nc *nats.Conn, out string, in *nats.Subscription) *conn {
+	// What waits unread is bounded: past it the stream loses bytes, and the TLS
+	// on it ends the connection, rather than memory growing.
+	_ = in.SetPendingLimits(4096, 64<<20)
+	return &conn{nc: nc, out: out, in: in}
+}
+
+func (c *conn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for len(c.buf) == 0 {
+		switch {
+		case c.eof:
+			return 0, io.EOF
+		case c.closed:
+			return 0, net.ErrClosed
+		case !c.deadline.IsZero() && !time.Now().Before(c.deadline):
+			return 0, os.ErrDeadlineExceeded
+		}
+		// A new deadline wakes the read (net/http ends a pending read so), which
+		// then looks at it again.
+		ctx, cancel := context.WithCancel(context.Background())
+		if !c.deadline.IsZero() {
+			ctx, cancel = context.WithDeadline(context.Background(), c.deadline)
+		}
+		c.wake = cancel
+		sub := c.in
+		c.mu.Unlock()
+		m, err := sub.NextMsgWithContext(ctx)
+		cancel()
+		c.mu.Lock()
+		c.wake = nil
+		switch {
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+			continue
+		case err != nil:
+			return 0, net.ErrClosed
+		case len(m.Data) == 0:
+			c.eof = true
+		default:
+			c.buf = m.Data
+		}
+	}
+	n := copy(p, c.buf)
+	c.buf = c.buf[n:]
+	return n, nil
+}
+
+func (c *conn) Write(p []byte) (int, error) {
+	n := 0
+	for len(p) > 0 {
+		k := min(len(p), chunk)
+		if err := c.nc.Publish(c.out, p[:k]); err != nil {
+			return n, err
+		}
+		n += k
+		p = p[k:]
+	}
+	return n, nil
+}
+
+// Close ends this direction (the other end reads EOF) and stops hearing.
+func (c *conn) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	if c.wake != nil {
+		c.wake()
+	}
+	c.mu.Unlock()
+	_ = c.nc.Publish(c.out, nil)
+	return c.in.Unsubscribe()
+}
+
+func (c *conn) LocalAddr() net.Addr  { return addr(c.out) }
+func (c *conn) RemoteAddr() net.Addr { return addr(c.in.Subject) }
+
+// SetDeadline sets the read deadline: a publish never waits on the reader.
+func (c *conn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+func (c *conn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	if c.wake != nil {
+		c.wake()
+	}
+	c.mu.Unlock()
+	return nil
+}
+func (c *conn) SetWriteDeadline(time.Time) error { return nil }
+
+// Dial opens a stream to host.
+func Dial(ctx context.Context, nc *nats.Conn, host string) (net.Conn, error) {
+	s := nuid.Next()
+	prefix := "tunnel." + host + "." + s
+	in, err := nc.SubscribeSync(prefix + ".down")
+	if err != nil {
+		return nil, err
+	}
+	res, err := nc.RequestWithContext(ctx, "tunnel."+host+".open", []byte(s))
+	if err == nil && string(res.Data) != "ok" {
+		err = errors.New("host refused: " + string(res.Data))
+	}
+	if err != nil {
+		_ = in.Unsubscribe()
+		return nil, err
+	}
+	return newConn(nc, prefix+".up", in), nil
+}
+
+// Listener is a host's end: each stream a gateway opens is a connection.
+type Listener struct {
+	nc    *nats.Conn
+	host  string
+	open  *nats.Subscription
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+// Listen takes the streams gateways open to host.
+func Listen(nc *nats.Conn, host string) (*Listener, error) {
+	l := &Listener{nc: nc, host: host, conns: make(chan net.Conn), done: make(chan struct{})}
+	sub, err := nc.Subscribe("tunnel."+host+".open", l.opened)
+	if err != nil {
+		return nil, err
+	}
+	l.open = sub
+	// Once the server has it an open comes; while the hub is away, the client
+	// subscribes again as it reconnects.
+	_ = nc.Flush()
+	return l, nil
+}
+
+func (l *Listener) opened(m *nats.Msg) {
+	stream := string(m.Data)
+	if !validStream(stream) {
+		_ = m.Respond([]byte("bad open"))
+		return
+	}
+	prefix := "tunnel." + l.host + "." + stream
+	in, err := l.nc.SubscribeSync(prefix + ".up")
+	if err != nil {
+		_ = m.Respond([]byte("no stream"))
+		return
+	}
+	c := newConn(l.nc, prefix+".down", in)
+	if err := m.Respond([]byte("ok")); err != nil {
+		_ = c.Close()
+		return
+	}
+	select {
+	case l.conns <- c:
+	case <-l.done:
+		_ = c.Close()
+	}
+}
+
+func (l *Listener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *Listener) Close() error {
+	l.once.Do(func() {
+		close(l.done)
+		_ = l.open.Unsubscribe()
+	})
+	return nil
+}
+
+func (l *Listener) Addr() net.Addr { return addr("tunnel." + l.host) }
+
+// validStream is a stream id as Dial makes them: a NUID, 22 of 0-9, A-Z, a-z.
+func validStream(s string) bool {
+	if len(s) != 22 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') {
+			return false
+		}
+	}
+	return true
+}

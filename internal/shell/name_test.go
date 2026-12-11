@@ -148,7 +148,7 @@ func TestShellName(t *testing.T) {
 func TestFolderNames(t *testing.T) {
 	s := &shell{data: t.TempDir()}
 	for _, name := range []string{"goal-1", "Mappe på Sogn", "a.b"} {
-		if _, err := s.folder("demo", name, false); err != nil {
+		if _, err := s.folder("demo", name, true); err != nil {
 			t.Errorf("%q: %v", name, err)
 		}
 	}

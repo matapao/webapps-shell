@@ -92,7 +92,7 @@ func NewServer(g *graph.Graph, o Options) (*Server, error) {
 	}
 	s := &Server{g: g, maxChars: o.MaxChars, graphTools: o.GraphTools, key: k, registered: map[string]bool{}, boxes: boxes, askIn: askIn, instance: randID()[:8]}
 	s.boxes.instance = s.instance
-	s.server = mcp.NewServer(&mcp.Implementation{Name: "webapps-shell", Title: "WebApps", Version: graph.Version}, &mcp.ServerOptions{
+	s.server = mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version}, &mcp.ServerOptions{
 		Instructions: s.instructions(),
 		Capabilities: s.capabilities(),
 		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
@@ -256,7 +256,7 @@ func (s *Server) annotationsOf(n *graph.Node) *mcp.ToolAnnotations {
 	return t
 }
 
-func uiURI(n *graph.Node) string { return "ui://webapps-shell/" + n.Name }
+func uiURI(n *graph.Node) string { return "ui://webapps/" + n.Name }
 
 // Tool is the node as an MCP tool.
 func (s *Server) Tool(n *graph.Node) *mcp.Tool {
@@ -340,11 +340,11 @@ func (s *Server) registerStatic() {
 			s.registered[t.Name] = true
 		}
 	}
-	s.server.AddResourceTemplate(&mcp.ResourceTemplate{URITemplate: "webapps-shell://node/{name}", Name: "tool-contract", Title: "Tool contract",
+	s.server.AddResourceTemplate(&mcp.ResourceTemplate{URITemplate: "webapps://node/{name}", Name: "tool-contract", Title: "Tool contract",
 		Description: "The MCP contract of any tool, by name", MIMEType: "text/markdown"}, s.readContract)
 	for _, r := range s.g.Roots() {
 		n := s.g.Node(r)
-		s.server.AddResource(&mcp.Resource{URI: "webapps-shell://node/" + r, Name: r, Title: n.Title, Description: "Contract of " + r, MIMEType: "text/markdown"}, s.readContract)
+		s.server.AddResource(&mcp.Resource{URI: "webapps://node/" + r, Name: r, Title: n.Title, Description: "Contract of " + r, MIMEType: "text/markdown"}, s.readContract)
 	}
 	if s.hasSkills() {
 		if err := mcp.AddReceivingCustomMethod(s.server, "skills/list", s.skillsList); err != nil {
@@ -522,7 +522,7 @@ func (s *Server) render(n *graph.Node, out *graph.Outcome) *mcp.CallToolResult {
 }
 
 func (s *Server) readContract(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-	name := strings.TrimPrefix(req.Params.URI, "webapps-shell://node/")
+	name := strings.TrimPrefix(req.Params.URI, "webapps://node/")
 	n := s.g.Node(name)
 	if n == nil {
 		return nil, mcp.ResourceNotFoundError(req.Params.URI)
@@ -771,7 +771,7 @@ func (s *Server) resourceURI(n *graph.Node, r *graph.AttachedResource) string {
 	if r.URI != "" {
 		return r.URI
 	}
-	return "webapps-shell://node/" + n.Name + "/" + strings.Join(graph.Terms(r.Name), "-")
+	return "webapps://node/" + n.Name + "/" + strings.Join(graph.Terms(r.Name), "-")
 }
 
 func readText(text, file string) (string, bool) {

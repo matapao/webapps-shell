@@ -45,13 +45,13 @@ var runtimes = map[string]Runtime{
 		Places:  []string{"~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/AppData/Roaming/npm"},
 		Install: map[string]string{"windows": `powershell -c "irm https://claude.ai/install.ps1 | iex"`, "": "curl -fsSL https://claude.ai/install.sh | bash"},
 		Auth:    []string{"auth", "status"}, Login: "claude auth login",
-		AddMCP:   "claude mcp add --transport http webapps-shell %s",
+		AddMCP:   "claude mcp add --transport http webapps %s",
 		Headless: []string{"-p", "--output-format", "text"}},
 	"codex": {Name: "Codex", Program: "codex",
 		Places:  []string{"~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/AppData/Roaming/npm"},
 		Install: map[string]string{"darwin": "brew install --cask codex", "": "npm install -g @openai/codex"},
 		Auth:    []string{"login", "status"}, Login: "codex login",
-		AddMCP:   "codex mcp add webapps-shell --url %s",
+		AddMCP:   "codex mcp add webapps --url %s",
 		Headless: []string{"exec", "--skip-git-repo-check", "-"}},
 }
 

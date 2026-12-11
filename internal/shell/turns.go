@@ -266,7 +266,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		t.spec.Tools = nil
 		if spec.Runtime == "claude-code" {
 			t.spec.Functions = append(t.spec.Functions, permissionFunc)
-			permissionTool = "mcp__webapps-shell__" + permissionFunc.Name
+			permissionTool = "mcp__webapps__" + permissionFunc.Name
 		}
 	}
 	exposed, unavailable := ts.exposed(t)
@@ -379,7 +379,7 @@ func toolUses(raw []json.RawMessage) []toolUse {
 // names of the turn's tools, functions and asks. ask is the ask whose agent
 // it is, or "" for the turn's own.
 func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, ask string) *mcp.Server {
-	srv := mcp.NewServer(&mcp.Implementation{Name: "webapps-shell", Version: graph.Version}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version}, nil)
 	gs, g := ts.s.srv, ts.s.g
 	for _, u := range toolUses(t.spec.Tools) {
 		n := g.Node(u.node)

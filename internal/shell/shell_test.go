@@ -341,7 +341,7 @@ func TestShellTurn(t *testing.T) {
 	waitFile(t, filepath.Join(out, "ready"))
 	args := waitFile(t, filepath.Join(out, "args"))
 	// Its MCP server, and none of the person's own (--strict-mcp-config).
-	for _, want := range []string{"--mcp-config", "--strict-mcp-config", "--allowedTools\nmcp__webapps-shell", "--append-system-prompt-file"} {
+	for _, want := range []string{"--mcp-config", "--strict-mcp-config", "--allowedTools\nmcp__webapps", "--append-system-prompt-file"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("args lack %q:\n%s", want, args)
 		}
@@ -375,7 +375,7 @@ func TestShellTurn(t *testing.T) {
 		MCPServers map[string]struct{ URL string } `json:"mcpServers"`
 	}
 	_ = json.Unmarshal([]byte(waitFile(t, filepath.Join(out, "mcp.json"))), &cfg)
-	url := cfg.MCPServers["webapps-shell"].URL
+	url := cfg.MCPServers["webapps"].URL
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	c, err := mcp.NewClient(&mcp.Implementation{Name: "stand-in", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: url}, nil)
@@ -612,7 +612,7 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 	go readEvents(res.Body, ch)
 	waitFile(t, filepath.Join(out, "ready"))
 	args := waitFile(t, filepath.Join(out, "args"))
-	if !strings.Contains(args, "--mcp-config") || !strings.Contains(args, "--permission-prompt-tool\nmcp__webapps-shell__permission") {
+	if !strings.Contains(args, "--mcp-config") || !strings.Contains(args, "--permission-prompt-tool\nmcp__webapps__permission") {
 		t.Fatalf("args:\n%s", args)
 	}
 	for _, not := range []string{"--strict-mcp-config", "--allowedTools", "--permission-mode"} {
@@ -627,7 +627,7 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 	_ = json.Unmarshal([]byte(waitFile(t, filepath.Join(out, "mcp.json"))), &cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	c, err := mcp.NewClient(&mcp.Implementation{Name: "stand-in", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: cfg.MCPServers["webapps-shell"].URL}, nil)
+	c, err := mcp.NewClient(&mcp.Implementation{Name: "stand-in", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: cfg.MCPServers["webapps"].URL}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

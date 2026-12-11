@@ -20,13 +20,13 @@ func TestHeadlessArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"-p", "--output-format", "stream-json", "--verbose", "--mcp-config", filepath.Join(files, "mcp.json"),
-		"--strict-mcp-config", "--allowedTools", "mcp__webapps-shell", "--append-system-prompt-file", filepath.Join(files, "instructions.md"),
+		"--strict-mcp-config", "--allowedTools", "mcp__webapps", "--append-system-prompt-file", filepath.Join(files, "instructions.md"),
 		"--model", "m-1", "--resume", "s-1"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("claude: %q", args)
 	}
 	cfg, _ := os.ReadFile(filepath.Join(files, "mcp.json")) //nolint:gosec // the test's own temporary folder
-	if string(cfg) != `{"mcpServers":{"webapps-shell":{"type":"http","url":"http://127.0.0.1:1/mcp/turn/k"}}}` {
+	if string(cfg) != `{"mcpServers":{"webapps":{"type":"http","url":"http://127.0.0.1:1/mcp/turn/k"}}}` {
 		t.Fatalf("mcp config: %s", cfg)
 	}
 	if text, _ := os.ReadFile(filepath.Join(files, "instructions.md")); string(text) != "Be brief.\n\nSay done." { //nolint:gosec // the test's own temporary folder
@@ -36,8 +36,8 @@ func TestHeadlessArguments(t *testing.T) {
 	h.Runtime = "codex"
 	args, _ = h.args(files)
 	want = []string{"exec", "--json", "--skip-git-repo-check", "--ignore-user-config", "-c", "features.apps=false",
-		"-c", "mcp_servers.webapps-shell.url=http://127.0.0.1:1/mcp/turn/k",
-		"-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve", "-m", "m-1", "resume", "s-1", "-"}
+		"-c", "mcp_servers.webapps.url=http://127.0.0.1:1/mcp/turn/k",
+		"-c", "mcp_servers.webapps.default_tools_approval_mode=approve", "-m", "m-1", "resume", "s-1", "-"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("codex: %q", args)
 	}
@@ -52,20 +52,20 @@ func TestHeadlessArguments(t *testing.T) {
 // out, and Claude Code's permission questions go to the shell's tool.
 func TestOwnHarness(t *testing.T) {
 	files := t.TempDir()
-	h := Headless{Runtime: "claude-code", MCPURL: "http://127.0.0.1:1/mcp/turn/k", Own: true, PermissionTool: "mcp__webapps-shell__permission"}
+	h := Headless{Runtime: "claude-code", MCPURL: "http://127.0.0.1:1/mcp/turn/k", Own: true, PermissionTool: "mcp__webapps__permission"}
 	args, err := h.args(files)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"-p", "--output-format", "stream-json", "--verbose", "--mcp-config", filepath.Join(files, "mcp.json"),
-		"--permission-prompt-tool", "mcp__webapps-shell__permission"}
+		"--permission-prompt-tool", "mcp__webapps__permission"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("claude: %q", args)
 	}
 	h.Runtime, h.PermissionTool = "codex", ""
 	args, _ = h.args(files)
-	want = []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps-shell.url=http://127.0.0.1:1/mcp/turn/k",
-		"-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve", "-"}
+	want = []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps.url=http://127.0.0.1:1/mcp/turn/k",
+		"-c", "mcp_servers.webapps.default_tools_approval_mode=approve", "-"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("codex: %q", args)
 	}
@@ -94,7 +94,7 @@ func TestPlainArguments(t *testing.T) {
 	if _, err := Command(t.Context(), `\\server\profiles\work`, `C:\npm\codex.cmd`, "exec"); err == nil {
 		t.Fatal("a .cmd in a network folder")
 	}
-	if _, err := Command(t.Context(), `C:\work`, `C:\npm\codex.cmd`, "exec", "-c", "mcp_servers.webapps-shell.url=http://127.0.0.1:1/mcp/turn/k", "-"); err != nil {
+	if _, err := Command(t.Context(), `C:\work`, `C:\npm\codex.cmd`, "exec", "-c", "mcp_servers.webapps.url=http://127.0.0.1:1/mcp/turn/k", "-"); err != nil {
 		t.Fatalf("the shell's own arguments: %v", err)
 	}
 }

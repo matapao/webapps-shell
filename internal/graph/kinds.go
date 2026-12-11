@@ -367,7 +367,7 @@ func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, er
 		cmd.Env = append(os.Environ(), envOf(m.c.Headers)...)
 		t = &mcp.CommandTransport{Command: cmd}
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "webapps-shell", Version: Version}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "webapps", Version: Version}, nil)
 	s, err := client.Connect(ctx, t, nil)
 	if err != nil {
 		return nil, fmt.Errorf("connect %s: %w", u, err)

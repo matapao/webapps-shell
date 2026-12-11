@@ -33,8 +33,8 @@ webapps-shell runtimes              # which agents are installed and signed in
 Ask for one in the chat, or in the Claude Code or Codex you already use once WebApps is added to it:
 
 ```sh
-claude mcp add --transport http webapps-shell http://127.0.0.1:8099/mcp
-codex mcp add webapps-shell --url http://127.0.0.1:8099/mcp
+claude mcp add --transport http webapps http://127.0.0.1:8099/mcp
+codex mcp add webapps --url http://127.0.0.1:8099/mcp
 ```
 
 The agent writes the app's folder and installs it with the `install_app` tool.

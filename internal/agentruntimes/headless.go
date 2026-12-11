@@ -3,8 +3,8 @@ package agentruntimes
 // The harness a turn's runtime runs in: the shell starts its official command
 // headless, as it is, with the prompt on stdin, and adds its MCP server to the
 // runtime's harness. An app's turn gets that and nothing else (Claude Code's
-// --mcp-config and --allowedTools mcp__webapps-shell, Codex's
-// -c mcp_servers.webapps-shell.url and its default_tools_approval_mode=approve):
+// --mcp-config and --allowedTools mcp__webapps, Codex's
+// -c mcp_servers.webapps.url and its default_tools_approval_mode=approve):
 // every other MCP server and connector of the person's is kept out of it, as
 // the tools an app's turn has are the shell's to give, never what the person
 // set up for their own use (Claude Code's --strict-mcp-config, which leaves out
@@ -81,7 +81,7 @@ func (h Headless) args(files string) ([]string, error) {
 		if !h.Own {
 			args = append(args, "--ignore-user-config", "-c", "features.apps=false")
 		}
-		args = append(args, "-c", "mcp_servers.webapps-shell.url="+h.MCPURL, "-c", "mcp_servers.webapps-shell.default_tools_approval_mode=approve")
+		args = append(args, "-c", "mcp_servers.webapps.url="+h.MCPURL, "-c", "mcp_servers.webapps.default_tools_approval_mode=approve")
 		if h.Model != "" {
 			args = append(args, "-m", h.Model)
 		}
@@ -90,14 +90,14 @@ func (h Headless) args(files string) ([]string, error) {
 		}
 		return append(args, "-"), nil
 	default:
-		cfg, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"webapps-shell": map[string]any{"type": "http", "url": h.MCPURL}}})
+		cfg, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"webapps": map[string]any{"type": "http", "url": h.MCPURL}}})
 		mcpFile := filepath.Join(files, "mcp.json")
 		if err := os.WriteFile(mcpFile, cfg, 0o600); err != nil {
 			return nil, err
 		}
 		args := []string{"-p", "--output-format", "stream-json", "--verbose", "--mcp-config", mcpFile}
 		if !h.Own {
-			args = append(args, "--strict-mcp-config", "--allowedTools", "mcp__webapps-shell")
+			args = append(args, "--strict-mcp-config", "--allowedTools", "mcp__webapps")
 		}
 		if h.PermissionTool != "" {
 			args = append(args, "--permission-prompt-tool", h.PermissionTool)
@@ -240,7 +240,7 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 				*last = str(c, "text")
 				say(*last)
 			case "tool_use":
-				say(strings.TrimPrefix(str(c, "name"), "mcp__webapps-shell__"))
+				say(strings.TrimPrefix(str(c, "name"), "mcp__webapps__"))
 			}
 		}
 	case "result":

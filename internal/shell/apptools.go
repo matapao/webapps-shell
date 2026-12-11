@@ -1,9 +1,10 @@
 package shell
 
-// The shell's own tools, for the person's own agents: the shell's chat, and a
-// Claude Code or Codex the person adds the shell to as an MCP server (/mcp).
-// With them an agent puts an app it made among the person's apps, where its
-// icon shows on the shell's home.
+// The shell's own tools, for the person's own agents: the shell's chat, an
+// app's maker, and a Claude Code or Codex the person adds the shell to as an
+// MCP server (/mcp). With them an agent reads what an app's page can use,
+// and puts an app it made among the person's apps, where its icon shows on
+// the shell's home. They say what WebApps offers, never how an app looks.
 
 import (
 	"context"
@@ -42,6 +43,13 @@ func (s *shell) appTools() []appTool {
 			},
 		},
 		{
+			tool: &mcp.Tool{Name: "app_api", Title: "What an app can use", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+				Description: "What a WebApps app's page can use: app.json, its origin and token, and the API for its document, " +
+					"the person's agent, its folders, its connections to services and its calls waiting for the person.",
+				InputSchema: map[string]any{"type": "object"}},
+			run: func(map[string]any) *mcp.CallToolResult { return textResult(appAPI) },
+		},
+		{
 			tool: &mcp.Tool{Name: "list_apps", Title: "The installed apps", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 				Description: "The web apps installed in WebApps: each one's id, name, version and description.",
 				InputSchema: map[string]any{"type": "object"}},
@@ -77,6 +85,9 @@ func (s *shell) installApp(folder string) (AppInfo, error) {
 	if folder == "" || !filepath.IsAbs(folder) {
 		return AppInfo{}, errors.New("the folder must be an absolute path")
 	}
+	if have, err := readApp(folder); err == nil && metaOf(s.data, have.ID).Locked {
+		return have, errLocked
+	}
 	app, err := Install(s.data, filepath.Clean(folder))
 	if err != nil {
 		return app, err
@@ -87,3 +98,47 @@ func (s *shell) installApp(folder string) (AppInfo, error) {
 	}
 	return app, nil
 }
+
+// appAPI is what an app's page can use, as app_api tells it.
+const appAPI = `A WebApps app is a folder of static files: app.json and index.html, with what the page loads beside it (relative paths).
+WebApps serves it at an origin of its own, at /apps/<id>/, and opens it with #token=<the app's token> in its address: the
+page takes the token from location.hash, keeps it (sessionStorage), and sends it with every call below as
+"Authorization: Bearer <token>", to its own origin. Its id is in its address (location.pathname is /apps/<id>/): the
+page reads it from there rather than writing it in, so a copy of the app, under an id of its own, works as well. An app
+reaches only its own document, turns, folders, connections and calls.
+
+app.json
+- id: lowercase letters, digits and dashes. name, version, description. icon: an image file in the folder.
+- https (optional): [{"name", "method": "GET" | "POST", "url"}]: exact addresses the page may reach, each through
+  GET or POST /shell/apps/<id>/https/<name>.
+
+Its document
+- GET /shell/apps/<id>/state: the app's one JSON document (null before the first save), its revision in the ETag header.
+- PUT /shell/apps/<id>/state with "If-Match: <that ETag>" and the whole document (JSON, at most 64 MiB): 204 and the
+  new ETag, or 412 when another page saved first (read it again and make the change again).
+
+The person's agent (Claude Code or Codex, as the person set it up)
+- GET /shell/runtimes: which agents are installed and signed in.
+- POST /shell/turns, a Server-Sent Events stream: {"app": <id>, "runtime": "claude-code" | "codex", "prompt",
+  "instructions"?: [text], "folder"?: one of the app's folders, where it works ("none": a scratch folder),
+  "session"?: to go on from an earlier turn, "model"?, "tools"?: [a tool's name, or {"name", "mode": "on" | "ask"}],
+  "functions"?: [{"name", "description", "input": JSON Schema}] the page answers, "keep"?: true to go on when the
+  page closes}.
+  Events: turn {turn}, session {session}, activity {text}, tool {name}, call {id, name, arguments}: a function the
+  page answers with POST /shell/turns/answer {"id", "result"} or {"id", "error"}; done {ok, text, error?, session?,
+  cancelled?}.
+- GET /shell/turns?app=<id>: its turns. GET /shell/turns?turn=<turn>&after=<event id>: one's stream again.
+  POST /shell/turns/stop {"turn"}.
+
+Its folders
+- /shell/folders/<id>/<folder>?op=list|read&path=<path in it> (GET), ?op=write|mkdir&path=… (POST; write's body is
+  the file), DELETE: the folder gone.
+
+Its connections: services the person's agent uses as tools, whose keys and sign-in WebApps keeps
+- GET /shell/connections?app=<id>: each with its tools' names, which a turn's tools name.
+- POST /shell/connections {"app", "id", "kind": "mcp", "url", "title"?}: an MCP server.
+- POST /shell/connections/<id>/<connection>/<action>: enable, disable, remove, signin (gives the address to open),
+  headers {"headers"}, inputs {"inputs"}.
+
+Its calls waiting for the person: a tool's call in "ask" mode waits until the person decides
+- GET /boxes: those waiting. POST /boxes/<item>/approve or /reject.`

@@ -1,10 +1,16 @@
-// What the page shows, as its address says it: the icons, one app or the chat
-// alone, the settings, or a split of apps and the chat. Every view is an
+// What the page shows, as its address says it: the icons, one app, an app's
+// maker or the chat alone, the settings, or a split of them. Every view is an
 // address (its fragment), so the browser's Back, Forward, bookmarks, new tabs
 // and windows work on it; nothing here touches the DOM.
 
 /** The chat, as a pane of a split. No app's id starts with a colon. */
 export const CHAT = ":chat";
+
+/** An app's maker, as a pane: its app, as it is made, beside a conversation with the person's agent. */
+const MAKE = ":make=";
+export const makeKey = (app: string): string => MAKE + app;
+/** The app a pane makes, or "" when it is no maker. */
+export const makeOf = (key: string): string => (key.startsWith(MAKE) ? key.slice(MAKE.length) : "");
 
 /** How a split is laid out: side by side, stacked, a grid, or one large beside a column. */
 export const LAYOUTS = ["cols", "rows", "grid", "main"] as const;
@@ -19,7 +25,7 @@ const MIN = 10;
 export type View =
   | { kind: "home" }
   | { kind: "settings" }
-  /** One pane or more: an app's id or CHAT each. One pane is that app (or the chat) alone, filling the page. */
+  /** One pane or more: an app's id, a maker (makeKey) or CHAT each. One pane is that alone, filling the page. */
   | { kind: "panes"; layout: Layout; panes: string[]; sizes: number[] };
 
 /** The view an address's fragment names. */
@@ -29,6 +35,8 @@ export function viewOf(hash: string): View {
   if (params.has("chat")) return { kind: "panes", layout: "cols", panes: [CHAT], sizes: [100] };
   const app = params.get("app");
   if (app) return { kind: "panes", layout: "cols", panes: [app], sizes: [100] };
+  const make = params.get("make");
+  if (make) return { kind: "panes", layout: "cols", panes: [makeKey(make)], sizes: [100] };
   const split = params.get("split");
   if (split !== null) {
     const layout = isLayout(split) ? split : "cols";
@@ -40,14 +48,18 @@ export function viewOf(hash: string): View {
   return { kind: "home" };
 }
 
-/** The fragment of a view, without its #. One pane is #app=… or #chat; more are #split=…&p=…&s=…. */
+/** The fragment of a view, without its #. One pane is #app=…, #make=… or #chat; more are #split=…&p=…&s=…. */
 export function hashOf(v: View): string {
   if (v.kind === "home") return "";
   if (v.kind === "settings") return "settings";
   const [only] = v.panes;
-  if (v.panes.length === 1 && only !== undefined) return only === CHAT ? "chat" : "app=" + encodeURIComponent(only);
+  if (v.panes.length === 1 && only !== undefined) {
+    if (only === CHAT) return "chat";
+    if (makeOf(only)) return "make=" + encodeURIComponent(makeOf(only));
+    return "app=" + encodeURIComponent(only);
+  }
   const p = new URLSearchParams({ split: v.layout, p: v.panes.join(","), s: v.sizes.map((n) => Math.round(n * 10) / 10).join(",") });
-  return p.toString().replace(/%2C/g, ",").replace(/%3A/g, ":");
+  return p.toString().replace(/%2C/g, ",").replace(/%3A/g, ":").replace(/%3D/g, "=");
 }
 
 const inRange = (x: number): boolean => Number.isFinite(x) && x >= MIN && x <= 100 - MIN;

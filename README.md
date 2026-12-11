@@ -49,14 +49,20 @@ A shell can also serve the public, as a web server does: `-home NAME` is a page 
 
 ## Make an app
 
-Ask for one in the chat, or in the Claude Code or Codex you already use once WebApps is added to it:
+Click **Make an app** on the home and give it a name. The app fills the window, with a chat with your Claude Code or
+Codex on its right; the agent works in the app's own folder, and the app reloads as it finishes. Every change is kept as
+a version: **Changes** shows what changed in its files, and **History** goes back to any version. **Make a copy** gives
+you your own copy of any app, its history and all, to change as you like; **Lock** keeps an app as it is. An app opened
+from the home is changed from its corner menu.
+
+Or ask for one in the chat, or in the Claude Code or Codex you already use once WebApps is added to it:
 
 ```sh
 claude mcp add --transport http webapps http://127.0.0.1:8099/mcp
 codex mcp add webapps --url http://127.0.0.1:8099/mcp
 ```
 
-The agent writes the app's folder and installs it with the `install_app` tool.
+The agent reads what an app can use with the `app_api` tool, writes the app's folder and installs it with `install_app`.
 
 An app is a folder of static files with an `app.json` (`id`, `name`, `version`, `icon`; optionally `graph`, its tools,
 `https`, the addresses its page may reach, and `sandboxed`, its folders of content it hosts but doesn't trust, served

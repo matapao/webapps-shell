@@ -62,7 +62,7 @@ export function when(iso) {
         return "";
     const s = Math.round((d.getTime() - Date.now()) / 1000);
     if (Math.abs(s) < 10)
-        return "just now";
+        return rtf.format(0, "second");
     if (Math.abs(s) < 60)
         return rtf.format(s, "second");
     if (Math.abs(s) < 3600)

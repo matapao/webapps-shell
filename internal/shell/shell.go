@@ -309,51 +309,46 @@ func (s *shell) placeApp(app AppInfo) error {
 }
 
 // Install copies an app's folder into the data folder, in place of the same
-// app installed before.
+// app installed before, and keeps it as a revision (revisions.go): what was
+// there before stays in its history. An app's own folder installs as it is.
 func Install(data, src string) (AppInfo, error) {
 	app, err := readApp(src)
 	if err != nil {
 		return app, err
 	}
-	dest := filepath.Join(data, "apps", app.ID)
-	tmp := dest + ".installing"
-	_ = os.RemoveAll(tmp)
+	dest := appDir(data, app.ID)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 		return app, err
 	}
-	err = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	revMu.Lock()
+	defer revMu.Unlock()
+	if same(src, dest) {
+		_, err := commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version))
+		return app, err
+	}
+	if _, err := os.Stat(dest); err == nil {
+		if _, err := commitLocked(data, app.ID, "As it was"); err != nil {
+			return app, err
 		}
-		rel, _ := filepath.Rel(src, p)
-		to := filepath.Join(tmp, rel)
-		if d.IsDir() {
-			return os.MkdirAll(to, 0o755) //nolint:gosec // an app's folders hold its page, served as web files
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		in, err := os.Open(p) //nolint:gosec // a file of the app folder the person installs
-		if err != nil {
-			return err
-		}
-		defer func() { _ = in.Close() }()
-		out, err := os.OpenFile(to, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644) //nolint:gosec // an app's files are its page, served as web files
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			_ = out.Close()
-			return err
-		}
-		return out.Close()
-	})
-	if err != nil {
+	}
+	tmp := dest + ".installing"
+	_ = os.RemoveAll(tmp)
+	if err := copyTree(src, tmp); err != nil {
 		_ = os.RemoveAll(tmp)
 		return app, err
 	}
-	_ = os.RemoveAll(dest)
-	return app, os.Rename(tmp, dest)
+	if err := swapIn(tmp, dest); err != nil {
+		return app, err
+	}
+	_, err = commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version))
+	return app, err
+}
+
+// same says whether two paths are one folder.
+func same(a, b string) bool {
+	sa, errA := os.Stat(a)
+	sb, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(sa, sb)
 }
 
 // InstallShipped installs each app shipped beside the program, in apps/ next
@@ -502,6 +497,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	s.nameRoutes(mux)
 	mux.HandleFunc("GET "+roomsPath, s.roomsSocket)
 	mux.HandleFunc("GET "+roomsModule, roomsClient)
+	s.makingRoutes(mux)
 	page, _ := fs.Sub(pageFiles, "page")
 	files := http.FileServer(http.FS(page))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -539,8 +535,19 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /shell/apps", s.guard(func(w http.ResponseWriter, r *http.Request) {
 		// Each app at its own origin; the person's page frames it there with
 		// its own token. An app sees only itself.
+		// The person's page is told too what the shell keeps of each: its lock, and the app it is a copy of.
+		type appView struct {
+			AppInfo
+			appMeta
+		}
 		who := callerOf(r)
-		apps := []AppInfo{}
+		meta := map[string]appMeta{}
+		if who == "" {
+			metaMu.Lock()
+			meta = readMeta(s.data)
+			metaMu.Unlock()
+		}
+		apps := []appView{}
 		for _, app := range s.Apps() {
 			if !gates.Sees(who, app.ID) {
 				continue
@@ -554,7 +561,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			if who == "" {
 				app.URL += "#token=" + s.appToken(app.ID)
 			}
-			apps = append(apps, app)
+			apps = append(apps, appView{app, meta[app.ID]})
 		}
 		writeJSON(w, 200, map[string]any{"apps": apps})
 	}))

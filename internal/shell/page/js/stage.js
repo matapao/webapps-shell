@@ -1,16 +1,13 @@
-// The stage: one app (or the chat) filling the page, or a split of them with
-// thin lines between, which drag. Nothing of the shell shows over an app but
-// its corner: pointing at the top right corner of a pane shows its menu.
+// The stage: one app (or an app's maker, or the chat) filling the page, or a
+// split of them with thin lines between, which drag. Nothing of the shell
+// shows over an app but its corner: pointing at the top right corner of a
+// pane shows its menu.
 import { byId as $, h, icon } from "./dom.js";
 import { icons } from "./icons.js";
-import { CHAT, LAYOUTS, MAX_PANES, arrange, sizesFor } from "./layout.js";
+import { CHAT, LAYOUTS, MAX_PANES, arrange, makeOf, sizesFor } from "./layout.js";
+import { w } from "./words.js";
 const LAYOUT_ICON = { cols: icons.cols, rows: icons.rows, grid: icons.grid2, main: icons.main };
-const LAYOUT_NAME = {
-    cols: "Side by side",
-    rows: "Stacked",
-    grid: "Grid",
-    main: "One large, the rest beside it",
-};
+const LAYOUT_NAME = { cols: "layoutCols", rows: "layoutRows", grid: "layoutGrid", main: "layoutMain" };
 export function setupStage(o) {
     const stage = $("stage");
     const chat = $("pane-chat");
@@ -19,15 +16,30 @@ export function setupStage(o) {
     let lines = [];
     let view = null;
     let waiting = false;
-    const nameOf = (key) => (key === CHAT ? "Chat" : o.apps().find((a) => a.id === key)?.name || key);
-    const aloneHref = (key) => (key === CHAT ? "#chat" : "#app=" + encodeURIComponent(key));
+    const appName = (id) => o.apps().find((a) => a.id === id)?.name || id;
+    const nameOf = (key) => {
+        if (key === CHAT)
+            return w("chat");
+        const made = makeOf(key);
+        return made ? w("making", appName(made)) : appName(key);
+    };
+    const aloneHref = (key) => {
+        if (key === CHAT)
+            return "#chat";
+        const made = makeOf(key);
+        return made ? "#make=" + encodeURIComponent(made) : "#app=" + encodeURIComponent(key);
+    };
     function slotFor(key) {
         let slot = slots.get(key);
         if (slot)
             return slot;
+        const made = makeOf(key);
         if (key === CHAT) {
             chat.hidden = false;
             slot = h("div", { class: "slot slot-chat" }, chat);
+        }
+        else if (made) {
+            slot = h("div", { class: "slot slot-maker" }, o.maker(made));
         }
         else {
             const app = o.apps().find((a) => a.id === key);
@@ -75,7 +87,7 @@ export function setupStage(o) {
             role: "separator",
             tabindex: "0",
             "aria-orientation": dir === "v" ? "vertical" : "horizontal",
-            "aria-label": "Move the line between the panes",
+            "aria-label": w("moveLine"),
             "aria-valuemin": "0",
             "aria-valuemax": "100",
         });
@@ -127,21 +139,24 @@ export function setupStage(o) {
     /** The corner of a pane and the menu it shows when pointed at: what the pane can do, links where it goes. */
     function corner(key, v) {
         const n = v.panes.length;
-        const items = [link("#", icons.grid, "All apps")];
+        const items = [link("#", icons.grid, w("allApps"))];
         const chatOn = o.chat !== false;
         if (chatOn && n === 1 && key !== CHAT && !o.splitOn())
-            items.push(link("#chat", icons.chat, "Chat"));
+            items.push(link("#chat", icons.chat, w("chat")));
+        // An app is changed in its maker, by the person's own agent.
+        if (chatOn && key !== CHAT && !makeOf(key))
+            items.push(link("#make=" + encodeURIComponent(key), icons.pencil, w("change", appName(key))));
         const others = [...o.apps().map((a) => a.id), ...(chatOn ? [CHAT] : [])].filter((k) => !v.panes.includes(k));
         if (o.splitOn() && n < MAX_PANES && others.length)
             items.push(splitButton(key, v, others));
         if (n > 1) {
             for (const l of LAYOUTS) {
-                const b = button(LAYOUT_ICON[l], LAYOUT_NAME[l], () => o.go({ ...v, layout: l, sizes: sizesFor(l, n, []) }));
+                const b = button(LAYOUT_ICON[l], w(LAYOUT_NAME[l]), () => o.go({ ...v, layout: l, sizes: sizesFor(l, n, []) }));
                 b.setAttribute("aria-pressed", String(v.layout === l));
                 items.push(b);
             }
-            items.push(link(aloneHref(key), icons.alone, nameOf(key) + " alone"));
-            items.push(button(icons.cross, "Close " + nameOf(key), () => close(key, v)));
+            items.push(link(aloneHref(key), icons.alone, w("alone", nameOf(key))));
+            items.push(button(icons.cross, w("closePane", nameOf(key)), () => close(key, v)));
         }
         const menu = h("div", { class: "corner-menu", role: "toolbar", "aria-label": nameOf(key) }, items);
         return h("div", { class: "corner" + (waiting ? " attention" : "") }, menu);
@@ -159,7 +174,7 @@ export function setupStage(o) {
                 o.go({ kind: "panes", layout, panes, sizes: sizesFor(layout, panes.length, []) });
             },
         })));
-        const b = button(icons.split, "Split: put another beside " + nameOf(key), () => {
+        const b = button(icons.split, w("splitBeside", nameOf(key)), () => {
             pick.hidden = !pick.hidden;
             b.setAttribute("aria-expanded", String(!pick.hidden));
             if (!pick.hidden)

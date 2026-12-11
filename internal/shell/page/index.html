@@ -78,6 +78,20 @@
         </section>
       </main>
 
+      <!-- A new app: its name first, then its maker, where the person's own agent makes it. -->
+      <dialog class="make-dialog" id="make-dialog" aria-labelledby="make-title">
+        <form id="make-form">
+          <h2 id="make-title">Make an app</h2>
+          <label for="make-name" id="make-name-label">What will you call it?</label>
+          <input type="text" id="make-name" maxlength="60" autocomplete="off" required />
+          <p class="error-line" id="make-error" role="alert" hidden></p>
+          <div class="dialog-actions">
+            <button type="button" class="button" id="make-cancel">Cancel</button>
+            <button type="submit" class="button primary" id="make-start">Make it</button>
+          </div>
+        </form>
+      </dialog>
+
       <section class="settings" id="settings" aria-labelledby="settings-title" hidden>
         <header class="bar">
           <h1 class="bar-title" id="settings-title">Settings</h1>

@@ -244,9 +244,9 @@ select {
   flex-direction: column;
   gap: 10px;
   padding: 20px 22px;
-  background: var(--surface);
+  /* Set apart by a soft wash of the accent fading into the card, not a line. */
+  background: linear-gradient(120deg, var(--accent-soft), var(--surface) 75%);
   border: 1px solid var(--border);
-  border-left: 4px solid var(--accent);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
 }

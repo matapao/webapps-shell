@@ -61,10 +61,10 @@ export function setupBoxes({ visible, onPending, isStopped }) {
         const badge = $("badge-chat");
         badge.hidden = n === 0;
         badge.textContent = n > 99 ? "99+" : String(n);
-        const tab = $("tab-chat");
-        tab.setAttribute("aria-label", n ? `Chat, ${n} waiting` : "Chat");
-        tab.title = n ? `Chat: ${n} waiting` : "Chat";
-        if (visible("chat"))
+        const link = $("to-chat");
+        link.setAttribute("aria-label", n ? `Chat, ${n} waiting` : "Chat");
+        link.title = n ? `Chat: ${n} waiting` : "Chat";
+        if (visible())
             render();
         onPending(n);
     }
@@ -249,7 +249,7 @@ export function setupBoxes({ visible, onPending, isStopped }) {
         return Math.max(0, waiting().findIndex((x) => x.id === it.id));
     }
     function refocus(index) {
-        if (!visible("chat"))
+        if (!visible())
             return;
         const active = document.activeElement;
         if (active && active !== document.body && document.contains(active))
@@ -264,8 +264,8 @@ export function setupBoxes({ visible, onPending, isStopped }) {
     }
     return {
         poll,
-        sidebarChanged() {
-            if (visible("chat"))
+        viewChanged() {
+            if (visible())
                 render();
         },
     };

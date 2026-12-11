@@ -16,6 +16,43 @@ export function takeToken(): string {
   return sessionStorage.getItem(TOKEN_KEY) || "";
 }
 
+// A tab the person opens from this one (Cmd or Ctrl and click, the browser's
+// "Open in new tab") starts without the token: the fragment that brought it
+// here is gone, and a new tab has a session of its own. It asks the shell's
+// other tabs in this browser for it, over a channel only this origin's pages
+// share (no app's page, each on an origin of its own, can hear it), and keeps
+// it for its own session as the first tab did.
+const PEERS = "webapps-shell-token";
+
+/** Answers the shell's other tabs that ask for the token, while this one holds it. */
+export function answerPeers(): void {
+  if (typeof BroadcastChannel === "undefined") return;
+  const ch = new BroadcastChannel(PEERS);
+  ch.onmessage = (e: MessageEvent) => {
+    const held = token();
+    if (isRecord(e.data) && e.data["ask"] === true && held) ch.postMessage({ token: held });
+  };
+}
+
+/** The token from another tab of the shell, or "" when none answers within `wait` ms. */
+export function askPeers(wait = 500): Promise<string> {
+  if (typeof BroadcastChannel === "undefined") return Promise.resolve("");
+  return new Promise((resolve) => {
+    const ch = new BroadcastChannel(PEERS);
+    const done = (tok: string): void => {
+      clearTimeout(timer);
+      ch.close();
+      if (tok) sessionStorage.setItem(TOKEN_KEY, tok);
+      resolve(tok);
+    };
+    const timer = setTimeout(() => done(""), wait);
+    ch.onmessage = (e: MessageEvent) => {
+      if (isRecord(e.data) && typeof e.data["token"] === "string" && e.data["token"]) done(e.data["token"]);
+    };
+    ch.postMessage({ ask: true });
+  });
+}
+
 export function token(): string {
   return sessionStorage.getItem(TOKEN_KEY) || "";
 }

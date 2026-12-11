@@ -39,7 +39,7 @@ Stop it afterwards.
   - `internal/agentruntimes`: the agent runtimes the shell coordinates, Claude Code and Codex: where they are, whether they are signed in (`runtimes.go`), the headless harness a turn runs one in (`headless.go`), and how its official command is started and stopped (`command.go`).
   - `internal/gates`: the graph served over MCP (`server.go`, `render.go`) and the gates every call that leaves goes through: the outbox, the inbox and rules (`pipeline.go`, `boxes.go`) and the approvals API (`approvals.go`).
   - `internal/shell`: the shell: serving and opening it (`serve.go`), apps and their documents (`shell.go`, `state.go`), whose origin and token a request is from (`origins.go`), turns (`turns.go`), connections and sign-in (`registry.go`, `oauth.go`), and the page it embeds (`page/`).
-- `ui/`: the page's TypeScript; `internal/shell/page/`: what the program serves, the page's HTML and CSS and, in `js/`, the JavaScript `npm run build` makes from `ui/` (committed, as the Go build needs no Node).
+- `ui/`: the page's TypeScript (`shell.ts` its views, `layout.ts` the addresses and splits, `stage.ts` the panes, `chat.ts`, `cards.ts`); `internal/shell/page/`: what the program serves, the page's HTML and CSS and, in `js/`, the JavaScript `npm run build` makes from `ui/` (committed, as the Go build needs no Node).
 - `installers/`: the macOS package, the Windows setup and the Linux `.run`, of the shell or of an app with it (`APP`: the app in `apps/` beside the program, which the shell installs as it starts, `shell.InstallShipped`), `build.sh` that makes them and `smoke.sh` that checks one installed.
 
 ## Rules

@@ -1,9 +1,13 @@
-// The shell's page: the launcher, the open app, and the sidebar.
-import { api, errorMessage, errorStatus, listIn, takeToken, forgetToken, onUnauthorised } from "./api.js";
+// The shell's page: its icons (home), one app or the chat filling the page, a
+// split of them, and the settings, each at an address of its own (layout.ts),
+// so the browser's history, tabs, windows and bookmarks do the rest.
+import { api, errorMessage, errorStatus, listIn, takeToken, forgetToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
 import { icons } from "./icons.js";
 import { setupChat, chatShown } from "./chat.js";
 import { setupBoxes } from "./cards.js";
+import { CHAT, hashOf, viewOf } from "./layout.js";
+import { setupStage } from "./stage.js";
 const prefs = {
     /** The preference saved under key, or undefined when there is none. */
     get(key) {
@@ -25,35 +29,86 @@ const prefs = {
     },
 };
 // ------------------------------------------------------------------ token ---
-function showNoToken() {
-    $("launcher").hidden = true;
-    $("app-view").hidden = true;
-    $("no-token").hidden = false;
-    $("sidebar").hidden = true;
-    $("resizer").hidden = true;
-    $("app-frame").removeAttribute("src");
-    stopped = true;
-}
 let stopped = false;
-// ---------------------------------------------------------------- apps ---
+function showNoToken() {
+    stopped = true;
+    stage?.hide();
+    $("home").hidden = true;
+    $("settings").hidden = true;
+    $("no-token").hidden = false;
+}
+// ---------------------------------------------------------------- views ---
 let apps = [];
 let appsLoaded = false;
-let openId = "";
-function hashParams() {
-    return new URLSearchParams(location.hash.slice(1));
-}
-function setHashApp(id) {
-    const params = hashParams();
-    if (id)
-        params.set("app", id);
-    else
-        params.delete("app");
-    const rest = params.toString();
-    const url = location.pathname + location.search + (rest ? "#" + rest : "");
-    if (url !== location.pathname + location.search + location.hash)
-        history.pushState(null, "", url);
+let view = { kind: "home" };
+let stage = null;
+const viewListeners = [];
+/** Goes to a view: a new entry in the browser's history, or (replace) this one changed, as a dragged line does. */
+function go(v, replace = false) {
+    const hash = hashOf(v);
+    const url = location.pathname + location.search + (hash ? "#" + hash : "");
+    if (url !== location.pathname + location.search + location.hash) {
+        if (replace)
+            history.replaceState(null, "", url);
+        else
+            history.pushState(null, "", url);
+    }
     route();
 }
+function route() {
+    if (stopped)
+        return;
+    let v = viewOf(location.hash);
+    if (v.kind === "panes") {
+        const known = v.panes.filter((k) => k === CHAT || apps.some((a) => a.id === k));
+        if (known.length < v.panes.length) {
+            if (!appsLoaded)
+                return; // the list hasn't arrived yet
+            // An app that is no longer installed: the rest of the view, or the icons.
+            v = known.length ? { ...v, panes: known, sizes: [] } : { kind: "home" };
+            go(viewOf(hashOf(v)), true);
+            return;
+        }
+    }
+    view = v;
+    $("home").hidden = v.kind !== "home";
+    $("settings").hidden = v.kind !== "settings";
+    if (v.kind === "panes")
+        stage?.show(v);
+    else
+        stage?.hide();
+    if (v.kind === "settings")
+        $("split-on", HTMLInputElement).checked = splitOn();
+    setTitle();
+    for (const fn of viewListeners)
+        fn();
+}
+/** The tab's title and icon: the app's own when one app fills the page. */
+function setTitle() {
+    let base = "webapps-shell";
+    let favicon = "/shell/icon.svg";
+    if (view.kind === "settings")
+        base = "Settings";
+    else if (view.kind === "panes") {
+        const panes = view.panes;
+        base = panes.map((k) => (k === CHAT ? "Chat" : apps.find((a) => a.id === k)?.name || k)).join(" · ");
+        const only = panes.length === 1 ? apps.find((a) => a.id === panes[0]) : undefined;
+        if (only?.icon)
+            favicon = only.icon;
+    }
+    document.title = pendingTotal ? `(${pendingTotal}) ${base}` : base;
+    const link = $("favicon", HTMLLinkElement);
+    if (link.getAttribute("href") !== favicon)
+        link.href = favicon;
+}
+let pendingTotal = 0;
+function setPendingTotal(n) {
+    pendingTotal = n;
+    stage?.attention(n > 0);
+    setTitle();
+}
+const splitOn = () => prefs.get("split") === true;
+// ----------------------------------------------------------------- home ---
 function tileFor(app) {
     const letter = h("span", { class: "app-letter", text: (app.name || app.id || "?").trim().charAt(0).toUpperCase() });
     letter.style.setProperty("--hue", String(hue(app.id)));
@@ -76,19 +131,12 @@ function renderApps() {
     const grid = $("app-grid");
     clear(grid);
     for (const app of apps) {
-        const link = h("a", {
-            class: "app-tile",
-            href: "#app=" + encodeURIComponent(app.id),
-            title: app.version ? `${app.name} ${app.version}` : app.name,
-            onclick: (e) => {
-                e.preventDefault();
-                setHashApp(app.id);
-            },
-        }, tileFor(app), h("span", { class: "app-name", text: app.name || app.id }));
+        // A plain link: a click opens the app in this tab, Cmd or Ctrl and click (or the middle button) in a new one,
+        // and the browser's own menu offers a new window, copying the address, and the rest.
+        const link = h("a", { class: "app-tile", href: "#app=" + encodeURIComponent(app.id), title: app.version ? `${app.name} ${app.version}` : app.name }, tileFor(app), h("span", { class: "app-name", text: app.name || app.id }));
         grid.append(h("li", {}, link));
     }
     $("apps-empty").hidden = apps.length > 0;
-    $("launcher-sub").textContent = apps.length ? `${apps.length} installed` : "";
 }
 async function loadApps() {
     try {
@@ -106,219 +154,13 @@ async function loadApps() {
     renderApps();
     route();
 }
-function route() {
-    if (stopped)
-        return;
-    const id = hashParams().get("app") || "";
-    const app = apps.find((a) => a.id === id);
-    const frame = $("app-frame", HTMLIFrameElement);
-    if (!id || (!app && appsLoaded)) {
-        // No app, or one that is no longer installed: back to the icons.
-        if (id && !app)
-            setTimeout(() => setHashApp(""), 0);
-        openId = "";
-        frame.removeAttribute("src");
-        $("app-view").hidden = true;
-        $("launcher").hidden = false;
-        document.title = titleWith("webapps-shell");
-        return;
-    }
-    if (!app)
-        return; // the list hasn't arrived yet
-    $("launcher").hidden = true;
-    $("app-view").hidden = false;
-    $("app-bar-name").textContent = app.name || app.id;
-    $("app-bar-version").textContent = app.version || "";
-    const barIcon = $("app-bar-icon", HTMLImageElement);
-    if (app.icon) {
-        barIcon.src = app.icon;
-        barIcon.hidden = false;
-        barIcon.onerror = () => (barIcon.hidden = true);
-    }
-    else
-        barIcon.hidden = true;
-    frame.title = app.name || app.id;
-    if (openId !== app.id) {
-        openId = app.id;
-        frame.src = app.url;
-    }
-    document.title = titleWith(app.name || app.id);
-}
-let pendingTotal = 0;
-function titleWith(base) {
-    return pendingTotal ? `(${pendingTotal}) ${base}` : base;
-}
-function setPendingTotal(n) {
-    pendingTotal = n;
-    const app = apps.find((a) => a.id === openId);
-    document.title = titleWith(app ? app.name || app.id : "webapps-shell");
-}
-// --------------------------------------------------------------- sidebar ---
-const TABS = ["chat", "activity"];
-const isTab = (v) => TABS.some((t) => t === v);
-const savedTab = prefs.get("tab");
-let tab = isTab(savedTab) ? savedTab : "chat";
-let collapsed = prefs.get("collapsed") === true;
-const MIN_W = 300;
-const DEFAULT_W = 380;
-function maxWidth() {
-    return Math.max(MIN_W, Math.min(720, Math.floor(window.innerWidth * 0.55)));
-}
-function setWidth(px) {
-    const w = Math.round(Math.min(maxWidth(), Math.max(MIN_W, px)));
-    document.documentElement.style.setProperty("--panel-w", w + "px");
-    $("resizer").setAttribute("aria-valuenow", String(w));
-    $("resizer").setAttribute("aria-valuemin", String(MIN_W));
-    $("resizer").setAttribute("aria-valuemax", String(maxWidth()));
-    return w;
-}
-function panelWidth() {
-    return $("panel").getBoundingClientRect().width || DEFAULT_W;
-}
-function applySidebar() {
-    $("shell").classList.toggle("collapsed", collapsed);
-    $("panel").hidden = collapsed;
-    $("resizer").hidden = collapsed;
-    const toggle = $("sidebar-toggle");
-    clear(toggle);
-    toggle.append(icon(collapsed ? icons.panelOpen : icons.panelClose));
-    toggle.setAttribute("aria-expanded", String(!collapsed));
-    toggle.title = collapsed ? "Show the sidebar" : "Hide the sidebar";
-    toggle.setAttribute("aria-label", toggle.title);
-    for (const name of TABS) {
-        const btn = $("tab-" + name);
-        const active = name === tab;
-        btn.setAttribute("aria-selected", String(active && !collapsed));
-        btn.classList.toggle("active", active && !collapsed);
-        btn.tabIndex = active ? 0 : -1;
-        $("pane-" + name).hidden = !active || collapsed;
-    }
-    onSidebarChange();
-}
-function selectTab(name, { focus = false, fold = true } = {}) {
-    if (name === tab && !collapsed && fold) {
-        collapsed = true; // clicking the open tab folds the sidebar away
-    }
-    else {
-        tab = name;
-        collapsed = false;
-    }
-    prefs.set("tab", tab);
-    prefs.set("collapsed", collapsed);
-    applySidebar();
-    if (focus)
-        $("tab-" + tab).focus();
-}
-function setupSidebar() {
-    const labels = { chat: icons.chat, activity: icons.activity };
-    for (const name of TABS) {
-        const btn = $("tab-" + name);
-        btn.prepend(icon(labels[name]));
-        btn.title = btn.querySelector(".rail-label")?.textContent ?? "";
-        // A pointer click on the open tab folds the sidebar; Enter or Space on it only shows it.
-        btn.addEventListener("click", (e) => selectTab(name, { fold: e.detail !== 0 }));
-    }
-    $("rail-tabs").addEventListener("keydown", (e) => {
-        const active = document.activeElement;
-        const i = active instanceof HTMLElement ? TABS.findIndex((t) => t === active.dataset.tab) : -1;
-        if (i === -1)
-            return;
-        let next = -1;
-        if (e.key === "ArrowDown" || e.key === "ArrowRight")
-            next = (i + 1) % TABS.length;
-        else if (e.key === "ArrowUp" || e.key === "ArrowLeft")
-            next = (i - 1 + TABS.length) % TABS.length;
-        else if (e.key === "Home")
-            next = 0;
-        else if (e.key === "End")
-            next = TABS.length - 1;
-        if (next === -1)
-            return;
-        e.preventDefault();
-        tab = TABS[next] ?? tab;
-        prefs.set("tab", tab);
-        if (!collapsed)
-            applySidebar();
-        else
-            for (const n of TABS)
-                $("tab-" + n).tabIndex = n === tab ? 0 : -1;
-        $("tab-" + tab).focus();
-    });
-    $("sidebar-toggle").addEventListener("click", () => {
-        collapsed = !collapsed;
-        prefs.set("collapsed", collapsed);
-        applySidebar();
-    });
-    // Resizing: drag the separator, or focus it and use the arrow keys.
-    const savedWidth = prefs.get("width");
-    setWidth(typeof savedWidth === "number" ? savedWidth : DEFAULT_W);
-    const resizer = $("resizer");
-    resizer.addEventListener("pointerdown", (e) => {
-        e.preventDefault();
-        resizer.setPointerCapture(e.pointerId);
-        const startX = e.clientX;
-        const startW = panelWidth();
-        document.body.classList.add("resizing");
-        const move = (ev) => setWidth(startW + (startX - ev.clientX));
-        const up = () => {
-            document.body.classList.remove("resizing");
-            resizer.removeEventListener("pointermove", move);
-            resizer.removeEventListener("pointerup", up);
-            resizer.removeEventListener("pointercancel", up);
-            prefs.set("width", panelWidth());
-        };
-        resizer.addEventListener("pointermove", move);
-        resizer.addEventListener("pointerup", up);
-        resizer.addEventListener("pointercancel", up);
-    });
-    resizer.addEventListener("dblclick", () => prefs.set("width", setWidth(DEFAULT_W)));
-    resizer.addEventListener("keydown", (e) => {
-        const step = e.shiftKey ? 64 : 16;
-        let w = null;
-        if (e.key === "ArrowLeft")
-            w = panelWidth() + step;
-        else if (e.key === "ArrowRight")
-            w = panelWidth() - step;
-        else if (e.key === "Home")
-            w = maxWidth();
-        else if (e.key === "End")
-            w = MIN_W;
-        else if (e.key === "Enter")
-            w = DEFAULT_W;
-        if (w === null)
-            return;
-        e.preventDefault();
-        prefs.set("width", setWidth(w));
-    });
-    window.addEventListener("resize", () => setWidth(panelWidth()));
-    // Ctrl/Cmd + . toggles the sidebar from anywhere on the page.
-    document.addEventListener("keydown", (e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === ".") {
-            e.preventDefault();
-            collapsed = !collapsed;
-            prefs.set("collapsed", collapsed);
-            applySidebar();
-            if (!collapsed)
-                $("tab-" + tab).focus();
-        }
-    });
-    applySidebar();
-}
-function visible(name) {
-    return !stopped && !collapsed && tab === name && document.visibilityState === "visible";
-}
-const sidebarListeners = [];
-function onSidebarChange() {
-    for (const fn of sidebarListeners)
-        fn();
-}
 // -------------------------------------------------------------- activity ---
 const KIND_LABEL = { turn: "Turn", decision: "Decision", call: "Call" };
 let activityTimer = 0;
 let activityBusy = false;
 async function pollActivity() {
     clearTimeout(activityTimer);
-    if (!visible("activity"))
+    if (stopped || view.kind !== "settings" || document.visibilityState !== "visible")
         return;
     if (!activityBusy) {
         activityBusy = true;
@@ -362,35 +204,37 @@ function ms(iso) {
     return Number.isNaN(t) ? 0 : t;
 }
 // ----------------------------------------------------------------- start ---
-function start() {
-    const tok = takeToken();
+async function start() {
     onUnauthorised(() => {
         forgetToken();
         showNoToken();
     });
-    const back = $("app-back");
-    back.append(icon(icons.grid));
-    back.addEventListener("click", () => setHashApp(""));
-    const reload = $("app-reload");
-    reload.append(icon(icons.reload));
-    reload.addEventListener("click", () => {
-        const frame = $("app-frame", HTMLIFrameElement);
-        const app = apps.find((a) => a.id === openId);
-        if (app)
-            frame.src = app.url;
-    });
+    // A tab opened from another (Cmd or Ctrl and click) asks that one for the token.
+    const tok = takeToken() || (await askPeers());
     if (!tok) {
         showNoToken();
+        // The shell's own address with its token, given to this tab after all (webapps-shell open): start again with it.
+        window.addEventListener("hashchange", () => {
+            if (new URLSearchParams(location.hash.slice(1)).has("token"))
+                location.reload();
+        });
         return;
     }
-    setupSidebar();
-    const boxes = setupBoxes({ visible, onPending: setPendingTotal, isStopped: () => stopped });
+    answerPeers();
+    $("to-chat").prepend(icon(icons.chat));
+    $("to-settings").append(icon(icons.settings));
+    $("settings-home").append(icon(icons.grid));
+    $("split-on").addEventListener("change", () => {
+        prefs.set("split", $("split-on", HTMLInputElement).checked);
+    });
+    stage = setupStage({ apps: () => apps, splitOn, go });
+    const chatVisible = () => !stopped && !!stage?.hasChat() && document.visibilityState === "visible";
+    const boxes = setupBoxes({ visible: chatVisible, onPending: setPendingTotal, isStopped: () => stopped });
     const chat = setupChat({ isStopped: () => stopped });
-    sidebarListeners.push(() => {
-        if (visible("activity"))
-            void pollActivity();
-        boxes.sidebarChanged();
-        if (!collapsed && tab === "chat")
+    viewListeners.push(() => {
+        void pollActivity();
+        boxes.viewChanged();
+        if (chatVisible())
             chatShown();
     });
     document.addEventListener("visibilitychange", () => {
@@ -402,12 +246,12 @@ function start() {
     window.addEventListener("hashchange", route);
     window.addEventListener("popstate", route);
     window.addEventListener("focus", () => {
-        if (!openId)
+        if (view.kind === "home")
             void loadApps();
     });
+    route();
     void loadApps();
     void boxes.poll();
     chat.start();
-    onSidebarChange();
 }
-start();
+void start();

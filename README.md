@@ -41,6 +41,18 @@ The shell listens on 127.0.0.1 only and prints its address with a token, which o
 Claude Code and Codex on the PATH of the person's own shell (asked once as it starts, for an icon's start gets the
 system's folders alone), then where their installers put them.
 
+## The page
+
+The browser does what it can. The page's home is the apps' icons, with only the chat and the settings in its top right
+corner. Each icon is a link: a click opens the app in the tab, filling it with nothing of the shell around it, and the
+browser's Back returns to the icons; Cmd or Ctrl and click (or the middle button, or the browser's own menu) opens it in
+a new tab or window, which takes the token from the tab it came from. Pointing at the top right corner of an app shows
+its few links (the icons, the chat). With split screen turned on in the settings, that corner can put another app or the
+chat beside it, side by side, stacked, in a grid, or one large beside a column, with 1px lines between them that drag.
+Every view is an address of its own (`#app=<id>`, `#chat`, `#settings`, `#split=…`): Back and Forward go through them,
+and a split can be bookmarked or kept in a tab of its own. Something waiting for the person shows in the tab's title and
+as a dot in that corner.
+
 ## Apps
 
 An app is a folder with an `app.json` (`id`, `name`, `version`, `icon`, optionally `graph`, its own tools and the

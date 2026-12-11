@@ -101,8 +101,8 @@ const STATUS_WORD: Record<Box, Partial<Record<Status, string>>> = {
 };
 
 export interface BoxesOptions {
-  /** Whether the chat's pane is on screen. */
-  visible: (pane: "chat") => boolean;
+  /** Whether the chat is on screen. */
+  visible: () => boolean;
   /** How many of the shell's own calls wait. */
   onPending: (n: number) => void;
   isStopped: () => boolean;
@@ -110,7 +110,8 @@ export interface BoxesOptions {
 
 export interface Boxes {
   poll: () => Promise<void>;
-  sidebarChanged: () => void;
+  /** The page shows another view: the chat may have come on screen. */
+  viewChanged: () => void;
 }
 
 export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Boxes {
@@ -149,10 +150,10 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     const badge = $("badge-chat");
     badge.hidden = n === 0;
     badge.textContent = n > 99 ? "99+" : String(n);
-    const tab = $("tab-chat");
-    tab.setAttribute("aria-label", n ? `Chat, ${n} waiting` : "Chat");
-    tab.title = n ? `Chat: ${n} waiting` : "Chat";
-    if (visible("chat")) render();
+    const link = $("to-chat");
+    link.setAttribute("aria-label", n ? `Chat, ${n} waiting` : "Chat");
+    link.title = n ? `Chat: ${n} waiting` : "Chat";
+    if (visible()) render();
     onPending(n);
   }
 
@@ -411,7 +412,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
   }
 
   function refocus(index: number): void {
-    if (!visible("chat")) return;
+    if (!visible()) return;
     const active = document.activeElement;
     if (active && active !== document.body && document.contains(active)) return;
     const cards = $("held-cards").children;
@@ -423,8 +424,8 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
 
   return {
     poll,
-    sidebarChanged() {
-      if (visible("chat")) render();
+    viewChanged() {
+      if (visible()) render();
     },
   };
 }

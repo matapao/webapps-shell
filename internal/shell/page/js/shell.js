@@ -77,9 +77,6 @@ function route() {
         }
     }
     view = v;
-    // Back on the home: the apps as they are now, one an agent installed meanwhile too.
-    if (v.kind === "home" && appsLoaded)
-        void loadApps();
     $("home").hidden = v.kind !== "home";
     $("settings").hidden = v.kind !== "settings";
     if (v.kind === "panes")
@@ -200,6 +197,14 @@ function renderApps() {
         grid.append(h("li", {}, link));
     }
     $("apps-empty").hidden = apps.length > 0;
+}
+/** The address changed: its view, and back on the home from elsewhere, the apps as they are now (one an agent installed
+ *  meanwhile too). route() alone never loads them, as loadApps() routes once they arrive. */
+function navigate() {
+    const from = view.kind;
+    route();
+    if (view.kind === "home" && from !== "home" && appsLoaded)
+        void loadApps();
 }
 async function loadApps() {
     try {
@@ -336,8 +341,8 @@ async function start() {
             void boxes.poll();
         }
     });
-    window.addEventListener("hashchange", route);
-    window.addEventListener("popstate", route);
+    window.addEventListener("hashchange", navigate);
+    window.addEventListener("popstate", navigate);
     window.addEventListener("focus", () => {
         if (view.kind === "home")
             void loadApps();

@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -45,6 +47,8 @@ const (
 	deviceCookie = "__Host-webapps-device"
 	deviceLife   = 30 * 24 * time.Hour
 	pairPath     = "/.webapps/pair"
+	waitPath     = "/.webapps/wait" // a waiting device hears here the moment it is decided
+	keepAlive    = 25 * time.Second // a stream's comment, so no proxy on the way takes it for idle
 )
 
 // RemoteConf is how this shell is reached remotely, as `remote join` wrote it.
@@ -63,12 +67,14 @@ type Device struct {
 	Added    time.Time `json:"added"`
 	Seen     time.Time `json:"seen,omitzero"`
 	Approved bool      `json:"approved"`
-	PQ       bool      `json:"pq"` // its last TLS used a post-quantum key exchange
+	PQ       bool      `json:"pq"`                  // its last TLS used a post-quantum key exchange
+	Live     bool      `json:"connected,omitempty"` // connected now: the person's view only, never kept
 }
 
 // remoteState is what the person and the devices change: state.json.
 type remoteState struct {
-	On      map[string]bool `json:"on"` // apps turned on for remote devices
+	Off     bool            `json:"off,omitempty"` // remote devices off: the shell isn't at the hub at all
+	On      map[string]bool `json:"on"`            // apps turned on for remote devices
 	Devices []*Device       `json:"devices"`
 }
 
@@ -83,11 +89,35 @@ type remote struct {
 	conf RemoteConf  // as joined; never changed while the shell serves
 	tls  *tls.Config // nil: certificates from Let's Encrypt
 
+	switching sync.Mutex // one connect or disconnect at a time
+	ctx       context.Context
+	next      http.Handler
+
 	mu      sync.Mutex
+	off     bool
 	on      map[string]bool
 	devices map[string]*Device
 	codes   map[string]pairCode // app -> its one live code
 	nc      *nats.Conn
+	stop    context.CancelFunc  // ends the connection to the hub; nil while there is none
+	conns   map[net.Conn]string // a device's open connections -> the device
+	live    map[string]int      // device -> its open connections
+	ring    chan struct{}       // closed, and made anew, as anything the person sees changes
+}
+
+// changedLocked tells whoever waits on ring (a stream) that something changed.
+func (rm *remote) changedLocked() {
+	close(rm.ring)
+	rm.ring = make(chan struct{})
+}
+
+// closeLocked closes the open connections of the devices which says.
+func (rm *remote) closeLocked(which func(*Device) bool) {
+	for c, id := range rm.conns {
+		if d := rm.devices[id]; d == nil || which(d) {
+			_ = c.Close()
+		}
+	}
 }
 
 func remoteDir(data string) string { return filepath.Join(data, "remote") }
@@ -103,7 +133,8 @@ func openRemote(s *shell) (*remote, error) {
 	if err != nil {
 		return nil, err
 	}
-	rm := &remote{s: s, dir: dir, on: map[string]bool{}, devices: map[string]*Device{}, codes: map[string]pairCode{}}
+	rm := &remote{s: s, dir: dir, on: map[string]bool{}, devices: map[string]*Device{}, codes: map[string]pairCode{},
+		conns: map[net.Conn]string{}, live: map[string]int{}, ring: make(chan struct{})}
 	if err := json.Unmarshal(b, &rm.conf); err != nil {
 		return nil, fmt.Errorf("remote.json: %w", err)
 	}
@@ -113,6 +144,7 @@ func openRemote(s *shell) (*remote, error) {
 			return nil, fmt.Errorf("state.json: %w", err)
 		}
 	}
+	rm.off = st.Off
 	if st.On != nil {
 		rm.on = st.On
 	}
@@ -154,7 +186,8 @@ func RemoteJoin(data string, conf RemoteConf, credsFile string) (RemoteConf, err
 }
 
 func (rm *remote) saveLocked() error {
-	st := remoteState{On: rm.on, Devices: make([]*Device, 0, len(rm.devices))}
+	rm.changedLocked()
+	st := remoteState{Off: rm.off, On: rm.on, Devices: make([]*Device, 0, len(rm.devices))}
 	for _, d := range rm.devices {
 		st.Devices = append(st.Devices, d)
 	}
@@ -192,10 +225,36 @@ func (rm *remote) appFor(name string) string {
 
 // ---------------------------------------------------------- serving ---
 
-// start connects to the hub and serves the tunnel's streams until ctx ends.
+// start serves remote devices until ctx ends: at the hub unless the person
+// turned them off.
 func (rm *remote) start(ctx context.Context, next http.Handler) error {
+	rm.switching.Lock()
+	defer rm.switching.Unlock()
+	rm.ctx, rm.next = ctx, next
+	rm.mu.Lock()
+	off := rm.off
+	rm.mu.Unlock()
+	if off {
+		return nil
+	}
+	return rm.connect(ctx)
+}
+
+// connect goes to the hub and serves the tunnel's streams, until disconnect or
+// ctx (the shell's) ends. switching is held.
+func (rm *remote) connect(ctx context.Context) error {
+	if rm.next == nil || rm.stop != nil {
+		return nil // not serving yet, or already at the hub
+	}
+	status := func(*nats.Conn) {
+		rm.mu.Lock()
+		rm.changedLocked()
+		rm.mu.Unlock()
+	}
 	nc, err := nats.Connect(rm.conf.Hub, nats.UserCredentials(filepath.Join(rm.dir, "host.creds")),
-		nats.MaxReconnects(-1), nats.Name("webapps-shell"), nats.RetryOnFailedConnect(true))
+		nats.MaxReconnects(-1), nats.Name("webapps-shell"), nats.RetryOnFailedConnect(true),
+		nats.ConnectHandler(status), nats.ReconnectHandler(status),
+		nats.DisconnectErrHandler(func(c *nats.Conn, _ error) { status(c) }))
 	if err != nil {
 		return err
 	}
@@ -204,9 +263,6 @@ func (rm *remote) start(ctx context.Context, next http.Handler) error {
 		nc.Close()
 		return err
 	}
-	rm.mu.Lock()
-	rm.nc = nc
-	rm.mu.Unlock()
 	tc := rm.tls
 	if tc == nil {
 		// Let's Encrypt, whose check comes through the tunnel too, for the names
@@ -225,7 +281,18 @@ func (rm *remote) start(ctx context.Context, next http.Handler) error {
 		tc.MinVersion = tls.VersionTLS12
 	}
 	// A connection idle for 2 minutes goes: a gateway that went away says nothing.
-	hs := &http.Server{Handler: rm.handler(next), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+	hs := &http.Server{Handler: rm.handler(rm.next), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, connKey{}, c) },
+		ConnState: func(c net.Conn, st http.ConnState) {
+			if st == http.StateClosed || st == http.StateHijacked {
+				rm.detach(c)
+			}
+		}}
+	ctx, stop := context.WithCancel(ctx)
+	rm.mu.Lock()
+	rm.nc, rm.stop = nc, stop
+	rm.changedLocked()
+	rm.mu.Unlock()
 	go func() {
 		<-ctx.Done()
 		_ = hs.Close()
@@ -238,6 +305,53 @@ func (rm *remote) start(ctx context.Context, next http.Handler) error {
 	}()
 	log.Printf("remote devices: at the hub as %s", rm.conf.Host)
 	return nil
+}
+
+// disconnect leaves the hub: no device's connection stays, and nothing
+// listens. switching is held.
+func (rm *remote) disconnect() {
+	rm.mu.Lock()
+	stop := rm.stop
+	rm.nc, rm.stop = nil, nil
+	rm.changedLocked()
+	rm.mu.Unlock()
+	if stop != nil {
+		stop()
+		log.Printf("remote devices: off, not at the hub")
+	}
+}
+
+type connKey struct{}
+
+// attach counts the request's connection as the device's: it is connected.
+func (rm *remote) attach(r *http.Request, id string) {
+	c, _ := r.Context().Value(connKey{}).(net.Conn)
+	if c == nil {
+		return
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if _, ok := rm.conns[c]; ok {
+		return
+	}
+	rm.conns[c] = id
+	if rm.live[id]++; rm.live[id] == 1 {
+		rm.changedLocked()
+	}
+}
+
+func (rm *remote) detach(c net.Conn) {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	id, ok := rm.conns[c]
+	if !ok {
+		return
+	}
+	delete(rm.conns, c)
+	if rm.live[id]--; rm.live[id] <= 0 {
+		delete(rm.live, id)
+		rm.changedLocked()
+	}
 }
 
 // deviceToken is the token the app's page on a device asks the API with, as
@@ -281,6 +395,10 @@ func (rm *remote) handler(next http.Handler) http.Handler {
 			return
 		}
 		d := rm.deviceOf(r, app)
+		if r.URL.Path == waitPath {
+			rm.wait(w, r, app, d)
+			return
+		}
 		switch {
 		case d == nil:
 			devicePage(w, http.StatusUnauthorized, pageWords(r).scan, "", false)
@@ -289,6 +407,7 @@ func (rm *remote) handler(next http.Handler) http.Handler {
 			devicePage(w, http.StatusForbidden, pageWords(r).waiting, "", true)
 			return
 		}
+		rm.attach(r, d.ID)
 		rm.saw(d, r.TLS.CurveID)
 		token := rm.deviceToken(d.ID)
 		if r.URL.Path == "/" {
@@ -322,6 +441,62 @@ func (rm *remote) handler(next http.Handler) http.Handler {
 	})
 }
 
+// wait tells a waiting device, as a server-sent event, the moment the person
+// decides it (or it goes, or its app does): its page then asks again.
+func (rm *remote) wait(w http.ResponseWriter, r *http.Request, app string, d *Device) {
+	events(w, r, func() (string, <-chan struct{}, bool) {
+		rm.mu.Lock()
+		defer rm.mu.Unlock()
+		if d == nil || !rm.on[app] || rm.devices[d.ID] == nil || rm.devices[d.ID].Approved {
+			return "decided", nil, true
+		}
+		return "", rm.ring, false
+	})
+}
+
+// events writes server-sent events: each event() is the data to send now ("" for
+// none), the ring to wait on for the next, and whether it was the last. A
+// comment every keepAlive keeps a proxy on the way from taking it for idle.
+func events(w http.ResponseWriter, r *http.Request, event func() (data string, ring <-chan struct{}, last bool)) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(200)
+	fl, _ := w.(http.Flusher)
+	flush := func() {
+		if fl != nil {
+			fl.Flush()
+		}
+	}
+	tick := time.NewTicker(keepAlive)
+	defer tick.Stop()
+	for {
+		data, ring, last := event()
+		if data != "" {
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+				return
+			}
+		}
+		flush()
+		if last {
+			return
+		}
+	wait:
+		for {
+			select {
+			case <-ring:
+				break wait
+			case <-tick.C:
+				if _, err := io.WriteString(w, ": keep-alive\n\n"); err != nil {
+					return
+				}
+				flush()
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}
+}
+
 // noStore keeps what a device is sent out of its disk: whatever the handler
 // said of caching, the response is no-store.
 type noStore struct{ http.ResponseWriter }
@@ -336,7 +511,14 @@ func (n noStore) Write(b []byte) (int, error) {
 	return n.ResponseWriter.Write(b)
 }
 
-func (n noStore) Unwrap() http.ResponseWriter { return n.ResponseWriter } // http.ResponseController's flush and deadlines
+// Flush passes a stream's events on as they come (the API's server-sent events).
+func (n noStore) Flush() {
+	if f, ok := n.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (n noStore) Unwrap() http.ResponseWriter { return n.ResponseWriter } // http.ResponseController's deadlines
 
 // deviceOf is the device the request's cookie is, for app.
 func (rm *remote) deviceOf(r *http.Request, app string) *Device {
@@ -422,6 +604,7 @@ func (rm *remote) newCode(app string) pairCode {
 	pc := pairCode{code: string(b), until: time.Now().Add(codeLife)}
 	rm.mu.Lock()
 	rm.codes[app] = pc
+	rm.changedLocked()
 	rm.mu.Unlock()
 	return pc
 }
@@ -456,6 +639,38 @@ type remoteApp struct {
 	Devices []*Device `json:"devices"`
 }
 
+// remoteView is what the person's page shows, and the ring that rings when it
+// changes (nil when not joined).
+func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
+	rm := s.remote
+	if rm == nil {
+		return map[string]any{"joined": false}, nil
+	}
+	installed := s.Apps()
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	byApp := map[string][]*Device{}
+	for _, d := range rm.devices {
+		cp := *d
+		cp.Hash, cp.Live = "", rm.live[d.ID] > 0
+		byApp[d.App] = append(byApp[d.App], &cp)
+	}
+	apps := []remoteApp{}
+	for _, a := range installed {
+		ra := remoteApp{ID: a.ID, Name: a.Name, On: rm.on[a.ID], Names: rm.names(a.ID), Devices: byApp[a.ID]}
+		if pc, ok := rm.codes[a.ID]; ok && time.Now().Before(pc.until) {
+			ra.Code = pc.code
+		}
+		if ra.Devices == nil {
+			ra.Devices = []*Device{}
+		}
+		sort.Slice(ra.Devices, func(i, j int) bool { return ra.Devices[i].Added.Before(ra.Devices[j].Added) })
+		apps = append(apps, ra)
+	}
+	connected := rm.nc != nil && rm.nc.IsConnected()
+	return map[string]any{"joined": true, "on": !rm.off, "host": rm.conf.Host, "connected": connected, "apps": apps}, rm.ring
+}
+
 func (s *shell) remoteRoutes(mux *http.ServeMux) {
 	joined := func(h http.HandlerFunc) http.HandlerFunc {
 		return s.personal(func(w http.ResponseWriter, r *http.Request) {
@@ -467,34 +682,49 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		})
 	}
 	mux.HandleFunc("GET /shell/remote", s.personal(func(w http.ResponseWriter, r *http.Request) {
-		rm := s.remote
-		if rm == nil {
-			writeJSON(w, 200, map[string]any{"joined": false})
+		v, _ := s.remoteView()
+		writeJSON(w, 200, v)
+	}))
+	// The same, as server-sent events: now, and again each time it changes
+	// (once, when not joined).
+	mux.HandleFunc("GET /shell/remote/events", s.personal(func(w http.ResponseWriter, r *http.Request) {
+		events(w, r, func() (string, <-chan struct{}, bool) {
+			v, ring := s.remoteView()
+			b, _ := json.Marshal(v)
+			return string(b), ring, ring == nil
+		})
+	}))
+	// The switch for all of it: off, the shell leaves the hub and nothing listens.
+	mux.HandleFunc("PUT /shell/remote", joined(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			On bool `json:"on"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&body); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
-		installed := s.Apps()
+		rm := s.remote
+		rm.switching.Lock()
+		defer rm.switching.Unlock()
 		rm.mu.Lock()
-		defer rm.mu.Unlock()
-		byApp := map[string][]*Device{}
-		for _, d := range rm.devices {
-			cp := *d
-			cp.Hash = ""
-			byApp[d.App] = append(byApp[d.App], &cp)
+		rm.off = !body.On
+		if rm.off {
+			clear(rm.codes)
 		}
-		apps := []remoteApp{}
-		for _, a := range installed {
-			ra := remoteApp{ID: a.ID, Name: a.Name, On: rm.on[a.ID], Names: rm.names(a.ID), Devices: byApp[a.ID]}
-			if pc, ok := rm.codes[a.ID]; ok && time.Now().Before(pc.until) {
-				ra.Code = pc.code
-			}
-			if ra.Devices == nil {
-				ra.Devices = []*Device{}
-			}
-			sort.Slice(ra.Devices, func(i, j int) bool { return ra.Devices[i].Added.Before(ra.Devices[j].Added) })
-			apps = append(apps, ra)
+		err := rm.saveLocked()
+		rm.mu.Unlock()
+		if err == nil && body.On {
+			err = rm.connect(rm.ctx) //nolint:contextcheck // the hub's connection lasts as the shell does, not as this request
+
 		}
-		connected := rm.nc != nil && rm.nc.IsConnected()
-		writeJSON(w, 200, map[string]any{"joined": true, "host": rm.conf.Host, "connected": connected, "apps": apps})
+		if !body.On {
+			rm.disconnect()
+		}
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		w.WriteHeader(204)
 	}))
 	mux.HandleFunc("PUT /shell/remote/apps/{id}", joined(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
@@ -514,6 +744,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		rm.on[id] = body.On
 		if !body.On {
 			delete(rm.codes, id)
+			rm.closeLocked(func(d *Device) bool { return d.App == id })
 		}
 		err := rm.saveLocked()
 		rm.mu.Unlock()
@@ -551,7 +782,10 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		s.remote.change(w, r.PathValue("d"), func(rm *remote, d *Device) { d.Approved = true })
 	}))
 	mux.HandleFunc("DELETE /shell/remote/devices/{d}", joined(func(w http.ResponseWriter, r *http.Request) {
-		s.remote.change(w, r.PathValue("d"), func(rm *remote, d *Device) { delete(rm.devices, d.ID) })
+		s.remote.change(w, r.PathValue("d"), func(rm *remote, d *Device) {
+			rm.closeLocked(func(o *Device) bool { return o.ID == d.ID })
+			delete(rm.devices, d.ID)
+		})
 	}))
 }
 
@@ -610,16 +844,19 @@ func pageWords(r *http.Request) deviceWords {
 }
 
 // devicePage is one of the device's own pages: fixed words, and form, the
-// shell's own markup; refresh asks again every 3 seconds.
-func devicePage(w http.ResponseWriter, status int, text, form string, refresh bool) {
+// shell's own markup; wait: the page asks again the moment the person
+// decides (waitPath), its one script.
+func devicePage(w http.ResponseWriter, status int, text, form string, wait bool) {
+	csp, head := "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'", ""
+	if wait {
+		nonce := randID()
+		csp += "; script-src 'nonce-" + nonce + "'; connect-src 'self'"
+		head = `<script nonce="` + nonce + `">new EventSource("` + waitPath + `").onmessage = () => location.reload();</script>`
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", csp)
 	w.WriteHeader(status)
-	head := ""
-	if refresh {
-		head = `<meta http-equiv="refresh" content="3">`
-	}
 	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">%s<title>WebApps</title>
 <style>body{font:17px/1.5 system-ui,sans-serif;max-width:28rem;margin:18vh auto;padding:0 1.5rem;color:#222}input,button{font:inherit;padding:.5rem .75rem}input{letter-spacing:.2em;width:9ch;text-transform:uppercase}</style></head>
 <body><p>%s</p>%s</body></html>`, head, text, form)

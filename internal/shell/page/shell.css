@@ -1722,7 +1722,36 @@ body.resizing .app-frame {
 }
 
 .remote-device.waiting {
-  border-color: var(--border-strong);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.remote-device-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
+}
+
+.remote-dot {
+  width: 8px;
+  height: 8px;
+  margin-right: 2px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+/* The top bar's sign of remote devices, as a computer's Wi-Fi: connected, connecting, or off. */
+.pill.icon-only {
+  padding: 0 12px;
+}
+
+.remote-pill.connecting {
+  color: var(--warn-text);
+}
+
+.remote-pill.off {
+  color: var(--muted);
 }
 
 .remote-device-text {

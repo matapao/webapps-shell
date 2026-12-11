@@ -1,15 +1,17 @@
-// Remote devices, in the settings: per app, whether devices anywhere may reach
-// it (through the hub), a one-time code to add one (shown here alone, as a QR
-// and as letters), and the devices that used one: waiting for the person's
-// approval, or approved, each removable.
-import { api, errorMessage, listIn, objectOf } from "./api.js";
-import { byId as $, clear, h, timeEl } from "./dom.js";
+// Remote devices, as a computer's Wi-Fi and Bluetooth settings show theirs: a
+// switch for all of it, with its state (also in the top bar); per app, a
+// switch; a one-time code to add a device (shown here alone, as a QR and as
+// letters); and the devices that used one: asking to connect (approve or
+// decline), connected, or last seen, each to forget. What the shell has is
+// pushed here as it changes (one event stream), never asked for again.
+import { api, errorMessage, errorStatus, listIn, objectOf, stream } from "./api.js";
+import { byId as $, h, icon, refreshTimes, timeEl } from "./dom.js";
+import { icons } from "./icons.js";
 import { w } from "./words.js";
 /** The code shown for an app, while the shell has it live (until it is used or runs out). */
 const shown = new Map();
-let timer = 0;
-let busy = false;
-let sig = "";
+let last = { joined: false };
+let listening = null;
 /** Short words for a browser's user agent: its device and browser. */
 function deviceLabel(ua) {
     const device = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
@@ -23,6 +25,7 @@ function showError(text = "") {
     $("remote-error").textContent = text;
     $("remote-error").hidden = !text;
 }
+/** A change the person makes; what it changed comes back on the stream. */
 async function act(path, method, body) {
     try {
         await api(path, { method, body });
@@ -30,28 +33,46 @@ async function act(path, method, body) {
     }
     catch (err) {
         showError(errorMessage(err));
+        render(last); // a switch the person flipped goes back as the shell has it
     }
-    sig = ""; // drawn again as the shell has it, a switch the person flipped too
-    await poll(true);
 }
 async function addDevice(app) {
     try {
         const c = objectOf(await api("/shell/remote/apps/" + encodeURIComponent(app) + "/code", { method: "POST" }));
-        if (c)
+        if (c) {
             shown.set(app, c);
+            // Gone from here as it runs out.
+            setTimeout(() => {
+                if (shown.get(app) === c)
+                    shown.delete(app);
+                render(last);
+            }, Math.max(0, Date.parse(c.until) - Date.now()));
+        }
         showError();
     }
     catch (err) {
         showError(errorMessage(err));
     }
-    await poll(true);
+    render(last);
 }
 function deviceRow(d) {
-    return h("li", { class: "remote-device" + (!d.approved ? " waiting" : d.seen ? "" : " unseen") }, h("span", { class: "remote-device-text" }, h("strong", { text: deviceLabel(d.name), title: d.name }), h("span", { class: "muted small" }, !d.approved ? w("remoteWaiting")
-        : d.seen ? [w("remoteSeen"), " ", timeEl(d.seen), " · ", d.pq ? w("remotePQ") : w("remoteClassic")]
-            : w("remoteNotSeen"))), h("span", { class: "remote-device-actions" }, d.approved ? null : h("button", { type: "button", class: "button primary", text: w("remoteApprove"),
-        onclick: () => void act("/shell/remote/devices/" + encodeURIComponent(d.id) + "/approve", "POST") }), h("button", { type: "button", class: "button", text: w("remoteRemove"),
-        onclick: () => void act("/shell/remote/devices/" + encodeURIComponent(d.id), "DELETE") })));
+    const path = "/shell/remote/devices/" + encodeURIComponent(d.id);
+    const encryption = d.pq ? w("remotePQ") : w("remoteClassic");
+    let status;
+    if (!d.approved)
+        status = [w("remoteWaiting")];
+    else if (d.connected)
+        status = [h("span", { class: "remote-dot", "aria-hidden": "true" }), w("remoteLive"), " · ", encryption];
+    else if (d.seen)
+        status = [w("remoteSeen"), " ", timeEl(d.seen), " · ", encryption];
+    else
+        status = [w("remoteNotSeen")];
+    return h("li", { class: "remote-device" + (d.approved ? "" : " waiting") + (d.connected ? " live" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: deviceLabel(d.name), title: d.name }), h("span", { class: "muted small remote-device-status" }, status)), h("span", { class: "remote-device-actions" }, d.approved
+        ? h("button", { type: "button", class: "button", text: w("remoteForget"), onclick: () => void act(path, "DELETE") })
+        : [
+            h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: () => void act(path + "/approve", "POST") }),
+            h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE") }),
+        ]));
 }
 function appBlock(a) {
     const code = shown.get(a.id);
@@ -64,50 +85,87 @@ function appBlock(a) {
             : h("p", { class: "muted small", text: w("remoteNone") }))
         : null);
 }
+/** The top bar's sign of it, as a computer's Wi-Fi: on and connected, connecting, or off; and devices asking to connect. */
+function renderStatus(r) {
+    const pill = $("to-remote");
+    pill.hidden = !r.joined;
+    if (!r.joined)
+        return;
+    const state = !r.on ? "off" : r.connected ? "on" : "connecting";
+    const label = state === "off" ? w("remoteStatusOff") : state === "on" ? w("remoteStatusOn") : w("remoteStatusOffline");
+    pill.className = "pill icon-only remote-pill " + state;
+    pill.title = label;
+    pill.setAttribute("aria-label", label);
+    const asking = (r.apps ?? []).reduce((n, a) => n + (a.on ? a.devices.filter((d) => !d.approved).length : 0), 0);
+    pill.replaceChildren(icon(state === "off" ? icons.remoteOff : icons.remote), h("span", { class: "badge", "aria-hidden": "true", text: String(asking), hidden: asking === 0 }));
+}
 function render(r) {
+    last = r;
+    renderStatus(r);
     const list = $("remote-apps");
-    $("remote-help").textContent = !r.joined ? w("remoteNotJoined") : r.connected ? w("remoteHelp") : w("remoteOffline");
+    $("remote-master").hidden = !r.joined;
     if (!r.joined) {
-        clear(list);
-        sig = "";
+        $("remote-status").textContent = "";
+        $("remote-help").textContent = w("remoteNotJoined");
+        list.replaceChildren();
         return;
     }
-    const apps = r.apps ?? [];
+    $("remote-help").textContent = "";
+    $("remote-on", HTMLInputElement).checked = r.on === true;
+    $("remote-status").textContent = !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteConnected") : w("remoteOffline");
+    const apps = r.on ? (r.apps ?? []) : [];
     for (const [id, c] of shown)
         if (apps.find((a) => a.id === id)?.code !== c.code)
             shown.delete(id);
-    const now = JSON.stringify([apps, [...shown.keys()]]);
-    if (now === sig)
-        return;
-    sig = now;
     list.replaceChildren(...apps.map(appBlock));
 }
-/** Whether something may change soon: a code shown, a device waiting, or one approved and not seen yet. */
-function eager() {
-    return shown.size > 0 || $("remote-apps").querySelector(".remote-device.waiting, .remote-device.unseen") !== null;
-}
-/** Reads the remote devices again; while the settings show, every 3 s while something may change soon (eager), else every 15 s. */
-export async function poll(now = false) {
-    clearTimeout(timer);
-    if ($("settings").hidden || document.visibilityState !== "visible")
+/** Hears the shell's remote devices while the page shows; again a moment after the stream breaks. */
+async function listen() {
+    if (listening || document.visibilityState !== "visible")
         return;
-    if (!busy || now) {
-        busy = true;
+    const ctl = new AbortController();
+    listening = ctl;
+    let wait = 1000;
+    while (!ctl.signal.aborted) {
         try {
-            const got = objectOf(await api("/shell/remote"));
-            if (got)
-                render({ ...got, apps: listIn(got, "apps") });
+            await stream("/shell/remote/events", {
+                signal: ctl.signal,
+                onEvent: (ev) => {
+                    const got = objectOf(ev.data);
+                    if (!got)
+                        return;
+                    wait = 1000;
+                    showError();
+                    render({ ...got, apps: listIn(got, "apps") });
+                },
+            });
+            if (!last.joined)
+                break; // not joined: one answer, and nothing to hear until the shell starts again
         }
         catch (err) {
+            if (ctl.signal.aborted || errorStatus(err) === 401)
+                break;
             showError(w("remoteError") + errorMessage(err));
         }
-        finally {
-            busy = false;
-        }
+        await new Promise((done) => setTimeout(done, wait));
+        wait = Math.min(wait * 2, 30000);
     }
-    timer = setTimeout(() => void poll(), eager() ? 3000 : 15000);
+    if (listening === ctl)
+        listening = null;
 }
-/** Its words, once. */
+/** Its words, its switch, and hearing it while the page shows. */
 export function setupRemote() {
     $("remote-title").textContent = w("remoteTitle");
+    $("remote-on-label").textContent = w("remoteSwitch");
+    $("remote-on").addEventListener("change", (e) => void act("/shell/remote", "PUT", { on: e.target.checked }));
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible")
+            void listen();
+        else {
+            listening?.abort();
+            listening = null;
+        }
+    });
+    setInterval(() => refreshTimes($("remote-apps")), 30000); // "last seen" ages
+    void listen();
 }

@@ -3,7 +3,7 @@
 // so the browser's history, tabs, windows and bookmarks do the rest.
 
 import { w, lang } from "./words.js";
-import { poll as pollRemote, setupRemote } from "./remote.js";
+import { setupRemote } from "./remote.js";
 import { api, errorMessage, errorStatus, listIn, takeToken, forgetToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
 import { icons } from "./icons.js";
@@ -101,7 +101,6 @@ function route(): void {
   if (v.kind === "panes") stage?.show(v);
   else stage?.hide();
   if (v.kind === "settings") {
-    void pollRemote(true);
     $("split-on", HTMLInputElement).checked = splitOn();
     $("name-input", HTMLInputElement).value = shellName;
     $("name-saved").textContent = "";
@@ -372,7 +371,6 @@ async function start(): Promise<void> {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       void pollActivity();
-      void pollRemote();
       void boxes.poll();
     }
   });

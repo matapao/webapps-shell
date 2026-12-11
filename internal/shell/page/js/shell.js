@@ -2,7 +2,7 @@
 // split of them, and the settings, each at an address of its own (layout.ts),
 // so the browser's history, tabs, windows and bookmarks do the rest.
 import { w, lang } from "./words.js";
-import { poll as pollRemote, setupRemote } from "./remote.js";
+import { setupRemote } from "./remote.js";
 import { api, errorMessage, errorStatus, listIn, takeToken, forgetToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
 import { icons } from "./icons.js";
@@ -83,7 +83,6 @@ function route() {
     else
         stage?.hide();
     if (v.kind === "settings") {
-        void pollRemote(true);
         $("split-on", HTMLInputElement).checked = splitOn();
         $("name-input", HTMLInputElement).value = shellName;
         $("name-saved").textContent = "";
@@ -328,7 +327,6 @@ async function start() {
     document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") {
             void pollActivity();
-            void pollRemote();
             void boxes.poll();
         }
     });

@@ -32,7 +32,8 @@ webapps-shell runtimes              # which agents are installed and signed in
 
 Another device can use an app from anywhere, in its browser: turn the app on in **Settings → Remote devices**, add
 the device with its one-time code (a QR), and approve it there. The device's TLS ends here, on this computer; a public
-gateway passes its bytes over a NATS hub without reading them, and nothing is kept on the way.
+gateway passes its bytes over a NATS hub without reading them, and nothing is kept on the way. The switch there (and the
+icon in the top bar) shows whether the computer is at the hub; off, nothing listens for other devices at all.
 
 ```sh
 webapps-shell remote join -hub wss://HUB -creds this-shell.creds -name NAME=APP  # the name the app is reached by

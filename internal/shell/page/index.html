@@ -19,6 +19,7 @@
           <h1 class="visually-hidden" id="home-title">WebApps</h1>
           <nav class="bar-nav">
             <a class="pill" id="to-chat" href="#chat"><span id="to-chat-label">Chat</span><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
+            <a class="pill icon-only remote-pill" id="to-remote" href="#settings" hidden></a>
             <a class="pill" id="to-settings" href="#settings"><span id="to-settings-label">Settings</span></a>
           </nav>
         </header>
@@ -110,6 +111,13 @@
           </section>
           <section class="settings-block" aria-labelledby="remote-title">
             <header class="settings-head"><h2 id="remote-title">Remote devices</h2></header>
+            <label class="switch-row" id="remote-master" hidden>
+              <input type="checkbox" id="remote-on" />
+              <span>
+                <strong id="remote-on-label">Let other devices reach this computer</strong>
+                <span class="muted" id="remote-status"></span>
+              </span>
+            </label>
             <p class="muted" id="remote-help"></p>
             <ul class="remote-apps" id="remote-apps"></ul>
             <p class="error-line" id="remote-error" role="alert" hidden></p>

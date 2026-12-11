@@ -25,4 +25,7 @@ export const icons = {
   cross: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   newChat: svg('<path d="M12 5v14M5 12h14"/>'),
   chevron: svg('<path d="m9 6 6 6-6 6"/>'),
+  // Another device, and its signal: remote devices on; struck through, off.
+  remote: svg('<rect x="8" y="10" width="8" height="11" rx="1.5"/><path d="M8.5 6.5a5 5 0 0 1 7 0"/><path d="M5.8 3.8a8.8 8.8 0 0 1 12.4 0"/>'),
+  remoteOff: svg('<rect x="8" y="10" width="8" height="11" rx="1.5"/><path d="M8.5 6.5a5 5 0 0 1 7 0"/><path d="M3.5 3.5l17 17"/>'),
 } satisfies Record<string, string>;

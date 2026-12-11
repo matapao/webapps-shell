@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -345,5 +346,136 @@ func TestRemoteJoinAndBadState(t *testing.T) {
 	s, err := openShell(t.Context(), e.s.srv, e.data, e.s.addr)
 	if err != nil || s.remote != nil {
 		t.Fatalf("a bad state.json: %v, remote %v", err, s != nil && s.remote != nil)
+	}
+}
+
+// stream reads a server-sent event stream's data, an event at a time, each
+// within 5 s.
+func stream(t *testing.T, client *http.Client, url string, header map[string]string) func() string {
+	t.Helper()
+	req, _ := http.NewRequestWithContext(t.Context(), "GET", url, nil)
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	res, err := client.Do(req)
+	if err != nil || res.StatusCode != 200 || res.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("stream %s: %v %v", url, err, res)
+	}
+	t.Cleanup(func() { _ = res.Body.Close() })
+	data := make(chan string, 64)
+	go func() {
+		defer close(data)
+		sc := bufio.NewScanner(res.Body)
+		sc.Buffer(make([]byte, 0, 1<<16), 1<<20)
+		for sc.Scan() {
+			if d, ok := strings.CutPrefix(sc.Text(), "data: "); ok {
+				data <- d
+			}
+		}
+	}()
+	return func() string {
+		t.Helper()
+		select {
+		case d := <-data:
+			return d
+		case <-time.After(5 * time.Second):
+			t.Fatal("no event within 5 s")
+			return ""
+		}
+	}
+}
+
+// until is the first event that has want in it, of the next few.
+func until(t *testing.T, next func() string, want string) string {
+	t.Helper()
+	for range 20 {
+		if d := next(); strings.Contains(d, want) {
+			return d
+		}
+	}
+	t.Fatalf("no event with %s", want)
+	return ""
+}
+
+// The person's page hears each change as it happens; a waiting device hears
+// the moment it is approved; a device's open connection shows as connected;
+// the switch for all of it takes the shell off the hub, and on again; a
+// device forgotten loses its connection.
+func TestRemotePush(t *testing.T) {
+	r := newRemote(t)
+	_, _ = r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, nil)
+	person := stream(t, http.DefaultClient, r.base+"/shell/remote/events", map[string]string{"Authorization": "Bearer " + r.token})
+	until(t, person, `"connected":true`)
+	if res, _ := r.do("GET", "/shell/remote/events", "", r.as("demo", nil)); res.StatusCode != 404 {
+		t.Fatalf("an app hearing the devices: %d", res.StatusCode)
+	}
+
+	code, _ := r.code()
+	until(t, person, `"code":"`+code+`"`)
+	if r.pair(code) != 303 {
+		t.Fatal("pairing")
+	}
+	until(t, person, `"approved":false`)
+	_, page, _ := r.get("GET", "/", "", nil)
+	if !strings.Contains(page, `new EventSource("`+waitPath+`")`) {
+		t.Fatalf("the waiting page: %s", page)
+	}
+	device := stream(t, r.device, "https://"+remoteName+waitPath, nil)
+	r.s.remote.mu.Lock()
+	var id string
+	for k := range r.s.remote.devices {
+		id = k
+	}
+	r.s.remote.mu.Unlock()
+	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", "", nil); res.StatusCode != 204 {
+		t.Fatal("approving")
+	}
+	if d := device(); d != "decided" {
+		t.Fatalf("the waiting device heard %q", d)
+	}
+	if st, _, _ := r.get("GET", "/apps/demo/", "", nil); st != 200 {
+		t.Fatalf("its page: %d", st)
+	}
+	until(t, person, `"pq":true,"connected":true`)
+
+	// Off: not at the hub, nothing listens; kept so.
+	if res, _ := r.do("PUT", "/shell/remote", `{"on":false}`, nil); res.StatusCode != 204 {
+		t.Fatalf("off: %d", res.StatusCode)
+	}
+	until(t, person, `"on":false`)
+	r.device.CloseIdleConnections()
+	req, _ := http.NewRequestWithContext(t.Context(), "GET", "https://"+remoteName+"/apps/demo/", nil)
+	if res, err := r.device.Do(req); err == nil {
+		_ = res.Body.Close()
+		t.Fatalf("reached while off: %d", res.StatusCode)
+	}
+	if again, err := openRemote(r.s); err != nil || !again.off {
+		t.Fatalf("off, read again: %v", err)
+	}
+	if res, _ := r.do("PUT", "/shell/remote", `{"on":true}`, nil); res.StatusCode != 204 {
+		t.Fatalf("on: %d", res.StatusCode)
+	}
+	until(t, person, `"on":true`)
+	if st, _, _ := r.get("GET", "/apps/demo/", "", nil); st != 200 {
+		t.Fatalf("on again: %d", st)
+	}
+
+	// Forgotten: its connection goes with it.
+	until(t, person, `"pq":true,"connected":true`)
+	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 204 {
+		t.Fatal("forgetting")
+	}
+	d := until(t, person, `"devices":[]`)
+	if strings.Contains(d, `"pq":true,"connected":true`) {
+		t.Fatalf("still connected: %s", d)
+	}
+	for { // its connection's end is heard as a change too
+		r.s.remote.mu.Lock()
+		n := len(r.s.remote.conns)
+		r.s.remote.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		person()
 	}
 }

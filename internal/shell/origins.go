@@ -138,7 +138,7 @@ func forApp(value string, h http.HandlerFunc) http.HandlerFunc {
 
 // hosts serves each origin its own: the shell's everything but the apps'
 // pages; an app's its own page, the API under /shell/ (but the shell's page
-// there, which its route refuses) and /boxes, never another app's page, the
+// there, which its route refuses), /boxes and its rooms, never another app's page, the
 // shell's MCP servers or the rules; and no other name. It finds the origin
 // once, for the handlers after it (origin).
 func (s *shell) hosts(next http.Handler) http.Handler {
@@ -152,7 +152,7 @@ func (s *shell) hosts(next http.Handler) http.Handler {
 			http.Error(w, "this is the shell at 127.0.0.1", http.StatusMisdirectedRequest)
 		case app == "" && under("/apps"):
 			http.NotFound(w, r)
-		case app != "" && !under("/apps/"+app) && !under("/shell") && !under("/boxes"):
+		case app != "" && !under("/apps/"+app) && !under("/shell") && !under("/boxes") && p != roomsPath:
 			http.NotFound(w, r)
 		default:
 			next.ServeHTTP(w, r)

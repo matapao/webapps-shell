@@ -13,23 +13,29 @@ package shell
 //   - login: the person's values sent to the service, which answers with a
 //     token (tokenBody, tokenField).
 //
+// The OAuth 2 grants are golang.org/x/oauth2's; login and revocation, which
+// it has not, are the shell's.
+//
 // Tokens are secrets: kept in the registry file, used, never shown.
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/clientcredentials"
 )
 
 // authSpec is how a connection signs in, as the app describes it. Values may
@@ -138,30 +144,34 @@ func (r *registry) authFailed(key string) {
 // refresh token it holds.
 func (r *registry) fetchToken(ctx context.Context, c *connection, old *token) (*token, error) {
 	a := c.Auth
-	if old != nil && old.Refresh != "" && a.grant() != "login" {
-		t, err := r.tokenRequest(ctx, c, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {old.Refresh}})
-		if err == nil && t.Refresh == "" {
-			t.Refresh = old.Refresh
-		}
+	switch {
+	case a.grant() == "login":
+		return r.login(ctx, c)
+	case a.grant() == "code" && (old == nil || old.Refresh == ""):
+		return nil, errSignInFirst
+	}
+	conf, params, ctx, err := oauthOf(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	if old != nil && old.Refresh != "" {
+		t, err := refreshed(ctx, conf, old.Refresh, a.TokenTTL)
 		if err == nil || a.grant() == "code" {
 			return t, err
 		}
 	}
 	switch a.grant() {
 	case "client":
-		form := url.Values{"grant_type": {"client_credentials"}}
-		if len(a.Scopes) > 0 {
-			form.Set("scope", strings.Join(a.Scopes, " "))
-		}
-		return r.tokenRequest(ctx, c, form)
+		cc := clientcredentials.Config{ClientID: conf.ClientID, ClientSecret: conf.ClientSecret, TokenURL: conf.Endpoint.TokenURL,
+			Scopes: a.Scopes, EndpointParams: params, AuthStyle: conf.Endpoint.AuthStyle}
+		t, err := cc.Token(ctx)
+		return tokenOf(t, err, a.TokenTTL)
 	case "refresh":
 		rt := c.Inputs[a.RefreshToken]
 		if rt == "" {
 			return nil, fmt.Errorf("give it its refresh token (%s) first", a.RefreshToken)
 		}
-		return r.tokenRequest(ctx, c, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {rt}})
-	case "login":
-		return r.login(ctx, c)
+		return refreshed(ctx, conf, rt, a.TokenTTL)
 	}
 	return nil, errSignInFirst
 }
@@ -176,91 +186,102 @@ func filled(c *connection, v string) (string, error) {
 	return out, nil
 }
 
-// tokenRequest asks the token address for a token with this form, the
-// client proving itself as the recipe says.
-func (r *registry) tokenRequest(ctx context.Context, c *connection, form url.Values) (*token, error) {
+// oauthOf is the connection's OAuth 2 client as its recipe has it: its
+// client, its addresses and how it proves itself; the recipe's own form
+// values for its token requests; and ctx with the HTTP client that sends
+// them, with the recipe's own headers.
+func oauthOf(ctx context.Context, c *connection) (*oauth2.Config, url.Values, context.Context, error) {
 	a := c.Auth
-	tokenURL, err := filled(c, a.TokenURL)
-	if err != nil {
-		return nil, err
+	conf := &oauth2.Config{Scopes: a.Scopes, Endpoint: oauth2.Endpoint{AuthStyle: oauth2.AuthStyleInParams}}
+	var err error
+	if conf.Endpoint.TokenURL, err = filled(c, a.TokenURL); err != nil {
+		return nil, nil, ctx, err
 	}
-	id, secret := "", ""
+	if a.AuthorizationURL != "" {
+		if conf.Endpoint.AuthURL, err = filled(c, a.AuthorizationURL); err != nil {
+			return nil, nil, ctx, err
+		}
+	}
 	if a.ClientID != "" {
-		if id, err = filled(c, a.ClientID); err != nil {
-			return nil, err
+		if conf.ClientID, err = filled(c, a.ClientID); err != nil {
+			return nil, nil, ctx, err
 		}
-	}
-	if a.ClientSecret != "" {
-		secret = c.Inputs[a.ClientSecret]
-	}
-	for k, v := range a.TokenParams {
-		f, err := filled(c, v)
-		if err != nil {
-			return nil, err
-		}
-		form.Set(k, f)
 	}
 	switch a.TokenAuth {
 	case "basic":
+		conf.Endpoint.AuthStyle = oauth2.AuthStyleInHeader
+		conf.ClientSecret = c.Inputs[a.ClientSecret]
 	case "none":
-		if id != "" {
-			form.Set("client_id", id)
-		}
 	default:
-		if id != "" {
-			form.Set("client_id", id)
+		conf.ClientSecret = c.Inputs[a.ClientSecret]
+	}
+	params := url.Values{}
+	for k, v := range a.TokenParams {
+		f, err := filled(c, v)
+		if err != nil {
+			return nil, nil, ctx, err
 		}
-		if secret != "" {
-			form.Set("client_secret", secret)
-		}
+		params.Set(k, f)
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-	if a.TokenAuth == "basic" {
-		req.SetBasicAuth(url.QueryEscape(id), url.QueryEscape(secret))
-	}
+	headers := http.Header{}
 	for k, v := range a.TokenHeaders {
 		f, err := filled(c, v)
 		if err != nil {
+			return nil, nil, ctx, err
+		}
+		headers.Set(k, f)
+	}
+	client := authClient
+	if len(headers) > 0 {
+		client = &http.Client{Timeout: authClient.Timeout, Transport: withHeaders{headers, authClient.Transport}}
+	}
+	return conf, params, context.WithValue(ctx, oauth2.HTTPClient, client), nil
+}
+
+// withHeaders puts a recipe's own headers on its token requests.
+type withHeaders struct {
+	h    http.Header
+	next http.RoundTripper
+}
+
+func (w withHeaders) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	maps.Copy(req.Header, w.h)
+	next := w.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	return next.RoundTrip(req)
+}
+
+// refreshed is a token got with a refresh token.
+func refreshed(ctx context.Context, conf *oauth2.Config, refresh string, ttl int) (*token, error) {
+	t, err := conf.TokenSource(ctx, &oauth2.Token{RefreshToken: refresh}).Token()
+	return tokenOf(t, err, ttl)
+}
+
+// tokenOf is a token as the connection keeps it, the recipe's lifetime its
+// own where the provider gives none; or why the provider refused it.
+func tokenOf(t *oauth2.Token, err error, ttl int) (*token, error) {
+	if err != nil {
+		var re *oauth2.RetrieveError
+		if !errors.As(err, &re) || re.Response == nil {
 			return nil, err
 		}
-		req.Header.Set(k, f)
-	}
-	var body struct {
-		Access    string          `json:"access_token"`
-		Refresh   string          `json:"refresh_token"`
-		ExpiresIn json.RawMessage `json:"expires_in"`
-		Error     string          `json:"error"`
-		Desc      string          `json:"error_description"`
-	}
-	raw, status, err := send(req)
-	if err != nil {
-		return nil, err
-	}
-	_ = json.Unmarshal(raw, &body)
-	if status >= 400 || body.Access == "" {
-		why := body.Desc
+		why := re.ErrorDescription
 		if why == "" {
-			why = body.Error
+			why = re.ErrorCode
 		}
 		if why == "" {
-			why = clip(string(raw), 300)
+			why = clip(string(re.Body), 300)
 		}
-		return nil, fmt.Errorf("the sign-in was refused (HTTP %d): %s", status, why)
+		return nil, fmt.Errorf("the sign-in was refused (HTTP %d): %s", re.Response.StatusCode, why)
 	}
-	t := &token{Access: body.Access, Refresh: body.Refresh}
-	secs, _ := strconv.Atoi(strings.Trim(string(body.ExpiresIn), `"`))
-	if secs == 0 {
-		secs = a.TokenTTL
+	out := &token{Access: t.AccessToken, Refresh: t.RefreshToken, Expiry: t.Expiry}
+	if out.Expiry.IsZero() && ttl > 0 {
+		out.Expiry = time.Now().Add(time.Duration(ttl) * time.Second)
 	}
-	if secs > 0 {
-		t.Expiry = time.Now().Add(time.Duration(secs) * time.Second)
-	}
-	return t, nil
+	return out, nil
 }
 
 // login sends the person's values to the token address and takes the token
@@ -353,17 +374,13 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 		return "", errors.New("it signs in without the browser: give it its values")
 	}
 	a := *c.Auth
-	authURL, err := filled(c, a.AuthorizationURL)
-	clientID := ""
-	if err == nil && a.ClientID != "" {
-		clientID, err = filled(c, a.ClientID)
-	}
-	params := url.Values{}
+	conf, _, _, err := oauthOf(ctx, c)
+	var opts []oauth2.AuthCodeOption
 	for k, v := range a.AuthParams {
 		if err == nil {
 			var f string
 			f, err = filled(c, v)
-			params.Set(k, f)
+			opts = append(opts, oauth2.SetAuthURLParam(k, f))
 		}
 	}
 	if old := r.signIns[c.client()]; old != nil {
@@ -386,23 +403,10 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 		_ = ln.Close()
 		return "", fmt.Errorf("the sign-in's listener isn't on TCP: %s", ln.Addr())
 	}
-	port := tcp.Port
-	s := &signIn{state: randID() + randID(), verifier: randID() + randID() + randID(),
-		redirect: "http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/callback"}
-	sum := sha256.Sum256([]byte(s.verifier))
-	params.Set("response_type", "code")
-	params.Set("client_id", clientID)
-	params.Set("redirect_uri", s.redirect)
-	params.Set("state", s.state)
-	params.Set("code_challenge", base64.RawURLEncoding.EncodeToString(sum[:]))
-	params.Set("code_challenge_method", "S256")
-	if len(a.Scopes) > 0 {
-		params.Set("scope", strings.Join(a.Scopes, " "))
-	}
-	sep := "?"
-	if strings.Contains(authURL, "?") {
-		sep = "&"
-	}
+	s := &signIn{state: randID() + randID(), verifier: oauth2.GenerateVerifier(),
+		redirect: "http://" + net.JoinHostPort(host, strconv.Itoa(tcp.Port)) + "/callback"}
+	conf.RedirectURL = s.redirect
+	page := conf.AuthCodeURL(s.state, append(opts, oauth2.S256ChallengeOption(s.verifier))...)
 	key := c.client()
 	mux := http.NewServeMux()
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -427,8 +431,7 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 				ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
 				defer cancel()
 				var err error
-				tok, err = r.tokenRequest(ctx, cur, url.Values{"grant_type": {"authorization_code"}, "code": {q.Get("code")},
-					"redirect_uri": {s.redirect}, "code_verifier": {s.verifier}})
+				tok, err = r.exchange(ctx, cur, s, q.Get("code"))
 				if err != nil {
 					why = err.Error()
 				}
@@ -473,7 +476,23 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 		r.mu.Unlock()
 		_ = s.srv.Close()
 	}()
-	return authURL + sep + params.Encode(), nil
+	return page, nil
+}
+
+// exchange takes the code the provider sent the person back with for a
+// token, proving it is the sign-in that began it (PKCE).
+func (r *registry) exchange(ctx context.Context, c *connection, s *signIn, code string) (*token, error) {
+	conf, params, ctx, err := oauthOf(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	conf.RedirectURL = s.redirect
+	opts := []oauth2.AuthCodeOption{oauth2.VerifierOption(s.verifier)}
+	for k := range params {
+		opts = append(opts, oauth2.SetAuthURLParam(k, params.Get(k)))
+	}
+	t, err := conf.Exchange(ctx, code, opts...)
+	return tokenOf(t, err, c.Auth.TokenTTL)
 }
 
 // SignOut forgets a connection's token, and tells the provider to end it

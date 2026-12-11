@@ -30,7 +30,11 @@ import (
 	"github.com/nats-io/nkeys"
 )
 
-const remoteName = "gw.example.test"
+const (
+	remoteName = "gw.example.test"
+	homeName   = "home.example.test" // the public home
+	pubName    = "pub.example.test"  // the public app "other"
+)
 
 // remoteEnv is a shell joined to a hub on 127.0.0.1, with a gateway in front,
 // and a device's browser that reaches the gateway by remoteName.
@@ -87,7 +91,7 @@ func newRemote(t *testing.T) *remoteEnv {
 
 	// A certificate for the name, and a device that trusts it.
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), DNSNames: []string{remoteName},
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), DNSNames: []string{remoteName, homeName, pubName},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	leaf, _ := x509.ParseCertificate(der)
@@ -95,7 +99,7 @@ func newRemote(t *testing.T) *remoteEnv {
 	pool.AddCert(leaf)
 
 	hubURL := strings.Replace(ns.ClientURL(), "nats://", "tls://", 1)
-	conf, err := RemoteJoin(e.data, RemoteConf{Hub: hubURL, Names: map[string]string{remoteName: "demo"}}, credsFile, caFile)
+	conf, err := RemoteJoin(e.data, RemoteConf{Hub: hubURL, Names: map[string]string{remoteName: "demo"}, Home: homeName, Public: map[string]string{pubName: "other"}}, credsFile, caFile)
 	if err != nil || conf.Host != "h1testhost" {
 		t.Fatalf("join: %v %+v", err, conf)
 	}
@@ -119,7 +123,7 @@ func newRemote(t *testing.T) *remoteEnv {
 		t.Fatal(err)
 	}
 	go func() {
-		_ = tunnel.Gateway(ctx, pub, gw, map[string]string{remoteName: "h1testhost"})
+		_ = tunnel.Gateway(ctx, pub, gw, map[string]string{remoteName: "h1testhost", homeName: "h1testhost", pubName: "h1testhost"})
 	}()
 
 	jar, _ := cookiejar.New(nil)
@@ -565,5 +569,62 @@ func TestRemotePendingExpires(t *testing.T) {
 	}
 	if _, b := r.do("GET", "/shell/remote", "", nil); strings.Contains(b, id) {
 		t.Fatalf("still listed: %s", b)
+	}
+}
+
+// fetch is what the device gets at https://name/path, its own cookies with it.
+func (r *remoteEnv) fetch(method, name, path string) (int, string, http.Header) {
+	r.t.Helper()
+	req, err := http.NewRequestWithContext(r.t.Context(), method, "https://"+name+path, nil)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	res, err := r.device.Do(req)
+	if err != nil {
+		r.t.Fatalf("%s %s%s: %v", method, name, path, err)
+	}
+	defer func() { _ = res.Body.Close() }()
+	b, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(b), res.Header
+}
+
+// A public home and a public app serve anyone, as files: the home's page and
+// its apps' icons, the app's own files, and nothing of the person's or the
+// app's API; an app not public stays the person's devices' alone.
+func TestRemotePublic(t *testing.T) {
+	r := newRemote(t)
+	if st, b, h := r.fetch("GET", homeName, "/"); st != 200 || !strings.Contains(b, `id="app-grid"`) ||
+		h.Get("Content-Security-Policy") != "frame-ancestors 'none'" {
+		t.Fatalf("the home: %d %v", st, h)
+	}
+	if st, _, _ := r.fetch("GET", homeName, "/shell/shell.css"); st != 200 {
+		t.Fatalf("its style: %d", st)
+	}
+	st, b, _ := r.fetch("GET", homeName, "/shell/public")
+	if st != 200 || !strings.Contains(b, `"url":"https://`+pubName+`/apps/other/"`) || strings.Contains(b, `"demo"`) {
+		t.Fatalf("its apps: %d %s", st, b)
+	}
+	for _, p := range []string{"/shell/apps", "/shell/remote", "/shell/name", "/mcp", "/boxes", "/apps/other/", "/apps/demo/"} {
+		if st, _, _ := r.fetch("GET", homeName, p); st != 404 {
+			t.Fatalf("the home served %s: %d", p, st)
+		}
+	}
+	if st, _, h := r.fetch("GET", pubName, "/"); st != 302 || h.Get("Location") != "/apps/other/" {
+		t.Fatalf("the app's name: %d %v", st, h)
+	}
+	if st, b, h := r.fetch("GET", pubName, "/apps/other/"); st != 200 || !strings.Contains(b, "other") ||
+		h.Get("Content-Security-Policy") != "frame-ancestors 'self' https://"+homeName {
+		t.Fatalf("the app's page: %d %s %v", st, b, h)
+	}
+	for _, p := range []string{"/apps/demo/", "/shell/apps", "/shell/apps/other/state", "/shell/turns", "/" + pairPath[1:]} {
+		if st, _, _ := r.fetch("GET", pubName, p); st != 404 {
+			t.Fatalf("the public app served %s: %d", p, st)
+		}
+	}
+	if st, _, _ := r.fetch("POST", pubName, "/apps/other/"); st != 405 {
+		t.Fatalf("a POST: %d", st)
+	}
+	if st, _, _ := r.fetch("GET", pubName+"/apps/other/../../shell", ""); st == 200 {
+		t.Fatal("out of the app's folder")
 	}
 }

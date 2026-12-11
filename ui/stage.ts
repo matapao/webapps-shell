@@ -21,6 +21,8 @@ export interface StageOptions {
   splitOn: () => boolean;
   /** Goes to a view: a new entry in the browser's history, or (replace) the same one changed. */
   go: (v: View, replace?: boolean) => void;
+  /** Whether the chat is offered: not on a public home. */
+  chat?: boolean;
 }
 
 export interface Stage {
@@ -60,7 +62,13 @@ export function setupStage(o: StageOptions): Stage {
       slot = h("div", { class: "slot slot-chat" }, chat);
     } else {
       const app = o.apps().find((a) => a.id === key);
-      slot = h("div", { class: "slot" }, h("iframe", { class: "app-frame", src: app?.url ?? "about:blank", title: app?.name || key }));
+      slot = h("div", { class: "slot" }, h("iframe", {
+        class: "app-frame",
+        src: app?.url ?? "about:blank",
+        title: app?.name || key,
+        // An app may fill the screen, and take a gamepad or play sound, as it can in a tab of its own.
+        allow: "fullscreen; gamepad; autoplay; screen-wake-lock",
+      }));
     }
     slots.set(key, slot);
     stage.append(slot);
@@ -143,8 +151,9 @@ export function setupStage(o: StageOptions): Stage {
   function corner(key: string, v: Panes): HTMLElement {
     const n = v.panes.length;
     const items: HTMLElement[] = [link("#", icons.grid, "All apps")];
-    if (n === 1 && key !== CHAT && !o.splitOn()) items.push(link("#chat", icons.chat, "Chat"));
-    const others = [...o.apps().map((a) => a.id), CHAT].filter((k) => !v.panes.includes(k));
+    const chatOn = o.chat !== false;
+    if (chatOn && n === 1 && key !== CHAT && !o.splitOn()) items.push(link("#chat", icons.chat, "Chat"));
+    const others = [...o.apps().map((a) => a.id), ...(chatOn ? [CHAT] : [])].filter((k) => !v.panes.includes(k));
     if (o.splitOn() && n < MAX_PANES && others.length) items.push(splitButton(key, v, others));
     if (n > 1) {
       for (const l of LAYOUTS) {

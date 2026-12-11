@@ -32,6 +32,8 @@ const prefs = {
 };
 // ------------------------------------------------------------------ token ---
 let stopped = false;
+/** A public home: the apps a web server offers anyone, and nothing of a person's (no chat, settings or sign-in). */
+let publicMode = false;
 function showNoToken() {
     stopped = true;
     stage?.hide();
@@ -61,8 +63,10 @@ function route() {
     if (stopped)
         return;
     let v = viewOf(location.hash);
+    if (publicMode && v.kind === "settings")
+        v = { kind: "home" };
     if (v.kind === "panes") {
-        const known = v.panes.filter((k) => k === CHAT || apps.some((a) => a.id === k));
+        const known = v.panes.filter((k) => (k === CHAT ? !publicMode : apps.some((a) => a.id === k)));
         if (known.length < v.panes.length) {
             if (!appsLoaded)
                 return; // the list hasn't arrived yet
@@ -199,7 +203,7 @@ function renderApps() {
 }
 async function loadApps() {
     try {
-        const got = await api("/shell/apps");
+        const got = await api(publicMode ? "/shell/public" : "/shell/apps");
         apps = listIn(got, "apps");
         appsLoaded = true;
         $("apps-error").hidden = true;
@@ -270,6 +274,8 @@ async function start() {
     });
     // A tab opened from another (Cmd or Ctrl and click) asks that one for the token.
     const tok = takeToken() || (await askPeers());
+    if (!tok && (await startPublic()))
+        return;
     if (!tok) {
         showNoToken();
         // The shell's own address with its token, given to this tab after all (webapps-shell open): start again with it.
@@ -344,5 +350,36 @@ async function start() {
     void loadApps();
     void boxes.poll();
     chat.start();
+}
+/** A public home, when this is one (/shell/public answers): its apps' icons, each opening on the stage. */
+async function startPublic() {
+    let got;
+    try {
+        const res = await fetch("/shell/public", { credentials: "omit" });
+        if (!res.ok)
+            return false;
+        got = await res.json();
+    }
+    catch {
+        return false;
+    }
+    publicMode = true;
+    document.documentElement.lang = lang;
+    for (const id of ["to-chat", "to-settings", "to-remote", "welcome"])
+        $(id).hidden = true;
+    const name = got.name;
+    if (typeof name === "string" && name)
+        shellName = name;
+    $("home-title").textContent = shellName;
+    $("apps-title").textContent = w("apps");
+    $("apps-none").textContent = w("appsNone");
+    stage = setupStage({ apps: () => apps, splitOn: () => false, go, chat: false });
+    apps = listIn(got, "apps");
+    appsLoaded = true;
+    renderApps();
+    window.addEventListener("hashchange", route);
+    window.addEventListener("popstate", route);
+    route();
+    return true;
 }
 void start();

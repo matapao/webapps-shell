@@ -1,0 +1,110 @@
+package shell
+
+// Public names: the home and the apps this shell serves to anyone through the
+// gateway, as a web server does. A visitor gets the home's page and its apps'
+// icons, and a public app's own files: never the person's API, an app's API,
+// a device's pairing, or anything kept.
+
+import (
+	"context"
+	"net/http"
+	"path"
+	"sort"
+	"strings"
+)
+
+// publicApp is an app on the public home: its icon and where it opens.
+type publicApp struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Version     string `json:"version,omitempty"`
+	Description string `json:"description,omitempty"`
+	Icon        string `json:"icon,omitempty"`
+	URL         string `json:"url"`
+}
+
+// publicApps are the public apps installed, by name.
+func (rm *remote) publicApps() []publicApp {
+	out := []publicApp{}
+	for name, id := range rm.conf.Public {
+		a, ok := rm.s.installed(id)
+		if !ok {
+			continue
+		}
+		p := publicApp{ID: a.ID, Name: a.Name, Version: a.Version, Description: a.Description,
+			URL: "https://" + name + "/apps/" + a.ID + "/"}
+		if a.Icon != "" {
+			p.Icon = "https://" + name + a.Icon
+		}
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// homeFiles are the home page's own files: the page and what it loads.
+func homeFile(p string) bool {
+	return p == "/" || p == "/shell/shell.css" || p == "/shell/icon.svg" ||
+		(strings.HasPrefix(p, "/shell/js/") && strings.HasSuffix(p, ".js"))
+}
+
+// public serves a public name: the home (home), or app's files and its
+// rooms' socket, which its page alone opens.
+func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handler, name, app string, home bool) {
+	h := w.Header()
+	h.Set("Strict-Transport-Security", "max-age=31536000")
+	h.Set("Referrer-Policy", "same-origin")
+	h.Set("X-Content-Type-Options", "nosniff")
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "only files here", http.StatusMethodNotAllowed)
+		return
+	}
+	p := path.Clean("/" + r.URL.Path)
+	if strings.HasSuffix(r.URL.Path, "/") && p != "/" {
+		p += "/"
+	}
+	local, page := "", ""
+	switch {
+	case !home && p == roomsPath:
+		page = "https://" + name
+		if r.Header.Get("Origin") != page {
+			http.Error(w, "the app's own page alone", http.StatusForbidden)
+			return
+		}
+		local = strings.TrimPrefix(rm.s.appOrigin(app), "http://")
+	case home && p == "/shell/public":
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		h.Set("Cache-Control", "no-cache")
+		writeJSON(w, 200, map[string]any{"name": rm.s.namer.Name(), "apps": rm.publicApps()})
+		return
+	case home && homeFile(p):
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		local = rm.s.addr
+	case !home && p == "/":
+		http.Redirect(w, r, "/apps/"+app+"/", http.StatusFound)
+		return
+	case !home && (p == "/apps/"+app || strings.HasPrefix(p, "/apps/"+app+"/")):
+		// Opened from the home, in its frame, or on its own.
+		fa := "'self'"
+		if rm.conf.Home != "" {
+			fa += " https://" + rm.conf.Home
+		}
+		h.Set("Content-Security-Policy", "frame-ancestors "+fa)
+		local = strings.TrimPrefix(rm.s.appOrigin(app), "http://")
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	// As the page or the app's files are served here, with nothing of the
+	// visitor's passed on: no cookie, no token.
+	q := r.Clone(context.WithValue(r.Context(), pageOriginKey{}, page))
+	q.Host, q.RemoteAddr, q.TLS = local, "127.0.0.1:0", nil
+	q.URL.Path = p
+	q.Header.Del("Cookie")
+	q.Header.Del("Authorization")
+	q.Header.Del("Origin")
+	if page != "" { // as the app's page here opens it
+		q.Header.Set("Origin", "http://"+local)
+	}
+	next.ServeHTTP(w, q)
+}

@@ -6,7 +6,7 @@ package shell
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -79,7 +79,7 @@ func Serve(ctx context.Context, o Options) error {
 	}
 	// The person's name for it, given again to what an installer made anew.
 	if err := s.namer.Apply(); err != nil {
-		log.Printf("its name, %q, isn't given: %v", s.namer.Name(), err)
+		slog.Warn("its name isn't given", "name", s.namer.Name(), "err", err)
 	}
 
 	mux := http.NewServeMux()
@@ -89,7 +89,7 @@ func Serve(ctx context.Context, o Options) error {
 	if s.remote != nil { // the hub, however slow, never holds the shell up
 		go func() {
 			if err := s.remote.start(ctx, s.hosts(mux)); err != nil {
-				log.Printf("remote devices not started: %v", err)
+				slog.Warn("remote devices not started", "err", err)
 			}
 		}()
 	}
@@ -99,13 +99,13 @@ func Serve(ctx context.Context, o Options) error {
 		if !o.Stdio {
 			return err
 		}
-		log.Printf("HTTP not started (%v); stdio only", err)
+		slog.Warn("HTTP not started; stdio only", "err", err)
 	} else {
 		hs := &http.Server{Handler: s.hosts(mux), ReadHeaderTimeout: 30 * time.Second}
 		go func() { done <- hs.Serve(ln) }()
-		log.Printf("MCP (Streamable HTTP) http://%s/mcp", o.Addr)
-		log.Printf("approvals API http://%s/boxes (asked in client: %s)", o.Addr, o.AskIn)
-		log.Printf("data %s", o.Data)
+		slog.Info("MCP (Streamable HTTP)", "url", "http://"+o.Addr+"/mcp")
+		slog.Info("approvals API", "url", "http://"+o.Addr+"/boxes", "askedInClient", o.AskIn)
+		slog.Info("data", "folder", o.Data)
 		fmt.Fprintf(os.Stderr, "open %s\n", s.URL())
 	}
 

@@ -44,6 +44,9 @@ webapps-shell gateway -hub tls://HUB:4222 -ca hub-ca.pem -creds gateway.creds -r
 With `-ca`, the hub's own CA is the only one trusted for its TLS. `gateway/webapps-gateway.service` runs the gateway
 on a Linux machine beside its hub.
 
+A shell can also serve the public, as a web server does: `-home NAME` is a page of its public apps' icons, and
+`-public NAME=APP` an app anyone may open (its own files and its rooms, nothing of the person's).
+
 ## Make an app
 
 Ask for one in the chat, or in the Claude Code or Codex you already use once WebApps is added to it:
@@ -63,6 +66,10 @@ and `https`, the addresses its page may reach). Its page gets an origin and a to
 - `/shell/folders/<app>/<folder>`: its files
 - `/shell/connections`: its services, whose keys and sign-in the shell keeps
 - `/boxes`: its calls waiting for the person
+- `/.webapps/rooms`: a WebSocket (subprotocol `webapps.rooms.v1`) to its rooms, where its pages meet live, here, on
+  other devices and on a public name: members in roles the app names, a leader, messages to everyone, the leader or
+  one member, each member's state, and joining by invite, link, QR or short code. Every message is a
+  [CloudEvent](https://cloudevents.io) in its JSON format; binary messages are `[channel][to][bytes]`.
 
 ## Build
 

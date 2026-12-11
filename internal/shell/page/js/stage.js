@@ -31,7 +31,13 @@ export function setupStage(o) {
         }
         else {
             const app = o.apps().find((a) => a.id === key);
-            slot = h("div", { class: "slot" }, h("iframe", { class: "app-frame", src: app?.url ?? "about:blank", title: app?.name || key }));
+            slot = h("div", { class: "slot" }, h("iframe", {
+                class: "app-frame",
+                src: app?.url ?? "about:blank",
+                title: app?.name || key,
+                // An app may fill the screen, and take a gamepad or play sound, as it can in a tab of its own.
+                allow: "fullscreen; gamepad; autoplay; screen-wake-lock",
+            }));
         }
         slots.set(key, slot);
         stage.append(slot);
@@ -121,9 +127,10 @@ export function setupStage(o) {
     function corner(key, v) {
         const n = v.panes.length;
         const items = [link("#", icons.grid, "All apps")];
-        if (n === 1 && key !== CHAT && !o.splitOn())
+        const chatOn = o.chat !== false;
+        if (chatOn && n === 1 && key !== CHAT && !o.splitOn())
             items.push(link("#chat", icons.chat, "Chat"));
-        const others = [...o.apps().map((a) => a.id), CHAT].filter((k) => !v.panes.includes(k));
+        const others = [...o.apps().map((a) => a.id), ...(chatOn ? [CHAT] : [])].filter((k) => !v.panes.includes(k));
         if (o.splitOn() && n < MAX_PANES && others.length)
             items.push(splitButton(key, v, others));
         if (n > 1) {

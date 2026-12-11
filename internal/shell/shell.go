@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
@@ -37,6 +37,7 @@ import (
 	"github.com/matapao/webapps-shell/internal/agentruntimes"
 	"github.com/matapao/webapps-shell/internal/gates"
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/rooms"
 )
 
 //go:embed all:page
@@ -65,6 +66,7 @@ type shell struct {
 	namer *namer
 
 	remote *remote // nil until `remote join`
+	rooms  *rooms.Manager
 }
 
 // activity is one thing that happened, for the person.
@@ -133,9 +135,11 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 		return nil, err
 	}
 	s.token = tok
+	s.rooms = rooms.New(qrImage)
+	context.AfterFunc(ctx, s.rooms.Close)
 	srv.SetCallers(s.caller)
 	if s.remote, err = openRemote(s); err != nil {
-		log.Printf("remote devices are off: %v", err) // the shell serves on without them
+		slog.Warn("remote devices are off", "err", err) // the shell serves on without them
 		s.remote = nil
 	}
 	if s.registry, err = openRegistry(srv, filepath.Join(data, "registry.json")); err != nil { //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
@@ -475,6 +479,7 @@ func inside(dir, rel string) (string, error) {
 // Routes serves the shell's page, the apps, and the shell's API.
 func (s *shell) Routes(mux *http.ServeMux) {
 	s.nameRoutes(mux)
+	mux.HandleFunc("GET "+roomsPath, s.roomsSocket)
 	page, _ := fs.Sub(pageFiles, "page")
 	files := http.FileServer(http.FS(page))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {

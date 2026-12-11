@@ -14,7 +14,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -27,7 +27,14 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+// fatal says why the command can't go on, and ends it.
+func fatal(msg string, args ...any) {
+	slog.Error(msg, args...) //nolint:gosec // G706: slog's text handler quotes what it is given, so nothing forges a line
+	os.Exit(1)
+}
+
 func main() {
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	cmd := "serve"
 	args := os.Args[1:]
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -36,7 +43,7 @@ func main() {
 	switch cmd {
 	case "runtimes":
 		if err := agentruntimes.UseLoginPath(context.Background()); err != nil {
-			log.Print(err)
+			slog.Warn("the login shell's PATH isn't read", "err", err)
 		}
 		url := "http://127.0.0.1:8099/mcp"
 		if len(args) > 0 {
@@ -51,13 +58,13 @@ func main() {
 		app := fs.String("app", "", "the id of an installed app to open, in place of the shell's first page")
 		_ = fs.Parse(args)
 		if err := os.MkdirAll(*data, 0o700); err != nil {
-			log.Fatal(err)
+			fatal(cmd+" failed", "err", err)
 		}
 		if _, err := shell.InstallShipped(*data); err != nil { // for a shell that is running already
-			log.Fatal(err)
+			fatal(cmd+" failed", "err", err)
 		}
 		if err := shell.Open(context.Background(), *addr, *data, *app); err != nil {
-			log.Fatal(err)
+			fatal(cmd+" failed", "err", err)
 		}
 		return
 	case "install":
@@ -65,33 +72,33 @@ func main() {
 		data := fs.String("data", shell.DefaultData(), "the shell's data folder")
 		_ = fs.Parse(reorder(args))
 		if fs.NArg() != 1 {
-			log.Fatal("usage: webapps-shell install [-data D] <app folder>")
+			fatal("usage: webapps-shell install [-data D] <app folder>")
 		}
 		app, err := shell.Install(*data, fs.Arg(0))
 		if err != nil {
-			log.Fatal(err)
+			fatal(cmd+" failed", "err", err)
 		}
 		fmt.Printf("installed %s %s (restart the shell to add its graph)\n", app.Name, app.Version)
 		return
 	case "remote":
 		if len(args) == 0 || args[0] != "join" {
-			log.Fatal("usage: webapps-shell remote join -hub URL -creds FILE [-name NAME=APP] [-domain D] [-acme URL] [-cert F -key F]")
+			fatal("usage: webapps-shell remote join -hub URL -creds FILE [-name NAME=APP] [-domain D] [-acme URL] [-cert F -key F]")
 		}
 		if err := remoteJoin(args[1:]); err != nil {
-			log.Fatal(err)
+			fatal(cmd+" failed", "err", err)
 		}
 		return
 	case "gateway":
 		if err := gateway(args); err != nil {
-			log.Fatal(err)
+			fatal(cmd+" failed", "err", err)
 		}
 		return
 	case "serve":
 		if err := agentruntimes.UseLoginPath(context.Background()); err != nil { // before anything finds or starts a runtime
-			log.Print(err)
+			slog.Warn("the login shell's PATH isn't read", "err", err)
 		}
 	default:
-		log.Fatalf("unknown command %q: serve, open, install, runtimes, remote or gateway", cmd) //nolint:gosec // %q quotes the word, so it can't forge a line
+		fatal("unknown command: serve, open, install, runtimes, remote or gateway", "command", cmd)
 	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	var o shell.Options
@@ -105,13 +112,12 @@ func main() {
 	fs.StringVar(&o.Rules, "rules", "", "file that keeps rules added by approvers across restarts (default: rules.json in the data folder)")
 	fs.StringVar(&o.Log, "log", "", "file the decision log is appended to, JSON lines (default: log.jsonl in the data folder)")
 	_ = fs.Parse(args)
-	log.SetOutput(os.Stderr)
 	// Interrupted, told to stop or its terminal closed, the shell stops its
 	// turns' runtimes first.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	defer stop()
 	if err := shell.Serve(ctx, o); err != nil {
-		log.Fatal(err) //nolint:gocritic // stop only ends the signal's notice, which exiting ends too
+		fatal("the shell stopped", "err", err)
 	}
 }
 
@@ -174,7 +180,7 @@ func gateway(args []string) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("gateway on %s: %d names", *listen, len(routes))
+	slog.Info("gateway", "listen", *listen, "names", len(routes))
 	return tunnel.Gateway(ctx, ln, nc, routes)
 }
 
@@ -187,10 +193,14 @@ func remoteJoin(args []string) error {
 	var conf shell.RemoteConf
 	fs.StringVar(&conf.Hub, "hub", "", "the NATS hub's URL")
 	conf.Names = map[string]string{}
-	pairs(fs, "name", "NAME=APP: the name an app is reached by (again for more)", conf.Names)
+	pairs(fs, "name", "NAME=APP: the name an app is reached by, from the person's devices (again for more)", conf.Names)
+	conf.Public = map[string]string{}
+	pairs(fs, "public", "NAME=APP: the name an app is reached by from anywhere, as its files alone (again for more)", conf.Public)
+	fs.StringVar(&conf.Home, "home", "", "the name the public home is reached by: the public apps' icons")
 	_ = fs.Parse(reorder(args))
-	if conf.Hub == "" || *creds == "" || len(conf.Names) == 0 {
-		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE -name NAME=APP [-ca FILE] [-data D]")
+	conf.Home = strings.ToLower(conf.Home)
+	if conf.Hub == "" || *creds == "" || len(conf.Names)+len(conf.Public) == 0 && conf.Home == "" {
+		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE [-name NAME=APP] [-public NAME=APP] [-home NAME] [-ca FILE] [-data D]")
 	}
 	got, err := shell.RemoteJoin(*data, conf, *creds, *ca)
 	if err != nil {

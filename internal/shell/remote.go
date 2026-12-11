@@ -16,7 +16,6 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -24,7 +23,7 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -39,7 +38,6 @@ import (
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 	"golang.org/x/crypto/acme/autocert"
-	"rsc.io/qr"
 )
 
 const (
@@ -60,6 +58,11 @@ type RemoteConf struct {
 	Hub   string            `json:"hub"`   // the NATS hub's URL
 	Host  string            `json:"host"`  // this shell's name at the hub (its credentials')
 	Names map[string]string `json:"names"` // the names apps are reached by, lower-case: name -> app
+	// Public: served to anyone, with no device and no approval: the home (its
+	// apps' icons, nothing of the person's) by its name, and each public app
+	// by its own, as its files alone.
+	Home   string            `json:"home,omitempty"`
+	Public map[string]string `json:"public,omitempty"` // name -> app
 }
 
 // Device is a device that used a code for an app.
@@ -181,7 +184,7 @@ func (rm *remote) expireLocked() {
 		rm.mu.Lock()
 		defer rm.mu.Unlock()
 		if err := rm.saveLocked(); err != nil {
-			log.Printf("remote devices: %v", err)
+			slog.Warn("remote devices", "err", err)
 		}
 	})
 }
@@ -318,6 +321,22 @@ func (rm *remote) appFor(name string) string {
 	return app
 }
 
+// publicFor is what a public name serves: the home, or an installed app.
+func (rm *remote) publicFor(name string) (app string, home, ok bool) {
+	name = strings.ToLower(name)
+	if rm.conf.Home != "" && name == rm.conf.Home {
+		return "", true, true
+	}
+	app = rm.conf.Public[name]
+	if app == "" {
+		return "", false, false
+	}
+	if _, installed := rm.s.installed(app); !installed {
+		return "", false, false
+	}
+	return app, false, true
+}
+
 // ---------------------------------------------------------- serving ---
 
 // start serves remote devices until ctx ends: at the hub unless the person
@@ -370,8 +389,8 @@ func (rm *remote) connect(ctx context.Context) error {
 			Prompt: autocert.AcceptTOS,
 			Cache:  autocert.DirCache(filepath.Join(rm.dir, "certs")),
 			HostPolicy: func(_ context.Context, name string) error {
-				if rm.appFor(name) == "" {
-					return errors.New("not a name of an app turned on")
+				if _, _, public := rm.publicFor(name); !public && rm.appFor(name) == "" {
+					return errors.New("not a name of an app turned on, nor a public one")
 				}
 				return nil
 			},
@@ -401,10 +420,10 @@ func (rm *remote) connect(ctx context.Context) error {
 	}()
 	go func() {
 		if err := hs.Serve(tls.NewListener(ln, tc)); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("remote devices: %v", err)
+			slog.Warn("remote devices", "err", err)
 		}
 	}()
-	log.Printf("remote devices: at the hub as %s", rm.conf.Host)
+	slog.Info("remote devices: at the hub", "host", rm.conf.Host)
 	return nil
 }
 
@@ -419,7 +438,7 @@ func (rm *remote) disconnect() {
 	if stop != nil {
 		stop()
 		<-stopped
-		log.Printf("remote devices: off, not at the hub")
+		slog.Info("remote devices: off, not at the hub")
 	}
 }
 
@@ -480,6 +499,14 @@ func (rm *remote) handler(next http.Handler) http.Handler {
 			return
 		}
 		name := strings.ToLower(r.TLS.ServerName)
+		if app, home, ok := rm.publicFor(name); ok {
+			if host, _, _ := strings.Cut(r.Host, ":"); !strings.EqualFold(host, name) {
+				http.Error(w, "misdirected", http.StatusMisdirectedRequest)
+				return
+			}
+			rm.public(w, r, next, name, app, home)
+			return
+		}
 		app := rm.appFor(name)
 		if app == "" {
 			http.NotFound(w, r)
@@ -528,21 +555,23 @@ func (rm *remote) handler(next http.Handler) http.Handler {
 			return
 		}
 		// Past the app's own files, the API: asked with the device's token
-		// alone, which only the app's page on the device has.
-		if p := path.Clean("/" + r.URL.Path); p != "/apps/"+app && !strings.HasPrefix(p, "/apps/"+app+"/") &&
+		// alone, which only the app's page on the device has. Its rooms'
+		// socket, which a browser opens with no token, from its page alone.
+		p := path.Clean("/" + r.URL.Path)
+		if p != "/apps/"+app && !strings.HasPrefix(p, "/apps/"+app+"/") && r.URL.Path != roomsPath &&
 			subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 			http.Error(w, "only the app's page asks this", http.StatusUnauthorized)
 			return
 		}
 		o := r.Header.Get("Origin")
-		if o != "" && o != "https://"+name {
+		if (o != "" || r.URL.Path == roomsPath) && o != "https://"+name {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
 			return
 		}
 		// As the app's own page asks, from this computer: every check after
 		// this is the one its page gets.
 		local := rm.s.appOrigin(app)
-		q := r.Clone(r.Context())
+		q := r.Clone(context.WithValue(r.Context(), pageOriginKey{}, "https://"+name))
 		q.Host, q.RemoteAddr, q.TLS = strings.TrimPrefix(local, "http://"), "127.0.0.1:0", nil
 		q.Header.Del("Cookie")
 		q.Header.Set("Authorization", "Bearer "+rm.s.appToken(app))
@@ -675,7 +704,7 @@ func (rm *remote) saw(d *Device, curve tls.CurveID) {
 	kept.Seen, kept.PQ = now, pq
 	if save {
 		if err := rm.saveLocked(); err != nil {
-			log.Printf("remote devices: %v", err)
+			slog.Warn("remote devices", "err", err)
 		}
 	}
 }
@@ -913,16 +942,12 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		}
 		pc := rm.newCode(id)
 		link := "https://" + names[0] + pairPath + "?code=" + pc.code
-		png, err := qr.Encode(link, qr.M)
+		img, err := qrImage(link)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
-		png.Scale = 8
-		writeJSON(w, 200, map[string]any{
-			"code": pc.code, "link": link, "until": pc.until,
-			"qr": "data:image/png;base64," + base64.StdEncoding.EncodeToString(png.PNG()),
-		})
+		writeJSON(w, 200, map[string]any{"code": pc.code, "link": link, "until": pc.until, "qr": img})
 	}))
 	// Approved with the code the device shows: the person has it in front of them.
 	mux.HandleFunc("POST /shell/remote/devices/{d}/approve", joined(func(w http.ResponseWriter, r *http.Request) {

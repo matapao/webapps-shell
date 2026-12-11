@@ -2,7 +2,7 @@ name: Installers
 # The Windows and Linux installers of WebApps, and those of a demo app that carry it, built, then installed and run on
 # each system they are for: WebApps' own, then the app's over it, which updates that WebApps and adds the app to it. A v* tag makes a draft
 # release of them with build provenance; the macOS package is built on a Mac (installers/build.sh macos) and added to
-# the draft before it is published (README.md, Installers).
+# the draft before it is published.
 on:
   push:
     branches: [main]

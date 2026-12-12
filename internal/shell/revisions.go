@@ -492,10 +492,11 @@ func swapIn(tmp, dest string) error {
 // ------------------------------------------------------------- locks ---
 
 // appMeta is what the shell keeps of an app beside its folder: the person's
-// lock, and the app it is a copy of.
+// lock, the app it is a copy of, and the folder it is also kept in (storage.go).
 type appMeta struct {
-	Locked bool   `json:"locked,omitempty"`
-	CopyOf string `json:"copyOf,omitempty"`
+	Locked  bool   `json:"locked,omitempty"`
+	CopyOf  string `json:"copyOf,omitempty"`
+	Storage string `json:"storage,omitempty"`
 }
 
 var metaMu sync.Mutex

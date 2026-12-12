@@ -145,6 +145,16 @@ export function setupStage(o) {
                 el.remove();
             lineEls = [];
         },
+        reload(app) {
+            const frame = slots.get(app)?.querySelector("iframe.app-frame");
+            const url = o.apps().find((a) => a.id === app)?.url;
+            if (!frame || !url)
+                return;
+            // Its address with a query of its own, so even the same address loads anew.
+            const at = url.indexOf("#");
+            const base = at < 0 ? url : url.slice(0, at);
+            frame.src = base + (base.includes("?") ? "&" : "?") + "v=" + Date.now() + (at < 0 ? "" : url.slice(at));
+        },
     };
     // Turned, or the window made narrower: the same apps, placed again.
     narrow.addEventListener("change", () => {

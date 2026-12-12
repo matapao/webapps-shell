@@ -38,9 +38,9 @@ Stop it afterwards.
 - `internal/graph`: the tools and the services behind them.
 - `internal/agentruntimes`: Claude Code and Codex, and how a turn runs one.
 - `internal/gates`: the MCP server, and the outbox, inbox and rules every call goes through.
-- `internal/shell`: the server, apps and their versions (git), turns, connections, sign-in, the name, other devices
-  (`direct.go` on this computer's networks, `relay.go` through the hub, the one part that knows of it; `seat.go` what a
-  device may ask at its home), saved views, public names, and the page.
+- `internal/shell`: the server, apps, their versions (git) and storage, turns, connections, sign-in, the name, other
+  devices (`direct.go` on this computer's networks, `relay.go` through the hub, the one part that knows of it;
+  `seat.go` what a device may ask at its home), saved views, public names, and the page.
 - `internal/tunnel`: a byte stream over NATS subjects, and the gateway that ends a device's TLS for a random name (or
   passes a fixed name's unread) and passes what it sent to its host.
 - `internal/rooms`: an app's pages' rooms, live messaging as CloudEvents; it knows no app.

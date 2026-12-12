@@ -6,7 +6,7 @@
 
 import { w } from "./words.js";
 import { api, errorMessage, isRecord, listIn, text } from "./api.js";
-import { h, icon, clear, timeEl, refreshTimes } from "./dom.js";
+import { h, icon, clear, timeEl, refreshTimes, fullTime } from "./dom.js";
 import { icons } from "./icons.js";
 import { Conversation, conversationDom } from "./chat.js";
 
@@ -48,12 +48,16 @@ export interface MakerOptions {
   appsChanged: () => Promise<void>;
   /** Opens a view by its address's fragment. */
   open: (hash: string) => void;
+  /** Opens where the app is kept besides this computer: this computer's alone, so none on a device. */
+  storage?: () => void;
 }
 
 export interface Maker {
   el: HTMLElement;
   /** It came on screen, or its app changed. */
   shown: () => void;
+  /** Its app's files changed under it: the app and its versions are loaded anew. */
+  changed: () => void;
 }
 
 const WIDTHS = [
@@ -133,8 +137,12 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   const sub = h("p", { class: "maker-sub muted small" });
   const lockButton = h("button", { class: "button", type: "button" });
   const copyButton = h("button", { class: "button", type: "button" });
+  const storage = o.storage;
+  const storageButton = storage
+    ? h("button", { class: "button", type: "button", onclick: storage }, icon(icons.storage), w("storage"))
+    : null;
   const headError = h("p", { class: "error-line", role: "alert", hidden: true });
-  const head = h("header", { class: "maker-head" }, h("div", { class: "maker-names" }, title, sub), h("div", { class: "maker-actions" }, lockButton, copyButton), headError);
+  const head = h("header", { class: "maker-head" }, h("div", { class: "maker-names" }, title, sub), h("div", { class: "maker-actions" }, lockButton, copyButton, storageButton), headError);
 
   const tabButtons = new Map<Tab, HTMLButtonElement>();
   const panels = new Map<Tab, HTMLElement>();
@@ -196,7 +204,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
 
   /** A version's line as the person reads it: the shell's own (revisions.go) in the page's words, theirs as written. */
   function said(message: string): string {
-    const m = /^(Made|Installed|A copy of|Back to:) (.+)$/s.exec(message);
+    const m = /^(Made|Installed|A copy of|Back to:|From the folder:) (.+)$/s.exec(message);
     if (message === "As it was") return w("vAsWas");
     if (message === "Before going back") return w("vBeforeBack");
     if (!m) return message;
@@ -204,6 +212,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
     if (m[1] === "Made") return w("vMade", rest);
     if (m[1] === "Installed") return w("vInstalled", rest);
     if (m[1] === "A copy of") return w("aCopy", rest);
+    if (m[1] === "From the folder:") return w("vFromFolder", fullTime(rest));
     return w("vBack", said(rest));
   }
 
@@ -340,6 +349,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
     copyButton.append(icon(icons.copy), w("makeCopy"));
     copyButton.title = w("makeCopyOf", a.name);
     copyButton.disabled = Boolean(a.locked);
+    if (storageButton) storageButton.title = w("storageOf", a.name);
     frame.title = w("previewOf", a.name);
     bar.setAttribute("aria-label", w("previewOf", a.name));
   }
@@ -393,6 +403,10 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
         if (tab === "history") renderVersions(panels.get("history") ?? h("div"));
       }
       refreshTimes(side);
+    },
+    changed() {
+      reload();
+      void loadVersions();
     },
   };
 }

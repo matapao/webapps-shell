@@ -18,6 +18,7 @@ import { setupStage, type Stage } from "./stage.js";
 import { makeMaker, type Maker } from "./maker.js";
 import { setupTour, type Tour } from "./tour.js";
 import { assistantFunctions, type SavedView } from "./assistant.js";
+import { openStorage } from "./storage.js";
 
 /** An installed app (shell.AppInfo). */
 interface App {
@@ -493,6 +494,16 @@ function makerFor(id: string): HTMLElement {
       isStopped: () => stopped,
       appsChanged: loadApps,
       open: (hash) => go(viewOf(hash)),
+      // Where it is kept besides this computer is this computer's to choose.
+      ...(seat
+        ? {}
+        : {
+            storage: () =>
+              openStorage(id, apps.find((a) => a.id === id)?.name ?? id, () => {
+                stage?.reload(id);
+                makers.get(id)?.changed();
+              }),
+          }),
     });
     makers.set(id, m);
   }

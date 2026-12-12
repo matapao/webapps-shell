@@ -27,6 +27,8 @@ export interface StageOptions {
 export interface Stage {
   show: (v: Panes) => void;
   hide: () => void;
+  /** Loads an app's pane anew: it changed under it. */
+  reload: (app: string) => void;
 }
 
 /** A narrow screen, as a phone's held upright: apps side by side there stack, each the screen's width. */
@@ -156,6 +158,15 @@ export function setupStage(o: StageOptions): Stage {
       slots.clear();
       for (const el of lineEls) el.remove();
       lineEls = [];
+    },
+    reload(app) {
+      const frame = slots.get(app)?.querySelector<HTMLIFrameElement>("iframe.app-frame");
+      const url = o.apps().find((a) => a.id === app)?.url;
+      if (!frame || !url) return;
+      // Its address with a query of its own, so even the same address loads anew.
+      const at = url.indexOf("#");
+      const base = at < 0 ? url : url.slice(0, at);
+      frame.src = base + (base.includes("?") ? "&" : "?") + "v=" + Date.now() + (at < 0 ? "" : url.slice(at));
     },
   };
   // Turned, or the window made narrower: the same apps, placed again.

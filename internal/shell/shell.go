@@ -69,6 +69,8 @@ type shell struct {
 
 	remote *remote // nil until `remote join`
 	rooms  *rooms.Manager
+
+	storage *storage
 }
 
 // activity is one thing that happened, for the person.
@@ -137,6 +139,7 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 		}
 	}
 	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, states: map[string]*appState{}, namer: newNamer(data)}
+	s.storage = newStorage(s)
 	tok, err := readToken(data)
 	if err != nil {
 		return nil, err
@@ -401,7 +404,7 @@ func (s *shell) state(id string) *appState {
 	defer s.smu.Unlock()
 	st := s.states[id]
 	if st == nil {
-		st = &appState{file: filepath.Join(s.data, "state", id+".json")}
+		st = &appState{file: filepath.Join(s.data, "state", id+".json"), saved: func() { s.storage.changed(id) }}
 		s.states[id] = st
 	}
 	return st
@@ -500,6 +503,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+roomsPath, s.roomsSocket)
 	mux.HandleFunc("GET "+roomsModule, roomsClient)
 	s.makingRoutes(mux)
+	s.storageRoutes(mux)
 	page, _ := fs.Sub(pageFiles, "page")
 	files := http.FileServer(http.FS(page))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -792,6 +796,7 @@ func (s *shell) writeFolder(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
+	s.storage.changed(r.PathValue("app"))
 	w.WriteHeader(204)
 }
 

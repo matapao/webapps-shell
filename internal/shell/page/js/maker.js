@@ -5,7 +5,7 @@
 // is and looks like is the person's and their agent's.
 import { w } from "./words.js";
 import { api, errorMessage, isRecord, listIn, text } from "./api.js";
-import { h, icon, clear, timeEl, refreshTimes } from "./dom.js";
+import { h, icon, clear, timeEl, refreshTimes, fullTime } from "./dom.js";
 import { icons } from "./icons.js";
 import { Conversation, conversationDom } from "./chat.js";
 const WIDTHS = [
@@ -66,8 +66,12 @@ export function makeMaker(id, o) {
     const sub = h("p", { class: "maker-sub muted small" });
     const lockButton = h("button", { class: "button", type: "button" });
     const copyButton = h("button", { class: "button", type: "button" });
+    const storage = o.storage;
+    const storageButton = storage
+        ? h("button", { class: "button", type: "button", onclick: storage }, icon(icons.storage), w("storage"))
+        : null;
     const headError = h("p", { class: "error-line", role: "alert", hidden: true });
-    const head = h("header", { class: "maker-head" }, h("div", { class: "maker-names" }, title, sub), h("div", { class: "maker-actions" }, lockButton, copyButton), headError);
+    const head = h("header", { class: "maker-head" }, h("div", { class: "maker-names" }, title, sub), h("div", { class: "maker-actions" }, lockButton, copyButton, storageButton), headError);
     const tabButtons = new Map();
     const panels = new Map();
     const tablist = h("div", { class: "maker-tabs", role: "tablist", "aria-labelledby": title.id });
@@ -135,7 +139,7 @@ export function makeMaker(id, o) {
     // ----------------------------------------------------------- versions ---
     /** A version's line as the person reads it: the shell's own (revisions.go) in the page's words, theirs as written. */
     function said(message) {
-        const m = /^(Made|Installed|A copy of|Back to:) (.+)$/s.exec(message);
+        const m = /^(Made|Installed|A copy of|Back to:|From the folder:) (.+)$/s.exec(message);
         if (message === "As it was")
             return w("vAsWas");
         if (message === "Before going back")
@@ -149,6 +153,8 @@ export function makeMaker(id, o) {
             return w("vInstalled", rest);
         if (m[1] === "A copy of")
             return w("aCopy", rest);
+        if (m[1] === "From the folder:")
+            return w("vFromFolder", fullTime(rest));
         return w("vBack", said(rest));
     }
     async function loadVersions() {
@@ -261,6 +267,8 @@ export function makeMaker(id, o) {
         copyButton.append(icon(icons.copy), w("makeCopy"));
         copyButton.title = w("makeCopyOf", a.name);
         copyButton.disabled = Boolean(a.locked);
+        if (storageButton)
+            storageButton.title = w("storageOf", a.name);
         frame.title = w("previewOf", a.name);
         bar.setAttribute("aria-label", w("previewOf", a.name));
     }
@@ -312,6 +320,10 @@ export function makeMaker(id, o) {
                     renderVersions(panels.get("history") ?? h("div"));
             }
             refreshTimes(side);
+        },
+        changed() {
+            reload();
+            void loadVersions();
         },
     };
 }

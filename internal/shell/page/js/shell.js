@@ -17,6 +17,7 @@ import { setupStage } from "./stage.js";
 import { makeMaker } from "./maker.js";
 import { setupTour } from "./tour.js";
 import { assistantFunctions } from "./assistant.js";
+import { openStorage } from "./storage.js";
 const prefs = {
     /** The preference saved under key, or undefined when there is none. */
     get(key) {
@@ -441,6 +442,15 @@ function makerFor(id) {
             isStopped: () => stopped,
             appsChanged: loadApps,
             open: (hash) => go(viewOf(hash)),
+            // Where it is kept besides this computer is this computer's to choose.
+            ...(seat
+                ? {}
+                : {
+                    storage: () => openStorage(id, apps.find((a) => a.id === id)?.name ?? id, () => {
+                        stage?.reload(id);
+                        makers.get(id)?.changed();
+                    }),
+                }),
         });
         makers.set(id, m);
     }

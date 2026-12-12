@@ -96,6 +96,7 @@ func (s *shell) makingRoutes(mux *http.ServeMux) {
 			return
 		}
 		s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("%s went back to an earlier version", app.Name)})
+		s.storage.changed(app.ID)
 		s.reinstalled(app.ID) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 		writeJSON(w, 200, map[string]any{"revision": hash})
 	})))

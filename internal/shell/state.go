@@ -20,8 +20,9 @@ import (
 const maxState = 64 << 20
 
 type appState struct {
-	mu   sync.Mutex
-	file string
+	mu    sync.Mutex
+	file  string
+	saved func() // after each save
 }
 
 // read is the document and its revision: null before anything was saved.
@@ -100,6 +101,9 @@ func (s *appState) write(b []byte, ifMatch string) (string, int, error) {
 	_, rev, err = s.read()
 	if err != nil {
 		return "", 500, err
+	}
+	if s.saved != nil {
+		s.saved()
 	}
 	return rev, 204, nil
 }

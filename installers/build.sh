@@ -126,7 +126,8 @@ build_macos() {
 	rm -rf "$app/Contents/_CodeSignature" "$app/Contents/Resources/droplet.icns" "$app/Contents/Resources/Assets.car"
 	mkdir -p "$app/Contents/Helpers"
 	lipo -create -output "$app/Contents/Helpers/webapps-shell" "$WORK/darwin-arm64" "$WORK/darwin-amd64"
-	ship "$app/Contents/Helpers"
+	# What it carries is in its Resources, where a signed bundle keeps files that aren't code.
+	ship "$app/Contents/Resources"
 	local with="" added=""
 	if [ -n "$CARRIES" ]; then
 		with=", with <b>$CARRIES</b> in it"

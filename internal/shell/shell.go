@@ -386,9 +386,10 @@ func same(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(sa, sb)
 }
 
-// InstallShipped installs each app shipped beside the program, in apps/ next
-// to it (an installer that carries an app puts it there), that isn't installed
-// at the version shipped; and says which it installed.
+// InstallShipped installs each app shipped with the program, in apps/ next
+// to it or, in a macOS bundle, in its Resources (an installer that carries an
+// app puts it there: a bundle's Helpers holds code alone), that isn't
+// installed at the version shipped; and says which it installed.
 func InstallShipped(data string) ([]AppInfo, error) {
 	self, err := os.Executable()
 	if err != nil {
@@ -397,7 +398,16 @@ func InstallShipped(data string) ([]AppInfo, error) {
 	if real, err := filepath.EvalSymlinks(self); err == nil {
 		self = real
 	}
-	return installFrom(data, filepath.Join(filepath.Dir(self), "apps"))
+	dir := filepath.Dir(self)
+	var done []AppInfo
+	for _, shipped := range []string{filepath.Join(dir, "apps"), filepath.Join(dir, "..", "Resources", "apps")} {
+		got, err := installFrom(data, shipped)
+		done = append(done, got...)
+		if err != nil {
+			return done, err
+		}
+	}
+	return done, nil
 }
 
 func installFrom(data, shipped string) ([]AppInfo, error) {

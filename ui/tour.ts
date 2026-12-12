@@ -1,0 +1,114 @@
+// A short tour the first time the home shows: what is where, a step at a
+// time, each pointing at what it names. Done or skipped, it doesn't show
+// again, until the person asks for it in the settings.
+
+import { byId as $, h } from "./dom.js";
+import { w } from "./words.js";
+
+type Word = Parameters<typeof w>[0];
+
+interface Step {
+  /** What it points at: the first of these selectors that finds something shown. */
+  at: string[];
+  title: Word;
+  text: Word;
+}
+
+const STEPS: Step[] = [
+  { at: ["#app-grid > li:first-child", "#app-grid"], title: "tourAppsTitle", text: "tourApps" },
+  { at: ["#to-split"], title: "tourSplitTitle", text: "tourSplit" },
+  { at: ["#to-edit"], title: "tourEditTitle", text: "tourEdit" },
+  { at: ["#to-chat"], title: "tourChatTitle", text: "tourChat" },
+  { at: ["#to-remote"], title: "tourDevicesTitle", text: "tourDevices" },
+  { at: ["#to-settings"], title: "tourSettingsTitle", text: "tourSettings" },
+];
+
+export interface Tour {
+  /** Shows it from its first step. */
+  start: () => void;
+  /** Ends it where it is, as when the home goes. */
+  stop: () => void;
+}
+
+/** The tour; done is called once it is finished or skipped. */
+export function setupTour(done: () => void): Tour {
+  const box = $("tour");
+  let at = -1;
+  let target: HTMLElement | null = null;
+
+  const shown = (sel: string): HTMLElement | null => {
+    const el = document.querySelector<HTMLElement>(sel);
+    return el && el.getClientRects().length > 0 ? el : null;
+  };
+
+  function place(): void {
+    if (!target) return;
+    const r = target.getBoundingClientRect();
+    const card = box.getBoundingClientRect();
+    const gap = 12;
+    const below = r.bottom + gap + card.height <= window.innerHeight;
+    const top = below ? r.bottom + gap : Math.max(gap, r.top - gap - card.height);
+    const left = Math.min(Math.max(gap, r.left + r.width / 2 - card.width / 2), window.innerWidth - card.width - gap);
+    box.style.top = `${top}px`;
+    box.style.left = `${left}px`;
+  }
+
+  function show(i: number): void {
+    target?.classList.remove("tour-target");
+    const step = STEPS[i];
+    if (!step) {
+      finish();
+      return;
+    }
+    at = i;
+    target = step.at.map(shown).find((el) => el !== null) ?? null;
+    if (!target) {
+      show(i + 1); // what it names isn't here (a public home has no chat): the next
+      return;
+    }
+    target.classList.add("tour-target");
+    // Counted over the steps whose button is here: Devices shows only once a way for them is on.
+    const here = STEPS.filter((s) => s.at.some((sel) => shown(sel) !== null));
+    const n = here.indexOf(step) + 1;
+    const last = n === here.length;
+    const next = h("button", { type: "button", class: "button primary", text: last ? w("tourDone") : w("tourNext"), onclick: () => show(i + 1) });
+    box.replaceChildren(
+      h("p", { class: "tour-count muted small", text: w("tourCount").replace("{n}", String(n)).replace("{m}", String(here.length)) }),
+      h("h2", { id: "tour-title", text: w(step.title) }),
+      h("p", { text: w(step.text) }),
+      h(
+        "div",
+        { class: "tour-actions" },
+        last ? null : h("button", { type: "button", class: "button", text: w("tourSkip"), onclick: finish }),
+        next,
+      ),
+    );
+    box.hidden = false;
+    place();
+    next.focus();
+  }
+
+  function finish(): void {
+    stop();
+    done();
+  }
+
+  function stop(): void {
+    target?.classList.remove("tour-target");
+    target = null;
+    at = -1;
+    box.hidden = true;
+  }
+
+  window.addEventListener("resize", place);
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") finish();
+  });
+
+  return {
+    start: () => show(0),
+    stop: () => {
+      if (at >= 0) stop();
+    },
+  };
+}

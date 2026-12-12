@@ -52,6 +52,10 @@ export function askPeers(wait = 500) {
         ch.postMessage({ ask: true });
     });
 }
+/** Keeps tok as this tab's token: a device's, which its home gives its own page alone (/shell/seat). */
+export function useToken(tok) {
+    sessionStorage.setItem(TOKEN_KEY, tok);
+}
 export function token() {
     return sessionStorage.getItem(TOKEN_KEY) || "";
 }

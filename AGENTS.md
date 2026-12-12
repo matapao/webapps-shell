@@ -38,9 +38,11 @@ Stop it afterwards.
 - `internal/graph`: the tools and the services behind them.
 - `internal/agentruntimes`: Claude Code and Codex, and how a turn runs one.
 - `internal/gates`: the MCP server, and the outbox, inbox and rules every call goes through.
-- `internal/shell`: the server, apps and their versions (git), turns, connections, sign-in, the name, remote devices,
-  public names, and the page.
-- `internal/tunnel`: a byte stream over NATS subjects, and the gateway that passes a device's TLS to its host unread.
+- `internal/shell`: the server, apps and their versions (git), turns, connections, sign-in, the name, other devices
+  (`direct.go` on this computer's networks, `relay.go` through the hub, the one part that knows of it; `seat.go` what a
+  device may ask at its home), saved views, public names, and the page.
+- `internal/tunnel`: a byte stream over NATS subjects, and the gateway that ends a device's TLS for a random name (or
+  passes a fixed name's unread) and passes what it sent to its host.
 - `internal/rooms`: an app's pages' rooms, live messaging as CloudEvents; it knows no app.
 - `ui/`: the page's TypeScript, built into `internal/shell/page/js/` (committed).
 - `installers/`: every installer installs WebApps, or updates the one there; an app's carries the app.
@@ -48,8 +50,8 @@ Stop it afterwards.
 ## Rules
 
 - Only the standard library, the MCP Go SDK and `golang.org/x/oauth2` (sign-in); for apps' versions go-git
-  (`github.com/go-git/go-git/v5`, on this computer only); for remote devices also NATS's Go client (with its jwt and
-  nkeys), `golang.org/x/crypto` (ACME) and `rsc.io/qr` (nats-server in tests only); for rooms
+  (`github.com/go-git/go-git/v5`, on this computer only); for other devices `rsc.io/qr`, and for the relay
+  NATS's Go client (with its jwt and nkeys) and `golang.org/x/crypto` (ACME) (nats-server in tests only); for rooms
   `github.com/coder/websocket` and CloudEvents' Go SDK (`github.com/cloudevents/sdk-go/v2`).
   Where a maintained, standard library does a job, use it rather than writing your own. The page uses no library.
 - An app's turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. The chat is

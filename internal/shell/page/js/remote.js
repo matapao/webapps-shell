@@ -1,24 +1,92 @@
-// Remote devices, as a computer's Wi-Fi and Bluetooth settings show theirs: a
-// switch for all of it, with its state (also in the top bar); per app, a
-// switch; a one-time code to add a device (shown here alone, as a QR and as
-// letters); and the devices that used one: asking to connect (approve or
-// decline), connected, or last seen, each to forget. What the shell has is
-// pushed here as it changes (one event stream), never asked for again.
+// Other devices, as a computer's Wi-Fi and Bluetooth settings show theirs: a
+// switch for each way they reach this computer (directly, on its network or
+// a VPN's; or through the hub, once joined), with its state (also in the top
+// bar); the devices paired, each with the apps it reaches (every one, or those
+// chosen), asking to connect (approve or decline), connected, or last seen,
+// each to change or forget; and adding one: the apps it reaches, then a
+// one-time code (as a QR and as letters). What the shell has is pushed here as
+// it changes (one event stream), never asked for again.
 import { api, errorMessage, errorStatus, listIn, objectOf, stream } from "./api.js";
 import { byId as $, h, icon, refreshTimes, timeEl } from "./dom.js";
 import { icons } from "./icons.js";
 import { w } from "./words.js";
-/** The code shown for an app, while the shell has it live (until it is used or runs out). */
-const shown = new Map();
 let last = { joined: false };
 let listening = null;
-/** Short words for a browser's user agent: its device and browser. */
-function deviceLabel(ua) {
-    const device = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
-        : /Macintosh/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "";
-    const browser = /Edg\//.test(ua) ? "Edge" : /Firefox\/|FxiOS/.test(ua) ? "Firefox" : /Chrome\/|CriOS/.test(ua) ? "Chrome"
-        : /Safari\//.test(ua) ? "Safari" : "";
-    return [device, browser].filter(Boolean).join(", ") || ua.slice(0, 60) || w("remoteUnknown");
+/** An AI chat just added: its address, shown here once, until the person is done with it. */
+let made = null;
+async function addAssistant(label) {
+    try {
+        const got = objectOf(await api("/shell/remote/assistants", { method: "POST", body: { label } }));
+        if (got)
+            made = { id: got.id, url: got.url };
+        showError();
+    }
+    catch (err) {
+        showError(errorMessage(err));
+    }
+    render(last);
+}
+/** Approve and Remove for an AI chat asking to connect: approving takes the code the chat shows. */
+function decideAssistant(a) {
+    const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
+    const code = h("input", { type: "text", class: "remote-confirm", inputmode: "numeric", autocomplete: "off", maxlength: 7,
+        placeholder: "000 000", "aria-label": w("aiCodeLabel"), dataset: { key: "ai:" + a.id } });
+    const approve = () => void act(path + "/approve", "POST", { code: code.value });
+    code.addEventListener("keydown", (e) => {
+        if (e.key === "Enter")
+            approve();
+    });
+    return h("span", { class: "remote-device-actions" }, code, h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: approve }), h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE") }));
+}
+function assistantRow(a) {
+    const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
+    let status;
+    if (a.approved)
+        status = a.seen ? [w("aiLastUsed"), " ", timeEl(a.seen)] : [w("aiApproved")];
+    else if (a.asked)
+        status = [w("aiEnterCode")];
+    else
+        status = [w("aiNotUsed")];
+    return h("li", { class: "remote-device" + (!a.approved && a.asked ? " waiting" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: a.label, title: a.client ?? "" }), h("span", { class: "muted small remote-device-status" }, status)), !a.approved && a.asked
+        ? decideAssistant(a)
+        : h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("aiRemove"), onclick: () => void act(path, "DELETE") })));
+}
+/** The AI chats: the address of one just added (once), each one, and adding one. */
+function renderAssistants(r) {
+    const box = $("remote-ai");
+    box.hidden = !(r.joined && r.on && r.ai);
+    if (box.hidden) {
+        box.replaceChildren();
+        return;
+    }
+    const list = r.assistants ?? [];
+    if (made && !list.some((a) => a.id === made?.id))
+        made = null;
+    const label = h("input", { type: "text", maxlength: 40, placeholder: "Claude", "aria-label": w("aiName"), dataset: { key: "ai-label" } });
+    const add = () => void addAssistant(label.value);
+    label.addEventListener("keydown", (e) => {
+        if (e.key === "Enter")
+            add();
+    });
+    const shownAddress = made
+        ? h("div", { class: "remote-code ai-address" }, h("span", null, h("strong", { text: w("aiPasteTitle") }), h("code", { class: "ai-url", text: made.url }), h("span", { class: "muted small", text: w("aiPaste") }), h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button primary", text: w("aiCopy"),
+            onclick: (e) => {
+                const button = e.target;
+                void navigator.clipboard.writeText(made?.url ?? "").then(() => (button.textContent = w("aiCopied")));
+            } }), h("button", { type: "button", class: "button", text: w("aiDone"), onclick: () => {
+                made = null;
+                render(last);
+            } }))))
+        : null;
+    box.replaceChildren(...[
+        h("h3", { text: w("aiTitle") }),
+        h("p", { class: "muted small", text: w("aiHelp") }),
+        shownAddress,
+        list.length ? h("ul", { class: "remote-devices" }, list.map(assistantRow)) : h("p", { class: "muted small", text: w("aiNone") }),
+        made
+            ? null
+            : h("div", { class: "remote-device-actions ai-add" }, label, h("button", { type: "button", class: "button", text: w("aiAdd"), onclick: add })),
+    ].filter((p) => p !== null));
 }
 /** What went wrong last, shown in the settings and the menu until the next change goes through. */
 let error = "";
@@ -44,28 +112,107 @@ async function act(path, method, body) {
         render(last); // a switch the person flipped goes back as the shell has it
     }
 }
-async function addDevice(app) {
-    try {
-        const c = objectOf(await api("/shell/remote/apps/" + encodeURIComponent(app) + "/code", { method: "POST" }));
-        if (c) {
-            shown.set(app, c);
-            // Gone from here as it runs out.
-            setTimeout(() => {
-                if (shown.get(app) === c)
-                    shown.delete(app);
-                render(last);
-            }, Math.max(0, Date.parse(c.until) - Date.now()));
-        }
-        showError();
-    }
-    catch (err) {
-        showError(errorMessage(err));
-    }
-    render(last);
+let step = null;
+/** A device's apps, as the person chooses them: every one, or those checked; and whether it may change them. */
+function scopePicker(apps, all, chosen, edit) {
+    const name = "scope-" + Math.random().toString(36).slice(2);
+    const allBox = h("input", { type: "radio", name, checked: all });
+    const someBox = h("input", { type: "radio", name, checked: !all });
+    const checks = apps.map((a) => h("input", { type: "checkbox", value: a.id, checked: chosen.includes(a.id), "aria-label": a.name || a.id }));
+    const list = h("ul", { class: "scope-apps" }, apps.map((a, i) => h("li", null, h("label", { class: "scope-app" }, checks[i] ?? null, h("span", { text: a.name || a.id })))));
+    const sync = () => {
+        list.hidden = allBox.checked;
+    };
+    allBox.addEventListener("change", sync);
+    someBox.addEventListener("change", sync);
+    for (const c of checks)
+        c.addEventListener("change", () => (someBox.checked = true));
+    sync();
+    const editBox = h("input", { type: "checkbox", checked: edit });
+    const el = h("div", { class: "scope-body" }, h("fieldset", { class: "scope" }, h("legend", { text: w("scopeQuestion") }), h("label", { class: "scope-choice" }, allBox, h("span", { text: w("scopeAll") })), h("label", { class: "scope-choice" }, someBox, h("span", { text: w("scopeChosen") })), list), h("label", { class: "scope-edit" }, editBox, h("span", {}, h("strong", { text: w("scopeEdit") }), h("span", { class: "muted small", text: w("scopeEditHelp") }))));
+    return {
+        el,
+        value: () => {
+            if (allBox.checked)
+                return { all: true, apps: [], edit: editBox.checked };
+            const picked = checks.filter((c) => c.checked).map((c) => c.value);
+            return picked.length ? { all: false, apps: picked, edit: editBox.checked } : null;
+        },
+    };
 }
-/** A device's name: what the person called it, or its browser. */
+function showStep(next) {
+    step = next;
+    const dialog = $("device-dialog", HTMLDialogElement);
+    if (!next) {
+        if (dialog.open)
+            dialog.close();
+        return;
+    }
+    const error = h("p", { class: "error-line", role: "alert", hidden: true });
+    const fail = (text) => {
+        error.textContent = text;
+        error.hidden = false;
+    };
+    const apps = last.apps ?? [];
+    let body;
+    if (next.kind === "code") {
+        const c = next.code;
+        body = [
+            h("h2", { id: "device-dialog-title", text: w("scopeAddTitle") }),
+            h("div", { class: "remote-code" }, c.links.map((l) => h("figure", { class: "remote-qr" }, h("img", { src: l.qr, alt: l.link, width: 200, height: 200 }), c.links.length > 1 ? h("figcaption", { class: "muted small", text: w(l.way === "direct" ? "codeDirect" : "codeRelay") }) : null))),
+            h("code", { class: "remote-letters", text: c.code }),
+            h("p", { class: "muted small" }, w("remoteScan"), " ", timeEl(c.until), "."),
+            h("div", { class: "dialog-actions" }, h("button", { type: "button", class: "button primary", text: w("done"), onclick: () => showStep(null) })),
+        ];
+    }
+    else {
+        const editing = next.kind === "edit" ? next.device : null;
+        const picker = scopePicker(apps, editing ? editing.all === true : true, editing?.apps ?? [], editing?.edit === true);
+        const go = async () => {
+            const scope = picker.value();
+            if (!scope)
+                return fail(w("scopeNone"));
+            try {
+                if (editing) {
+                    await api("/shell/remote/devices/" + encodeURIComponent(editing.id), { method: "PUT", body: scope });
+                    showStep(null);
+                }
+                else {
+                    const c = objectOf(await api("/shell/remote/code", { method: "POST", body: scope }));
+                    if (c)
+                        showStep({ kind: "code", code: c });
+                }
+            }
+            catch (err) {
+                fail(errorMessage(err));
+            }
+        };
+        body = [
+            h("h2", { id: "device-dialog-title", text: editing ? w("scopeEditTitle", nameOf(editing)) : w("scopeAddTitle") }),
+            picker.el,
+            error,
+            h("div", { class: "dialog-actions" }, h("button", { type: "button", class: "button", text: w("cancel"), onclick: () => showStep(null) }), h("button", { type: "button", class: "button primary", text: editing ? w("save") : w("scopeShowCode"), onclick: () => void go() })),
+        ];
+    }
+    dialog.replaceChildren(h("div", { class: "device-dialog-body" }, ...body));
+    if (!dialog.open)
+        dialog.showModal();
+}
+/** Shows the one-time code for a device that reaches every app or those given: the assistant's add_device. */
+/** A code for a device that opens the apps given: one that may change them is the person's own choice, in the dialog. */
+export async function showDeviceCode(scope) {
+    const c = objectOf(await api("/shell/remote/code", { method: "POST", body: { ...scope, edit: false } }));
+    if (!c)
+        throw new Error("The computer gave no code.");
+    showStep({ kind: "code", code: c });
+}
+/** Starts adding a device: from the settings, or the top bar's menu. */
+export function addDevice() {
+    showStep({ kind: "add" });
+}
+/** A device's name: what the person called it. */
 function nameOf(d) {
-    return d.label || deviceLabel(d.name);
+    return d.label || w("remoteUnknown");
 }
 /** Approve and Decline for a device asking to connect: approving takes the code the device shows. */
 function decide(d) {
@@ -79,61 +226,78 @@ function decide(d) {
     });
     return h("span", { class: "remote-device-actions" }, code, h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: approve }), h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE") }));
 }
+/** The apps a device reaches, in words. */
+function appsOf(d) {
+    const names = new Map((last.apps ?? []).map((a) => [a.id, a.name || a.id]));
+    const apps = d.all ? w("deviceAllApps") : (d.apps ?? []).map((id) => names.get(id) ?? id).join(", ");
+    return d.edit ? apps + " · " + w("deviceEdits") : apps;
+}
 function deviceRow(d) {
     const path = "/shell/remote/devices/" + encodeURIComponent(d.id);
-    const encryption = d.pq ? w("remotePQ") : w("remoteClassic");
     let status;
     if (!d.approved)
         status = [w("remoteEnterCode")];
     else if (d.connected)
-        status = [h("span", { class: "remote-dot", "aria-hidden": "true" }), w("remoteLive"), " · ", encryption];
+        status = [h("span", { class: "remote-dot", "aria-hidden": "true" }), w("remoteLive")];
     else if (d.seen)
-        status = [w("remoteSeen"), " ", timeEl(d.seen), " · ", encryption];
+        status = [w("remoteSeen"), " ", timeEl(d.seen)];
     else
         status = [w("remoteNotSeen")];
-    return h("li", { class: "remote-device" + (d.approved ? "" : " waiting") + (d.connected ? " live" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: nameOf(d), title: d.name }), d.label ? h("span", { class: "muted small", text: deviceLabel(d.name) }) : null, h("span", { class: "muted small remote-device-status" }, status)), d.approved
-        ? h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("remoteForget"), onclick: () => void act(path, "DELETE") }))
+    return h("li", { class: "remote-device" + (d.approved ? "" : " waiting") + (d.connected ? " live" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: nameOf(d) }), h("span", { class: "muted small", text: w(d.direct ? "deviceDirect" : "deviceRelay") + " · " + appsOf(d) }), h("span", { class: "muted small remote-device-status" }, status)), d.approved
+        ? h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("changeApps"), onclick: () => showStep({ kind: "edit", device: d }) }), h("button", { type: "button", class: "button", text: w("remoteForget"), onclick: () => void act(path, "DELETE") }))
         : decide(d));
 }
-function appBlock(a) {
-    const code = shown.get(a.id);
-    return h("li", { class: "remote-app" }, h("label", { class: "switch-row" }, h("input", { type: "checkbox", checked: a.on, "data-key": "app:" + a.id,
-        onchange: (e) => void act("/shell/remote/apps/" + encodeURIComponent(a.id), "PUT", { on: e.target.checked }) }), h("span", null, h("strong", { text: a.name || a.id }), h("span", { class: "muted small", text: a.on ? a.names.join(", ") : w("remoteOff") }))), a.on
-        ? h("div", { class: "remote-body" }, code
-            ? h("div", { class: "remote-code" }, h("img", { src: code.qr, alt: code.link, width: 220, height: 220 }), h("span", null, h("code", { class: "remote-letters", text: code.code }), h("span", { class: "muted small" }, w("remoteScan"), " ", timeEl(code.until), ".")))
-            : h("button", { type: "button", class: "button", text: w("remoteAdd"), onclick: () => void addDevice(a.id) }), a.devices.length
-            ? h("ul", { class: "remote-devices" }, a.devices.map(deviceRow))
-            : h("p", { class: "muted small", text: w("remoteNone") }))
-        : null);
+/** Devices reach this computer some way now: directly, or through the hub. */
+function anyWay(r) {
+    return r.direct === true || r.on === true;
+}
+/** The state the top bar and the menu show: on, connecting to the hub (and no other way on), or off. */
+function stateOf(r) {
+    if (r.direct || (r.on && r.connected))
+        return "on";
+    return r.on ? "connecting" : "off";
+}
+function stateWords(r) {
+    const state = stateOf(r);
+    return state === "off" ? w("remoteStatusOff") : state === "on" ? w("remoteStatusOn") : w("remoteStatusOffline");
+}
+/** There are devices to show: the direct way is there to turn on, or the hub is joined. */
+function present(r) {
+    return r.direct !== undefined || r.joined;
 }
 /** A switch of the menu's: its words, checked or not, and what flipping it does. */
 function menuSwitch(key, label, sub, checked, flip) {
     return h("label", { class: "remote-menu-switch" }, h("span", null, h("strong", { text: label }), sub ? h("span", { class: "muted small", text: sub }) : null), h("input", { type: "checkbox", role: "switch", checked, "data-key": key, onchange: (e) => flip(e.target.checked) }));
 }
-/** The top bar's menu, as a computer's Wi-Fi menu: the switch, each app's, devices asking to connect, and those connected. */
+/** The top bar's menu, as a computer's Wi-Fi menu: the switches, devices asking to connect, those connected, and adding one. */
 function renderMenu(r) {
     const menu = $("remote-menu");
-    if (!r.joined) {
+    if (!present(r)) {
         menu.replaceChildren();
         return;
     }
-    const apps = r.on ? (r.apps ?? []) : [];
-    const status = !r.on ? w("remoteStatusOff") : r.connected ? w("remoteStatusOn") : w("remoteStatusOffline");
-    const asking = apps.flatMap((a) => (a.on ? a.devices.filter((d) => !d.approved).map((d) => ({ a, d })) : []));
-    const live = apps.flatMap((a) => (a.on ? a.devices.filter((d) => d.connected).map((d) => ({ a, d })) : []));
+    const devices = r.devices ?? [];
+    const relay = !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteStatusOn") : w("remoteStatusOffline");
+    const asking = devices.filter((d) => !d.approved);
+    const live = devices.filter((d) => d.approved && d.connected);
     const parts = [
-        menuSwitch("on", w("remoteTitle"), status.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on })),
-        apps.length
-            ? h("section", null, h("h3", { text: w("apps") }), apps.map((a) => menuSwitch("app:" + a.id, a.name || a.id, a.on ? a.names.join(", ") : w("remoteOff"), a.on, (on) => void act("/shell/remote/apps/" + encodeURIComponent(a.id), "PUT", { on }))))
+        menuSwitch("direct", w("directSwitch"), "", r.direct === true, (on) => void act("/shell/remote/direct", "PUT", { on })),
+        r.joined
+            ? menuSwitch("on", w("remoteSwitch"), relay.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on }))
             : null,
         asking.length
-            ? h("section", null, h("h3", { text: w("remoteAsking") }), asking.map(({ a, d }) => h("div", { class: "remote-menu-device asking" }, h("span", null, h("strong", { text: nameOf(d), title: d.name }), h("span", { class: "muted small", text: (a.name || a.id) + " · " + w("remoteEnterCode") })), decide(d))))
+            ? h("section", null, h("h3", { text: w("remoteAsking") }), asking.map((d) => h("div", { class: "remote-menu-device asking" }, h("span", null, h("strong", { text: nameOf(d) }), h("span", { class: "muted small", text: w("remoteEnterCode") })), decide(d))))
             : null,
         live.length
-            ? h("section", null, h("h3", { text: w("remoteLive") }), live.map(({ a, d }) => h("div", { class: "remote-menu-device" }, h("span", null, h("strong", null, h("span", { class: "remote-dot", "aria-hidden": "true" }), nameOf(d)), h("span", { class: "muted small", text: a.name || a.id })))))
+            ? h("section", null, h("h3", { text: w("remoteLive") }), live.map((d) => h("div", { class: "remote-menu-device" }, h("span", null, h("strong", null, h("span", { class: "remote-dot", "aria-hidden": "true" }), nameOf(d)), h("span", { class: "muted small", text: appsOf(d) })))))
             : null,
         h("p", { class: "error-line", role: "alert", text: error, hidden: !error }),
-        h("a", { class: "remote-menu-link", href: "#settings", text: w("remoteMenuSettings"), onclick: () => menu.hidePopover() }),
+        h("div", { class: "remote-menu-foot" }, anyWay(r)
+            ? h("button", { type: "button", class: "button", text: w("remoteAdd"), onclick: () => {
+                    menu.hidePopover();
+                    addDevice();
+                } })
+            : null, h("a", { class: "remote-menu-link", href: "#settings", text: w("remoteMenuSettings"), onclick: () => menu.hidePopover() })),
     ];
     menu.replaceChildren(...parts.filter((p) => p !== null));
 }
@@ -147,16 +311,17 @@ function placeMenu() {
 /** The top bar's sign of it, as a computer's Wi-Fi: on and connected, connecting, or off; and devices asking to connect. */
 function renderStatus(r) {
     const pill = $("to-remote");
-    pill.hidden = !r.joined;
-    if (!r.joined)
+    pill.hidden = !(r.joined || r.direct);
+    if (pill.hidden)
         return;
-    const state = !r.on ? "off" : r.connected ? "on" : "connecting";
-    const label = state === "off" ? w("remoteStatusOff") : state === "on" ? w("remoteStatusOn") : w("remoteStatusOffline");
-    pill.className = "pill icon-only remote-pill " + state;
+    const state = stateOf(r);
+    const label = stateWords(r);
+    pill.className = "pill remote-pill " + state;
     pill.title = label;
     pill.setAttribute("aria-label", label);
-    const asking = (r.apps ?? []).reduce((n, a) => n + (a.on ? a.devices.filter((d) => !d.approved).length : 0), 0);
-    pill.replaceChildren(icon(state === "off" ? icons.remoteOff : icons.remote), h("span", { class: "badge", "aria-hidden": "true", text: String(asking), hidden: asking === 0 }));
+    const asking = (r.devices ?? []).filter((d) => !d.approved).length
+        + (r.on ? (r.assistants ?? []).filter((a) => a.asked && !a.approved).length : 0);
+    pill.replaceChildren(icon(state === "off" ? icons.remoteOff : icons.remote), h("span", { text: w("devices") }), h("span", { class: "badge", "aria-hidden": "true", text: String(asking), hidden: asking === 0 }));
 }
 function render(r) {
     last = r;
@@ -167,29 +332,36 @@ function render(r) {
             typed.set(keyOf(el), el.value);
     }
     const active = document.activeElement;
-    const focused = active instanceof HTMLInputElement && active.closest("#remote-menu, #remote-apps") ? keyOf(active) : "";
+    const focused = active instanceof HTMLInputElement && active.closest("#remote-menu, #remote-devices, #remote-ai") ? keyOf(active) : "";
+    for (const el of document.querySelectorAll("#remote-ai input")) {
+        if (el.value)
+            typed.set(keyOf(el), el.value);
+    }
     renderStatus(r);
     renderMenu(r);
-    const list = $("remote-apps");
-    $("remote-master").hidden = !r.joined;
-    if (!r.joined) {
-        $("remote-status").textContent = "";
-        $("remote-help").textContent = w("remoteNotJoined");
-        list.replaceChildren();
-        return;
-    }
-    $("remote-help").textContent = "";
+    $("remote-direct-row").hidden = r.direct === undefined;
+    renderAssistants(r);
+    $("remote-direct", HTMLInputElement).checked = r.direct === true;
+    $("remote-direct-status").textContent = r.direct ? w("directOn") : w("directOff");
+    // The hub's switch, there to see either way: greyed until it is set up.
+    $("remote-master").hidden = r.direct === undefined && !r.joined;
+    $("remote-master").classList.toggle("disabled", !r.joined);
+    $("remote-on", HTMLInputElement).disabled = !r.joined;
     $("remote-on", HTMLInputElement).checked = r.on === true;
-    $("remote-status").textContent = !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteConnected") : w("remoteOffline");
-    const apps = r.on ? (r.apps ?? []) : [];
-    for (const [id, c] of shown)
-        if (apps.find((a) => a.id === id)?.code !== c.code)
-            shown.delete(id);
-    list.replaceChildren(...apps.map(appBlock));
-    for (const el of document.querySelectorAll("input.remote-confirm"))
+    $("remote-status").textContent = !r.joined ? w("remoteNotJoined") : !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteConnected") : w("remoteOffline");
+    const devices = r.devices ?? [];
+    $("remote-devices-card").hidden = !present(r);
+    $("remote-add", HTMLButtonElement).disabled = !anyWay(r);
+    $("remote-devices").replaceChildren(...(devices.length ? devices.map(deviceRow) : [h("li", { class: "muted small remote-none", text: w("remoteNone") })]));
+    // The code shown goes once used or ended; a device being changed, once forgotten.
+    if (step?.kind === "code" && r.code !== step.code.code)
+        showStep(null);
+    if (step?.kind === "edit" && !devices.some((d) => d.id === (step?.kind === "edit" ? step.device.id : "")))
+        showStep(null);
+    for (const el of document.querySelectorAll("input.remote-confirm, #remote-ai input"))
         el.value = typed.get(keyOf(el)) ?? "";
     if (focused) {
-        for (const el of document.querySelectorAll("#remote-menu input, #remote-apps input")) {
+        for (const el of document.querySelectorAll("#remote-menu input, #remote-devices input, #remote-ai input")) {
             if (keyOf(el) === focused)
                 el.focus();
         }
@@ -200,7 +372,7 @@ function keyOf(el) {
     const where = el.closest("#remote-menu") ? "menu:" : "page:";
     return where + (el.dataset["key"] ?? "device:" + (el.dataset["device"] ?? ""));
 }
-/** Hears the shell's remote devices while the page shows; again a moment after the stream breaks. */
+/** Hears the shell's other devices while the page shows; again a moment after the stream breaks. */
 async function listen() {
     if (listening || document.visibilityState !== "visible")
         return;
@@ -217,11 +389,11 @@ async function listen() {
                         return;
                     wait = 1000;
                     showError();
-                    render({ ...got, apps: listIn(got, "apps") });
+                    render({ ...got, apps: listIn(got, "apps"), devices: listIn(got, "devices"), assistants: listIn(got, "assistants") });
                 },
             });
-            if (!last.joined)
-                break; // not joined: one answer, and nothing to hear until the shell starts again
+            if (!present(last))
+                break; // no devices at all: one answer, and nothing to hear until the shell starts again
         }
         catch (err) {
             if (ctl.signal.aborted || errorStatus(err) === 401)
@@ -238,7 +410,13 @@ async function listen() {
 export function setupRemote() {
     $("remote-title").textContent = w("remoteTitle");
     $("remote-on-label").textContent = w("remoteSwitch");
+    $("remote-direct-label").textContent = w("directSwitch");
+    $("remote-devices-title").textContent = w("devicesTitle");
+    $("remote-add").textContent = w("remoteAdd");
+    $("remote-add").addEventListener("click", addDevice);
+    $("device-dialog").addEventListener("close", () => (step = null));
     $("remote-on").addEventListener("change", (e) => void act("/shell/remote", "PUT", { on: e.target.checked }));
+    $("remote-direct").addEventListener("change", (e) => void act("/shell/remote/direct", "PUT", { on: e.target.checked }));
     document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible")
             void listen();
@@ -251,6 +429,9 @@ export function setupRemote() {
         if (e.newState === "open")
             placeMenu();
     });
-    setInterval(() => refreshTimes($("remote-apps")), 30000); // "last seen" ages
+    setInterval(() => {
+        refreshTimes($("remote-devices"));
+        refreshTimes($("remote-ai"));
+    }, 30000); // "last seen" ages
     void listen();
 }

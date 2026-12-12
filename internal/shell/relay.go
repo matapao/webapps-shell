@@ -1,0 +1,355 @@
+package shell
+
+// The relay: another device's browser reaches an app of this shell from
+// anywhere, through a public gateway and the hub's subjects (internal/tunnel),
+// once `remote join` ran. The devices' home, and each app as a device first
+// opens it, gets a random name under the gateway's zone, which says nothing of the app, the shell or the person: the
+// gateway ends the device's TLS with the zone's certificate and passes what
+// the device sent here, as it came, with the name and nothing else. The AI
+// chats' connector has a random name the same way. Public names (the home,
+// public apps) are fixed, and their TLS passes the gateway unread, to end here
+// with a certificate of this shell's own. Nothing of a device's connection is
+// logged. This is the one part of the shell that knows of the hub.
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/matapao/webapps-shell/internal/tunnel"
+	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nats.go"
+	"golang.org/x/crypto/acme/autocert"
+)
+
+// relayConn is the remote's connection to the hub; its mu is held.
+type relayConn struct {
+	nc      *nats.Conn
+	stop    context.CancelFunc // ends the connection to the hub; nil while there is none
+	stopped chan struct{}      // closed once the connection stop ends has closed
+}
+
+// atHubLocked says whether the shell is at the hub now.
+func (rm *remote) atHubLocked() bool { return rm.nc != nil && rm.nc.IsConnected() }
+
+// RemoteJoin keeps the hub's address, the apps' names and this shell's
+// credentials, for the shell to connect as it starts. The shell's name at the
+// hub is its credentials' user. caFile, if given, is the hub's own CA: then it
+// alone is trusted for the hub's TLS, not the system's.
+func RemoteJoin(data string, conf RemoteConf, credsFile, caFile string) (RemoteConf, error) {
+	creds, err := os.ReadFile(credsFile) //nolint:gosec // the file the person names
+	if err != nil {
+		return conf, err
+	}
+	var ca []byte
+	if caFile != "" {
+		if ca, err = os.ReadFile(caFile); err != nil { //nolint:gosec // the file the person names
+			return conf, err
+		}
+		if !x509.NewCertPool().AppendCertsFromPEM(ca) {
+			return conf, fmt.Errorf("%s: no PEM certificate", caFile)
+		}
+	}
+	tok, err := jwt.ParseDecoratedJWT(creds)
+	if err != nil {
+		return conf, fmt.Errorf("credentials: %w", err)
+	}
+	uc, err := jwt.DecodeUserClaims(tok)
+	if err != nil {
+		return conf, fmt.Errorf("credentials: %w", err)
+	}
+	if !tunnel.ValidHost(uc.Name) {
+		return conf, fmt.Errorf("credentials: the user %q is no host's name (8 to 32 of a-z and 0-9)", uc.Name)
+	}
+	conf.Host = uc.Name
+	dir := remoteDir(data)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return conf, err
+	}
+	if err := writeAtomic(filepath.Join(dir, "host.creds"), creds); err != nil {
+		return conf, err
+	}
+	pin := filepath.Join(dir, hubCA)
+	if ca == nil {
+		err = os.Remove(pin)
+	} else {
+		err = writeAtomic(pin, ca)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return conf, err
+	}
+	b, _ := json.MarshalIndent(conf, "", "  ")
+	return conf, writeAtomic(filepath.Join(dir, "remote.json"), b)
+}
+
+// ours says whether n is a name of this shell under its zone: one made before
+// a join to another zone or as another host is none.
+func (rm *remote) ours(n string) bool {
+	host, ok := tunnel.HostOf(n, rm.conf.Zone)
+	return ok && host == rm.conf.Host && n == strings.ToLower(n)
+}
+
+// nameLocked makes key's random name (an app's, or deviceHome's), if it has
+// none and there is a zone.
+func (rm *remote) nameLocked(key string) {
+	if rm.names[key] == "" && rm.conf.Zone != "" {
+		rm.names[key] = tunnel.NewName(rm.conf.Host, rm.conf.Zone)
+	}
+}
+
+// keyFor is what a random name reaches: deviceHome, or an app installed; ""
+// for nothing.
+func (rm *remote) keyFor(name string) string {
+	name = strings.ToLower(name)
+	rm.mu.Lock()
+	key := ""
+	for k, n := range rm.names {
+		if n == name {
+			key = k
+		}
+	}
+	rm.mu.Unlock()
+	if key == "" || key == deviceHome {
+		return key
+	}
+	if _, ok := rm.s.installed(key); !ok {
+		return ""
+	}
+	return key
+}
+
+// publicFor is what a public name serves: the home, or an installed app.
+func (rm *remote) publicFor(name string) (app string, home, ok bool) {
+	name = strings.ToLower(name)
+	if rm.conf.Home != "" && name == rm.conf.Home {
+		return "", true, true
+	}
+	app = rm.conf.Public[name]
+	if app == "" {
+		return "", false, false
+	}
+	if _, installed := rm.s.installed(app); !installed {
+		return "", false, false
+	}
+	return app, false, true
+}
+
+// connect goes to the hub and serves the tunnel's streams, until disconnect or
+// ctx (the shell's) ends. switching is held.
+func (rm *remote) connect(ctx context.Context) error {
+	if rm.next == nil || rm.stop != nil {
+		return nil // not serving yet, or already at the hub
+	}
+	status := func(*nats.Conn) {
+		rm.mu.Lock()
+		rm.changedLocked()
+		rm.mu.Unlock()
+	}
+	opts := []nats.Option{nats.UserCredentials(filepath.Join(rm.dir, "host.creds")),
+		nats.MaxReconnects(-1), nats.Name("webapps-shell"), nats.RetryOnFailedConnect(true),
+		nats.ConnectHandler(status), nats.ReconnectHandler(status),
+		nats.DisconnectErrHandler(func(c *nats.Conn, _ error) { status(c) })}
+	if pin := filepath.Join(rm.dir, hubCA); exists(pin) {
+		opts = append(opts, nats.RootCAs(pin)) // the hub's own CA, and no other
+	}
+	nc, err := nats.Connect(rm.conf.Hub, opts...)
+	if err != nil {
+		return err
+	}
+	ln, err := tunnel.Listen(nc, rm.conf.Host)
+	if err != nil {
+		nc.Close()
+		return err
+	}
+	tc := rm.tls
+	if tc == nil {
+		// Let's Encrypt, whose check comes through the tunnel too, for the public
+		// names alone: the random ones' TLS ends at the gateway.
+		m := &autocert.Manager{
+			Prompt: autocert.AcceptTOS,
+			Cache:  autocert.DirCache(filepath.Join(rm.dir, "certs")),
+			HostPolicy: func(_ context.Context, name string) error {
+				if _, _, public := rm.publicFor(name); !public {
+					return errors.New("not a public name")
+				}
+				return nil
+			},
+		}
+		tc = m.TLSConfig()
+		tc.MinVersion = tls.VersionTLS12
+	}
+	// A connection idle for 2 minutes goes: a gateway that went away says nothing.
+	// What the gateway ended TLS for comes as it came, HTTP/1.1 or HTTP/2.
+	// Nothing of a connection is logged, its errors neither.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
+	protocols.SetUnencryptedHTTP2(true)
+	hs := &http.Server{Handler: rm.relayHandler(rm.next), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
+		Protocols: protocols, ErrorLog: log.New(io.Discard, "", 0),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, connKey{}, c) },
+		ConnState: func(c net.Conn, st http.ConnState) {
+			if st == http.StateClosed || st == http.StateHijacked {
+				rm.detach(c)
+			}
+		}}
+	ctx, stop := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	rm.mu.Lock()
+	rm.nc, rm.stop, rm.stopped = nc, stop, stopped
+	rm.changedLocked()
+	rm.mu.Unlock()
+	go func() {
+		<-ctx.Done()
+		_ = hs.Close()
+		nc.Close()
+		close(stopped)
+	}()
+	// Each stream to its server: what the gateway ended TLS for as it is, a
+	// public name's TLS to end here.
+	plain, sealed := newConnQueue(ln.Addr()), newConnQueue(ln.Addr())
+	go func() {
+		defer func() { _ = plain.Close(); _ = sealed.Close() }()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			q := sealed
+			if tunnel.NameOf(c) != "" {
+				q = plain
+			}
+			if !q.put(c) {
+				_ = c.Close()
+			}
+		}
+	}()
+	for _, l := range []net.Listener{plain, tls.NewListener(sealed, tc)} {
+		go func() {
+			if err := hs.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				slog.Warn("relay", "err", err)
+			}
+		}()
+	}
+	slog.Info("relay: at the hub")
+	return nil
+}
+
+// connQueue is a listener of the connections put on it.
+type connQueue struct {
+	addr  net.Addr
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newConnQueue(a net.Addr) *connQueue {
+	return &connQueue{addr: a, conns: make(chan net.Conn), done: make(chan struct{})}
+}
+
+func (q *connQueue) put(c net.Conn) bool {
+	select {
+	case q.conns <- c:
+		return true
+	case <-q.done:
+		return false
+	}
+}
+
+func (q *connQueue) Accept() (net.Conn, error) {
+	select {
+	case c := <-q.conns:
+		return c, nil
+	case <-q.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (q *connQueue) Close() error {
+	q.once.Do(func() { close(q.done) })
+	return nil
+}
+
+func (q *connQueue) Addr() net.Addr { return q.addr }
+
+// disconnect leaves the hub, and returns once it has: no device's connection
+// stays, and nothing listens. switching is held.
+func (rm *remote) disconnect() {
+	rm.mu.Lock()
+	stop, stopped := rm.stop, rm.stopped
+	rm.nc, rm.stop, rm.stopped = nil, nil, nil
+	rm.changedLocked()
+	rm.mu.Unlock()
+	if stop != nil {
+		stop()
+		<-stopped
+		slog.Info("relay: off, not at the hub")
+	}
+}
+
+// relayHandler serves what comes through the relay: the public names, the AI
+// chats' connector, and the devices' home and apps by their random names.
+func (rm *remote) relayHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The name the device asked for: in its TLS here, for a public name; as
+		// the gateway passed it on, for a random one, whose TLS it ended.
+		name, sealed := "", r.TLS != nil
+		if sealed {
+			name = strings.ToLower(r.TLS.ServerName)
+		} else if c, _ := r.Context().Value(connKey{}).(net.Conn); c != nil {
+			name = tunnel.NameOf(c)
+		}
+		if name == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if app, home, ok := rm.publicFor(name); ok && sealed {
+			if host, _, _ := strings.Cut(r.Host, ":"); !strings.EqualFold(host, name) {
+				http.Error(w, "misdirected", http.StatusMisdirectedRequest)
+				return
+			}
+			rm.public(w, r, next, name, app, home)
+			return
+		}
+		if sealed {
+			http.NotFound(w, r) // a random name's TLS ends at the gateway, never here
+			return
+		}
+		if rm.isConnector(name) {
+			rm.serveAssistant(w, r, name)
+			return
+		}
+		key := rm.keyFor(name)
+		if key == "" {
+			http.NotFound(w, r)
+			return
+		}
+		// The name it asked TLS for is the one it asks HTTP for: one app's
+		// connection never reaches another's (421: a browser asks again on a
+		// connection of the name's own, as after HTTP/2 used one connection to
+		// the gateway for two names of its certificate).
+		if host, _, _ := strings.Cut(r.Host, ":"); !strings.EqualFold(host, name) {
+			http.Error(w, "misdirected", http.StatusMisdirectedRequest)
+			return
+		}
+		w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		if key == deviceHome {
+			rm.serveHome(w, r, way{origin: "https://" + name})
+			return
+		}
+		rm.serveApp(w, r, next, key, way{origin: "https://" + name})
+	})
+}

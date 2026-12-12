@@ -1,7 +1,7 @@
 // A conversation with the person's own Claude Code or Codex, as they set it up, kept in sessionStorage, each
-// message a turn (POST /shell/turns, read as a stream): the chat's, and each app's maker's. Claude Code's own
+// message a turn (POST /shell/turns, read as a stream): the assistant's, and each app's maker's. Claude Code's own
 // permission questions come as calls of the turn's "permission" function, asked here and answered with the
-// person's word.
+// person's word; the page's own functions (what the assistant may do in this window) are answered by the page.
 import { w } from "./words.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, stream, text } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
@@ -305,6 +305,8 @@ export class Conversation {
         const session = this.state.sessions[runtime];
         if (session)
             body.session = session;
+        if (this.o.functions?.length)
+            body.functions = this.o.functions.map(({ name, description, input }) => ({ name, description, input }));
         this.state.running = { turn: "", lastId: "", runtime };
         this.save();
         await this.follow((signal, onEvent) => stream("/shell/turns", { body, signal, onEvent }));
@@ -354,7 +356,11 @@ export class Conversation {
                         this.renderMessages();
                     }
                     else if (id) {
-                        api("/shell/turns/answer", { method: "POST", body: { id, error: "The chat has no function " + text(d.name) } }).catch(() => { });
+                        const fn = this.o.functions?.find((f) => f.name === d.name);
+                        const answer = fn
+                            ? fn.run(args).then((result) => ({ id, result }), (err) => ({ id, error: errorMessage(err) }))
+                            : Promise.resolve({ id, error: "This window has no function " + text(d.name) });
+                        void answer.then((body) => api("/shell/turns/answer", { method: "POST", body })).catch(() => { });
                     }
                     break;
                 }
@@ -391,7 +397,8 @@ export class Conversation {
             const turn = this.state.running?.turn;
             if (!turn || attempts >= 4) {
                 finished = true;
-                this.finish({ ok: false, error: w("lostConnection") });
+                // With no turn yet, the shell never had it: nothing started, and the person sends it again.
+                this.finish({ ok: false, error: w(turn ? "lostConnection" : "notStarted") });
                 break;
             }
             attempts++;
@@ -474,8 +481,8 @@ export function conversationDom(key) {
 }
 // ---------------------------------------------------------------- chat ---
 /** The chat's empty conversation: what it is. */
-function chatEmpty() {
-    return h("div", { class: "chat-empty" }, h("p", { text: w("chatEmptyOwn") }), h("p", { class: "muted small", text: w("chatEmptyOwnMore") }));
+function chatEmpty(device) {
+    return h("div", { class: "chat-empty" }, h("p", { text: w(device ? "chatEmptyDevice" : "chatEmptyOwn") }), h("p", { class: "muted small", text: w("chatEmptyOwnMore") }));
 }
 /** The chat, in the page's own pane. */
 export function setupChat(opts) {
@@ -492,5 +499,5 @@ export function setupChat(opts) {
         input: $("chat-input", HTMLTextAreaElement),
         send: $("chat-send", HTMLButtonElement),
         stop: $("chat-stop", HTMLButtonElement),
-    }, { key: "webapps-shell-chat", body: { folder: "chat" }, empty: chatEmpty, isStopped: opts.isStopped });
+    }, { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(opts.device === true), isStopped: opts.isStopped, functions: opts.functions });
 }

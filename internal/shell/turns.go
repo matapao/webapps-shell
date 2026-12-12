@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -321,7 +322,11 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		}
 		prompt = b.String()
 	}
-	res := agentruntimes.Headless{Runtime: spec.Runtime, Dir: dir, Prompt: prompt, Instructions: spec.Instructions,
+	instructions := spec.Instructions
+	if own || spec.Make != "" {
+		instructions = append(slices.Clone(instructions), appRule)
+	}
+	res := agentruntimes.Headless{Runtime: spec.Runtime, Dir: dir, Prompt: prompt, Instructions: instructions,
 		Session: map[bool]string{true: "", false: spec.Session}[spec.Folder == "none"], Model: spec.Model, MCPURL: url,
 		Own: own, PermissionTool: permissionTool,
 		OnSession: func(id string) {
@@ -383,6 +388,13 @@ var permissionFunc = funcSpec{Name: "permission", Description: "Asks the person 
 	Input: map[string]any{"type": "object", "properties": map[string]any{
 		"tool_name": strProp("The tool"), "input": map[string]any{"type": "object", "description": "Its input"},
 	}, "required": []string{"tool_name", "input"}}}
+
+// appRule is WebApps' one rule for how an app is made, for the turns that
+// make or change one (a maker's, and the shell's own): what it is, and that it
+// carries what it uses.
+const appRule = "A WebApps app is a folder: index.html is its page, valid HTML, with its CSS, scripts and pictures beside it " +
+	"(relative paths), and app.json. Any framework or library the app uses goes in its folder too, copied or built, " +
+	"so it loads nothing from elsewhere and works offline."
 
 // maxWait is the longest a turn's tool call waits for the person, in
 // seconds: under the 300 an agent's harness waits on a quiet tool (Claude

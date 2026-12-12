@@ -27,7 +27,8 @@ func (s *shell) appTools() []appTool {
 		{
 			tool: &mcp.Tool{Name: "install_app", Title: "Install an app",
 				Description: "Install a web app in WebApps from a folder on this computer, or update the one installed with its id. " +
-					"The folder holds app.json and the app's page, index.html, with what the page loads beside it (relative paths). " +
+					"The folder holds app.json and the app's page, index.html, with what the page loads beside it (relative paths): " +
+					"any framework or library it uses too, so it works offline. " +
 					`app.json: {"id": lowercase letters, digits and dashes, "name", "version", "description", "icon": an image file in the folder}. ` +
 					"WebApps serves the folder as the app's own site, and its icon shows on the WebApps home.",
 				InputSchema: map[string]any{"type": "object", "properties": map[string]any{
@@ -100,7 +101,8 @@ func (s *shell) installApp(folder string) (AppInfo, error) {
 }
 
 // appAPI is what an app's page can use, as app_api tells it.
-const appAPI = `A WebApps app is a folder of static files: app.json and index.html, with what the page loads beside it (relative paths).
+const appAPI = `A WebApps app is a folder of static files: app.json and index.html, with what the page loads beside it (relative paths):
+any framework or library it uses too, copied or built into the folder, so it loads nothing from elsewhere and works offline.
 WebApps serves it at an origin of its own, at /apps/<id>/, and opens it with #token=<the app's token> in its address: the
 page takes the token from location.hash, keeps it (sessionStorage), and sends it with every call below as
 "Authorization: Bearer <token>", to its own origin. Its id is in its address (location.pathname is /apps/<id>/): the

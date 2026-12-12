@@ -1,7 +1,9 @@
-# The gateway for remote devices (webapps-shell gateway) on a Linux machine beside its NATS hub: devices' TLS comes in
-# on 443 and goes, unread, to the host its name routes to. Its own user, that may bind 443 and read its two files.
-# /etc/webapps-gateway holds gateway.creds (its NATS credentials) and hub-ca.pem (the hub's own CA); a route is added
-# with another -route.
+# The gateway for remote devices (webapps-shell gateway) on a Linux machine beside its NATS hub: devices connect on
+# 443. A random name under the zone has its TLS ended here with the zone's certificate, and what the device sent goes on
+# as it came to the host the name says; a fixed public name (-route) goes, unread, to its host. Nothing of a connection
+# is logged. Its own user, that may bind 443 and read its files. /etc/webapps-gateway holds gateway.creds (its NATS
+# credentials), hub-ca.pem (the hub's own CA), and zone.pem and zone-key.pem (the certificate for *.ZONE and ZONE,
+# renewed there by an ACME client, and read again as they change); a fixed name is added with another -route.
 [Unit]
 Description=webapps-shell gateway
 After=network-online.target nats-server.service
@@ -10,7 +12,7 @@ Wants=network-online.target
 [Service]
 User=webapps-gw
 Group=webapps-gw
-ExecStart=/usr/local/bin/webapps-shell gateway -listen :443 -hub tls://127.0.0.1:4222 -ca /etc/webapps-gateway/hub-ca.pem -creds /etc/webapps-gateway/gateway.creds -route test.webapps.sh=b71q8ezk
+ExecStart=/usr/local/bin/webapps-shell gateway -listen :443 -hub tls://127.0.0.1:4222 -ca /etc/webapps-gateway/hub-ca.pem -creds /etc/webapps-gateway/gateway.creds -zone webapps.sh -cert /etc/webapps-gateway/zone.pem -key /etc/webapps-gateway/zone-key.pem -route webapps.sh=publicweb1
 Restart=always
 RestartSec=2
 LimitNOFILE=65536

@@ -86,6 +86,7 @@ func Serve(ctx context.Context, o Options) error {
 	srv.Routes(mux)
 	s.Routes(mux)
 	s.remoteRoutes(mux)
+	s.viewRoutes(mux)
 	if s.remote != nil { // the hub, however slow, never holds the shell up
 		go func() {
 			if err := s.remote.start(ctx, s.hosts(mux)); err != nil {

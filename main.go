@@ -82,7 +82,7 @@ func main() {
 		return
 	case "remote":
 		if len(args) == 0 || args[0] != "join" {
-			fatal("usage: webapps-shell remote join -hub URL -creds FILE [-name NAME=APP] [-domain D] [-acme URL] [-cert F -key F]")
+			fatal("usage: webapps-shell remote join -hub URL -creds FILE [-zone DOMAIN] [-public NAME=APP] [-home NAME] [-ca FILE]")
 		}
 		if err := remoteJoin(args[1:]); err != nil {
 			fatal(cmd+" failed", "err", err)
@@ -150,19 +150,31 @@ func pairs(fs *flag.FlagSet, flag, usage string, m map[string]string) {
 	})
 }
 
-// gateway serves remote devices on a public address: each device's TLS goes,
-// unread, to the host its name routes to, over the hub's subjects.
+// gateway serves remote devices on a public address: a fixed name's TLS goes,
+// unread, to the host it routes to; a random name under the zone has its TLS
+// ended here, with the zone's certificate, and goes on as it came to the host
+// the name says, over the hub's subjects. Nothing of a connection is logged.
 func gateway(args []string) error {
 	fs := flag.NewFlagSet("gateway", flag.ExitOnError)
 	listen := fs.String("listen", ":443", "the public address devices connect to")
 	hub := fs.String("hub", "", "the NATS hub's URL")
 	creds := fs.String("creds", "", "the gateway's NATS credentials file")
 	ca := fs.String("ca", "", "the hub's own CA (PEM): trusted alone for the hub's TLS")
-	routes := map[string]string{}
-	pairs(fs, "route", "NAME=HOST: a name and the host it routes to (again for more)", routes)
+	conf := tunnel.GatewayConf{Routes: map[string]string{}}
+	pairs(fs, "route", "NAME=HOST: a fixed name and the host it routes to, its TLS unread (again for more)", conf.Routes)
+	fs.StringVar(&conf.Zone, "zone", "", "the domain random names are under, whose TLS ends here")
+	cert := fs.String("cert", "", "the zone's certificate (PEM), for *.ZONE: read again as it is renewed")
+	key := fs.String("key", "", "its private key (PEM)")
 	_ = fs.Parse(reorder(args))
-	if *hub == "" || *creds == "" || len(routes) == 0 {
-		return fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE -route NAME=HOST [-ca FILE] [-listen :443]")
+	conf.Zone = strings.ToLower(conf.Zone)
+	if *hub == "" || *creds == "" || len(conf.Routes) == 0 && conf.Zone == "" || (conf.Zone == "") != (*cert == "" || *key == "") {
+		return fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE [-route NAME=HOST] [-zone DOMAIN -cert FILE -key FILE] [-ca FILE] [-listen :443]")
+	}
+	if conf.Zone != "" {
+		conf.Cert = tunnel.CertFiles(*cert, *key)
+		if _, err := conf.Cert(nil); err != nil {
+			return fmt.Errorf("the zone's certificate: %w", err)
+		}
 	}
 	opts := []nats.Option{nats.UserCredentials(*creds), nats.CustomInboxPrefix("_INBOX.gateway"),
 		nats.MaxReconnects(-1), nats.Name("gateway"), nats.RetryOnFailedConnect(true)}
@@ -180,8 +192,8 @@ func gateway(args []string) error {
 	if err != nil {
 		return err
 	}
-	slog.Info("gateway", "listen", *listen, "names", len(routes))
-	return tunnel.Gateway(ctx, ln, nc, routes)
+	slog.Info("gateway", "listen", *listen)
+	return tunnel.Gateway(ctx, ln, nc, conf)
 }
 
 // remoteJoin keeps the hub and this shell's credentials, for remote devices.
@@ -192,15 +204,14 @@ func remoteJoin(args []string) error {
 	ca := fs.String("ca", "", "the hub's own CA (PEM): trusted alone for the hub's TLS")
 	var conf shell.RemoteConf
 	fs.StringVar(&conf.Hub, "hub", "", "the NATS hub's URL")
-	conf.Names = map[string]string{}
-	pairs(fs, "name", "NAME=APP: the name an app is reached by, from the person's devices (again for more)", conf.Names)
+	fs.StringVar(&conf.Zone, "zone", "", "the gateway's domain for random names: each app turned on gets one, and the AI chats' connector")
 	conf.Public = map[string]string{}
 	pairs(fs, "public", "NAME=APP: the name an app is reached by from anywhere, as its files alone (again for more)", conf.Public)
 	fs.StringVar(&conf.Home, "home", "", "the name the public home is reached by: the public apps' icons")
 	_ = fs.Parse(reorder(args))
-	conf.Home = strings.ToLower(conf.Home)
-	if conf.Hub == "" || *creds == "" || len(conf.Names)+len(conf.Public) == 0 && conf.Home == "" {
-		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE [-name NAME=APP] [-public NAME=APP] [-home NAME] [-ca FILE] [-data D]")
+	conf.Home, conf.Zone = strings.ToLower(conf.Home), strings.ToLower(conf.Zone)
+	if conf.Hub == "" || *creds == "" || len(conf.Public) == 0 && conf.Home == "" && conf.Zone == "" {
+		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE [-zone DOMAIN] [-public NAME=APP] [-home NAME] [-ca FILE] [-data D]")
 	}
 	got, err := shell.RemoteJoin(*data, conf, *creds, *ca)
 	if err != nil {

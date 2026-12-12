@@ -1,7 +1,7 @@
 // A conversation with the person's own Claude Code or Codex, as they set it up, kept in sessionStorage, each
-// message a turn (POST /shell/turns, read as a stream): the chat's, and each app's maker's. Claude Code's own
+// message a turn (POST /shell/turns, read as a stream): the assistant's, and each app's maker's. Claude Code's own
 // permission questions come as calls of the turn's "permission" function, asked here and answered with the
-// person's word.
+// person's word; the page's own functions (what the assistant may do in this window) are answered by the page.
 
 import { w } from "./words.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, stream, text, type StreamEvent } from "./api.js";
@@ -81,6 +81,14 @@ export interface ConvEls {
   stop: HTMLButtonElement;
 }
 
+/** A function the agent may call, which this page answers: what it does here, and its answer, for the agent. */
+export interface PageFunction {
+  name: string;
+  description: string;
+  input: Record<string, unknown>;
+  run: (args: Record<string, unknown>) => Promise<string>;
+}
+
 export interface ConvOptions {
   /** Where it is kept in sessionStorage. */
   key: string;
@@ -92,6 +100,8 @@ export interface ConvOptions {
   /** Why it can't send now (a locked app), or "". */
   blocked?: () => string;
   onDone?: (end: TurnEnd) => void;
+  /** What the agent may do in this window, as functions of its turns. */
+  functions?: readonly PageFunction[];
 }
 
 // ------------------------------------------------------------ runtimes ---
@@ -410,6 +420,7 @@ export class Conversation {
     const body: Record<string, unknown> = { app: "shell", ...this.o.body, runtime, prompt, keep: true };
     const session = this.state.sessions[runtime];
     if (session) body.session = session;
+    if (this.o.functions?.length) body.functions = this.o.functions.map(({ name, description, input }) => ({ name, description, input }));
     this.state.running = { turn: "", lastId: "", runtime };
     this.save();
     await this.follow((signal, onEvent) => stream("/shell/turns", { body, signal, onEvent }));
@@ -452,7 +463,11 @@ export class Conversation {
             if (!this.state.asks.some((a) => a.id === id)) this.state.asks.push({ id, tool: text(args.tool_name) || "?", input: args.input, runtime: running.runtime });
             this.renderMessages();
           } else if (id) {
-            api("/shell/turns/answer", { method: "POST", body: { id, error: "The chat has no function " + text(d.name) } }).catch(() => {});
+            const fn = this.o.functions?.find((f) => f.name === d.name);
+            const answer = fn
+              ? fn.run(args).then((result) => ({ id, result }), (err: unknown) => ({ id, error: errorMessage(err) }))
+              : Promise.resolve({ id, error: "This window has no function " + text(d.name) });
+            void answer.then((body) => api("/shell/turns/answer", { method: "POST", body })).catch(() => {});
           }
           break;
         }
@@ -487,7 +502,8 @@ export class Conversation {
       const turn = this.state.running?.turn;
       if (!turn || attempts >= 4) {
         finished = true;
-        this.finish({ ok: false, error: w("lostConnection") });
+        // With no turn yet, the shell never had it: nothing started, and the person sends it again.
+        this.finish({ ok: false, error: w(turn ? "lostConnection" : "notStarted") });
         break;
       }
       attempts++;
@@ -566,12 +582,17 @@ export function conversationDom(key: string): { root: HTMLElement; els: ConvEls 
 // ---------------------------------------------------------------- chat ---
 
 /** The chat's empty conversation: what it is. */
-function chatEmpty(): HTMLElement {
-  return h("div", { class: "chat-empty" }, h("p", { text: w("chatEmptyOwn") }), h("p", { class: "muted small", text: w("chatEmptyOwnMore") }));
+function chatEmpty(device: boolean): HTMLElement {
+  return h("div", { class: "chat-empty" }, h("p", { text: w(device ? "chatEmptyDevice" : "chatEmptyOwn") }),
+    h("p", { class: "muted small", text: w("chatEmptyOwnMore") }));
 }
 
 export interface ChatOptions {
   isStopped: () => boolean;
+  /** What the assistant may do in the window. */
+  functions: readonly PageFunction[];
+  /** On a device, whose assistant changes no setting. */
+  device?: boolean;
 }
 
 /** The chat, in the page's own pane. */
@@ -591,6 +612,6 @@ export function setupChat(opts: ChatOptions): Conversation {
       send: $("chat-send", HTMLButtonElement),
       stop: $("chat-stop", HTMLButtonElement),
     },
-    { key: "webapps-shell-chat", body: { folder: "chat" }, empty: chatEmpty, isStopped: opts.isStopped },
+    { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(opts.device === true), isStopped: opts.isStopped, functions: opts.functions },
   );
 }

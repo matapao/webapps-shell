@@ -221,6 +221,91 @@ select {
   background: var(--surface-3);
 }
 
+button.pill {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+/* A mode the home is in (Side by side, Edit): pressed, in the accent. */
+.pill[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pill:disabled {
+  opacity: 0.5;
+  cursor: default;
+  background: var(--surface);
+}
+
+.pill svg {
+  flex: none;
+}
+
+/* The home's bar: its name, what it does with the apps, then where it goes. */
+.home .bar-nav {
+  flex: 1 1 auto;
+  align-items: center;
+}
+
+.bar-gap {
+  flex: 1;
+}
+
+/* What the home is choosing (side by side, or which app to change), and its buttons: under the bar, on the page's
+   width. */
+.mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  width: calc(100% - 2 * var(--gutter));
+  max-width: calc(var(--page-w) - 2 * var(--gutter));
+  margin: 0 auto 16px;
+  padding: 10px 10px 10px 18px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 15px;
+}
+
+.mode-bar[hidden] {
+  display: none;
+}
+
+.mode-bar p {
+  flex: 1 1 24ch;
+}
+
+.mode-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mode-actions .button {
+  height: 36px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+.segmented.icons {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.segmented.icons .icon-button[aria-checked="true"] {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
 /* --------------------------------------------------------------- home --- */
 
 .home {
@@ -286,6 +371,7 @@ select {
 /* An app: its icon on a square with rounded corners, all the same size, and its whole name under it. The whole tile is
    the link. */
 .app-tile {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -304,6 +390,94 @@ select {
 
 .app-tile:active .app-art {
   transform: scale(0.96);
+}
+
+/* Choosing apps to show side by side: the chosen ones ringed, numbered in the order they will show. */
+.home[data-mode="split"] .app-tile {
+  cursor: pointer;
+}
+
+.app-tile.picked {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.pick-mark {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+/* Edit: each app says it opens to be changed. */
+.edit-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: -2px;
+  padding: 3px 9px 3px 7px;
+  line-height: 1;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.edit-mark .icon {
+  width: 13px;
+  height: 13px;
+}
+
+/* Apps saved together: each one's icon or letter, two by two. */
+.view-art {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.view-mini {
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 650;
+  background: linear-gradient(145deg, hsl(var(--hue) 50% 38%), hsl(calc(var(--hue) + 30) 50% 28%));
+}
+
+.view-mini {
+  position: relative;
+  overflow: hidden;
+}
+
+.view-mini img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.view-mini:only-child {
+  grid-column: span 2;
+  grid-row: span 2;
+}
+
+.remove-mark {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .app-art {
@@ -402,21 +576,6 @@ select {
   display: block;
 }
 
-.slot-chat > .pane {
-  height: 100%;
-  background: var(--surface);
-}
-
-.stage.solo .slot-chat {
-  background: var(--bg);
-}
-
-.stage.solo .slot-chat > .pane {
-  max-width: 820px;
-  margin: 0 auto;
-  border-inline: 1px solid var(--border);
-}
-
 /* The line between two panes: 1px to see, 9px to take hold of. */
 .line {
   position: absolute;
@@ -475,97 +634,6 @@ body.resizing-h {
 
 body.resizing .app-frame {
   pointer-events: none;
-}
-
-/* A pane's corner: nothing to see until pointed at (or reached with Tab), then its menu. */
-.corner {
-  position: absolute;
-  top: 0;
-  right: 0;
-  width: 14px;
-  height: 14px;
-  z-index: 3;
-}
-
-.corner-menu {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  display: flex;
-  align-items: center;
-  gap: 1px;
-  padding: 3px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
-  backdrop-filter: blur(8px);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-lg);
-  opacity: 0;
-  visibility: hidden;
-  transition: opacity 0.12s, visibility 0s 0.12s;
-}
-
-.corner:hover .corner-menu,
-.corner:focus-within .corner-menu {
-  opacity: 1;
-  visibility: visible;
-  transition: opacity 0.12s;
-}
-
-.corner-menu .icon-button {
-  width: 28px;
-  height: 28px;
-}
-
-.corner-menu .icon-button[aria-pressed="true"] {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-
-/* Something waits for the person: a small dot in the top right corner of the page, nothing more. */
-.slot.top-right .corner.attention::before {
-  content: "";
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--danger);
-}
-
-.split-wrap {
-  position: relative;
-  display: inline-flex;
-}
-
-.pick {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  min-width: 160px;
-  padding: 4px;
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-lg);
-  display: flex;
-  flex-direction: column;
-}
-
-.pick-item {
-  text-align: left;
-  border: 0;
-  background: transparent;
-  padding: 6px 10px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.pick-item:hover,
-.pick-item:focus-visible {
-  background: var(--surface-3);
 }
 
 /* ----------------------------------------------------------- settings --- */
@@ -1654,7 +1722,6 @@ body.resizing .app-frame {
 }
 
 /* Remote devices (remote.ts) */
-.remote-apps,
 .remote-devices {
   display: flex;
   flex-direction: column;
@@ -1664,21 +1731,159 @@ body.resizing .app-frame {
   list-style: none;
 }
 
-.remote-app {
+/* The settings' devices: the switches, and a card of the devices paired with its Add device. */
+.settings-stack {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
-.remote-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 0 16px 6px;
+.switch-row.disabled {
+  cursor: default;
 }
 
-.remote-body > .button {
-  align-self: flex-start;
+.switch-row.disabled strong {
+  color: var(--muted);
+}
+
+.devices-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.devices-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.remote-none {
+  padding: 2px 0;
+}
+
+/* Adding a device: the apps it reaches, then its code; or changing a device's apps. */
+.device-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 22px;
+}
+
+.device-dialog-body h2 {
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.device-dialog-body .remote-code {
+  justify-content: center;
+  padding: 12px;
+}
+
+.device-dialog-body .remote-letters {
+  align-self: center;
+}
+
+.scope {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.scope-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Whether the device may also make and change apps: apart from the apps, a choice of its own. */
+.scope-edit {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-top: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.scope-edit input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+}
+
+.scope-edit > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.scope-edit strong {
+  font-weight: 600;
+}
+
+.scope legend {
+  margin-bottom: 6px;
+  padding: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.scope-choice,
+.scope-app {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.scope-choice:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.scope-choice input,
+.scope-app input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.scope-apps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 0 28px;
+  padding: 0;
+  list-style: none;
+}
+
+.scope-apps[hidden] {
+  display: none;
+}
+
+.scope-app {
+  min-height: 36px;
+  border-style: dashed;
+}
+
+.scope-app:has(input:checked) {
+  border-style: solid;
 }
 
 .remote-code {
@@ -1696,6 +1901,14 @@ body.resizing .app-frame {
   image-rendering: pixelated;
   background: #fff;
   border-radius: 6px;
+}
+
+.remote-qr {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: center;
+  margin: 0;
 }
 
 .remote-code > span {
@@ -1741,11 +1954,7 @@ body.resizing .app-frame {
   background: var(--ok);
 }
 
-/* The top bar's sign of remote devices, as a computer's Wi-Fi: connected, connecting, or off. */
-.pill.icon-only {
-  padding: 0 12px;
-}
-
+/* The top bar's sign of other devices, as a computer's Wi-Fi: on, connecting to the hub, or off. */
 .remote-pill.connecting {
   color: var(--warn-text);
 }
@@ -1765,10 +1974,34 @@ body.resizing .app-frame {
   gap: 8px;
 }
 
+/* AI chats (remote.ts): their list, the address of one just added, and adding one. */
+.remote-ai {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.remote-ai h3 {
+  margin: 0;
+}
+
+.ai-address > span {
+  flex-basis: 100%;
+}
+
+.ai-url {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.ai-add input {
+  min-width: 14ch;
+}
+
 /* The top bar's menu of remote devices, as a computer's Wi-Fi menu (a popover under its sign). */
 .remote-pill {
   cursor: pointer;
-  font: inherit;
 }
 
 .remote-menu {
@@ -1830,11 +2063,18 @@ body.resizing .app-frame {
   gap: 6px;
 }
 
-.remote-menu-link {
-  display: block;
+.remote-menu-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   margin-top: 6px;
   padding: 10px 8px 4px;
   border-top: 1px solid var(--border);
+}
+
+.remote-menu-link {
+  margin-left: auto;
   color: var(--accent);
   text-decoration: none;
 }
@@ -1853,6 +2093,7 @@ body.resizing .app-frame {
 
 .remote-menu-device.asking {
   flex-wrap: wrap;
+}
 
 /* --------------------------------------------------------------- make --- */
 
@@ -2334,3 +2575,157 @@ body.resizing .maker-frame {
     border-color: Highlight;
   }
 }
+
+/* ---------------------------------------------------------- the chat --- */
+
+/* Over the icons, from the right; the icons stay where they are, dimmed, and a click on them closes it. */
+.chat-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  background: rgb(16 24 40 / 22%);
+  animation: fade-in 0.15s ease-out;
+}
+
+.chat-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 21;
+  display: flex;
+  width: min(460px, 100vw);
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+  animation: slide-in 0.18s ease-out;
+}
+
+.chat-drawer[hidden],
+.chat-scrim[hidden] {
+  display: none;
+}
+
+.chat-drawer > .pane {
+  width: 100%;
+}
+
+@keyframes slide-in {
+  from {
+    transform: translateX(24px);
+    opacity: 0;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* --------------------------------------------------------------- tour --- */
+
+.tour {
+  position: fixed;
+  z-index: 30;
+  width: min(340px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  font-size: 15px;
+}
+
+.tour[hidden] {
+  display: none;
+}
+
+.tour h2 {
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.tour-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.tour-actions .button {
+  height: 36px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+/* What a step names: ringed in the accent. */
+.tour-target {
+  position: relative;
+  z-index: 29;
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: 16px;
+}
+
+.pill.tour-target {
+  border-radius: 22px;
+}
+
+/* ----------------------------------------------------------- switches --- */
+
+/* A setting that is on or off: a switch, as the computer's own settings show one. */
+.switch-row input[type="checkbox"],
+.remote-menu-switch input[type="checkbox"] {
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 40px;
+  height: 24px;
+  margin: 0;
+  border-radius: 12px;
+  background: var(--border-strong);
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.switch-row input[type="checkbox"]::after,
+.remote-menu-switch input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 25%);
+  transition: transform 0.15s;
+}
+
+.switch-row input[type="checkbox"]:checked,
+.remote-menu-switch input[type="checkbox"]:checked {
+  background: var(--accent);
+}
+
+.switch-row input[type="checkbox"]:checked::after,
+.remote-menu-switch input[type="checkbox"]:checked::after {
+  transform: translateX(16px);
+}
+
+.switch-row input[type="checkbox"]:focus-visible,
+.remote-menu-switch input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-drawer,
+  .chat-scrim {
+    animation: none;
+  }
+}
+

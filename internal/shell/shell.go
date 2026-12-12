@@ -65,6 +65,8 @@ type shell struct {
 
 	namer *namer
 
+	vmu sync.Mutex // the saved views (views.go)
+
 	remote *remote // nil until `remote join`
 	rooms  *rooms.Manager
 }
@@ -523,7 +525,11 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		w.Header().Set("Cache-Control", "no-cache")
 		if app, ok := s.installed(id); ok && sandboxed(app, r.URL.Path) {
 			h := w.Header()
-			h.Set("Content-Security-Policy", "sandbox allow-scripts allow-pointer-lock; frame-ancestors 'self'")
+			fa := "'self'"
+			if home, _ := r.Context().Value(framerKey{}).(string); home != "" {
+				fa += " " + home // a device's home, which frames it as this computer's page does
+			}
+			h.Set("Content-Security-Policy", "sandbox allow-scripts allow-pointer-lock; frame-ancestors "+fa)
 			h.Set("Access-Control-Allow-Origin", "*") // its pages' origin is opaque: what they load is read across origins
 			h.Set("Cross-Origin-Resource-Policy", "cross-origin")
 		}

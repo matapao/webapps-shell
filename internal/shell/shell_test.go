@@ -78,6 +78,7 @@ func newShell(t *testing.T) *shellEnv {
 	a.Routes(mux)
 	s.Routes(mux)
 	s.remoteRoutes(mux)
+	s.viewRoutes(mux)
 	srv.Config.Handler = s.hosts(mux)
 	srv.Start()
 	t.Cleanup(srv.Close)
@@ -599,7 +600,8 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 	if _, err := e.s.g.PutNode("clock_now", &graph.Node{Description: "The time."}, ""); err != nil {
 		t.Fatal(err)
 	}
-	spec := `{"app":"shell","runtime":"claude-code","prompt":"Make me an app","folder":"chat"}`
+	spec := `{"app":"shell","runtime":"claude-code","prompt":"Make me an app","folder":"chat",
+		"functions":[{"name":"show_apps","description":"Shows apps in the window.","input":{"type":"object"}}]}`
 	req, err := http.NewRequestWithContext(t.Context(), "POST", e.base+"/shell/turns", strings.NewReader(spec))
 	if err != nil {
 		t.Fatal(err)
@@ -616,6 +618,10 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 	args := waitFile(t, filepath.Join(out, "args"))
 	if !strings.Contains(args, "--mcp-config") || !strings.Contains(args, "--permission-prompt-tool\nmcp__webapps__permission") {
 		t.Fatalf("args:\n%s", args)
+	}
+	// WebApps' one rule for an app, and nothing else of its own.
+	if got := waitFile(t, filepath.Join(out, "instructions")); got != appRule {
+		t.Fatalf("instructions: %q", got)
 	}
 	for _, not := range []string{"--strict-mcp-config", "--allowedTools", "--permission-mode"} {
 		if strings.Contains(args, not) {
@@ -643,7 +649,7 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	if strings.Join(names, ",") != "app_api,install_app,list_apps,permission" {
+	if strings.Join(names, ",") != "app_api,install_app,list_apps,permission,show_apps" {
 		t.Fatalf("the chat's tools: %v", names)
 	}
 

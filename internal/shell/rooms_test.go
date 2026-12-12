@@ -123,9 +123,6 @@ func TestRooms(t *testing.T) {
 	}
 
 	// A device: once approved, from the app's page on it alone.
-	if res, _ := r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, nil); res.StatusCode != 204 {
-		t.Fatalf("on: %d", res.StatusCode)
-	}
 	device := *r.device
 	device.Timeout = 0 // the socket's context ends it
 	wss := "wss://" + remoteName + roomsPath
@@ -136,14 +133,9 @@ func TestRooms(t *testing.T) {
 	if st := r.pair(code); st != 303 {
 		t.Fatalf("pair: %d", st)
 	}
-	r.s.remote.mu.Lock()
-	var id string
-	for d := range r.s.remote.devices {
-		id = d
-	}
-	r.s.remote.mu.Unlock()
-	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 204 {
-		t.Fatalf("approve: %d", res.StatusCode)
+	r.approve()
+	if r.open("demo") != remoteName {
+		t.Fatal("opening demo")
 	}
 	for _, o := range []string{"https://evil.example", "", "https://" + pubName} {
 		if _, st := roomsAt(t, &device, wss, o); st != 403 {

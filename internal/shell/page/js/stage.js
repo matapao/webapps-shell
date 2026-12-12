@@ -1,44 +1,25 @@
-// The stage: one app (or an app's maker, or the chat) filling the page, or a
-// split of them with thin lines between, which drag. Nothing of the shell
-// shows over an app but its corner: pointing at the top right corner of a
-// pane shows its menu.
-import { byId as $, h, icon } from "./dom.js";
-import { icons } from "./icons.js";
-import { CHAT, LAYOUTS, MAX_PANES, arrange, makeOf, sizesFor } from "./layout.js";
+// The stage: one app (or an app's maker) filling the page, or apps side by
+// side with thin lines between, which drag. Nothing of the shell shows over an
+// app: what to show, and how, is chosen on the home, and the browser's Back
+// returns there.
+import { byId as $, h } from "./dom.js";
+import { arrange, makeOf } from "./layout.js";
 import { w } from "./words.js";
-const LAYOUT_ICON = { cols: icons.cols, rows: icons.rows, grid: icons.grid2, main: icons.main };
-const LAYOUT_NAME = { cols: "layoutCols", rows: "layoutRows", grid: "layoutGrid", main: "layoutMain" };
+/** A narrow screen, as a phone's held upright: apps side by side there stack, each the screen's width. */
+const narrow = matchMedia("(max-width: 640px)");
+const shapeOf = (v) => (narrow.matches && v.layout === "cols" ? "rows" : v.layout);
 export function setupStage(o) {
     const stage = $("stage");
-    const chat = $("pane-chat");
     const slots = new Map();
     let lineEls = [];
     let lines = [];
     let view = null;
-    let waiting = false;
-    const appName = (id) => o.apps().find((a) => a.id === id)?.name || id;
-    const nameOf = (key) => {
-        if (key === CHAT)
-            return w("chat");
-        const made = makeOf(key);
-        return made ? w("making", appName(made)) : appName(key);
-    };
-    const aloneHref = (key) => {
-        if (key === CHAT)
-            return "#chat";
-        const made = makeOf(key);
-        return made ? "#make=" + encodeURIComponent(made) : "#app=" + encodeURIComponent(key);
-    };
     function slotFor(key) {
         let slot = slots.get(key);
         if (slot)
             return slot;
         const made = makeOf(key);
-        if (key === CHAT) {
-            chat.hidden = false;
-            slot = h("div", { class: "slot slot-chat" }, chat);
-        }
-        else if (made) {
+        if (made) {
             slot = h("div", { class: "slot slot-maker" }, o.maker(made));
         }
         else {
@@ -59,15 +40,13 @@ export function setupStage(o) {
     function place(sizes) {
         if (!view)
             return;
-        const got = arrange(view.layout, view.panes.length, sizes);
+        const got = arrange(shapeOf(view), view.panes.length, sizes);
         view.panes.forEach((key, i) => {
             const r = got.rects[i];
             const slot = slots.get(key);
             if (!r || !slot)
                 return;
             Object.assign(slot.style, { left: r.x + "%", top: r.y + "%", width: r.w + "%", height: r.h + "%" });
-            // A pane that touches the top right corner of the stage carries the corner that marks what waits.
-            slot.classList.toggle("top-right", r.y === 0 && Math.abs(r.x + r.w - 100) < 0.01);
         });
         lines = got.lines;
         lines.forEach((l, i) => {
@@ -136,58 +115,7 @@ export function setupStage(o) {
         });
         return el;
     }
-    /** The corner of a pane and the menu it shows when pointed at: what the pane can do, links where it goes. */
-    function corner(key, v) {
-        const n = v.panes.length;
-        const items = [link("#", icons.grid, w("allApps"))];
-        const chatOn = o.chat !== false;
-        if (chatOn && n === 1 && key !== CHAT && !o.splitOn())
-            items.push(link("#chat", icons.chat, w("chat")));
-        // An app is changed in its maker, by the person's own agent.
-        if (chatOn && key !== CHAT && !makeOf(key))
-            items.push(link("#make=" + encodeURIComponent(key), icons.pencil, w("change", appName(key))));
-        const others = [...o.apps().map((a) => a.id), ...(chatOn ? [CHAT] : [])].filter((k) => !v.panes.includes(k));
-        if (o.splitOn() && n < MAX_PANES && others.length)
-            items.push(splitButton(key, v, others));
-        if (n > 1) {
-            for (const l of LAYOUTS) {
-                const b = button(LAYOUT_ICON[l], w(LAYOUT_NAME[l]), () => o.go({ ...v, layout: l, sizes: sizesFor(l, n, []) }));
-                b.setAttribute("aria-pressed", String(v.layout === l));
-                items.push(b);
-            }
-            items.push(link(aloneHref(key), icons.alone, w("alone", nameOf(key))));
-            items.push(button(icons.cross, w("closePane", nameOf(key)), () => close(key, v)));
-        }
-        const menu = h("div", { class: "corner-menu", role: "toolbar", "aria-label": nameOf(key) }, items);
-        return h("div", { class: "corner" + (waiting ? " attention" : "") }, menu);
-    }
-    function splitButton(key, v, others) {
-        const pick = h("div", { class: "pick", role: "menu", hidden: true }, others.map((k) => h("button", {
-            type: "button",
-            role: "menuitem",
-            class: "pick-item",
-            text: nameOf(k),
-            onclick: () => {
-                const panes = [...v.panes];
-                panes.splice(panes.indexOf(key) + 1, 0, k);
-                const layout = v.panes.length === 1 ? "cols" : v.layout;
-                o.go({ kind: "panes", layout, panes, sizes: sizesFor(layout, panes.length, []) });
-            },
-        })));
-        const b = button(icons.split, w("splitBeside", nameOf(key)), () => {
-            pick.hidden = !pick.hidden;
-            b.setAttribute("aria-expanded", String(!pick.hidden));
-            if (!pick.hidden)
-                pick.querySelector("button")?.focus();
-        });
-        b.setAttribute("aria-haspopup", "menu");
-        return h("span", { class: "split-wrap" }, b, pick);
-    }
-    function close(key, v) {
-        const panes = v.panes.filter((k) => k !== key);
-        o.go({ kind: "panes", layout: v.layout, panes, sizes: sizesFor(v.layout, panes.length, []) });
-    }
-    return {
+    const shown = {
         show(v) {
             view = { ...v, panes: [...v.panes], sizes: [...v.sizes] };
             stage.hidden = false;
@@ -195,21 +123,14 @@ export function setupStage(o) {
             for (const [key, slot] of slots) {
                 if (v.panes.includes(key))
                     continue;
-                if (key === CHAT) {
-                    chat.hidden = true;
-                    stage.append(chat);
-                }
                 slot.remove();
                 slots.delete(key);
             }
-            for (const key of v.panes) {
-                const slot = slotFor(key);
-                slot.querySelector(":scope > .corner")?.remove();
-                slot.append(corner(key, v));
-            }
+            for (const key of v.panes)
+                slotFor(key);
             for (const el of lineEls)
                 el.remove();
-            const got = arrange(v.layout, v.panes.length, v.sizes);
+            const got = arrange(shapeOf(v), v.panes.length, v.sizes);
             lineEls = got.lines.map((l, i) => lineEl(i, l.dir));
             stage.append(...lineEls);
             place(v.sizes);
@@ -217,31 +138,18 @@ export function setupStage(o) {
         hide() {
             view = null;
             stage.hidden = true;
-            for (const [key, slot] of slots) {
-                if (key === CHAT) {
-                    chat.hidden = true;
-                    stage.append(chat);
-                }
+            for (const slot of slots.values())
                 slot.remove();
-            }
             slots.clear();
             for (const el of lineEls)
                 el.remove();
             lineEls = [];
         },
-        hasChat: () => slots.has(CHAT),
-        attention(on) {
-            waiting = on;
-            for (const c of stage.querySelectorAll(".corner"))
-                c.classList.toggle("attention", on);
-        },
     };
-}
-function link(href, svg, label) {
-    return h("a", { class: "icon-button", href, title: label, "aria-label": label }, icon(svg));
-}
-function button(svg, label, onclick) {
-    const b = h("button", { class: "icon-button", type: "button", title: label, "aria-label": label, onclick });
-    b.append(icon(svg));
-    return b;
+    // Turned, or the window made narrower: the same apps, placed again.
+    narrow.addEventListener("change", () => {
+        if (view)
+            shown.show(view);
+    });
+    return shown;
 }

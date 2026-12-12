@@ -1,12 +1,15 @@
 package shell
 
-// Remote devices: another device's browser reaches an app of this shell from
-// anywhere, through a public gateway that passes its TLS, unread, over the hub's
-// subjects (internal/tunnel). The TLS ends here, with a certificate of the
-// shell's own for the app's name. The person turns it on per app, shows a
-// one-time code there (a QR), and approves each device that used one; a device
-// then reaches the app as the app's own page does, and nothing else. Nothing
-// is kept anywhere but here and on the device.
+// Devices: another device's browser reaches the apps of this shell, one of two
+// ways: directly, on this computer's own network or a VPN's (direct.go), or
+// from anywhere through the relay (relay.go). The person shows a one-time code
+// (a QR) for every app or the ones they choose, and approves each device that
+// used one. A device pairs at its home here, an address of its own, which is
+// the shell's own page with the apps it reaches (seat.go); it opens one with a
+// one-time pass, which gives it the app's own address as the app's own page
+// has it, and nothing else. A
+// device is a device the way it paired alone. Nothing is kept anywhere but
+// here and on the device.
 
 import (
 	"context"
@@ -15,7 +18,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -29,15 +31,14 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/matapao/webapps-shell/internal/tunnel"
-	"github.com/nats-io/jwt/v2"
-	"github.com/nats-io/nats.go"
-	"golang.org/x/crypto/acme/autocert"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
@@ -49,15 +50,22 @@ const (
 	pendingLife  = 10 * time.Minute // a device not approved by then goes, and pairs again
 	hubCA        = "hub-ca.pem"     // the hub's own CA, when join was given one
 	pairPath     = "/.webapps/pair"
-	waitPath     = "/.webapps/wait" // a waiting device hears here the moment it is decided
+	waitPath     = "/.webapps/wait"  // a waiting device hears here the moment it is decided
+	openPath     = "/.webapps/open/" // + an app: its home gives a device a pass to it
+	iconPath     = "/.webapps/icon/" // + an app: its icon, on its home
+	enterPath    = "/.webapps/enter" // the app's own address takes the pass
+	passLife     = time.Minute
+	deviceHome   = ":home"          // a device's home, where apps are: no app is named so
 	keepAlive    = 25 * time.Second // a stream's comment, so no proxy on the way takes it for idle
 )
 
 // RemoteConf is how this shell is reached remotely, as `remote join` wrote it.
 type RemoteConf struct {
-	Hub   string            `json:"hub"`   // the NATS hub's URL
-	Host  string            `json:"host"`  // this shell's name at the hub (its credentials')
-	Names map[string]string `json:"names"` // the names apps are reached by, lower-case: name -> app
+	Hub  string `json:"hub"`  // the NATS hub's URL
+	Host string `json:"host"` // this shell's name at the hub (its credentials'), random
+	// Zone: the domain the gateway ends TLS for, which apps' and the
+	// connector's random names are made under; "" for none.
+	Zone string `json:"zone,omitempty"`
 	// Public: served to anyone, with no device and no approval: the home (its
 	// apps' icons, nothing of the person's) by its name, and each public app
 	// by its own, as its files alone.
@@ -65,54 +73,97 @@ type RemoteConf struct {
 	Public map[string]string `json:"public,omitempty"` // name -> app
 }
 
-// Device is a device that used a code for an app.
+// Device is a device that used a one-time code.
 type Device struct {
-	ID       string    `json:"id"`
-	App      string    `json:"app"`
-	Name     string    `json:"name"`            // its browser, as it said
-	Label    string    `json:"label,omitempty"` // what the person called it, on the device
-	Hash     string    `json:"hash,omitempty"`  // of its secret; the secret is the device's alone
-	Added    time.Time `json:"added"`
-	Seen     time.Time `json:"seen,omitzero"`
-	Approved bool      `json:"approved"`
-	PQ       bool      `json:"pq"`                  // its last TLS used a post-quantum key exchange
-	Live     bool      `json:"connected,omitempty"` // connected now: the person's view only, never kept
+	ID    string `json:"id"`
+	Label string `json:"label"` // what the person called it as it paired: how both ends know it
+	// All: it reaches every app, those added later too; else Apps alone.
+	All  bool     `json:"all,omitempty"`
+	Apps []string `json:"apps,omitempty"`
+	// Edit: it may also make and change the apps it reaches, and use the
+	// assistant, the person's own agent on this computer (seat.go).
+	Edit bool `json:"edit,omitempty"`
+	// Keys: the hash of its secret at each address it has (its home's,
+	// deviceHome, and each app's it opened); the secrets are the device's alone.
+	Keys     map[string]string `json:"keys,omitempty"`
+	Added    time.Time         `json:"added"`
+	Seen     time.Time         `json:"seen,omitzero"`
+	Approved bool              `json:"approved"`
+	Direct   bool              `json:"direct,omitempty"`    // paired directly, not through the relay, and reaches it that way alone
+	Live     bool              `json:"connected,omitempty"` // connected now: the person's view only, never kept
+	// App and Hash: a device of one app, as one was before devices reached
+	// the computer: read as one that reaches that app, never written.
+	App  string `json:"app,omitempty"`
+	Hash string `json:"hash,omitempty"`
 }
+
+// reaches says whether the device may open app.
+func (d *Device) reaches(app string) bool { return d.All || slices.Contains(d.Apps, app) }
 
 // remoteState is what the person and the devices change: state.json.
 type remoteState struct {
-	Off     bool            `json:"off,omitempty"` // remote devices off: the shell isn't at the hub at all
-	On      map[string]bool `json:"on"`            // apps turned on for remote devices
-	Devices []*Device       `json:"devices"`
+	Off bool `json:"off,omitempty"` // the relay off: the shell isn't at the hub at all
+	// Direct: devices reach this computer directly: their home and each app
+	// on a port of its own, given as it is first opened and kept.
+	Direct bool           `json:"direct,omitempty"`
+	Ports  map[string]int `json:"ports,omitempty"`
+	// Names: the devices' home's and each app's random name, made as it is
+	// first needed and kept, so devices find it again; Connector: the AI
+	// chats' (assistants.go).
+	Names     map[string]string `json:"names,omitempty"`
+	Connector string            `json:"connector,omitempty"`
+	Devices   []*Device         `json:"devices"`
+	// Assistants: the AI chats the person added (assistants.go).
+	Assistants []*Assistant `json:"assistants,omitempty"`
 }
 
+// pairCode is the one live one-time code, and what a device that uses it
+// reaches and may do.
 type pairCode struct {
 	code  string
 	until time.Time
+	scope
+}
+
+// pass is what a device's home gives it to open an app: good once, for
+// passLife, at the app's own address.
+type pass struct {
+	device, app string
+	until       time.Time
 }
 
 type remote struct {
-	s    *shell
-	dir  string
-	conf RemoteConf  // as joined; never changed while the shell serves
-	tls  *tls.Config // nil: certificates from Let's Encrypt
+	s           *shell
+	dir         string
+	conf        RemoteConf  // as joined; never changed while the shell serves
+	joined      bool        // `remote join` ran: the relay may be on
+	tls         *tls.Config // nil: certificates from Let's Encrypt
+	directIP    string      // the address apps' direct listeners listen on: "" for all of this computer's
+	directFirst int         // the first port apps' direct listeners are given: 0 for directFirstPort
 
-	switching sync.Mutex // one connect or disconnect at a time
+	switching sync.Mutex // one change of the relay or the direct listeners at a time
 	ctx       context.Context
 	next      http.Handler
+	fronts    map[string]*directFront // the direct listeners, the home's and apps'; switching is held
 
-	mu      sync.Mutex
-	off     bool
-	on      map[string]bool
-	devices map[string]*Device
-	codes   map[string]pairCode // app -> its one live code
-	nc      *nats.Conn
-	stop    context.CancelFunc  // ends the connection to the hub; nil while there is none
-	stopped chan struct{}       // closed once the connection stop ends has closed
-	expire  *time.Timer         // at the next device's end: it goes, and the person sees it go
-	conns   map[net.Conn]string // a device's open connections -> the device
-	live    map[string]int      // device -> its open connections
-	ring    chan struct{}       // closed, and made anew, as anything the person sees changes
+	mu        sync.Mutex
+	off       bool
+	direct    bool
+	ports     map[string]int    // app or deviceHome -> its direct port, kept once given
+	names     map[string]string // app or deviceHome -> its random name
+	conn      string            // the connector's random name, "" until the first AI chat
+	devices   map[string]*Device
+	code      pairCode            // the live one-time code, if any
+	passes    map[string]pass     // passes given and not used yet
+	relayConn                     // the hub's connection, while there is one
+	expire    *time.Timer         // at the next device's end: it goes, and the person sees it go
+	conns     map[net.Conn]string // a device's open connections -> the device
+	live      map[string]int      // device -> its open connections
+	ring      chan struct{}       // closed, and made anew, as anything the person sees changes
+
+	assistants map[string]*Assistant  // the AI chats the person added, by id
+	aiServers  map[string]*mcp.Server // each one's MCP server, made as it first asks
+	aiMCP      http.Handler           // their MCP, served at the connector's name
 }
 
 // gone says whether a device is no longer one: past its life, or not approved
@@ -191,21 +242,22 @@ func (rm *remote) expireLocked() {
 
 func remoteDir(data string) string { return filepath.Join(data, "remote") }
 
-// openRemote reads what `remote join` wrote, and the state since; nil when it
-// hasn't run.
+// openRemote reads what `remote join` wrote, if it ran, and the state since.
 func openRemote(s *shell) (*remote, error) {
 	dir := remoteDir(s.data)
+	rm := &remote{s: s, dir: dir, names: map[string]string{}, devices: map[string]*Device{}, passes: map[string]pass{},
+		ports: map[string]int{}, fronts: map[string]*directFront{}, conns: map[net.Conn]string{}, live: map[string]int{}, ring: make(chan struct{}),
+		assistants: map[string]*Assistant{}, aiServers: map[string]*mcp.Server{}}
+	rm.aiMCP = rm.assistantsMCP()
 	b, err := os.ReadFile(filepath.Join(dir, "remote.json")) //nolint:gosec // the shell's own data folder
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil //nolint:nilnil // not joined: no remote, and nothing wrong
-	}
-	if err != nil {
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(b, &rm.conf); err != nil {
+			return nil, fmt.Errorf("remote.json: %w", err)
+		}
+		rm.joined = true
+	case !errors.Is(err, os.ErrNotExist):
 		return nil, err
-	}
-	rm := &remote{s: s, dir: dir, on: map[string]bool{}, devices: map[string]*Device{}, codes: map[string]pairCode{},
-		conns: map[net.Conn]string{}, live: map[string]int{}, ring: make(chan struct{})}
-	if err := json.Unmarshal(b, &rm.conf); err != nil {
-		return nil, fmt.Errorf("remote.json: %w", err)
 	}
 	var st remoteState
 	if b, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil { //nolint:gosec // the shell's own data folder
@@ -213,67 +265,34 @@ func openRemote(s *shell) (*remote, error) {
 			return nil, fmt.Errorf("state.json: %w", err)
 		}
 	}
-	rm.off = st.Off
-	if st.On != nil {
-		rm.on = st.On
+	rm.off, rm.direct = st.Off, st.Direct
+	for app, p := range st.Ports {
+		if p > 0 && p <= 65535 {
+			rm.ports[app] = p
+		}
+	}
+	for app, n := range st.Names {
+		if rm.ours(n) {
+			rm.names[app] = n
+		}
+	}
+	if rm.ours(st.Connector) {
+		rm.conn = st.Connector
 	}
 	for _, d := range st.Devices {
+		if d.App != "" && d.Keys == nil { // of one app: it reaches that one, at its address
+			d.Apps, d.Keys = []string{d.App}, map[string]string{d.App: d.Hash}
+		}
+		d.App, d.Hash = "", ""
 		rm.devices[d.ID] = d
+	}
+	for _, a := range st.Assistants {
+		rm.assistants[a.ID] = a
 	}
 	rm.mu.Lock()
 	rm.expireLocked()
 	rm.mu.Unlock()
 	return rm, nil
-}
-
-// RemoteJoin keeps the hub's address, the apps' names and this shell's
-// credentials, for the shell to connect as it starts. The shell's name at the
-// hub is its credentials' user. caFile, if given, is the hub's own CA: then it
-// alone is trusted for the hub's TLS, not the system's.
-func RemoteJoin(data string, conf RemoteConf, credsFile, caFile string) (RemoteConf, error) {
-	creds, err := os.ReadFile(credsFile) //nolint:gosec // the file the person names
-	if err != nil {
-		return conf, err
-	}
-	var ca []byte
-	if caFile != "" {
-		if ca, err = os.ReadFile(caFile); err != nil { //nolint:gosec // the file the person names
-			return conf, err
-		}
-		if !x509.NewCertPool().AppendCertsFromPEM(ca) {
-			return conf, fmt.Errorf("%s: no PEM certificate", caFile)
-		}
-	}
-	tok, err := jwt.ParseDecoratedJWT(creds)
-	if err != nil {
-		return conf, fmt.Errorf("credentials: %w", err)
-	}
-	uc, err := jwt.DecodeUserClaims(tok)
-	if err != nil {
-		return conf, fmt.Errorf("credentials: %w", err)
-	}
-	if !tunnel.ValidHost(uc.Name) {
-		return conf, fmt.Errorf("credentials: the user %q is no host's name (8 to 32 of a-z and 0-9)", uc.Name)
-	}
-	conf.Host = uc.Name
-	dir := remoteDir(data)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return conf, err
-	}
-	if err := writeAtomic(filepath.Join(dir, "host.creds"), creds); err != nil {
-		return conf, err
-	}
-	pin := filepath.Join(dir, hubCA)
-	if ca == nil {
-		err = os.Remove(pin)
-	} else {
-		err = writeAtomic(pin, ca)
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return conf, err
-	}
-	b, _ := json.MarshalIndent(conf, "", "  ")
-	return conf, writeAtomic(filepath.Join(dir, "remote.json"), b)
 }
 
 func (rm *remote) saveLocked() error {
@@ -285,173 +304,56 @@ func (rm *remote) saveLocked() error {
 	}
 	rm.closeLocked(func(*Device) bool { return false }) // those of devices just gone
 	rm.expireLocked()
-	st := remoteState{Off: rm.off, On: rm.on, Devices: make([]*Device, 0, len(rm.devices))}
+	st := remoteState{Off: rm.off, Direct: rm.direct, Ports: rm.ports, Names: rm.names, Connector: rm.conn, Devices: make([]*Device, 0, len(rm.devices))}
 	for _, d := range rm.devices {
 		st.Devices = append(st.Devices, d)
 	}
 	sort.Slice(st.Devices, func(i, j int) bool { return st.Devices[i].Added.Before(st.Devices[j].Added) })
+	for _, a := range rm.assistants {
+		st.Assistants = append(st.Assistants, a)
+	}
+	sort.Slice(st.Assistants, func(i, j int) bool { return st.Assistants[i].Added.Before(st.Assistants[j].Added) })
 	b, _ := json.Marshal(st)
+	if err := os.MkdirAll(rm.dir, 0o700); err != nil { // not made yet, with no hub joined
+		return err
+	}
 	return writeAtomic(filepath.Join(rm.dir, "state.json"), b)
-}
-
-// names are the names app is reached by.
-func (rm *remote) names(app string) []string {
-	names := []string{}
-	for n, a := range rm.conf.Names {
-		if a == app {
-			names = append(names, n)
-		}
-	}
-	sort.Strings(names)
-	return names
-}
-
-// appFor is the app a name reaches, "" unless that app is installed and on.
-func (rm *remote) appFor(name string) string {
-	app := rm.conf.Names[strings.ToLower(name)]
-	rm.mu.Lock()
-	on := rm.on[app]
-	rm.mu.Unlock()
-	if !on {
-		return ""
-	}
-	if _, ok := rm.s.installed(app); !ok {
-		return ""
-	}
-	return app
-}
-
-// publicFor is what a public name serves: the home, or an installed app.
-func (rm *remote) publicFor(name string) (app string, home, ok bool) {
-	name = strings.ToLower(name)
-	if rm.conf.Home != "" && name == rm.conf.Home {
-		return "", true, true
-	}
-	app = rm.conf.Public[name]
-	if app == "" {
-		return "", false, false
-	}
-	if _, installed := rm.s.installed(app); !installed {
-		return "", false, false
-	}
-	return app, false, true
 }
 
 // ---------------------------------------------------------- serving ---
 
-// start serves remote devices until ctx ends: at the hub unless the person
-// turned them off.
+// start serves devices until ctx ends: directly, if the person turned that on,
+// and at the hub, if joined and the person didn't turn it off.
 func (rm *remote) start(ctx context.Context, next http.Handler) error {
 	rm.switching.Lock()
 	defer rm.switching.Unlock()
 	rm.ctx, rm.next = ctx, next
+	go func() {
+		<-ctx.Done()
+		rm.switching.Lock()
+		defer rm.switching.Unlock()
+		rm.stopDirect()
+	}()
+	rm.syncDirect()
 	rm.mu.Lock()
-	off := rm.off
+	relay := rm.joined && !rm.off
 	rm.mu.Unlock()
-	if off {
+	if !relay {
 		return nil
 	}
 	return rm.connect(ctx)
 }
 
-// connect goes to the hub and serves the tunnel's streams, until disconnect or
-// ctx (the shell's) ends. switching is held.
-func (rm *remote) connect(ctx context.Context) error {
-	if rm.next == nil || rm.stop != nil {
-		return nil // not serving yet, or already at the hub
-	}
-	status := func(*nats.Conn) {
-		rm.mu.Lock()
-		rm.changedLocked()
-		rm.mu.Unlock()
-	}
-	opts := []nats.Option{nats.UserCredentials(filepath.Join(rm.dir, "host.creds")),
-		nats.MaxReconnects(-1), nats.Name("webapps-shell"), nats.RetryOnFailedConnect(true),
-		nats.ConnectHandler(status), nats.ReconnectHandler(status),
-		nats.DisconnectErrHandler(func(c *nats.Conn, _ error) { status(c) })}
-	if pin := filepath.Join(rm.dir, hubCA); exists(pin) {
-		opts = append(opts, nats.RootCAs(pin)) // the hub's own CA, and no other
-	}
-	nc, err := nats.Connect(rm.conf.Hub, opts...)
-	if err != nil {
-		return err
-	}
-	ln, err := tunnel.Listen(nc, rm.conf.Host)
-	if err != nil {
-		nc.Close()
-		return err
-	}
-	tc := rm.tls
-	if tc == nil {
-		// Let's Encrypt, whose check comes through the tunnel too, for the names
-		// of apps turned on alone.
-		m := &autocert.Manager{
-			Prompt: autocert.AcceptTOS,
-			Cache:  autocert.DirCache(filepath.Join(rm.dir, "certs")),
-			HostPolicy: func(_ context.Context, name string) error {
-				if _, _, public := rm.publicFor(name); !public && rm.appFor(name) == "" {
-					return errors.New("not a name of an app turned on, nor a public one")
-				}
-				return nil
-			},
-		}
-		tc = m.TLSConfig()
-		tc.MinVersion = tls.VersionTLS12
-	}
-	// A connection idle for 2 minutes goes: a gateway that went away says nothing.
-	hs := &http.Server{Handler: rm.handler(rm.next), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, connKey{}, c) },
-		ConnState: func(c net.Conn, st http.ConnState) {
-			if st == http.StateClosed || st == http.StateHijacked {
-				rm.detach(c)
-			}
-		}}
-	ctx, stop := context.WithCancel(ctx)
-	stopped := make(chan struct{})
-	rm.mu.Lock()
-	rm.nc, rm.stop, rm.stopped = nc, stop, stopped
-	rm.changedLocked()
-	rm.mu.Unlock()
-	go func() {
-		<-ctx.Done()
-		_ = hs.Close()
-		nc.Close()
-		close(stopped)
-	}()
-	go func() {
-		if err := hs.Serve(tls.NewListener(ln, tc)); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Warn("remote devices", "err", err)
-		}
-	}()
-	slog.Info("remote devices: at the hub", "host", rm.conf.Host)
-	return nil
-}
-
-// disconnect leaves the hub, and returns once it has: no device's connection
-// stays, and nothing listens. switching is held.
-func (rm *remote) disconnect() {
-	rm.mu.Lock()
-	stop, stopped := rm.stop, rm.stopped
-	rm.nc, rm.stop, rm.stopped = nil, nil, nil
-	rm.changedLocked()
-	rm.mu.Unlock()
-	if stop != nil {
-		stop()
-		<-stopped
-		slog.Info("remote devices: off, not at the hub")
-	}
-}
-
 type connKey struct{}
 
 // attach counts the request's connection as the device's: it is connected.
-// False when the device was forgotten, or its app turned off, since it was
-// read: the request goes no further.
-func (rm *remote) attach(r *http.Request, id string) bool {
+// False when the device was forgotten, or no longer reaches key (an app, or
+// deviceHome), since it was read: the request goes no further.
+func (rm *remote) attach(r *http.Request, id, key string) bool {
 	c, _ := r.Context().Value(connKey{}).(net.Conn)
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	if d := rm.devices[id]; d == nil || gone(d) || !d.Approved || !rm.on[d.App] {
+	if d := rm.devices[id]; d == nil || gone(d) || !d.Approved || (key != deviceHome && !d.reaches(key)) {
 		return false
 	}
 	if c == nil {
@@ -490,108 +392,258 @@ func (rm *remote) deviceToken(id string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// handler serves a device: pairing, waiting, and once approved, the app as
-// its own page is served here (next is the shell's own handler).
-func (rm *remote) handler(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil {
-			http.NotFound(w, r)
-			return
+// way is how a device reached this computer: through the relay, at origin
+// https://<a random name>, or directly, at http://<this computer's
+// address>:<a port>. A device paired one way is a device that way alone.
+type way struct {
+	origin string
+	direct bool
+}
+
+// cookie is the device's cookie's name at key's address (an app's, or
+// deviceHome's): directly, cookies of every port of an address go together,
+// so it is each one's own; and without TLS no __Host-.
+func (wy way) cookie(key string) string {
+	switch {
+	case !wy.direct:
+		return deviceCookie
+	case key == deviceHome:
+		return "webapps-device"
+	}
+	return "webapps-device-" + key
+}
+
+// deviceHeaders are those of every answer to a device.
+func deviceHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Referrer-Policy", "same-origin") // not no-referrer: with it a form's POST says Origin: null
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+	h.Set("Cache-Control", "no-store")
+}
+
+// serveHome serves a device at its home, reached one way: pairing, waiting,
+// and once approved, the apps it reaches, each to open.
+func (rm *remote) serveHome(w http.ResponseWriter, r *http.Request, wy way) {
+	deviceHeaders(w)
+	if r.URL.Path == pairPath {
+		rm.pair(w, r, wy)
+		return
+	}
+	d := rm.deviceOf(r, deviceHome, wy)
+	if r.URL.Path == waitPath {
+		rm.wait(w, r, d)
+		return
+	}
+	words := pageWords(r)
+	switch {
+	case d == nil:
+		devicePage(w, http.StatusUnauthorized, words.scan, "", false)
+		return
+	case !d.Approved:
+		devicePage(w, http.StatusForbidden, rm.fill(words.waiting, d.Label),
+			`<p class="confirm">`+rm.confirmCode(d.ID)+`</p>`, true)
+		return
+	}
+	if !rm.attach(r, d.ID, deviceHome) {
+		devicePage(w, http.StatusUnauthorized, words.scan, "", false)
+		return
+	}
+	rm.saw(d)
+	if app, ok := strings.CutPrefix(r.URL.Path, openPath); ok {
+		rm.open(w, r, d, app, wy)
+		return
+	}
+	if app, ok := strings.CutPrefix(r.URL.Path, iconPath); ok {
+		rm.icon(w, r, d, app)
+		return
+	}
+	rm.seat(w, r, d, wy)
+}
+
+// open gives the device a pass to app, at the app's own address: its port
+// here, or its random name, given now if it has none.
+func (rm *remote) open(w http.ResponseWriter, r *http.Request, d *Device, asked string, wy way) {
+	a, ok := rm.s.installed(asked)
+	if !ok || !d.reaches(a.ID) {
+		http.Redirect(w, r, "/", http.StatusSeeOther) // its home, as it is now
+		return
+	}
+	app := a.ID
+	origin := ""
+	if wy.direct {
+		if port := rm.frontFor(app); port != 0 {
+			host, _, _ := net.SplitHostPort(r.Host) // the address it reached this computer at, which directHost checked
+			origin = "http://" + net.JoinHostPort(host, strconv.Itoa(port))
 		}
-		name := strings.ToLower(r.TLS.ServerName)
-		if app, home, ok := rm.publicFor(name); ok {
-			if host, _, _ := strings.Cut(r.Host, ":"); !strings.EqualFold(host, name) {
-				http.Error(w, "misdirected", http.StatusMisdirectedRequest)
-				return
-			}
-			rm.public(w, r, next, name, app, home)
-			return
+	} else {
+		rm.mu.Lock()
+		rm.nameLocked(app)
+		if n := rm.names[app]; n != "" {
+			origin = "https://" + n
 		}
-		app := rm.appFor(name)
-		if app == "" {
-			http.NotFound(w, r)
-			return
+		err := rm.saveLocked()
+		rm.mu.Unlock()
+		if err != nil {
+			origin = ""
 		}
-		// The name it asked TLS for is the one it asks HTTP for: one app's
-		// connection never reaches another's (421: a browser asks again on a
-		// connection of the name's own).
-		if host, _, _ := strings.Cut(r.Host, ":"); !strings.EqualFold(host, name) {
-			http.Error(w, "misdirected", http.StatusMisdirectedRequest)
-			return
+	}
+	if origin == "" {
+		devicePage(w, http.StatusServiceUnavailable, pageWords(r).cantOpen, "", false)
+		return
+	}
+	p := randID() + randID()
+	rm.mu.Lock()
+	now := time.Now()
+	for k, ps := range rm.passes {
+		if now.After(ps.until) {
+			delete(rm.passes, k)
 		}
-		h := w.Header()
-		h.Set("Strict-Transport-Security", "max-age=31536000")
-		h.Set("Referrer-Policy", "same-origin") // not no-referrer: with it a form's POST says Origin: null
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
-		h.Set("Cache-Control", "no-store")
-		if r.URL.Path == pairPath {
-			rm.pair(w, r, app)
-			return
+	}
+	rm.passes[p] = pass{device: d.ID, app: app, until: now.Add(passLife)}
+	rm.mu.Unlock()
+	//nolint:gosec // G710: the origin is this computer's own address, which directHost checked, or a random name of the shell's own
+	http.Redirect(w, r, origin+enterPath+"?pass="+p, http.StatusSeeOther)
+}
+
+// icon is an app's icon, for a device's home to show: as the app's own page
+// has it.
+func (rm *remote) icon(w http.ResponseWriter, r *http.Request, d *Device, app string) {
+	a, ok := rm.s.installed(app)
+	if !ok || !d.reaches(app) || a.Icon == "" || r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	q := r.Clone(r.Context())
+	q.URL.Path, q.URL.RawPath, q.URL.RawQuery = a.Icon, "", ""
+	q.Host, q.RemoteAddr, q.TLS = strings.TrimPrefix(rm.s.appOrigin(app), "http://"), "127.0.0.1:0", nil
+	q.Header = http.Header{}
+	rm.next.ServeHTTP(noStore{w}, q)
+}
+
+// enter takes a pass at app's own address: the device's secret there, as a
+// cookie of that address, and the app.
+func (rm *remote) enter(w http.ResponseWriter, r *http.Request, app string, wy way) {
+	p := r.URL.Query().Get("pass")
+	secret := randID() + randID()
+	sum := sha256.Sum256([]byte(secret))
+	rm.mu.Lock()
+	ps, ok := rm.passes[p]
+	delete(rm.passes, p)
+	d := rm.devices[ps.device]
+	if !ok || r.Method != http.MethodGet || time.Now().After(ps.until) || ps.app != app ||
+		d == nil || gone(d) || !d.Approved || d.Direct != wy.direct || !d.reaches(app) {
+		rm.mu.Unlock()
+		devicePage(w, http.StatusForbidden, pageWords(r).scan, "", false)
+		return
+	}
+	if d.Keys == nil {
+		d.Keys = map[string]string{}
+	}
+	d.Keys[app] = hex.EncodeToString(sum[:])
+	id := d.ID
+	err := rm.saveLocked()
+	rm.mu.Unlock()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	//nolint:gosec // G124: directly is plain HTTP, where a Secure cookie is never sent; it is HttpOnly and SameSite either way
+	http.SetCookie(w, &http.Cookie{Name: wy.cookie(app), Value: id + "." + secret, Path: "/", MaxAge: int(deviceLife.Seconds()),
+		Secure: !wy.direct, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// homeOf is the device's home's address, the way wy reached this computer,
+// as a device at host (directly) finds it: "" if it has none yet.
+func (rm *remote) homeOf(host string, wy way) string {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if !wy.direct {
+		if n := rm.names[deviceHome]; n != "" {
+			return "https://" + n
 		}
-		d := rm.deviceOf(r, app)
-		if r.URL.Path == waitPath {
-			rm.wait(w, r, app, d)
-			return
-		}
-		switch {
-		case d == nil:
+		return ""
+	}
+	port := rm.ports[deviceHome]
+	h, _, err := net.SplitHostPort(host)
+	if port == 0 || err != nil {
+		return ""
+	}
+	return "http://" + net.JoinHostPort(h, strconv.Itoa(port))
+}
+
+// serveApp serves a device at app's own address, reached one way: the pass
+// its home gave it, and then the app as its own page is served here (next is
+// the shell's own handler). A device without its cookie here goes home for
+// one.
+func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Handler, app string, wy way) {
+	deviceHeaders(w)
+	if r.URL.Path == enterPath {
+		rm.enter(w, r, app, wy)
+		return
+	}
+	d := rm.deviceOf(r, app, wy)
+	if d == nil || !d.Approved || !rm.attach(r, d.ID, app) {
+		home := rm.homeOf(r.Host, wy)
+		if home == "" || r.Method != http.MethodGet || r.Header.Get("Authorization") != "" || r.Header.Get("Upgrade") != "" {
 			devicePage(w, http.StatusUnauthorized, pageWords(r).scan, "", false)
 			return
-		case !d.Approved:
-			devicePage(w, http.StatusForbidden, rm.fill(pageWords(r).waiting, app),
-				`<p class="confirm">`+rm.confirmCode(d.ID)+`</p>`, true)
-			return
 		}
-		if !rm.attach(r, d.ID) {
-			devicePage(w, http.StatusUnauthorized, pageWords(r).scan, "", false)
-			return
-		}
-		rm.saw(d, r.TLS.CurveID)
-		token := rm.deviceToken(d.ID)
-		if r.URL.Path == "/" {
-			// The app's page, as the shell opens it, with the device's token.
-			http.Redirect(w, r, "/apps/"+app+"/#token="+token, http.StatusFound)
-			return
-		}
-		// Past the app's own files, the API: asked with the device's token
-		// alone, which only the app's page on the device has. Its rooms'
-		// socket, which a browser opens with no token, from its page alone.
-		p := path.Clean("/" + r.URL.Path)
-		if p != "/apps/"+app && !strings.HasPrefix(p, "/apps/"+app+"/") && p != roomsPath && p != roomsModule &&
-			subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
-			http.Error(w, "only the app's page asks this", http.StatusUnauthorized)
-			return
-		}
-		o := r.Header.Get("Origin")
-		if (o != "" || r.URL.Path == roomsPath) && o != "https://"+name {
-			http.Error(w, "origin not allowed", http.StatusForbidden)
-			return
-		}
-		// As the app's own page asks, from this computer: every check after
-		// this is the one its page gets.
-		local := rm.s.appOrigin(app)
-		q := r.Clone(context.WithValue(r.Context(), pageOriginKey{}, "https://"+name))
-		q.Host, q.RemoteAddr, q.TLS = strings.TrimPrefix(local, "http://"), "127.0.0.1:0", nil
-		q.Header.Del("Cookie")
-		q.Header.Set("Authorization", "Bearer "+rm.s.appToken(app))
-		if o != "" {
-			q.Header.Set("Origin", local)
-		}
-		next.ServeHTTP(noStore{w}, q)
-	})
+		//nolint:gosec // G710: home is this computer's own address, which directHost checked, or a random name of the shell's own
+		http.Redirect(w, r, home+openPath+app, http.StatusSeeOther)
+		return
+	}
+	rm.saw(d)
+	// The shell's page at its home frames the app, as this computer's does.
+	home := rm.homeOf(r.Host, wy)
+	if home != "" {
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self' "+home)
+	}
+	token := rm.deviceToken(d.ID)
+	if r.URL.Path == "/" {
+		// The app's page, as the shell opens it, with the device's token.
+		http.Redirect(w, r, "/apps/"+app+"/#token="+token, http.StatusFound)
+		return
+	}
+	// Past the app's own files, the API: asked with the device's token
+	// alone, which only the app's page on the device has. Its rooms'
+	// socket, which a browser opens with no token, from its page alone.
+	p := path.Clean("/" + r.URL.Path)
+	if p != "/apps/"+app && !strings.HasPrefix(p, "/apps/"+app+"/") && p != roomsPath && p != roomsModule &&
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		http.Error(w, "only the app's page asks this", http.StatusUnauthorized)
+		return
+	}
+	o := r.Header.Get("Origin")
+	if (o != "" || r.URL.Path == roomsPath) && !strings.EqualFold(o, wy.origin) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	// As the app's own page asks, from this computer: every check after
+	// this is the one its page gets.
+	local := rm.s.appOrigin(app)
+	ctx := context.WithValue(r.Context(), pageOriginKey{}, strings.ToLower(wy.origin))
+	q := r.Clone(context.WithValue(ctx, framerKey{}, home))
+	q.Host, q.RemoteAddr, q.TLS = strings.TrimPrefix(local, "http://"), "127.0.0.1:0", nil
+	q.Header.Del("Cookie")
+	q.Header.Set("Authorization", "Bearer "+rm.s.appToken(app))
+	if o != "" {
+		q.Header.Set("Origin", local)
+	}
+	next.ServeHTTP(noStore{w}, q)
 }
 
 // wait tells a waiting device, as a server-sent event, the moment the person
-// decides it (or it goes, or its app does): its page then asks again.
-func (rm *remote) wait(w http.ResponseWriter, r *http.Request, app string, d *Device) {
+// decides it (or it goes): its page then asks again.
+func (rm *remote) wait(w http.ResponseWriter, r *http.Request, d *Device) {
 	events(w, r, func() (string, <-chan struct{}, bool) {
 		rm.mu.Lock()
 		defer rm.mu.Unlock()
 		if d == nil {
 			return "decided", nil, true
 		}
-		if kept := rm.devices[d.ID]; kept == nil || gone(kept) || kept.Approved || !rm.on[app] {
+		if kept := rm.devices[d.ID]; kept == nil || gone(kept) || kept.Approved {
 			return "decided", nil, true
 		}
 		return "", rm.ring, false
@@ -666,9 +718,10 @@ func (n noStore) Flush() { _ = n.FlushError() }
 
 func (n noStore) Unwrap() http.ResponseWriter { return n.ResponseWriter } // http.ResponseController's deadlines
 
-// deviceOf is the device the request's cookie is, for app.
-func (rm *remote) deviceOf(r *http.Request, app string) *Device {
-	c, err := r.Cookie(deviceCookie)
+// deviceOf is the device the request's cookie is, at key's address (an app's,
+// or deviceHome's): nil if none, or if it no longer reaches that app.
+func (rm *remote) deviceOf(r *http.Request, key string, wy way) *Device {
+	c, err := r.Cookie(wy.cookie(key))
 	if err != nil {
 		return nil
 	}
@@ -680,28 +733,28 @@ func (rm *remote) deviceOf(r *http.Request, app string) *Device {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	d := rm.devices[id]
-	if d == nil || d.App != app || gone(d) {
+	if d == nil || d.Direct != wy.direct || gone(d) || (key != deviceHome && !d.reaches(key)) {
 		return nil
 	}
-	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(d.Hash)) != 1 {
+	if want := d.Keys[key]; want == "" || subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(want)) != 1 {
 		return nil
 	}
 	cp := *d
+	cp.Apps = slices.Clone(d.Apps)
 	return &cp
 }
 
-func (rm *remote) saw(d *Device, curve tls.CurveID) {
+func (rm *remote) saw(d *Device) {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	kept := rm.devices[d.ID]
 	if kept == nil {
 		return
 	}
-	now, pq := time.Now(), curve == tls.X25519MLKEM768
-	// Kept on disk the first time, when its key exchange changes, and hourly:
-	// not on every request.
-	save := kept.Seen.IsZero() || kept.PQ != pq || now.Sub(kept.Seen) > time.Hour
-	kept.Seen, kept.PQ = now, pq
+	now := time.Now()
+	// Kept on disk the first time, and hourly: not on every request.
+	save := kept.Seen.IsZero() || now.Sub(kept.Seen) > time.Hour
+	kept.Seen = now
 	if save {
 		if err := rm.saveLocked(); err != nil {
 			slog.Warn("remote devices", "err", err)
@@ -711,140 +764,214 @@ func (rm *remote) saw(d *Device, curve tls.CurveID) {
 
 // pair shows the code's page (GET: a link's preview uses nothing) and takes
 // the code (POST): a device, waiting for the person's approval.
-func (rm *remote) pair(w http.ResponseWriter, r *http.Request, app string) {
+func (rm *remote) pair(w http.ResponseWriter, r *http.Request, wy way) {
 	words := pageWords(r)
 	switch r.Method {
 	case http.MethodGet:
-		code := strings.ToUpper(r.URL.Query().Get("code"))
-		if len(code) != codeLen || strings.Trim(code, codeLetters) != "" {
-			code = ""
-		}
-		// This computer's and the app's names are for whoever has its live
-		// code: the page itself is anyone's to ask for.
+		code := pairingCode(r.URL.Query().Get("code"))
+		// This computer's name is for whoever has its live code: the page
+		// itself is anyone's to ask for.
 		text := words.pairPlain
-		if rm.codeLive(app, code) {
-			text = rm.fill(words.pair, app)
+		if rm.codeLive(code) {
+			text = rm.fill(words.pair)
 		}
-		devicePage(w, 200, text, `<form method="post" action="`+pairPath+`">`+
-			`<label>`+words.label+` <input name="name" maxlength="40" autocomplete="off"></label>`+
-			`<label>`+words.codeLabel+` <input name="code" class="code" autocomplete="one-time-code" autocapitalize="characters" maxlength="8" value="`+html.EscapeString(code)+`"></label>`+
-			`<button>`+words.pairButton+`</button></form>`, false)
+		devicePage(w, 200, text, pairForm(words, code, ""), false)
 	case http.MethodPost:
-		if o := r.Header.Get("Origin"); o != "" && o != "https://"+strings.ToLower(r.TLS.ServerName) {
+		if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, wy.origin) {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
 			return
 		}
-		code := strings.ToUpper(strings.TrimSpace(r.PostFormValue("code")))
-		id, secret, err := rm.redeem(app, code, r.UserAgent(), r.PostFormValue("name"))
+		code := pairingCode(r.PostFormValue("code"))
+		label := deviceLabel(r.PostFormValue("name"))
+		if label == "" { // asked again, the code still good: it is how both ends will know the device
+			devicePage(w, http.StatusBadRequest, words.needName, pairForm(words, code, ""), false)
+			return
+		}
+		id, secret, err := rm.redeem(code, label, wy.direct)
 		if err != nil {
 			devicePage(w, http.StatusForbidden, words.badCode, "", false)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: deviceCookie, Value: id + "." + secret, Path: "/", MaxAge: int(deviceLife.Seconds()),
-			Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+		//nolint:gosec // G124: directly is plain HTTP, where a Secure cookie is never sent; it is HttpOnly and SameSite either way
+		http.SetCookie(w, &http.Cookie{Name: wy.cookie(deviceHome), Value: id + "." + secret, Path: "/", MaxAge: int(deviceLife.Seconds()),
+			Secure: !wy.direct, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
 }
 
-// newCode is app's one-time code, in place of any before: good once, for
-// codeLife.
-func (rm *remote) newCode(app string) pairCode {
+// newCode is the one-time code, in place of any before: good once, for
+// codeLife, for a device that reaches every app or apps alone.
+func (rm *remote) newCode(sc scope) pairCode {
 	b := make([]byte, codeLen)
 	_, _ = rand.Read(b)
 	for i := range b {
 		b[i] = codeLetters[int(b[i])%len(codeLetters)]
 	}
-	pc := pairCode{code: string(b), until: time.Now().Add(codeLife)}
+	pc := pairCode{code: string(b), until: time.Now().Add(codeLife), scope: sc}
 	rm.mu.Lock()
-	rm.codes[app] = pc
+	rm.code = pc
 	rm.changedLocked()
 	rm.mu.Unlock()
 	return pc
 }
 
-// codeLive says whether code is app's live one-time code, leaving it unused.
-func (rm *remote) codeLive(app, code string) bool {
+// codeLive says whether code is the live one-time code, leaving it unused.
+func (rm *remote) codeLive(code string) bool {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	pc, ok := rm.codes[app]
-	return ok && code != "" && time.Now().Before(pc.until) && subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) == 1
+	pc := rm.code
+	return pc.code != "" && code != "" && time.Now().Before(pc.until) && subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) == 1
 }
 
-// redeem uses app's code: a new device for app, waiting, and its secret.
-func (rm *remote) redeem(app, code, agent, label string) (id, secret string, err error) {
+// pairingCode is s as a one-time code, made of the code's own letters, or ""
+// if it isn't one.
+func pairingCode(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if len(s) != codeLen {
+		return ""
+	}
+	b := make([]byte, 0, codeLen)
+	for i := range len(s) {
+		at := strings.IndexByte(codeLetters, s[i])
+		if at < 0 {
+			return ""
+		}
+		b = append(b, codeLetters[at])
+	}
+	return string(b)
+}
+
+// deviceLabel is the name the person gave a device, on one line, at most 40
+// characters; "" for none.
+func deviceLabel(name string) string { return oneLine(name, 40) }
+
+// oneLine is s on one line, its spaces single, at most n characters.
+func oneLine(s string, n int) string {
+	line := strings.Join(strings.Fields(s), " ")
+	if r := []rune(line); len(r) > n {
+		line = strings.TrimSpace(string(r[:n]))
+	}
+	return line
+}
+
+// pairForm is the form a device pairs with: its name, as the person gives it,
+// and the code.
+func pairForm(words deviceWords, code, name string) string {
+	return `<form method="post" action="` + pairPath + `">` +
+		`<label>` + words.label + ` <input name="name" maxlength="40" autocomplete="off" required value="` + html.EscapeString(name) + `"></label>` +
+		`<label>` + words.codeLabel + ` <input name="code" class="code" autocomplete="one-time-code" autocapitalize="characters" maxlength="8" value="` + html.EscapeString(code) + `"></label>` +
+		`<button>` + words.pairButton + `</button></form>`
+}
+
+// redeem uses the code: a new device by the name the person gave it,
+// reaching what the code said, waiting, and its secret at its home. Nothing
+// the browser says of itself is kept.
+func (rm *remote) redeem(code, label string, direct bool) (id, secret string, err error) {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	pc, ok := rm.codes[app]
-	if !ok || time.Now().After(pc.until) || subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) != 1 {
+	pc := rm.code
+	if pc.code == "" || time.Now().After(pc.until) || subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) != 1 {
 		return "", "", errors.New("no such code")
 	}
-	delete(rm.codes, app)
+	rm.code = pairCode{}
 	id, secret = randID(), randID()+randID()
 	sum := sha256.Sum256([]byte(secret))
-	if len(agent) > 160 {
-		agent = agent[:160]
-	}
-	label = strings.Join(strings.Fields(label), " ")
-	if r := []rune(label); len(r) > 40 {
-		label = string(r[:40])
-	}
-	rm.devices[id] = &Device{ID: id, App: app, Name: agent, Label: label, Hash: hex.EncodeToString(sum[:]), Added: time.Now()}
+	rm.devices[id] = &Device{ID: id, Label: label, All: pc.All, Apps: slices.Clone(pc.Apps), Edit: pc.Edit,
+		Keys: map[string]string{deviceHome: hex.EncodeToString(sum[:])}, Added: time.Now(), Direct: direct}
 	return id, secret, rm.saveLocked()
 }
 
 // ------------------------------------------------- the person's API ---
 
-// remoteApp is an app as the person's page shows it for remote devices.
+// remoteApp is an app as the person chooses it for a device.
 type remoteApp struct {
-	ID      string    `json:"id"`
-	Name    string    `json:"name"`
-	On      bool      `json:"on"`
-	Names   []string  `json:"names"`
-	Code    string    `json:"code,omitempty"` // its live one-time code
-	Devices []*Device `json:"devices"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // remoteView is what the person's page shows, and the ring that rings when it
-// changes (nil when not joined).
+// changes (nil when there are no devices at all: the state couldn't be read).
 func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 	rm := s.remote
 	if rm == nil {
 		return map[string]any{"joined": false}, nil
 	}
-	installed := s.Apps()
+	apps := []remoteApp{}
+	for _, a := range s.Apps() {
+		apps = append(apps, remoteApp{ID: a.ID, Name: a.Name})
+	}
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	byApp := map[string][]*Device{}
+	devices := []*Device{}
 	for _, d := range rm.devices {
 		if gone(d) {
 			continue
 		}
 		cp := *d
-		cp.Hash, cp.Live = "", rm.live[d.ID] > 0
-		byApp[d.App] = append(byApp[d.App], &cp)
+		cp.Keys, cp.Apps, cp.Live = nil, slices.Clone(d.Apps), rm.live[d.ID] > 0
+		devices = append(devices, &cp)
 	}
-	apps := []remoteApp{}
-	for _, a := range installed {
-		ra := remoteApp{ID: a.ID, Name: a.Name, On: rm.on[a.ID], Names: rm.names(a.ID), Devices: byApp[a.ID]}
-		if pc, ok := rm.codes[a.ID]; ok && time.Now().Before(pc.until) {
-			ra.Code = pc.code
-		}
-		if ra.Devices == nil {
-			ra.Devices = []*Device{}
-		}
-		sort.Slice(ra.Devices, func(i, j int) bool { return ra.Devices[i].Added.Before(ra.Devices[j].Added) })
-		apps = append(apps, ra)
+	sort.Slice(devices, func(i, j int) bool { return devices[i].Added.Before(devices[j].Added) })
+	v := map[string]any{"joined": rm.joined, "on": rm.joined && !rm.off, "connected": rm.atHubLocked(), "direct": rm.direct,
+		"apps": apps, "devices": devices, "ai": rm.joined && rm.conf.Zone != "", "assistants": rm.assistantsViewLocked()}
+	if rm.code.code != "" && time.Now().Before(rm.code.until) {
+		v["code"] = rm.code.code
 	}
-	connected := rm.nc != nil && rm.nc.IsConnected()
-	return map[string]any{"joined": true, "on": !rm.off, "host": rm.conf.Host, "connected": connected, "apps": apps}, rm.ring
+	if rm.joined {
+		v["host"] = rm.conf.Host
+	}
+	return v, rm.ring
+}
+
+// scope is what a device reaches, as the person chose it: every app, or the
+// apps named, each installed; and whether it may make and change them.
+type scope struct {
+	All  bool     `json:"all"`
+	Apps []string `json:"apps"`
+	Edit bool     `json:"edit"`
+}
+
+func (s *shell) readScope(w http.ResponseWriter, r *http.Request) (scope, bool) {
+	var sc scope
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&sc); err != nil {
+		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		return sc, false
+	}
+	if sc.All {
+		sc.Apps = nil
+		return sc, true
+	}
+	slices.Sort(sc.Apps)
+	sc.Apps = slices.Compact(sc.Apps)
+	for _, app := range sc.Apps {
+		if _, ok := s.installed(app); !ok {
+			writeJSON(w, 404, map[string]any{"error": "no such app: " + app})
+			return sc, false
+		}
+	}
+	if len(sc.Apps) == 0 {
+		writeJSON(w, 400, map[string]any{"error": "choose every app, or one at least"})
+		return sc, false
+	}
+	return sc, true
 }
 
 func (s *shell) remoteRoutes(mux *http.ServeMux) {
-	joined := func(h http.HandlerFunc) http.HandlerFunc {
+	// devices: the routes of devices either way; joined: of the relay.
+	devices := func(h http.HandlerFunc) http.HandlerFunc {
 		return s.personal(func(w http.ResponseWriter, r *http.Request) {
 			if s.remote == nil {
+				writeJSON(w, 500, map[string]any{"error": "devices are off: the shell couldn't read their state"})
+				return
+			}
+			h(w, r)
+		})
+	}
+	joined := func(h http.HandlerFunc) http.HandlerFunc {
+		return devices(func(w http.ResponseWriter, r *http.Request) {
+			if !s.remote.joined {
 				writeJSON(w, 409, map[string]any{"error": "not joined to a hub: webapps-shell remote join"})
 				return
 			}
@@ -856,7 +983,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, v)
 	}))
 	// The same, as server-sent events: now, and again each time it changes
-	// (once, when not joined).
+	// (once, when there are no devices at all).
 	mux.HandleFunc("GET /shell/remote/events", s.personal(func(w http.ResponseWriter, r *http.Request) {
 		events(w, r, func() (string, <-chan struct{}, bool) {
 			v, ring := s.remoteView()
@@ -864,7 +991,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			return string(b), ring, ring == nil
 		})
 	}))
-	// The switch for all of it: off, the shell leaves the hub and nothing listens.
+	// The relay's switch: off, the shell leaves the hub.
 	mux.HandleFunc("PUT /shell/remote", joined(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			On bool `json:"on"`
@@ -878,8 +1005,8 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		defer rm.switching.Unlock()
 		rm.mu.Lock()
 		rm.off = !body.On
-		if rm.off {
-			clear(rm.codes)
+		if rm.off && !rm.direct {
+			rm.code = pairCode{} // no way is left to use it
 		}
 		err := rm.saveLocked()
 		rm.mu.Unlock()
@@ -901,12 +1028,9 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		}
 		w.WriteHeader(204)
 	}))
-	mux.HandleFunc("PUT /shell/remote/apps/{id}", joined(func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		if _, ok := s.installed(id); !ok {
-			writeJSON(w, 404, map[string]any{"error": "no such app"})
-			return
-		}
+	// The direct switch: on, the devices' home listens on its port, and each
+	// app opened before on its own; off, none.
+	mux.HandleFunc("PUT /shell/remote/direct", devices(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			On bool `json:"on"`
 		}
@@ -915,11 +1039,43 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			return
 		}
 		rm := s.remote
+		rm.switching.Lock()
+		defer rm.switching.Unlock()
 		rm.mu.Lock()
-		rm.on[id] = body.On
-		if !body.On {
-			delete(rm.codes, id)
-			rm.closeLocked(func(d *Device) bool { return d.App == id })
+		rm.direct = body.On
+		if !body.On && (rm.off || !rm.joined) {
+			rm.code = pairCode{} // no way is left to use it
+		}
+		rm.closeLocked(func(d *Device) bool { return d.Direct && !body.On })
+		err := rm.saveLocked()
+		rm.mu.Unlock()
+		rm.syncDirect()
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	// A one-time code for a device that reaches every app or the ones chosen,
+	// and a link with it (and its QR) to the devices' home for each way a
+	// device reaches this computer now: directly at each of its addresses, and
+	// through the relay.
+	mux.HandleFunc("POST /shell/remote/code", devices(func(w http.ResponseWriter, r *http.Request) {
+		sc, ok := s.readScope(w, r)
+		if !ok {
+			return
+		}
+		rm := s.remote
+		var bases []string
+		if port := rm.frontFor(deviceHome); port != 0 {
+			bases = rm.directLinks(port)
+		}
+		rm.mu.Lock()
+		if rm.joined && !rm.off {
+			rm.nameLocked(deviceHome)
+			if n := rm.names[deviceHome]; n != "" {
+				bases = append(bases, "https://"+n)
+			}
 		}
 		err := rm.saveLocked()
 		rm.mu.Unlock()
@@ -927,30 +1083,46 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
-		w.WriteHeader(204)
+		if len(bases) == 0 {
+			writeJSON(w, 409, map[string]any{"error": "devices reach this computer no way now: turn directly or the relay on"})
+			return
+		}
+		pc := rm.newCode(sc)
+		type link struct {
+			Way  string `json:"way"` // direct or relay
+			Link string `json:"link"`
+			QR   string `json:"qr"`
+		}
+		links := []link{}
+		for _, base := range bases {
+			l := link{Way: "direct", Link: base + pairPath + "?code=" + pc.code}
+			if strings.HasPrefix(base, "https://") {
+				l.Way = "relay"
+			}
+			img, err := qrImage(l.Link)
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
+			l.QR = img
+			links = append(links, l)
+		}
+		writeJSON(w, 200, map[string]any{"code": pc.code, "until": pc.until, "links": links})
 	}))
-	mux.HandleFunc("POST /shell/remote/apps/{id}/code", joined(func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		rm := s.remote
-		names := rm.names(id)
-		rm.mu.Lock()
-		on := rm.on[id]
-		rm.mu.Unlock()
-		if !on || len(names) == 0 {
-			writeJSON(w, 409, map[string]any{"error": "remote devices aren't on for this app"})
+	// What a device reaches, changed: its connections close, to open again where
+	// it still may.
+	mux.HandleFunc("PUT /shell/remote/devices/{d}", devices(func(w http.ResponseWriter, r *http.Request) {
+		sc, ok := s.readScope(w, r)
+		if !ok {
 			return
 		}
-		pc := rm.newCode(id)
-		link := "https://" + names[0] + pairPath + "?code=" + pc.code
-		img, err := qrImage(link)
-		if err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"code": pc.code, "link": link, "until": pc.until, "qr": img})
+		s.remote.change(w, r.PathValue("d"), func(rm *remote, d *Device) {
+			d.All, d.Apps, d.Edit = sc.All, sc.Apps, sc.Edit
+			rm.closeLocked(func(o *Device) bool { return o.ID == d.ID })
+		})
 	}))
 	// Approved with the code the device shows: the person has it in front of them.
-	mux.HandleFunc("POST /shell/remote/devices/{d}/approve", joined(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /shell/remote/devices/{d}/approve", devices(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Code string `json:"code"`
 		}
@@ -966,12 +1138,18 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		}
 		rm.change(w, id, func(rm *remote, d *Device) { d.Approved = true })
 	}))
-	mux.HandleFunc("DELETE /shell/remote/devices/{d}", joined(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("DELETE /shell/remote/devices/{d}", devices(func(w http.ResponseWriter, r *http.Request) {
+		// Its saved views go first: a device forgotten leaves nothing of its own.
+		if err := s.dropViews(r.PathValue("d")); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
 		s.remote.change(w, r.PathValue("d"), func(rm *remote, d *Device) {
 			rm.closeLocked(func(o *Device) bool { return o.ID == d.ID })
 			delete(rm.devices, d.ID)
 		})
 	}))
+	s.assistantRoutes(mux, joined)
 }
 
 func (rm *remote) change(w http.ResponseWriter, id string, f func(*remote, *Device)) {
@@ -995,62 +1173,68 @@ func (rm *remote) change(w http.ResponseWriter, id string, f func(*remote, *Devi
 // ------------------------------------------------- the device's pages ---
 
 type deviceWords struct {
-	scan, waiting, pair, pairPlain, label, codeLabel, pairButton, badCode string
+	scan, waiting, pair, pairPlain, label, needName, codeLabel, pairButton, badCode, cantOpen string
 }
 
-// fill puts the app's and this computer's names in words, as text.
-func (rm *remote) fill(words, app string) string {
-	name := app
-	if a, ok := rm.s.installed(app); ok && a.Name != "" {
-		name = a.Name
+// fill puts this computer's and the device's names in words, as text.
+func (rm *remote) fill(words string, device ...string) string {
+	r := []string{"{shell}", html.EscapeString(rm.s.namer.Name())}
+	if len(device) > 0 {
+		r = append(r, "{device}", html.EscapeString(device[0]))
 	}
-	return strings.NewReplacer("{app}", html.EscapeString(name), "{shell}", html.EscapeString(rm.s.namer.Name())).Replace(words)
+	return strings.NewReplacer(r...).Replace(words)
 }
 
-// pageWords are the device's pages' words, in its browser's language: {app}
-// and {shell} are filled in (fill).
+// pageWords are the device's pages' words, in its browser's language:
+// {shell} and {device} are filled in (fill).
 func pageWords(r *http.Request) deviceWords {
 	al := strings.ToLower(r.Header.Get("Accept-Language"))
 	if strings.HasPrefix(al, "nn") {
 		return deviceWords{
 			scan:       "Skann koden i WebApps for å kople til denne eininga.",
-			waiting:    "På <strong>{shell}</strong>: skriv inn denne koden for å godkjenne eininga. Kjem ikkje koden fram der, så godkjenn ikkje.",
-			pair:       "Kople denne eininga til <strong>{app}</strong> på <strong>{shell}</strong>, med eingongskoden derifrå.",
+			waiting:    "Dette er <strong>{device}</strong>. På <strong>{shell}</strong>: skriv inn denne koden for å godkjenne ho. Kjem ikkje koden fram der, så godkjenn ikkje.",
+			pair:       "Kople denne eininga til <strong>{shell}</strong>, med eingongskoden derifrå.",
 			pairPlain:  "Kople denne eininga til, med eingongskoden frå WebApps.",
-			label:      "Kva kallar du eininga?",
+			label:      "Kva kallar du eininga? Det er namnet ho står med i WebApps.",
+			needName:   "Gi eininga eit namn først: det er slik du kjenner ho att i WebApps.",
 			codeLabel:  "Eingongskode",
 			pairButton: "Kople til",
 			badCode:    "Koden verkar ikkje: han er brukt, gått ut eller feil. Lag ein ny i WebApps.",
+			cantOpen:   "Appen kan ikkje opnast no. Prøv att om litt.",
 		}
 	}
 	if strings.HasPrefix(al, "nb") || strings.HasPrefix(al, "no") {
 		return deviceWords{
 			scan:       "Skann koden i WebApps for å koble til denne enheten.",
-			waiting:    "På <strong>{shell}</strong>: skriv inn denne koden for å godkjenne enheten. Kommer ikke koden fram der, så ikke godkjenn.",
-			pair:       "Koble denne enheten til <strong>{app}</strong> på <strong>{shell}</strong>, med engangskoden derfra.",
+			waiting:    "Dette er <strong>{device}</strong>. På <strong>{shell}</strong>: skriv inn denne koden for å godkjenne den. Kommer ikke koden fram der, så ikke godkjenn.",
+			pair:       "Koble denne enheten til <strong>{shell}</strong>, med engangskoden derfra.",
 			pairPlain:  "Koble til denne enheten, med engangskoden fra WebApps.",
-			label:      "Hva kaller du enheten?",
+			label:      "Hva kaller du enheten? Det er navnet den står med i WebApps.",
+			needName:   "Gi enheten et navn først: det er slik du kjenner den igjen i WebApps.",
 			codeLabel:  "Engangskode",
 			pairButton: "Koble til",
 			badCode:    "Koden virker ikke: den er brukt, utløpt eller feil. Lag en ny i WebApps.",
+			cantOpen:   "Appen kan ikke åpnes nå. Prøv igjen om litt.",
 		}
 	}
 	return deviceWords{
 		scan:       "Scan the code in WebApps to connect this device.",
-		waiting:    "On <strong>{shell}</strong>, enter this code to approve this device. If it doesn't ask for one there, don't approve it.",
-		pair:       "Connect this device to <strong>{app}</strong> on <strong>{shell}</strong>, with the one-time code from there.",
+		waiting:    "This is <strong>{device}</strong>. On <strong>{shell}</strong>, enter this code to approve it. If it doesn't ask for one there, don't approve it.",
+		pair:       "Connect this device to <strong>{shell}</strong>, with the one-time code from there.",
 		pairPlain:  "Connect this device, with the one-time code from WebApps.",
-		label:      "What do you call this device?",
+		label:      "What do you call this device? It's the name WebApps lists it by.",
+		needName:   "Give this device a name first: it's how you'll know it in WebApps.",
 		codeLabel:  "One-time code",
 		pairButton: "Connect",
 		badCode:    "That code doesn't work: it's used, expired or wrong. Make a new one in WebApps.",
+		cantOpen:   "That app can't be opened now. Try again in a moment.",
 	}
 }
 
-// devicePage is one of the device's own pages: fixed words, and form, the
+// devicePage is one of the device's own pages: fixed words, and more, the
 // shell's own markup; wait: the page asks again the moment the person
 // decides (waitPath), its one script.
-func devicePage(w http.ResponseWriter, status int, text, form string, wait bool) {
+func devicePage(w http.ResponseWriter, status int, text, more string, wait bool) {
 	csp, head := "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'", ""
 	if wait {
 		nonce := randID()
@@ -1061,7 +1245,22 @@ func devicePage(w http.ResponseWriter, status int, text, form string, wait bool)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Security-Policy", csp)
 	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">%s<title>WebApps</title>
-<style>body{font:17px/1.5 system-ui,sans-serif;max-width:28rem;margin:18vh auto;padding:0 1.5rem;color:#222}input,button{font:inherit;padding:.5rem .75rem}form{display:flex;flex-direction:column;gap:.9rem;align-items:flex-start}label{display:flex;flex-direction:column;gap:.3rem}.code{letter-spacing:.2em;width:14ch;text-transform:uppercase}.confirm{font:600 2.4rem/1.2 ui-monospace,monospace;letter-spacing:.12em}</style></head>
-<body><p>%s</p>%s</body></html>`, head, text, form)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">%s<title>WebApps</title>
+<style>
+:root{color-scheme:light dark;--fg:#1d1f24;--muted:#5d6270;--bg:#eef0f4;--card:#fff;--line:#d7dbe3;--accent:#3557d6}
+@media (prefers-color-scheme:dark){:root{--fg:#e9ebf0;--muted:#9aa0ad;--bg:#111317;--card:#1b1e25;--line:#2c313b;--accent:#8ea6ff}}
+*{box-sizing:border-box}
+body{font:17px/1.5 system-ui,sans-serif;margin:0;padding:12vh 1.25rem 3rem;background:var(--bg);color:var(--fg)}
+main{max-width:30rem;margin:0 auto}
+p{margin:0 0 1.25rem}
+.muted{color:var(--muted)}
+input,button{font:inherit;padding:.6rem .8rem;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--fg)}
+button{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;padding:.6rem 1.2rem}
+form{display:flex;flex-direction:column;gap:1rem;align-items:stretch}
+label{display:flex;flex-direction:column;gap:.35rem;font-weight:600;font-size:.95rem}
+label input{font-weight:400}
+.code{letter-spacing:.2em;text-transform:uppercase;font-family:ui-monospace,monospace}
+.confirm{font:600 2.4rem/1.2 ui-monospace,monospace;letter-spacing:.12em;text-align:center;padding:1rem;border-radius:14px;background:var(--card);border:1px solid var(--line)}
+</style></head>
+<body><main><p>%s</p>%s</main></body></html>`, head, text, more)
 }

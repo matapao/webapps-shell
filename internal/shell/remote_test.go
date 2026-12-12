@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,13 +32,16 @@ import (
 )
 
 const (
-	remoteName = "gw.example.test"
-	homeName   = "home.example.test" // the public home
-	pubName    = "pub.example.test"  // the public app "other"
+	zone       = "zone.example.test"                                      // the gateway's, for random names
+	remoteName = "aaaaaaaaaaaaaaaaaaaaaaaaaah1testhost.zone.example.test" // the app "demo"'s random name
+	deviceName = "cccccccccccccccccccccccccch1testhost.zone.example.test" // the devices' home's
+	aiName     = "bbbbbbbbbbbbbbbbbbbbbbbbbbh1testhost.zone.example.test" // the connector's, for AI chats
+	homeName   = "home.example.test"                                      // the public home, a fixed name
+	pubName    = "pub.example.test"                                       // the public app "other"
 )
 
 // remoteEnv is a shell joined to a hub on 127.0.0.1, with a gateway in front,
-// and a device's browser that reaches the gateway by remoteName.
+// and a device's browser that reaches the gateway by any name.
 type remoteEnv struct {
 	*shellEnv
 	device *http.Client
@@ -91,7 +95,7 @@ func newRemote(t *testing.T) *remoteEnv {
 
 	// A certificate for the name, and a device that trusts it.
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), DNSNames: []string{remoteName, homeName, pubName},
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), DNSNames: []string{"*." + zone, homeName, pubName},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	leaf, _ := x509.ParseCertificate(der)
@@ -99,14 +103,19 @@ func newRemote(t *testing.T) *remoteEnv {
 	pool.AddCert(leaf)
 
 	hubURL := strings.Replace(ns.ClientURL(), "nats://", "tls://", 1)
-	conf, err := RemoteJoin(e.data, RemoteConf{Hub: hubURL, Names: map[string]string{remoteName: "demo"}, Home: homeName, Public: map[string]string{pubName: "other"}}, credsFile, caFile)
+	conf, err := RemoteJoin(e.data, RemoteConf{Hub: hubURL, Zone: zone, Home: homeName, Public: map[string]string{pubName: "other"}}, credsFile, caFile)
 	if err != nil || conf.Host != "h1testhost" {
 		t.Fatalf("join: %v %+v", err, conf)
 	}
 	if e.s.remote, err = openRemote(e.s); err != nil {
 		t.Fatal(err)
 	}
-	e.s.remote.tls = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MinVersion: tls.VersionTLS12}
+	// Names as the shell makes them, known here: the devices' home's, as the
+	// first code is made, demo's, as a device first opens it, and the
+	// connector's, as the first AI chat is added.
+	e.s.remote.names["demo"], e.s.remote.names[deviceHome], e.s.remote.conn = remoteName, deviceName, aiName
+	cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	e.s.remote.tls = &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	if err := e.s.remote.start(ctx, e.h); err != nil {
@@ -123,7 +132,8 @@ func newRemote(t *testing.T) *remoteEnv {
 		t.Fatal(err)
 	}
 	go func() {
-		_ = tunnel.Gateway(ctx, pub, gw, map[string]string{remoteName: "h1testhost", homeName: "h1testhost", pubName: "h1testhost"})
+		_ = tunnel.Gateway(ctx, pub, gw, tunnel.GatewayConf{Routes: map[string]string{homeName: "h1testhost", pubName: "h1testhost"},
+			Zone: zone, Cert: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert, nil }})
 	}()
 
 	jar, _ := cookiejar.New(nil)
@@ -139,10 +149,11 @@ func newRemote(t *testing.T) *remoteEnv {
 	return &remoteEnv{shellEnv: e, device: device}
 }
 
-// get is what the device gets at path, by the name or another host header.
-func (r *remoteEnv) get(method, path, body string, header map[string]string) (int, string, http.Header) {
+// at is what the device gets at https://name+path, with the Host and other
+// headers given.
+func (r *remoteEnv) at(name, method, path, body string, header map[string]string) (int, string, http.Header) {
 	r.t.Helper()
-	req, err := http.NewRequestWithContext(r.t.Context(), method, "https://"+remoteName+path, strings.NewReader(body))
+	req, err := http.NewRequestWithContext(r.t.Context(), method, "https://"+name+path, strings.NewReader(body))
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -155,80 +166,159 @@ func (r *remoteEnv) get(method, path, body string, header map[string]string) (in
 	}
 	res, err := r.device.Do(req)
 	if err != nil {
-		r.t.Fatalf("%s %s: %v", method, path, err)
+		r.t.Fatalf("%s %s%s: %v", method, name, path, err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	b, _ := io.ReadAll(res.Body)
 	return res.StatusCode, string(b), res.Header
 }
 
+// get is what the device gets at demo's name.
+func (r *remoteEnv) get(method, path, body string, header map[string]string) (int, string, http.Header) {
+	r.t.Helper()
+	return r.at(remoteName, method, path, body, header)
+}
+
+// home is what the device gets at its home.
+func (r *remoteEnv) home(method, path, body string, header map[string]string) (int, string, http.Header) {
+	r.t.Helper()
+	return r.at(deviceName, method, path, body, header)
+}
+
+// code is a one-time code for a device that reaches demo, and its link.
 func (r *remoteEnv) code() (code, link string) {
 	r.t.Helper()
-	res, b := r.do("POST", "/shell/remote/apps/demo/code", "", nil)
-	var c struct{ Code, Link, QR string }
-	if res.StatusCode != 200 || json.Unmarshal([]byte(b), &c) != nil || !strings.HasPrefix(c.QR, "data:image/png;base64,") {
+	res, b := r.do("POST", "/shell/remote/code", `{"apps":["demo"]}`, nil)
+	var c struct {
+		Code  string
+		Links []struct{ Way, Link, QR string }
+	}
+	if res.StatusCode != 200 || json.Unmarshal([]byte(b), &c) != nil || len(c.Links) != 1 || c.Links[0].Way != "relay" ||
+		!strings.HasPrefix(c.Links[0].QR, "data:image/png;base64,") {
 		r.t.Fatalf("a code: %d %s", res.StatusCode, b)
 	}
-	return c.Code, c.Link
+	return c.Code, c.Links[0].Link
 }
 
 func (r *remoteEnv) pair(code string) int {
 	r.t.Helper()
-	st, _, _ := r.get("POST", pairPath, url.Values{"code": {code}}.Encode(),
-		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + remoteName})
+	st, _, _ := r.home("POST", pairPath, url.Values{"code": {code}, "name": {"Tablet"}}.Encode(),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + deviceName})
 	return st
 }
 
-// A device reaches an app only once the person has turned it on, it has used
-// a one-time code, and the person has approved it; then it is the app's own
-// page, and nothing more: no other app, not the shell's page or its MCP.
+// open opens app from the device's home: its pass, taken at the app's own
+// name, which it returns ("" if the home gave none).
+func (r *remoteEnv) open(app string) string {
+	r.t.Helper()
+	st, _, h := r.home("GET", openPath+app, "", nil)
+	u, err := url.Parse(h.Get("Location"))
+	if st != 303 || err != nil || u.Scheme != "https" || u.Path != enterPath {
+		return ""
+	}
+	if st, _, _ := r.at(u.Host, "GET", u.RequestURI(), "", nil); st != 303 {
+		r.t.Fatalf("the pass to %s: %d", app, st)
+	}
+	return u.Host
+}
+
+// seat is the token the shell's page at the device's home asks its API with,
+// as the home gives it to its page.
+func (r *remoteEnv) seat() map[string]string {
+	r.t.Helper()
+	st, b, h := r.home("GET", "/shell/seat", "", nil)
+	var got struct {
+		Seat, Token string
+	}
+	if st != 200 || json.Unmarshal([]byte(b), &got) != nil || got.Seat != "device" || len(got.Token) != 64 ||
+		h.Get("Cross-Origin-Resource-Policy") != "same-origin" {
+		r.t.Fatalf("its seat: %d %s %v", st, b, h)
+	}
+	return map[string]string{"Authorization": "Bearer " + got.Token}
+}
+
+// seatApps are the ids of the apps the device's page at its home lists, each
+// with its address there.
+func (r *remoteEnv) seatApps() []string {
+	r.t.Helper()
+	st, b, _ := r.home("GET", "/shell/apps", "", r.seat())
+	var got struct {
+		Apps []struct{ ID, URL, Icon string }
+	}
+	if st != 200 || json.Unmarshal([]byte(b), &got) != nil {
+		r.t.Fatalf("its apps: %d %s", st, b)
+	}
+	ids := []string{}
+	for _, a := range got.Apps {
+		if a.URL != "https://"+deviceName+openPath+a.ID {
+			r.t.Fatalf("%s opens at %s", a.ID, a.URL)
+		}
+		ids = append(ids, a.ID)
+	}
+	return ids
+}
+
+// approve approves the one device there is.
+func (r *remoteEnv) approve() string {
+	r.t.Helper()
+	r.s.remote.mu.Lock()
+	var id string
+	for k := range r.s.remote.devices {
+		id = k
+	}
+	r.s.remote.mu.Unlock()
+	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 204 {
+		r.t.Fatalf("approving: %d", res.StatusCode)
+	}
+	return id
+}
+
+// A device reaches this computer only once it has used a one-time code and
+// the person has approved it; then its home lists the apps it may open, and
+// each is the app's own page at the app's own name, and nothing more: no
+// other app, not the shell's page or its MCP.
 func TestRemoteDevice(t *testing.T) {
 	r := newRemote(t)
 
-	if st, _, _ := r.get("GET", "/", "", nil); st != 404 {
-		t.Fatalf("an app not turned on: %d", st)
-	}
-	if res, _ := r.do("POST", "/shell/remote/apps/demo/code", "", nil); res.StatusCode != 409 {
-		t.Fatalf("a code for an app not turned on: %d", res.StatusCode)
-	}
-	if res, _ := r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, r.as("demo", nil)); res.StatusCode != 404 {
-		t.Fatalf("an app turning itself on: %d", res.StatusCode)
-	}
-	if res, _ := r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, nil); res.StatusCode != 204 {
-		t.Fatalf("turning it on: %d", res.StatusCode)
-	}
-	if st, b, h := r.get("GET", "/", "", nil); st != 401 || !strings.Contains(b, "Scan the code") || !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+	if st, b, h := r.home("GET", "/", "", nil); st != 401 || !strings.Contains(b, "Scan the code") || !strings.Contains(h.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 		t.Fatalf("no device yet: %d %s %v", st, b, h)
 	}
-
+	if res, _ := r.do("POST", "/shell/remote/code", `{"all":true}`, r.as("demo", nil)); res.StatusCode != 404 {
+		t.Fatalf("an app making a code: %d", res.StatusCode)
+	}
 	code, link := r.code()
-	if link != "https://"+remoteName+pairPath+"?code="+code {
+	if link != "https://"+deviceName+pairPath+"?code="+code {
 		t.Fatalf("link %s", link)
 	}
 	// Its pages keep the Origin a form's POST sends (no-referrer makes it null).
-	if _, _, h := r.get("GET", pairPath, "", nil); h.Get("Referrer-Policy") != "same-origin" {
+	if _, _, h := r.home("GET", pairPath, "", nil); h.Get("Referrer-Policy") != "same-origin" {
 		t.Fatalf("referrer policy %q", h.Get("Referrer-Policy"))
 	}
-	// Without the live code, the page names neither this computer nor the app.
+	// Without the live code, the page doesn't name this computer.
 	for _, q := range []string{"", "?code=AAAAAAAA"} {
-		if st, b, _ := r.get("GET", pairPath+q, "", nil); st != 200 || strings.Contains(b, "<strong>") ||
+		if st, b, _ := r.home("GET", pairPath+q, "", nil); st != 200 || strings.Contains(b, "<strong>") ||
 			!strings.Contains(b, "Connect this device, with") {
 			t.Fatalf("the page without the code%s: %d %s", q, st, b)
 		}
 	}
-	// The link shows the code; only the person's tap uses it.
-	// It says what it connects to: the app, on this computer by its name.
-	if st, b, _ := r.get("GET", pairPath+"?code="+code, "", map[string]string{"Accept-Language": "nb-NO"}); st != 200 || !strings.Contains(b, `value="`+code+`"`) ||
+	// The link shows the code; only the person's tap uses it. It says what it
+	// connects to: this computer, by its name.
+	if st, b, _ := r.home("GET", pairPath+"?code="+code, "", map[string]string{"Accept-Language": "nb-NO"}); st != 200 || !strings.Contains(b, `value="`+code+`"`) ||
 		!strings.Contains(b, "Koble til") || !strings.Contains(b, "<strong>"+html.EscapeString(r.s.namer.Name())+"</strong>") {
 		t.Fatalf("the code's page: %d %s", st, b)
 	}
+	// Pairing is at the home alone.
+	if st, _, _ := r.get("POST", pairPath, url.Values{"code": {code}, "name": {"x"}}.Encode(),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + remoteName}); st != 401 {
+		t.Fatalf("pairing at an app's name: %d", st)
+	}
 	// The device names itself as the person calls it.
-	if st, _, _ := r.get("POST", pairPath, url.Values{"code": {code}, "name": {"  Kari's   <b>tablet</b> "}}.Encode(),
-		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + remoteName}); st != 303 {
+	if st, _, _ := r.home("POST", pairPath, url.Values{"code": {code}, "name": {"  Kari's   <b>tablet</b> "}}.Encode(),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + deviceName}); st != 303 {
 		t.Fatalf("pairing: %d", st)
 	}
-	// Waiting, it shows the code the person enters on this computer.
-	if st, b, _ := r.get("GET", "/", "", nil); st != 403 || !strings.Contains(b, "enter this code") {
+	// Waiting, it shows its name and the code the person enters on this computer.
+	if st, b, _ := r.home("GET", "/", "", nil); st != 403 || !strings.Contains(b, "enter this code") || !strings.Contains(b, "Kari&#39;s &lt;b&gt;tablet&lt;/b&gt;") {
 		t.Fatalf("paired, waiting: %d %s", st, b)
 	}
 	if st := r.pair(code); st != 403 {
@@ -237,25 +327,22 @@ func TestRemoteDevice(t *testing.T) {
 
 	res, b := r.do("GET", "/shell/remote", "", nil)
 	var got struct {
-		Joined bool
-		Host   string
-		Apps   []remoteApp
+		Joined  bool
+		Host    string
+		Code    string
+		Devices []*Device
 	}
 	_ = json.Unmarshal([]byte(b), &got)
-	if res.StatusCode != 200 || !got.Joined || got.Host != "h1testhost" || strings.Contains(b, `"hash":"`) {
+	if res.StatusCode != 200 || !got.Joined || got.Host != "h1testhost" || strings.Contains(b, `"hash":"`) || strings.Contains(b, `"keys"`) {
 		t.Fatalf("the person's view: %d %s", res.StatusCode, b)
 	}
-	var dev *Device
-	for _, a := range got.Apps {
-		if a.ID == "demo" && len(a.Devices) == 1 && !a.Devices[0].Approved && a.Names[0] == remoteName && a.Code == "" {
-			dev = a.Devices[0]
-		}
-	}
-	if dev == nil || dev.Label != "Kari's <b>tablet</b>" {
+	if len(got.Devices) != 1 || got.Code != "" || got.Devices[0].Approved || got.Devices[0].Label != "Kari's <b>tablet</b>" ||
+		got.Devices[0].All || len(got.Devices[0].Apps) != 1 || got.Devices[0].Apps[0] != "demo" {
 		t.Fatalf("no waiting device, or the used code still live: %s", b)
 	}
+	dev := got.Devices[0]
 	confirm := r.s.remote.confirmCode(dev.ID)
-	if _, page, _ := r.get("GET", "/", "", nil); !strings.Contains(page, `<p class="confirm">`+confirm+`</p>`) {
+	if _, page, _ := r.home("GET", "/", "", nil); !strings.Contains(page, `<p class="confirm">`+confirm+`</p>`) {
 		t.Fatalf("the waiting page doesn't show %s: %s", confirm, page)
 	}
 	if res, _ := r.do("GET", "/shell/remote", "", r.as("demo", nil)); res.StatusCode != 404 {
@@ -271,22 +358,60 @@ func TestRemoteDevice(t *testing.T) {
 			t.Fatalf("approving with %s: %d", wrong, res.StatusCode)
 		}
 	}
-	if st, _, _ := r.get("GET", "/", "", nil); st != 403 {
+	if st, _, _ := r.home("GET", "/", "", nil); st != 403 {
 		t.Fatalf("approved by a wrong code: %d", st)
+	}
+	if st, _, _ := r.home("GET", openPath+"demo", "", nil); st != 403 {
+		t.Fatalf("opening an app, waiting: %d", st)
 	}
 	if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", `{"code":"`+strings.ReplaceAll(confirm, " ", "")+`"}`, nil); res.StatusCode != 204 {
 		t.Fatalf("approving: %d", res.StatusCode)
 	}
 
-	// Approved: the app's page, with the device's token, and its API, as its
-	// own page has them.
+	// Approved: its home is the shell's own page, which lists the app it may
+	// open, and no other.
+	if st, b, h := r.home("GET", "/", "", nil); st != 200 || !strings.Contains(b, `src="/shell/js/shell.js"`) ||
+		h.Get("Content-Security-Policy") != "frame-ancestors 'self'" {
+		t.Fatalf("its home: %d %s %v", st, b, h)
+	}
+	if got := r.seatApps(); !slices.Equal(got, []string{"demo"}) {
+		t.Fatalf("its apps: %v", got)
+	}
+	if st, _, h := r.home("GET", openPath+"other", "", nil); st != 303 || h.Get("Location") != "/" {
+		t.Fatalf("opening an app it may not: %d %v", st, h)
+	}
+	// At the app's name without its cookie there: home, for a pass.
+	if st, _, h := r.get("GET", "/", "", nil); st != 303 || h.Get("Location") != "https://"+deviceName+openPath+"demo" {
+		t.Fatalf("the app before its pass: %d %v", st, h)
+	}
+	for _, bad := range []string{"", "?pass=", "?pass=nope"} {
+		if st, _, _ := r.get("GET", enterPath+bad, "", nil); st != 403 {
+			t.Fatalf("a pass %q: %d", bad, st)
+		}
+	}
+	// A pass is for its app alone, once.
+	_, _, h := r.home("GET", openPath+"demo", "", nil)
+	pass := h.Get("Location")[len("https://"+remoteName+enterPath):]
+	if st, _, _ := r.at(pubName, "GET", enterPath+pass, "", nil); st == 303 {
+		t.Fatalf("its pass at another name: %d", st)
+	}
+	if st, _, _ := r.get("GET", enterPath+pass, "", nil); st != 303 {
+		t.Fatalf("its pass: %d", st)
+	}
+	if st, _, _ := r.get("GET", enterPath+pass, "", nil); st != 403 {
+		t.Fatalf("its pass again: %d", st)
+	}
+
+	// The app's page, with the device's token, and its API, as its own page
+	// has them.
 	st, _, h := r.get("GET", "/", "", nil)
 	loc, ok := strings.CutPrefix(h.Get("Location"), "/apps/demo/#token=")
 	if st != 302 || !ok || len(loc) != 64 {
 		t.Fatalf("its page's address: %d %q", st, h.Get("Location"))
 	}
 	token := map[string]string{"Authorization": "Bearer " + loc}
-	if st, b, h := r.get("GET", "/apps/demo/", "", nil); st != 200 || b != "<p>demo</p>" || h.Get("Cache-Control") != "no-store" {
+	if st, b, h := r.get("GET", "/apps/demo/", "", nil); st != 200 || b != "<p>demo</p>" || h.Get("Cache-Control") != "no-store" ||
+		h.Get("Content-Security-Policy") != "frame-ancestors 'self' https://"+deviceName {
 		t.Fatalf("its page: %d %q %v", st, b, h)
 	}
 	st, _, h = r.get("GET", "/shell/apps/demo/state", "", token)
@@ -308,35 +433,78 @@ func TestRemoteDevice(t *testing.T) {
 			t.Fatalf("%s from a device: %d", path, st)
 		}
 	}
+	// At its home, the app's token is none; the home's own reaches its page's
+	// API alone.
+	for _, path := range []string{"/apps/demo/", "/shell/apps/demo/state", "/shell/remote", "/mcp", "/shell/apps"} {
+		if st, _, _ := r.home("GET", path, "", token); st != 401 {
+			t.Fatalf("%s at its home with the app's token: %d", path, st)
+		}
+		if path != "/shell/apps" {
+			if st, _, _ := r.home("GET", path, "", r.seat()); st != 404 {
+				t.Fatalf("%s at its home: %d", path, st)
+			}
+		}
+	}
 	if st, _, _ := r.get("PUT", "/shell/apps/demo/state", `{}`, map[string]string{"Origin": "https://evil.example", "Authorization": token["Authorization"]}); st != 403 {
 		t.Fatalf("another site's page through the device: %d", st)
 	}
 	if st, _, _ := r.get("GET", "/apps/demo/", "", map[string]string{"Host": "other.example.test"}); st != 421 {
 		t.Fatalf("another name over the same TLS: %d", st)
 	}
-	r.s.remote.mu.Lock()
-	pq := r.s.remote.devices[dev.ID].PQ
-	r.s.remote.mu.Unlock()
-	if !pq {
-		t.Error("the device's TLS didn't use X25519MLKEM768")
-	}
 
-	// The state a restart reads again; the hash alone of the device's secret.
+	// The state a restart reads again; the hashes alone of the device's secrets.
 	again, err := openRemote(r.s)
-	if err != nil || !again.on["demo"] || again.devices[dev.ID] == nil || !again.devices[dev.ID].Approved || again.devices[dev.ID].Hash == "" {
+	if err != nil || again.devices[dev.ID] == nil || !again.devices[dev.ID].Approved ||
+		again.devices[dev.ID].Keys[deviceHome] == "" || again.devices[dev.ID].Keys["demo"] == "" {
 		t.Fatalf("read again: %v %+v", err, again)
 	}
 
-	// Removed, or turned off: nothing.
+	// Every app: the one added later too, by a name of its own made as it is
+	// first opened.
+	if res, _ := r.do("PUT", "/shell/remote/devices/"+dev.ID, `{"all":true}`, nil); res.StatusCode != 204 {
+		t.Fatalf("every app: %d", res.StatusCode)
+	}
+	if got := r.seatApps(); !slices.Equal(got, []string{"demo", "other"}) {
+		t.Fatalf("its apps, every app: %v", got)
+	}
+	if name := r.open("other"); name == "" || name == remoteName || name == deviceName || strings.Contains(name, "other") {
+		t.Fatalf("other's name: %q", name)
+	}
+	// demo no longer: not at its name, nor its API.
+	if res, _ := r.do("PUT", "/shell/remote/devices/"+dev.ID, `{"apps":["other"]}`, nil); res.StatusCode != 204 {
+		t.Fatalf("other alone: %d", res.StatusCode)
+	}
+	if st, _, _ := r.get("GET", "/shell/apps/demo/state", "", token); st != 401 {
+		t.Fatalf("demo, no longer its: %d", st)
+	}
+
+	// Forgotten: nothing, at home or anywhere.
 	if res, _ := r.do("DELETE", "/shell/remote/devices/"+dev.ID, "", nil); res.StatusCode != 204 {
 		t.Fatalf("removing: %d", res.StatusCode)
 	}
-	if st, _, _ := r.get("GET", "/shell/apps/demo/state", "", token); st != 401 {
-		t.Fatalf("a removed device: %d", st)
+	if st, _, _ := r.home("GET", "/", "", nil); st != 401 {
+		t.Fatalf("a removed device at home: %d", st)
 	}
-	_, _ = r.do("PUT", "/shell/remote/apps/demo", `{"on":false}`, nil)
-	if st, _, _ := r.get("GET", "/", "", nil); st != 404 {
-		t.Fatalf("turned off: %d", st)
+}
+
+// A device of one app, as one was kept before devices reached the computer,
+// is one that reaches that app, at its name, with its secret there.
+func TestRemoteOldDevice(t *testing.T) {
+	e := newShell(t)
+	dir := remoteDir(e.data)
+	_ = os.MkdirAll(dir, 0o700)
+	added := time.Now().UTC().Format(time.RFC3339)
+	st := `{"on":{"demo":true},"devices":[{"id":"d1","app":"demo","label":"Phone","hash":"abc","added":"` + added + `","approved":true}]}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(st), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rm, err := openRemote(e.s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := rm.devices["d1"]
+	if d == nil || d.App != "" || d.Hash != "" || d.All || len(d.Apps) != 1 || d.Apps[0] != "demo" || d.Keys["demo"] != "abc" || d.Keys[deviceHome] != "" {
+		t.Fatalf("the old device: %+v", d)
 	}
 }
 
@@ -345,13 +513,12 @@ func TestRemoteDevice(t *testing.T) {
 // ends the one before.
 func TestRemoteCodes(t *testing.T) {
 	r := newRemote(t)
-	_, _ = r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, nil)
 	first, _ := r.code()
 	code, _ := r.code()
 	if r.pair(first) != 403 {
 		t.Fatal("a code after a newer one")
 	}
-	st, _, _ := r.get("POST", pairPath, url.Values{"code": {code}}.Encode(),
+	st, _, _ := r.home("POST", pairPath, url.Values{"code": {code}, "name": {"Tablet"}}.Encode(),
 		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example"})
 	if st != 403 {
 		t.Fatalf("a code from another site's page: %d", st)
@@ -380,10 +547,10 @@ func TestRemoteJoinAndBadState(t *testing.T) {
 	creds, _ := jwt.FormatUserConfig(ujwt, seed)
 	file := filepath.Join(t.TempDir(), "x.creds")
 	_ = os.WriteFile(file, creds, 0o600)
-	if _, err := RemoteJoin(e.data, RemoteConf{Hub: "nats://127.0.0.1:1", Names: map[string]string{"a.test": "demo"}}, file, ""); err == nil {
+	if _, err := RemoteJoin(e.data, RemoteConf{Hub: "nats://127.0.0.1:1", Zone: "a.test"}, file, ""); err == nil {
 		t.Fatal("joined as a name that isn't a host's")
 	}
-	if _, err := RemoteJoin(e.data, RemoteConf{Hub: "nats://127.0.0.1:1", Names: map[string]string{"a.test": "demo"}}, file, file); err == nil {
+	if _, err := RemoteJoin(e.data, RemoteConf{Hub: "nats://127.0.0.1:1", Zone: "a.test"}, file, file); err == nil {
 		t.Fatal("joined with a CA that is no certificate")
 	}
 	dir := remoteDir(e.data)
@@ -450,7 +617,6 @@ func until(t *testing.T, next func() string, want string) string {
 // device forgotten loses its connection.
 func TestRemotePush(t *testing.T) {
 	r := newRemote(t)
-	_, _ = r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, nil)
 	person := stream(t, http.DefaultClient, r.base+"/shell/remote/events", map[string]string{"Authorization": "Bearer " + r.token})
 	until(t, person, `"connected":true`)
 	if res, _ := r.do("GET", "/shell/remote/events", "", r.as("demo", nil)); res.StatusCode != 404 {
@@ -463,27 +629,22 @@ func TestRemotePush(t *testing.T) {
 		t.Fatal("pairing")
 	}
 	until(t, person, `"approved":false`)
-	_, page, _ := r.get("GET", "/", "", nil)
+	_, page, _ := r.home("GET", "/", "", nil)
 	if !strings.Contains(page, `new EventSource("`+waitPath+`")`) {
 		t.Fatalf("the waiting page: %s", page)
 	}
-	device := stream(t, r.device, "https://"+remoteName+waitPath, nil)
-	r.s.remote.mu.Lock()
-	var id string
-	for k := range r.s.remote.devices {
-		id = k
-	}
-	r.s.remote.mu.Unlock()
-	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 204 {
-		t.Fatal("approving")
-	}
+	device := stream(t, r.device, "https://"+deviceName+waitPath, nil)
+	id := r.approve()
 	if d := device(); d != "decided" {
 		t.Fatalf("the waiting device heard %q", d)
+	}
+	if r.open("demo") != remoteName {
+		t.Fatal("opening demo")
 	}
 	if st, _, _ := r.get("GET", "/apps/demo/", "", nil); st != 200 {
 		t.Fatalf("its page: %d", st)
 	}
-	until(t, person, `"pq":true,"connected":true`)
+	until(t, person, `"approved":true,"connected":true`)
 
 	// Off: not at the hub, nothing listens; kept so.
 	if res, _ := r.do("PUT", "/shell/remote", `{"on":false}`, nil); res.StatusCode != 204 {
@@ -518,12 +679,12 @@ func TestRemotePush(t *testing.T) {
 	}
 
 	// Forgotten: its connection goes with it.
-	until(t, person, `"pq":true,"connected":true`)
+	until(t, person, `"approved":true,"connected":true`)
 	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 204 {
 		t.Fatal("forgetting")
 	}
-	d := until(t, person, `"names":["`+remoteName+`"],"devices":[]`)
-	if strings.Contains(d, `"pq":true,"connected":true`) {
+	d := until(t, person, `"devices":[]`)
+	if strings.Contains(d, `"approved":true,"connected":true`) {
 		t.Fatalf("still connected: %s", d)
 	}
 	for { // its connection's end is heard as a change too
@@ -540,14 +701,13 @@ func TestRemotePush(t *testing.T) {
 // A device not approved within pendingLife is no longer one: it pairs again.
 func TestRemotePendingExpires(t *testing.T) {
 	r := newRemote(t)
-	_, _ = r.do("PUT", "/shell/remote/apps/demo", `{"on":true}`, nil)
 	code, _ := r.code()
 	if r.pair(code) != 303 {
 		t.Fatal("pairing")
 	}
 	person := stream(t, http.DefaultClient, r.base+"/shell/remote/events", map[string]string{"Authorization": "Bearer " + r.token})
 	until(t, person, `"approved":false`)
-	device := stream(t, r.device, "https://"+remoteName+waitPath, nil)
+	device := stream(t, r.device, "https://"+deviceName+waitPath, nil)
 	r.s.remote.mu.Lock()
 	var id string
 	for k, d := range r.s.remote.devices {
@@ -557,11 +717,11 @@ func TestRemotePendingExpires(t *testing.T) {
 	r.s.remote.expireLocked() // as if the time had passed: it goes now
 	r.s.remote.mu.Unlock()
 	// Both hear it go: the person's list, and the device waiting.
-	until(t, person, `"names":["`+remoteName+`"],"devices":[]`)
+	until(t, person, `"devices":[]`)
 	if d := device(); d != "decided" {
 		t.Fatalf("the waiting device heard %q", d)
 	}
-	if st, _, _ := r.get("GET", "/", "", nil); st != 401 {
+	if st, _, _ := r.home("GET", "/", "", nil); st != 401 {
 		t.Fatalf("a device past its time to be approved: %d", st)
 	}
 	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 404 {
@@ -626,5 +786,60 @@ func TestRemotePublic(t *testing.T) {
 	}
 	if st, _, _ := r.fetch("GET", pubName+"/apps/other/../../shell", ""); st == 200 {
 		t.Fatal("out of the app's folder")
+	}
+}
+
+// The devices' home gets a random name under the zone as the first code is
+// made, and an app as a device first opens it, routed to this shell; each
+// keeps it through a restart. A name kept for another host is dropped.
+func TestRemoteRandomName(t *testing.T) {
+	r := newRemote(t)
+	r.s.remote.mu.Lock()
+	delete(r.s.remote.names, deviceHome)
+	r.s.remote.mu.Unlock()
+	res, b := r.do("POST", "/shell/remote/code", `{"all":true}`, nil)
+	var c struct {
+		Code  string
+		Links []struct{ Link string }
+	}
+	if res.StatusCode != 200 || json.Unmarshal([]byte(b), &c) != nil || len(c.Links) != 1 {
+		t.Fatalf("a code: %d %s", res.StatusCode, b)
+	}
+	u, _ := url.Parse(c.Links[0].Link)
+	home := u.Host
+	if host, ok := tunnel.HostOf(home, zone); !ok || host != "h1testhost" || home == deviceName {
+		t.Fatalf("not a random name of this shell: %q", home)
+	}
+	if st, _, _ := r.at(home, "POST", pairPath, url.Values{"code": {c.Code}, "name": {"Tablet"}}.Encode(),
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + home}); st != 303 {
+		t.Fatalf("pairing at %s: %d", home, st)
+	}
+	r.approve()
+	st, _, h := r.at(home, "GET", openPath+"other", "", nil)
+	loc, _ := url.Parse(h.Get("Location"))
+	name := loc.Host
+	if host, ok := tunnel.HostOf(name, zone); st != 303 || !ok || host != "h1testhost" || strings.Contains(name, "other") || name == home {
+		t.Fatalf("not a random name of this shell: %d %q", st, name)
+	}
+	if st, _, _ := r.at(name, "GET", loc.RequestURI(), "", nil); st != 303 {
+		t.Fatalf("by its name: %d", st)
+	}
+	if st, b, _ := r.at(name, "GET", "/apps/other/", "", nil); st != 200 || !strings.Contains(b, "other") {
+		t.Fatalf("its page by its name: %d", st)
+	}
+	if reopened, err := openRemote(r.s); err != nil || reopened.names["other"] != name || reopened.names[deviceHome] != home {
+		t.Fatalf("read again: %v %+v", err, reopened)
+	}
+
+	// Kept as another host's (a join as another): not this shell's, dropped.
+	r.s.remote.mu.Lock()
+	r.s.remote.names["other"] = tunnel.NewName("h2otherhost", zone)
+	err := r.s.remote.saveLocked()
+	r.s.remote.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := openRemote(r.s); err != nil || reopened.names["other"] != "" {
+		t.Fatalf("another host's name kept: %v %+v", err, reopened.names)
 	}
 }

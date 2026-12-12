@@ -1,13 +1,19 @@
 // Package tunnel carries a byte stream over NATS subjects, as a net.Conn on
-// both ends: a gateway opens a stream to a host (Dial), and the host takes it
-// as a connection of its listener (Listen). The bytes are a device's own TLS,
-// which only the host ends: the gateway and the NATS server carry ciphertext.
+// both ends: a gateway opens a stream to a host, and the host takes it as a
+// connection of its listener (Listen). A stream is one of two kinds:
+//
+//   - a device's own TLS (Dial), for a fixed name whose certificate the host
+//     holds: only the host ends it, and the gateway and the NATS server carry
+//     ciphertext;
+//   - what a device sent inside the TLS the gateway ended (DialName), for a
+//     random name under the gateway's zone: the host gets those bytes as they
+//     came, and the name the device asked for, and nothing else.
 //
 // Subjects, for a host named h and a stream s: the gateway asks tunnel.h.open
-// with s and the stream's first bytes (the device's TLS hello, so the host's
-// answer comes with the open's, a round trip sooner), then sends on
-// tunnel.h.s.up, and hears on tunnel.h.s.down. An empty message ends a
-// direction.
+// with s and either the stream's first bytes (the device's TLS hello, so the
+// host's answer comes with the open's, a round trip sooner) or "/" and the
+// name, then sends on tunnel.h.s.up, and hears on tunnel.h.s.down. An empty
+// message ends a direction. Nothing in either is the device's but its bytes.
 package tunnel
 
 import (
@@ -35,9 +41,10 @@ func (a addr) String() string { return string(a) }
 
 // conn is one direction sent on `out` and the other heard on `in`.
 type conn struct {
-	nc  *nats.Conn
-	out string
-	in  *nats.Subscription
+	nc   *nats.Conn
+	out  string
+	in   *nats.Subscription
+	name string // the name a device asked the gateway for, when the gateway ended its TLS
 
 	mu       sync.Mutex
 	buf      []byte
@@ -140,6 +147,31 @@ func (c *conn) SetWriteDeadline(time.Time) error { return nil }
 // Dial opens a stream to host, its first bytes sent with the open: the host
 // reads them first. What else is written goes once the host has the stream.
 func Dial(ctx context.Context, nc *nats.Conn, host string, first []byte) (net.Conn, error) {
+	if len(first) > 0 && first[0] == '/' {
+		return nil, errors.New("a stream's first bytes are a TLS record") // "/" begins a name
+	}
+	return dial(ctx, nc, host, first)
+}
+
+// DialName opens a stream to host for what a device sent inside a TLS the
+// gateway ended, asking for name: the host gets the name with the open.
+func DialName(ctx context.Context, nc *nats.Conn, host, name string) (net.Conn, error) {
+	if !ValidName(name) {
+		return nil, errors.New("not a name")
+	}
+	return dial(ctx, nc, host, []byte("/"+name))
+}
+
+// NameOf is the name a stream was opened for by DialName, "" for any other
+// connection.
+func NameOf(c net.Conn) string {
+	if t, ok := c.(*conn); ok {
+		return t.name
+	}
+	return ""
+}
+
+func dial(ctx context.Context, nc *nats.Conn, host string, first []byte) (net.Conn, error) {
 	s := nuid.Next()
 	prefix := "tunnel." + host + "." + s
 	in, err := nc.SubscribeSync(prefix + ".down")
@@ -192,7 +224,16 @@ func (l *Listener) opened(m *nats.Msg) {
 		_ = m.Respond([]byte("no stream"))
 		return
 	}
-	c := newConn(l.nc, prefix+".down", in, m.Data[streamLen:])
+	first, name := m.Data[streamLen:], ""
+	if len(first) > 0 && first[0] == '/' {
+		if name, first = string(first[1:]), nil; !ValidName(name) {
+			_ = in.Unsubscribe()
+			_ = m.Respond([]byte("bad open"))
+			return
+		}
+	}
+	c := newConn(l.nc, prefix+".down", in, first)
+	c.name = name
 	if err := m.Respond([]byte("ok")); err != nil {
 		_ = c.Close()
 		return

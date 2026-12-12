@@ -16,15 +16,21 @@
            a new tab, and the browser's own menu has the rest. -->
       <section class="home" id="home" aria-labelledby="home-title" hidden>
         <header class="bar">
-          <h1 class="visually-hidden" id="home-title">WebApps</h1>
-          <nav class="bar-nav">
-            <a class="pill" id="to-chat" href="#chat"><span id="to-chat-label">Chat</span><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
-            <!-- Remote devices, as a computer's Wi-Fi menu: its sign here, and a click opens its menu (remote.ts). -->
-            <button class="pill icon-only remote-pill" id="to-remote" type="button" popovertarget="remote-menu" aria-haspopup="true" hidden></button>
+          <h1 class="bar-title" id="home-title">WebApps</h1>
+          <nav class="bar-nav" id="home-nav">
+            <!-- What the person does with the apps, here and nowhere over an app: several side by side, or changing one. -->
+            <button class="pill" id="to-split" type="button" aria-pressed="false"><span id="to-split-label">Side by side</span></button>
+            <button class="pill" id="to-edit" type="button" aria-pressed="false"><span id="to-edit-label">Edit</span></button>
+            <span class="bar-gap" aria-hidden="true"></span>
+            <a class="pill" id="to-chat" href="#chat"><span id="to-chat-label">Assistant</span><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
+            <!-- Other devices, as a computer's Wi-Fi menu: its sign here, and a click opens its menu (remote.ts). -->
+            <button class="pill remote-pill" id="to-remote" type="button" popovertarget="remote-menu" aria-haspopup="true" hidden></button>
             <div class="remote-menu" id="remote-menu" popover></div>
             <a class="pill" id="to-settings" href="#settings"><span id="to-settings-label">Settings</span></a>
           </nav>
         </header>
+        <!-- Side by side or Edit: what to do, and its buttons (shell.ts). -->
+        <div class="mode-bar" id="mode-bar" aria-live="polite" hidden></div>
         <main class="home-main">
           <!-- The first time it opens: the name the person calls it, which its icon on the computer takes too. -->
           <form class="welcome" id="welcome" aria-labelledby="welcome-title" hidden>
@@ -49,34 +55,40 @@
             <p class="error-line" id="apps-error" role="alert" hidden></p>
           </section>
         </main>
+        <!-- The assistant: over the icons, from the right, and never over an app. -->
+        <div class="chat-scrim" id="chat-scrim" hidden></div>
+        <aside class="chat-drawer" id="chat-drawer" aria-label="Assistant" hidden>
+          <section class="pane" id="pane-chat" aria-label="Assistant">
+            <header class="pane-head">
+              <h2 id="chat-title">Assistant</h2>
+              <div class="segmented" id="runtime-picker" role="radiogroup" aria-label="Agent"></div>
+              <button class="icon-button" id="chat-new" type="button" title="New conversation" aria-label="New conversation"></button>
+              <button class="icon-button" id="chat-close" type="button" title="Close" aria-label="Close"></button>
+            </header>
+            <p class="runtime-note" id="runtime-note" hidden></p>
+            <div class="messages" id="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
+            <section class="held" id="held" aria-label="Waiting for you" hidden>
+              <h3 class="decided-head">Waiting for you</h3>
+              <div class="cards" id="held-cards"></div>
+              <p class="error-line" id="held-error" role="alert" hidden></p>
+            </section>
+            <div class="status-line" id="chat-status" aria-live="polite" hidden>
+              <span class="pulse" aria-hidden="true"></span><span id="chat-status-text"></span>
+            </div>
+            <form class="composer" id="composer">
+              <label class="visually-hidden" for="chat-input" id="chat-input-label">Message</label>
+              <textarea id="chat-input" rows="2" placeholder="Ask the agent…" autocomplete="off"></textarea>
+              <button class="send" id="chat-send" type="submit" title="Send (Enter)" aria-label="Send"></button>
+              <button class="send stop" id="chat-stop" type="button" title="Stop" aria-label="Stop" hidden></button>
+            </form>
+          </section>
+        </aside>
+        <!-- The first time: what is where, a step at a time (tour.ts). -->
+        <div class="tour" id="tour" role="dialog" aria-labelledby="tour-title" hidden></div>
       </section>
 
-      <!-- One app or the chat alone, filling the page, or a split of them (stage.ts). -->
-      <main class="stage" id="stage" hidden>
-        <section class="pane" id="pane-chat" aria-label="Chat">
-          <header class="pane-head">
-            <h2 id="chat-title">Chat</h2>
-            <div class="segmented" id="runtime-picker" role="radiogroup" aria-label="Agent"></div>
-            <button class="icon-button" id="chat-new" type="button" title="New conversation" aria-label="New conversation"></button>
-          </header>
-          <p class="runtime-note" id="runtime-note" hidden></p>
-          <div class="messages" id="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
-          <section class="held" id="held" aria-label="Waiting for you" hidden>
-            <h3 class="decided-head">Waiting for you</h3>
-            <div class="cards" id="held-cards"></div>
-            <p class="error-line" id="held-error" role="alert" hidden></p>
-          </section>
-          <div class="status-line" id="chat-status" aria-live="polite" hidden>
-            <span class="pulse" aria-hidden="true"></span><span id="chat-status-text"></span>
-          </div>
-          <form class="composer" id="composer">
-            <label class="visually-hidden" for="chat-input" id="chat-input-label">Message</label>
-            <textarea id="chat-input" rows="2" placeholder="Ask the agent…" autocomplete="off"></textarea>
-            <button class="send" id="chat-send" type="submit" title="Send (Enter)" aria-label="Send"></button>
-            <button class="send stop" id="chat-stop" type="button" title="Stop" aria-label="Stop" hidden></button>
-          </form>
-        </section>
-      </main>
+      <!-- One app (or its maker) filling the page, or apps side by side (stage.ts). -->
+      <main class="stage" id="stage" hidden></main>
 
       <!-- A new app: its name first, then its maker, where the person's own agent makes it. -->
       <dialog class="make-dialog" id="make-dialog" aria-labelledby="make-title">
@@ -91,6 +103,23 @@
           </div>
         </form>
       </dialog>
+
+      <dialog class="make-dialog" id="view-dialog" aria-labelledby="view-title">
+        <form id="view-form">
+          <h2 id="view-title">Save these apps together</h2>
+          <p class="muted small" id="view-help"></p>
+          <label for="view-name" id="view-name-label">Name</label>
+          <input type="text" id="view-name" maxlength="60" autocomplete="off" required />
+          <p class="error-line" id="view-error" role="alert" hidden></p>
+          <div class="dialog-actions">
+            <button type="button" class="button" id="view-cancel">Cancel</button>
+            <button type="submit" class="button primary" id="view-save">Save</button>
+          </div>
+        </form>
+      </dialog>
+
+      <!-- Adding a device: the apps it reaches, then its one-time code; or changing a device's apps (remote.ts). -->
+      <dialog class="make-dialog device-dialog" id="device-dialog" aria-labelledby="device-dialog-title"></dialog>
 
       <section class="settings" id="settings" aria-labelledby="settings-title" hidden>
         <header class="bar">
@@ -115,28 +144,42 @@
             </form>
             <p class="error-line" id="name-error" role="alert" hidden></p>
           </section>
-          <section class="settings-block" aria-labelledby="split-title">
-            <header class="settings-head"><h2 id="split-title">Split screen</h2></header>
-            <label class="switch-row">
-              <input type="checkbox" id="split-on" />
-              <span>
-                <strong id="split-label">Show apps side by side</strong>
-                <span class="muted" id="split-help"></span>
-              </span>
-            </label>
+          <section class="settings-block" aria-labelledby="tour-again-title">
+            <header class="settings-head"><h2 id="tour-again-title">Getting started</h2></header>
+            <div class="name-row">
+              <span class="muted" id="tour-again-help">A short tour of what is where.</span>
+              <span><button type="button" class="button" id="tour-again">Show the tour</button></span>
+            </div>
           </section>
           <section class="settings-block" aria-labelledby="remote-title">
-            <header class="settings-head"><h2 id="remote-title">Remote devices</h2></header>
-            <label class="switch-row" id="remote-master" hidden>
-              <input type="checkbox" id="remote-on" />
-              <span>
-                <strong id="remote-on-label">Let other devices reach this computer</strong>
-                <span class="muted" id="remote-status"></span>
-              </span>
-            </label>
-            <p class="muted" id="remote-help"></p>
-            <ul class="remote-apps" id="remote-apps"></ul>
-            <p class="error-line" id="remote-error" role="alert" hidden></p>
+            <header class="settings-head"><h2 id="remote-title">Other devices</h2></header>
+            <div class="settings-stack">
+              <label class="switch-row" id="remote-direct-row" hidden>
+                <input type="checkbox" role="switch" id="remote-direct" />
+                <span>
+                  <strong id="remote-direct-label">Directly: devices on this network or your VPN</strong>
+                  <span class="muted" id="remote-direct-status"></span>
+                </span>
+              </label>
+              <label class="switch-row" id="remote-master" hidden>
+                <input type="checkbox" role="switch" id="remote-on" />
+                <span>
+                  <strong id="remote-on-label">Through the WebApps hub: devices anywhere</strong>
+                  <span class="muted" id="remote-status"></span>
+                </span>
+              </label>
+              <!-- The devices paired, each with the apps it reaches; and adding one (remote.ts). -->
+              <div class="devices-card" id="remote-devices-card" hidden>
+                <div class="devices-head">
+                  <strong id="remote-devices-title">Devices</strong>
+                  <button type="button" class="button" id="remote-add">Add device</button>
+                </div>
+                <ul class="remote-devices" id="remote-devices"></ul>
+              </div>
+              <!-- AI chats in a browser (Claude, ChatGPT) that work with the apps here, as a connector (remote.ts). -->
+              <div class="remote-ai" id="remote-ai" hidden></div>
+              <p class="error-line" id="remote-error" role="alert" hidden></p>
+            </div>
           </section>
           <section class="settings-block" aria-labelledby="activity-title">
             <header class="settings-head">

@@ -182,6 +182,9 @@ func TestMakerTurn(t *testing.T) {
 	if got := strings.TrimSpace(waitFile(t, filepath.Join(out, "cwd"))); got != want {
 		t.Fatalf("it works in %s, not the app's folder %s", got, want)
 	}
+	if got := waitFile(t, filepath.Join(out, "instructions")); got != appRule {
+		t.Fatalf("instructions: %q", got)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>Demo</h1>"), 0o600); err != nil {
 		t.Fatal(err)
 	}

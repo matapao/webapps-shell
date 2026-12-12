@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -56,16 +57,29 @@ func (s *appState) put(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "the document must be JSON, at most 64 MiB"})
 		return
 	}
+	rev, status, err := s.write(b, r.Header.Get("If-Match"))
+	if err != nil {
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return
+	}
+	w.Header().Set("ETag", rev)
+	w.WriteHeader(204)
+}
+
+// errStale is a save over a revision that is no longer the document's.
+var errStale = errors.New("the document changed since that revision")
+
+// write saves b, JSON, over the revision ifMatch, and says the new revision;
+// or the status that says why not (412: another save came first).
+func (s *appState) write(b []byte, ifMatch string) (string, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, rev, err := s.read()
 	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
-		return
+		return "", 500, err
 	}
-	if r.Header.Get("If-Match") != rev {
-		writeJSON(w, 412, map[string]any{"error": "the document changed since that revision"})
-		return
+	if ifMatch != rev {
+		return "", 412, errStale
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(s.file), ".state-*")
 	if err == nil {
@@ -81,10 +95,11 @@ func (s *appState) put(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
-		return
+		return "", 500, err
 	}
-	_, rev, _ = s.read()
-	w.Header().Set("ETag", rev)
-	w.WriteHeader(204)
+	_, rev, err = s.read()
+	if err != nil {
+		return "", 500, err
+	}
+	return rev, 204, nil
 }

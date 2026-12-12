@@ -236,7 +236,7 @@ func TestGateway(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() {
-		_ = Gateway(ctx, pub, gwc, map[string]string{fixed: "h3h3h3h3"})
+		_ = Gateway(ctx, pub, gwc, GatewayConf{Routes: map[string]string{fixed: "h3h3h3h3"}})
 	}()
 	get := func(name string) (string, error) {
 		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{

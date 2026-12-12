@@ -2,6 +2,7 @@
 // message a turn (POST /shell/turns, read as a stream): the assistant's, and each app's maker's. Claude Code's own
 // permission questions come as calls of the turn's "permission" function, asked here and answered with the
 // person's word; the page's own functions (what the assistant may do in this window) are answered by the page.
+import { viewFrame } from "./appview.js";
 import { w } from "./words.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, stream, text } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
@@ -235,7 +236,11 @@ export class Conversation {
         if (!this.state.messages.length)
             list.append(this.o.empty());
         for (const m of this.state.messages) {
-            const names = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "" };
+            if (m.role === "view" && m.view) {
+                list.append(h("div", { class: "msg view" }, h("div", { class: "msg-meta" }, h("span", { text: m.text }), timeEl(m.at)), viewFrame(m.view, (said) => this.say(said))));
+                continue;
+            }
+            const names = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "", view: "" };
             const who = names[m.role] ?? "";
             list.append(h("div", { class: "msg " + m.role }, who || m.at ? h("div", { class: "msg-meta" }, who ? h("span", { text: who }) : null, m.at ? timeEl(m.at) : null) : null, h("div", { class: "msg-text", text: m.text })));
         }
@@ -291,6 +296,15 @@ export class Conversation {
         this.updateComposer();
     }
     // ------------------------------------------------------------- turns ---
+    /** What a view says in the chat, as the person: sent, unless a turn runs now; then it waits in the composer. */
+    say(said) {
+        this.els.input.value = said;
+        this.autosize();
+        if (!this.busy)
+            void this.send();
+        else
+            this.updateComposer();
+    }
     async send() {
         const input = this.els.input;
         const prompt = input.value.trim();
@@ -307,6 +321,9 @@ export class Conversation {
             body.session = session;
         if (this.o.functions?.length)
             body.functions = this.o.functions.map(({ name, description, input }) => ({ name, description, input }));
+        const tools = this.o.tools?.() ?? [];
+        if (tools.length)
+            body.tools = tools.map((name) => ({ name, mode: "ask" }));
         this.state.running = { turn: "", lastId: "", runtime };
         this.save();
         await this.follow((signal, onEvent) => stream("/shell/turns", { body, signal, onEvent }));
@@ -341,6 +358,11 @@ export class Conversation {
                 case "tool":
                     if (text(d.name))
                         this.status(w("used", text(d.name)));
+                    if (isRecord(d.view) && typeof d.view.html === "string") {
+                        const view = { tool: text(d.name), title: text(d.view.title), html: d.view.html,
+                            input: isRecord(d.arguments) ? d.arguments : {}, result: d.result };
+                        this.add("view", view.title || view.tool, { runtime: running.runtime, view });
+                    }
                     break;
                 case "ask":
                     if (d.state === "started")
@@ -499,5 +521,5 @@ export function setupChat(opts) {
         input: $("chat-input", HTMLTextAreaElement),
         send: $("chat-send", HTMLButtonElement),
         stop: $("chat-stop", HTMLButtonElement),
-    }, { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(opts.device === true), isStopped: opts.isStopped, functions: opts.functions });
+    }, { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(opts.device === true), isStopped: opts.isStopped, functions: opts.functions, ...(opts.tools ? { tools: opts.tools } : {}) });
 }

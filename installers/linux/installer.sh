@@ -19,6 +19,8 @@ BIN_DIR="$HOME/.local/bin"
 LINK="$BIN_DIR/webapps-shell"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP="$APPS_DIR/webapps-shell.desktop"
+MIME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mime"
+MIME="$MIME_DIR/packages/webapps-shell.xml"
 DATA="${XDG_CONFIG_HOME:-$HOME/.config}/webapps-shell"
 
 YES=0
@@ -84,7 +86,8 @@ do_uninstall() {
 	echo "It stops $NAME first if it is running. Your data in $DATA, with its apps, is kept."
 	confirm "Remove $NAME?" || { echo "Nothing removed."; exit 1; }
 	pkill -u "$(id -u)" -x webapps-shell 2>/dev/null || true
-	rm -f "$DESKTOP"
+	rm -f "$DESKTOP" "$MIME"
+	if command -v update-mime-database >/dev/null; then update-mime-database "$MIME_DIR" >/dev/null 2>&1 || true; fi
 	if [ -L "$LINK" ]; then rm -f "$LINK"; fi
 	rm -rf "$DIR/apps"
 	rm -f "$DIR/webapps-shell" "$DIR/icon.png" "$DIR/uninstall.sh"
@@ -117,6 +120,8 @@ do_install() {
 	echo "  $LINK   a link to it, to run it as \"webapps-shell\""
 	echo "  $DESKTOP"
 	echo "                        the menu entry, which runs \"webapps-shell $OPEN\""
+	echo "  $MIME"
+	echo "                        .webapp files, which open with it, as webapps: links do"
 
 	step "3. Confirm"
 	confirm "Install $NAME?" || { echo "Nothing installed."; exit 1; }
@@ -145,12 +150,30 @@ Type=Application
 Version=1.0
 Name=$NAME
 Comment=$NAME, in your browser
-Exec=$(desktop_quote "$DIR/webapps-shell") $OPEN
+Exec=$(desktop_quote "$DIR/webapps-shell") $OPEN %u
 Icon=$DIR/icon.png
 Terminal=false
 Categories=Utility;
+MimeType=application/x-webapp;x-scheme-handler/webapps;
 EOF_DESKTOP
 	echo "  menu     $DESKTOP"
+	# A .webapp file (an app's package) and a webapps: link (an app to install, on a site) open with WebApps.
+	mkdir -p "$MIME_DIR/packages"
+	cat >"$MIME" <<'EOF_MIME'
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-webapp">
+    <comment>WebApps app</comment>
+    <glob pattern="*.webapp"/>
+  </mime-type>
+</mime-info>
+EOF_MIME
+	if command -v update-mime-database >/dev/null; then update-mime-database "$MIME_DIR" >/dev/null 2>&1 || true; fi
+	if command -v xdg-mime >/dev/null; then
+		xdg-mime default webapps-shell.desktop application/x-webapp x-scheme-handler/webapps 2>/dev/null || true
+	fi
+	if command -v update-desktop-database >/dev/null; then update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true; fi
+	echo "  opens    .webapp files and webapps: links"
 
 	step "5. Done"
 	echo "$NAME is installed. Open it from your applications menu, or run: webapps-shell open"

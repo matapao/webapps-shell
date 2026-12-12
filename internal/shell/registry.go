@@ -6,6 +6,13 @@ package shell
 // inbox like any other discovery). The registry is kept in the data folder
 // with the secrets it was given; a secret is written and used, never read
 // back. A connection that is off has no client and no nodes in the graph.
+//
+// A connection is its owner's: the app that registered it, or the person's
+// own (yours), added in Settings, by the Assistant or from what their Claude
+// Code or Codex reaches (connectors.go). The person lets other apps use it on
+// their behalf (Apps): a turn of one of those apps may be given its tools,
+// and what it sends waits for the person, as the app's own rule for a tool is
+// for its own tools alone.
 
 import (
 	"cmp"
@@ -17,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -48,7 +56,15 @@ type connection struct {
 	SignInError string    `json:"-"`
 	// Names: what its tools' names begin with, chosen once (named).
 	Names string `json:"names,omitempty"`
+	// Apps: the other apps the person lets use it on their behalf.
+	Apps []string `json:"apps,omitempty"`
+	// From: where one of the person's own came from: "" added in Settings,
+	// assistant, claude-code or codex.
+	From string `json:"from,omitempty"`
 }
+
+// yours owns the person's own connections: no app's id begins with "_".
+const yours = "_you"
 
 // fill puts the connection's inputs in a value; ok is false while one it
 // names has none.
@@ -263,8 +279,12 @@ func (r *registry) place(c *connection) error {
 		g.RemoveClient(cl.Name)
 		return err
 	}
-	// The person added it in the app: its tools come in with no one asked,
-	// unless the shell finds something in the list to ask about.
+	// The person added it, in the app or in Settings: its tools come in with
+	// no one asked, unless the shell finds something in the list to ask about.
+	if c.App == yours {
+		startDiscovery(r.srv, g, n, "", "you (your connector "+c.ID+")", "you", true)
+		return nil
+	}
 	startDiscovery(r.srv, g, n, c.App, c.App+" (its connection "+c.ID+")", c.App, true)
 	return nil
 }
@@ -299,11 +319,13 @@ type connView struct {
 	SigningIn   bool            `json:"signingIn,omitempty"`
 	SignInError string          `json:"signInError,omitempty"`
 	Meta        json.RawMessage `json:"meta,omitempty"`
+	From        string          `json:"from,omitempty"`
+	Apps        []string        `json:"apps,omitempty"` // the person's view: the other apps that may use it
 }
 
 func (r *registry) view(c *connection) connView {
 	v := connView{App: c.App, ID: c.ID, Kind: c.Kind, Title: c.Title, URL: c.URL, BaseURL: c.BaseURL, Headers: []string{},
-		Enabled: c.Enabled, Revision: c.Revision, Tools: []connTool{}, Filled: []string{}, Meta: c.Meta}
+		Enabled: c.Enabled, Revision: c.Revision, Tools: []connTool{}, Filled: []string{}, Meta: c.Meta, From: c.From}
 	for k := range c.Inputs {
 		v.Filled = append(v.Filled, k)
 	}
@@ -345,6 +367,66 @@ func (r *registry) List(app string) []connView {
 	return out
 }
 
+// Shared is what the person lets app use of others' connections: each as an
+// app sees it, without its owner's notes.
+func (r *registry) Shared(app string) []connView {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := []connView{}
+	for _, c := range r.sorted() {
+		if c.App != app && slices.Contains(c.Apps, app) {
+			v := r.view(c)
+			v.Meta = nil
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// All is every connection, as the person sees them: which other apps may
+// use each too.
+func (r *registry) All() []connView {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := []connView{}
+	for _, c := range r.sorted() {
+		v := r.view(c)
+		v.Apps = append([]string{}, c.Apps...)
+		out = append(out, v)
+	}
+	return out
+}
+
+// Lets says whether the connection of graph client name lets app use it on
+// the person's behalf.
+func (r *registry) Lets(client, app string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[client]
+	return c != nil && app != "" && slices.Contains(c.Apps, app)
+}
+
+// SetApps is the other apps the person lets use owner's connection id.
+func (r *registry) SetApps(owner, id string, apps []string) (connView, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[owner+"."+id]
+	if c == nil {
+		return connView{}, errNotFound
+	}
+	c.Apps = []string{}
+	for _, a := range apps {
+		if a != owner && !slices.Contains(c.Apps, a) {
+			c.Apps = append(c.Apps, a)
+		}
+	}
+	sort.Strings(c.Apps)
+	c.Revision++
+	v := r.view(c)
+	v.Apps = append([]string{}, c.Apps...)
+	return v, r.save()
+}
+
 // Put adds a connection, or replaces the app's own of that id, its inputs
 // kept: off until the app turns it on, unless it says it is on.
 func (r *registry) Put(c *connection) (connView, error) {
@@ -354,7 +436,10 @@ func (r *registry) Put(c *connection) (connView, error) {
 		return connView{}, fmt.Errorf("a connection needs an app and an id")
 	}
 	if old := r.conns[c.client()]; old != nil {
-		c.Revision, c.Names = old.Revision+1, old.Names
+		c.Revision, c.Names, c.Apps = old.Revision+1, old.Names, old.Apps
+		if c.From == "" {
+			c.From = old.From
+		}
 		// An API described anew at the same address keeps the values it was
 		// given, and its sign-in while it signs in alike: secrets go only
 		// where they were given for.
@@ -456,13 +541,14 @@ func (r *registry) Change(app, id, action string, headers map[string]string, met
 
 var errNotFound = fmt.Errorf("no such connection")
 
-// registryRoutes: GET /shell/connections?app=A, POST /shell/connections (a
+// registryRoutes: GET /shell/connections?app=A (its own, and those the person
+// lets it use: shared), POST /shell/connections (a
 // Connection), POST /shell/connections/{app}/{id}/{action}.
 func (s *shell) registryRoutes(mux *http.ServeMux) {
 	r := s.registry
 	mux.HandleFunc("GET /shell/connections", s.guard(func(w http.ResponseWriter, req *http.Request) {
 		if app := req.URL.Query().Get("app"); mine(w, req, app) {
-			writeJSON(w, 200, map[string]any{"connections": r.List(app)})
+			writeJSON(w, 200, map[string]any{"connections": r.List(app), "shared": r.Shared(app)})
 		}
 	}))
 	mux.HandleFunc("POST /shell/connections", s.guard(func(w http.ResponseWriter, req *http.Request) {

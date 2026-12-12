@@ -43,7 +43,9 @@ func TestDeviceSeat(t *testing.T) {
 	// The computer's own: none of it, and nothing of changing apps.
 	for _, c := range [][2]string{{"PUT", "/shell/name"}, {"GET", "/shell/remote"}, {"POST", "/shell/remote/code"},
 		{"GET", "/shell/settings"}, {"GET", "/boxes"}, {"GET", "/shell/activity"}, {"GET", "/shell/runtimes"},
-		{"POST", "/shell/turns"}, {"POST", "/shell/apps/new"}, {"PUT", "/shell/apps/demo/lock"}, {"GET", "/shell/apps/demo/revisions"}} {
+		{"POST", "/shell/turns"}, {"POST", "/shell/apps/new"}, {"PUT", "/shell/apps/demo/lock"}, {"GET", "/shell/apps/demo/revisions"},
+		{"GET", "/shell/catalogue"}, {"POST", "/shell/offers"}, {"GET", "/shell/updates"}, {"GET", "/shell/apps/demo/package"},
+		{"GET", "/shell/connectors"}, {"GET", "/shell/connectors/found"}, {"POST", "/shell/connectors"}, {"POST", "/shell/connectors/_you/x/apps"}} {
 		if st, _, _ := r.home(c[0], c[1], `{}`, seat); st != 404 {
 			t.Fatalf("%s %s from a device: %d", c[0], c[1], st)
 		}

@@ -495,8 +495,13 @@ func swapIn(tmp, dest string) error {
 // lock, the app it is a copy of, and the folder it is also kept in (storage.go).
 type appMeta struct {
 	Locked  bool   `json:"locked,omitempty"`
+	Maker   bool   `json:"maker,omitempty"` // locked by its maker (seal.go)
 	CopyOf  string `json:"copyOf,omitempty"`
 	Storage string `json:"storage,omitempty"`
+	// Source: where it was installed from (catalogue.go), to offer what comes after it there.
+	Source *source `json:"source,omitempty"`
+	// Shares: the other apps the person lets use what it offers (offers.go).
+	Shares []string `json:"shares,omitempty"`
 }
 
 var metaMu sync.Mutex
@@ -525,7 +530,7 @@ func setMeta(data, id string, change func(*appMeta)) error {
 	all := readMeta(data)
 	m := all[id]
 	change(&m)
-	if m == (appMeta{}) {
+	if b, _ := json.Marshal(m); string(b) == "{}" {
 		delete(all, id)
 	} else {
 		all[id] = m

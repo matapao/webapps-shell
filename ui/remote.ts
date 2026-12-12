@@ -32,6 +32,8 @@ interface Device {
 interface RemoteApp {
   id: string;
   name: string;
+  /** It offers agents tools. */
+  offers?: boolean;
 }
 
 /** An AI chat in a browser (Claude, ChatGPT) the person added: it works with the apps here as a connector. */
@@ -45,11 +47,15 @@ interface Assistant {
   /** It asked before it was approved: the chat shows the person its code. */
   asked?: boolean;
   approved: boolean;
+  /** The apps whose tools it may use. */
+  apps?: string[];
 }
 
 interface Remote {
   /** Joined to a hub: the relay can be on. */
   joined: boolean;
+  /** Not joined, and turning the switch on joins the hub by itself. */
+  canJoin?: boolean;
   /** The relay on. */
   on?: boolean;
   /** Devices reach this computer directly. Absent: the shell has no devices at all. */
@@ -106,7 +112,21 @@ function decideAssistant(a: Assistant): HTMLElement {
   );
 }
 
-function assistantRow(a: Assistant): HTMLElement {
+/** The apps that offer agents tools, each a switch: whether the chat may use them. */
+function chatApps(a: Assistant, apps: RemoteApp[]): HTMLElement | null {
+  const offering = apps.filter((x) => x.offers);
+  if (!a.approved || !offering.length) return null;
+  const on = new Set(a.apps ?? []);
+  return h("div", { class: "conn-use" }, h("span", { class: "muted small", text: w("aiAppsTools") }),
+    h("span", { class: "conn-chips" }, offering.map((x) =>
+      h("button", { type: "button", class: "conn-chip", "aria-pressed": String(on.has(x.id)), text: x.name, onclick: () => {
+        if (on.has(x.id)) on.delete(x.id);
+        else on.add(x.id);
+        void act("/shell/remote/assistants/" + encodeURIComponent(a.id) + "/apps", "POST", { apps: [...on] });
+      } }))));
+}
+
+function assistantRow(a: Assistant, apps: RemoteApp[]): HTMLElement {
   const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
   let status: (Node | string)[];
   if (a.approved) status = a.seen ? [w("aiLastUsed"), " ", timeEl(a.seen)] : [w("aiApproved")];
@@ -120,6 +140,7 @@ function assistantRow(a: Assistant): HTMLElement {
       { class: "remote-device-text" },
       h("strong", { text: a.label, title: a.client ?? "" }),
       h("span", { class: "muted small remote-device-status" }, status),
+      chatApps(a, apps),
     ),
     !a.approved && a.asked
       ? decideAssistant(a)
@@ -174,7 +195,7 @@ function renderAssistants(r: Remote): void {
       h("h3", { text: w("aiTitle") }),
       h("p", { class: "muted small", text: w("aiHelp") }),
       shownAddress,
-      list.length ? h("ul", { class: "remote-devices" }, list.map(assistantRow)) : h("p", { class: "muted small", text: w("aiNone") }),
+      list.length ? h("ul", { class: "remote-devices" }, list.map((a) => assistantRow(a, r.apps ?? []))) : h("p", { class: "muted small", text: w("aiNone") }),
       made
         ? null
         : h("div", { class: "remote-device-actions ai-add" }, label,
@@ -497,11 +518,12 @@ function render(r: Remote): void {
   $("remote-direct", HTMLInputElement).checked = r.direct === true;
   $("remote-direct-status").textContent = r.direct ? w("directOn") : w("directOff");
   // The hub's switch, there to see either way: greyed until it is set up.
-  $("remote-master").hidden = r.direct === undefined && !r.joined;
-  $("remote-master").classList.toggle("disabled", !r.joined);
-  $("remote-on", HTMLInputElement).disabled = !r.joined;
+  const usable = r.joined || r.canJoin === true;
+  $("remote-master").hidden = r.direct === undefined && !usable;
+  $("remote-master").classList.toggle("disabled", !usable);
+  $("remote-on", HTMLInputElement).disabled = !usable;
   $("remote-on", HTMLInputElement).checked = r.on === true;
-  $("remote-status").textContent = !r.joined ? w("remoteNotJoined") : !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteConnected") : w("remoteOffline");
+  $("remote-status").textContent = !r.joined ? w(r.canJoin ? "remoteCanJoin" : "remoteNotJoined") : !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteConnected") : w("remoteOffline");
   const devices = r.devices ?? [];
   $("remote-devices-card").hidden = !present(r);
   $("remote-add", HTMLButtonElement).disabled = !anyWay(r);
@@ -561,7 +583,11 @@ export function setupRemote(): void {
   $("remote-add").textContent = w("remoteAdd");
   $("remote-add").addEventListener("click", addDevice);
   $("device-dialog").addEventListener("close", () => (step = null));
-  $("remote-on").addEventListener("change", (e) => void act("/shell/remote", "PUT", { on: (e.target as HTMLInputElement).checked }));
+  $("remote-on").addEventListener("change", (e) => {
+    const on = (e.target as HTMLInputElement).checked;
+    if (on && !last.joined) $("remote-status").textContent = w("remoteJoining");
+    void act("/shell/remote", "PUT", { on });
+  });
   $("remote-direct").addEventListener("change", (e) => void act("/shell/remote/direct", "PUT", { on: (e.target as HTMLInputElement).checked }));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void listen();

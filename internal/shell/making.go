@@ -134,7 +134,19 @@ func (s *shell) makingRoutes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]any{"error": `the body is {"locked": true | false}`})
 			return
 		}
+		if metaOf(s.data, app.ID).Maker {
+			writeJSON(w, 409, map[string]any{"error": errMakerLocked.Error()})
+			return
+		}
 		if err := setMeta(s.data, app.ID, func(m *appMeta) { m.Locked = *body.Locked }); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		keep := unseal
+		if *body.Locked {
+			keep = seal
+		}
+		if err := keep(s.data, app.ID); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}

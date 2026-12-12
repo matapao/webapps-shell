@@ -20,10 +20,10 @@ type appTool struct {
 	run  func(args map[string]any) *mcp.CallToolResult
 }
 
-// appTools are the shell's own tools: an app installed from a folder, and the
-// apps installed.
+// appTools are the shell's own tools: an app installed from a folder, the apps
+// installed, and the connectors (connectors.go).
 func (s *shell) appTools() []appTool {
-	return []appTool{
+	return append([]appTool{
 		{
 			tool: &mcp.Tool{Name: "install_app", Title: "Install an app",
 				Description: "Install a web app in WebApps from a folder on this computer, or update the one installed with its id. " +
@@ -65,7 +65,7 @@ func (s *shell) appTools() []appTool {
 				return textResult(out)
 			},
 		},
-	}
+	}, s.connectorTools()...)
 }
 
 // addAppTools adds the shell's own tools to an MCP server.
@@ -86,19 +86,12 @@ func (s *shell) installApp(folder string) (AppInfo, error) {
 	if folder == "" || !filepath.IsAbs(folder) {
 		return AppInfo{}, errors.New("the folder must be an absolute path")
 	}
-	if have, err := readApp(folder); err == nil && metaOf(s.data, have.ID).Locked {
-		return have, errLocked
+	if have, err := readApp(folder); err == nil {
+		if err := replaceable(s.data, have.ID, nil); err != nil {
+			return have, err
+		}
 	}
-	app, err := Install(s.data, filepath.Clean(folder))
-	if err != nil {
-		return app, err
-	}
-	s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("Installed %s %s from %s", app.Name, app.Version, folder)})
-	s.storage.changed(app.ID)
-	if err := s.placeApp(app); err != nil {
-		s.note(activity{Kind: "turn", App: app.ID, Text: "Its graph couldn't be added: " + err.Error()})
-	}
-	return app, nil
+	return s.addApp(folder, folder)
 }
 
 // appAPI is what an app's page can use, as app_api tells it.
@@ -112,6 +105,8 @@ reaches only its own document, turns, folders, connections and calls.
 
 app.json
 - id: lowercase letters, digits and dashes. name, version, description. icon: an image file in the folder.
+- editable (optional): false when its maker keeps it as it is: it is installed locked, runs only as it came, and is
+  updated only from where it came.
 - https (optional): [{"name", "method": "GET" | "POST", "url"}]: exact addresses the page may reach, each through
   GET or POST /shell/apps/<id>/https/<name>.
 
@@ -138,7 +133,9 @@ Its folders
   the file), DELETE: the folder gone.
 
 Its connections: services the person's agent uses as tools, whose keys and sign-in WebApps keeps
-- GET /shell/connections?app=<id>: each with its tools' names, which a turn's tools name.
+- GET /shell/connections?app=<id>: {connections: its own, shared: the person's own and other apps' they let it use on
+  their behalf}, each with its tools' names, which a turn's tools name. What a turn sends with a shared one waits for
+  the person, whatever the app's own rule for it.
 - POST /shell/connections {"app", "id", "kind": "mcp", "url", "title"?}: an MCP server.
 - POST /shell/connections/<id>/<connection>/<action>: enable, disable, remove, signin (gives the address to open),
   headers {"headers"}, inputs {"inputs"}.

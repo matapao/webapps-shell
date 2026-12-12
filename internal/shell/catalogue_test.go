@@ -1,0 +1,311 @@
+package shell
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// zipOf is a package of files, by name.
+func zipOf(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	zw := zip.NewWriter(&b)
+	for name, body := range files {
+		f, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.Write([]byte(body))
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// site is a site on 127.0.0.1 that offers apps: a catalogue, their packages,
+// and a page of its own.
+type site struct {
+	*httptest.Server
+	mu       sync.Mutex
+	pkgs     map[string][]byte // by path
+	cat      map[string]any
+	wrongSum bool
+}
+
+func newSite(t *testing.T) *site {
+	t.Helper()
+	s := &site{pkgs: map[string][]byte{}}
+	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		switch {
+		case r.URL.Path == wellKnown:
+			writeJSON(w, 200, s.cat)
+		case r.URL.Path == "/about":
+			_, _ = w.Write([]byte("<!doctype html><p>our apps</p>"))
+		case s.pkgs[r.URL.Path] != nil:
+			_, _ = w.Write(s.pkgs[r.URL.Path])
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// offer puts two apps in the catalogue, at these versions.
+func (s *site) offer(t *testing.T, notes, timer string) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	apps := []any{}
+	for id, v := range map[string]string{"notes": notes, "timer": timer} {
+		pkg := zipOf(t, map[string]string{
+			id + "/app.json":   `{"id":"` + id + `","name":"` + strings.ToUpper(id[:1]) + id[1:] + `","version":"` + v + `","icon":"icon.svg","https":[{"name":"time","method":"GET","url":"https://time.example.test/now"}]}`,
+			id + "/index.html": "<p>" + id + " " + v + "</p>",
+			id + "/icon.svg":   "<svg/>",
+		})
+		s.pkgs["/pkg/"+id+".webapp"] = pkg
+		sum := sha256.Sum256(pkg)
+		if s.wrongSum {
+			sum[0]++
+		}
+		apps = append(apps, map[string]any{"id": id, "name": id, "version": v, "package": "/pkg/" + id + ".webapp",
+			"sha256": hex.EncodeToString(sum[:])})
+	}
+	s.cat = map[string]any{"name": "A site", "apps": apps}
+}
+
+var asJSON = map[string]string{"Content-Type": "application/json"}
+
+type offerReply struct {
+	Offer     *offer     `json:"offer"`
+	Catalogue *catalogue `json:"catalogue"`
+	Error     string     `json:"error"`
+}
+
+func (e *shellEnv) offer(t *testing.T, body string, h map[string]string) (int, offerReply) {
+	t.Helper()
+	res, b := e.do("POST", "/shell/offers", body, h)
+	var got offerReply
+	_ = json.Unmarshal([]byte(b), &got)
+	return res.StatusCode, got
+}
+
+// An app from a site: any page of it leads to its catalogue, an app chosen
+// there is offered with what it may reach, and installed only at the person's
+// word, remembering where it came from; a newer one there is its update, and
+// the old one stays in its versions.
+func TestCatalogueInstall(t *testing.T) {
+	e := newShell(t)
+	s := newSite(t)
+	s.offer(t, "1.0.0", "2.0.0")
+	e.s.catalogue = s.URL + wellKnown
+
+	st, got := e.offer(t, `{"from":"`+s.URL+`/about"}`, asJSON)
+	if st != 200 || got.Catalogue == nil || len(got.Catalogue.Apps) != 2 || got.Catalogue.From != s.URL+wellKnown {
+		t.Fatalf("a page of the site: %d %+v", st, got)
+	}
+	st, got = e.offer(t, `{"from":"webapps://install?from=`+s.URL+wellKnown+`&id=notes"}`, asJSON)
+	if st != 200 || got.Offer == nil || got.Offer.App.ID != "notes" || got.Offer.Installed != nil ||
+		!strings.HasPrefix(got.Offer.Icon, "data:image/svg+xml;base64,") || len(got.Offer.Reaches) != 1 ||
+		got.Offer.Site != strings.TrimPrefix(s.URL, "http://") {
+		t.Fatalf("a webapps: link: %d %+v", st, got)
+	}
+	if _, ok := e.s.installed("notes"); ok {
+		t.Fatal("installed before the person's word")
+	}
+	res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON)
+	if res.StatusCode != 200 || !strings.Contains(b, `"id":"notes"`) {
+		t.Fatalf("install: %d %s", res.StatusCode, b)
+	}
+	if src := metaOf(e.data, "notes").Source; src == nil || *src != (source{From: s.URL + wellKnown, ID: "notes"}) {
+		t.Fatalf("where it came from: %+v", src)
+	}
+	if res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON); res.StatusCode != 404 {
+		t.Fatal("an offer installed twice")
+	}
+	if left, _ := os.ReadDir(filepath.Join(e.data, "offers")); len(left) != 0 {
+		t.Fatalf("offers left behind: %v", left)
+	}
+
+	res, b = e.do("GET", "/shell/catalogue", "", nil)
+	var c catalogue
+	_ = json.Unmarshal([]byte(b), &c)
+	if res.StatusCode != 200 || len(c.Apps) != 2 {
+		t.Fatalf("the catalogue: %d %s", res.StatusCode, b)
+	}
+	for _, l := range c.Apps {
+		if l.ID == "notes" && (!l.Installed || l.Have != "1.0.0" || !l.Here) || l.ID == "timer" && l.Installed {
+			t.Fatalf("what the shell has of it: %+v", l)
+		}
+	}
+
+	s.offer(t, "1.1.0", "2.0.0")
+	res, b = e.do("GET", "/shell/updates", "", nil)
+	if res.StatusCode != 200 || !strings.Contains(b, `"id":"notes"`) || !strings.Contains(b, `"version":"1.1.0"`) {
+		t.Fatalf("updates: %d %s", res.StatusCode, b)
+	}
+	_, got = e.offer(t, `{"from":"`+s.URL+wellKnown+`","id":"notes"}`, asJSON)
+	if got.Offer == nil || got.Offer.Installed == nil || !got.Offer.Installed.Same || got.Offer.Installed.Version != "1.0.0" {
+		t.Fatalf("the update's offer: %+v", got)
+	}
+	if res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON); res.StatusCode != 200 {
+		t.Fatalf("update: %d", res.StatusCode)
+	}
+	if a, _ := e.s.installed("notes"); a.Version != "1.1.0" {
+		t.Fatalf("after the update: %+v", a)
+	}
+	revs, err := revisions(e.data, "notes", 10)
+	if err != nil || len(revs) < 2 {
+		t.Fatalf("the version before kept: %v %v", revs, err)
+	}
+	if res, b := e.do("GET", "/shell/updates", "", nil); res.StatusCode != 200 || strings.Contains(b, `"notes"`) {
+		t.Fatalf("updates after it: %s", b)
+	}
+}
+
+// A package file, shared: installed beside the app with its id, or in its
+// place; a locked app is never replaced; and an app shared is a package that
+// installs as it was.
+func TestCataloguePackageFile(t *testing.T) {
+	e := newShell(t)
+	res, pkg := e.do("GET", "/shell/apps/demo/package", "", nil)
+	if res.StatusCode != 200 || !strings.Contains(res.Header.Get("Content-Disposition"), `filename=demo-1.0.0.webapp`) {
+		t.Fatalf("share: %d %v", res.StatusCode, res.Header)
+	}
+	if res, _ := e.do("GET", "/shell/apps/demo/package", "", e.as("demo", nil)); res.StatusCode != 404 {
+		t.Fatalf("an app's page shared one: %d", res.StatusCode)
+	}
+
+	st, got := e.offer(t, pkg, map[string]string{"Content-Type": "application/octet-stream"})
+	if st != 200 || got.Offer == nil || got.Offer.App.ID != "demo" || got.Offer.Installed == nil || got.Offer.Installed.Same ||
+		got.Offer.Site != "" {
+		t.Fatalf("the file: %d %+v", st, got)
+	}
+	if res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":true}`, asJSON); res.StatusCode != 200 || !strings.Contains(b, `"id":"demo-2"`) {
+		t.Fatalf("kept both: %d %s", res.StatusCode, b)
+	}
+	b, err := os.ReadFile(filepath.Join(e.data, "apps", "demo-2", "index.html"))
+	if err != nil || string(b) != "<p>demo</p>" {
+		t.Fatalf("its page: %q %v", b, err)
+	}
+	if metaOf(e.data, "demo-2").Source != nil {
+		t.Fatal("a file has no place to update from")
+	}
+
+	if err := setMeta(e.data, "demo", func(m *appMeta) { m.Locked = true }); err != nil {
+		t.Fatal(err)
+	}
+	_, got = e.offer(t, pkg, nil)
+	if got.Offer == nil || !got.Offer.Installed.Locked {
+		t.Fatalf("over a locked app: %+v", got)
+	}
+	if res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON); res.StatusCode != 409 {
+		t.Fatalf("replaced a locked app: %d", res.StatusCode)
+	}
+	if res, _ := e.do("DELETE", "/shell/offers/"+got.Offer.ID, "", nil); res.StatusCode != 204 {
+		t.Fatalf("set aside: %d", res.StatusCode)
+	}
+
+	for name, bad := range map[string]string{
+		"not a zip":       "hello",
+		"no app.json":     string(zipOf(t, map[string]string{"index.html": "x"})),
+		"outside":         string(zipOf(t, map[string]string{"app.json": `{"id":"evil"}`, "../escape.txt": "x"})),
+		"WebApps' own id": string(zipOf(t, map[string]string{"app.json": `{"id":"shell"}`})),
+	} {
+		if st, got := e.offer(t, bad, nil); st != 400 || got.Error == "" {
+			t.Fatalf("%s: %d %+v", name, st, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(e.data, "offers", "escape.txt")); err == nil {
+		t.Fatal("a file outside its folder was written")
+	}
+	if st, _ := e.offer(t, string(zipOf(t, map[string]string{"app.json": `{"id":"x"}`})), e.as("demo", nil)); st != 404 {
+		t.Fatalf("an app's page made an offer: %d", st)
+	}
+}
+
+// What leads nowhere fails before anything is unpacked: an address that isn't
+// https, a package other than its catalogue lists, an app it doesn't offer.
+func TestCatalogueRefuses(t *testing.T) {
+	e := newShell(t)
+	s := newSite(t)
+	s.wrongSum = true
+	s.offer(t, "1.0.0", "1.0.0")
+	for _, from := range []string{"http://example.test/app.webapp", "ftp://example.test/x", "", s.URL + "/nothing-here"} {
+		if st, got := e.offer(t, `{"from":"`+from+`"}`, asJSON); st != 400 || got.Error == "" {
+			t.Fatalf("%q: %d %+v", from, st, got)
+		}
+	}
+	if st, got := e.offer(t, `{"from":"`+s.URL+wellKnown+`","id":"notes"}`, asJSON); st != 400 || !strings.Contains(got.Error, "SHA-256") {
+		t.Fatalf("a package other than listed: %d %+v", st, got)
+	}
+	if st, got := e.offer(t, `{"from":"`+s.URL+wellKnown+`","id":"nope"}`, asJSON); st != 400 || !strings.Contains(got.Error, "no app") {
+		t.Fatalf("an app not offered: %d %+v", st, got)
+	}
+}
+
+// The command line installs a package file, or an address, as the person
+// typed it.
+func TestInstallFrom(t *testing.T) {
+	s := newSite(t)
+	s.offer(t, "1.0.0", "3.0.0")
+	data := t.TempDir()
+	if _, err := InstallFrom(t.Context(), data, s.URL+wellKnown, ""); err == nil || !strings.Contains(err.Error(), "-id") {
+		t.Fatalf("a catalogue of two, none named: %v", err)
+	}
+	app, err := InstallFrom(t.Context(), data, s.URL+wellKnown, "timer")
+	if err != nil || app.ID != "timer" || app.Version != "3.0.0" || metaOf(data, "timer").Source == nil {
+		t.Fatalf("from the catalogue: %+v %v", app, err)
+	}
+	file := filepath.Join(t.TempDir(), "notes.webapp")
+	if err := os.WriteFile(file, s.pkgs["/pkg/notes.webapp"], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if app, err := InstallFrom(t.Context(), data, file, ""); err != nil || app.ID != "notes" {
+		t.Fatalf("a package file: %+v %v", app, err)
+	}
+}
+
+// A public shell offers its public apps to install: its catalogue, at the
+// home and at an app's name, and their packages, as they are; never an app
+// that isn't public.
+func TestPublicCatalogue(t *testing.T) {
+	r := newRemote(t)
+	st, b, h := r.fetch("GET", homeName, wellKnown)
+	var c catalogue
+	_ = json.Unmarshal([]byte(b), &c)
+	if st != 200 || h.Get("Access-Control-Allow-Origin") != "*" || len(c.Apps) != 1 || c.Apps[0].ID != "other" ||
+		c.Apps[0].Package != "https://"+homeName+packagesAt+"other.webapp" || c.Apps[0].SHA256 == "" {
+		t.Fatalf("the home's catalogue: %d %s", st, b)
+	}
+	st, pkg, _ := r.fetch("GET", homeName, packagesAt+"other.webapp")
+	sum := sha256.Sum256([]byte(pkg))
+	if st != 200 || hex.EncodeToString(sum[:]) != c.Apps[0].SHA256 {
+		t.Fatalf("its package: %d, as listed: %v", st, hex.EncodeToString(sum[:]) == c.Apps[0].SHA256)
+	}
+	dir := t.TempDir()
+	if app, err := unpackApp([]byte(pkg), dir); err != nil || app.ID != "other" {
+		t.Fatalf("it unpacks: %+v %v", app, err)
+	}
+	if st, b, _ := r.fetch("GET", pubName, wellKnown); st != 200 || !strings.Contains(b, `"id":"other"`) {
+		t.Fatalf("the app's name: %d %s", st, b)
+	}
+	for _, n := range []string{homeName, pubName} {
+		if st, _, _ := r.fetch("GET", n, packagesAt+"demo.webapp"); st != 404 {
+			t.Fatalf("%s gave an app that isn't public: %d", n, st)
+		}
+	}
+}

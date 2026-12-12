@@ -67,10 +67,22 @@ type shell struct {
 
 	vmu sync.Mutex // the saved views (views.go)
 
+	enroll *EnrollConf // where it enrolls at a hub, when it was never at one (enroll.go)
+
+	answering offerHub // its apps' open pages that do what they offer (offers.go)
+
+	seenMu sync.Mutex
+	seen   map[string]time.Time // when the person last opened each app, for its tile's status
+
 	remote *remote // nil until `remote join`
 	rooms  *rooms.Manager
 
 	storage *storage
+
+	catalogue string      // the catalogue shown first (catalogue.go)
+	agents    agentSetups // where the person's agents keep their MCP servers (connectors.go)
+	seals     seals       // locked apps' files, checked as they are served (seal.go)
+	offers    offers      // packages unpacked aside, waiting for the person's word
 }
 
 // activity is one thing that happened, for the person.
@@ -99,6 +111,11 @@ type AppInfo struct {
 	// opaque origin, which the app's own pages alone may frame and which may
 	// read its folder's files.
 	Sandboxed []string `json:"sandboxed,omitempty"`
+	// Editable: false when its maker keeps it as it is (seal.go): it is
+	// installed locked, and stays so.
+	Editable *bool `json:"editable,omitempty"`
+	// Offers: the tools it offers agents, by name (offers.go).
+	Offers map[string]*Offer `json:"offers,omitempty"`
 }
 
 // Grant is one address an app may reach: its own plumbing (a licence, its
@@ -138,7 +155,7 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 			return nil, err
 		}
 	}
-	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, states: map[string]*appState{}, namer: newNamer(data)}
+	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, states: map[string]*appState{}, namer: newNamer(data), catalogue: DefaultCatalogue, agents: defaultSetups()}
 	s.storage = newStorage(s)
 	tok, err := readToken(data)
 	if err != nil {
@@ -264,6 +281,9 @@ func readApp(dir string) (AppInfo, error) {
 			return app, fmt.Errorf("app.json: sandboxed %q must be one of its folders, by its name", f)
 		}
 	}
+	if err := checkOffers(app.Offers); err != nil {
+		return app, err
+	}
 	app.URL = "/apps/" + app.ID + "/"
 	if app.Icon != "" {
 		app.Icon = app.URL + strings.TrimPrefix(path.Clean("/"+app.Icon), "/")
@@ -277,11 +297,17 @@ func readApp(dir string) (AppInfo, error) {
 // gates (no zone of their own); what they discover waits in the outbox, as
 // the app asks for it, and in the inbox.
 func (s *shell) placeApp(app AppInfo) error {
+	if err := s.placeOffers(app); err != nil {
+		return err
+	}
 	if app.Graph == nil {
 		return nil
 	}
 	g := s.g
 	for name, c := range app.Graph.Clients {
+		if c.Kind == "page" {
+			return fmt.Errorf("its client %s: what an app's page does is in its offers", name)
+		}
 		if c.RunsHere() {
 			return fmt.Errorf("its client %s would start a program here: an app's clients are services it reaches", name)
 		}
@@ -328,8 +354,10 @@ func Install(data, src string) (AppInfo, error) {
 	revMu.Lock()
 	defer revMu.Unlock()
 	if same(src, dest) {
-		_, err := commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version))
-		return app, err
+		if _, err := commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version)); err != nil {
+			return app, err
+		}
+		return app, sealAsMade(data, app)
 	}
 	if _, err := os.Stat(dest); err == nil {
 		if _, err := commitLocked(data, app.ID, "As it was"); err != nil {
@@ -345,8 +373,10 @@ func Install(data, src string) (AppInfo, error) {
 	if err := swapIn(tmp, dest); err != nil {
 		return app, err
 	}
-	_, err = commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version))
-	return app, err
+	if _, err = commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version)); err != nil {
+		return app, err
+	}
+	return app, sealAsMade(data, app)
 }
 
 // same says whether two paths are one folder.
@@ -411,6 +441,13 @@ func (s *shell) state(id string) *appState {
 }
 
 // ------------------------------------------------------------ agents ---
+
+// seenAt is when the person last opened the app (zero: not since the shell started).
+func (s *shell) seenAt(app string) time.Time {
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	return s.seen[app]
+}
 
 // runtimeStatus is an agent the shell runs turns on, as it is here now.
 type runtimeStatus struct {
@@ -501,9 +538,12 @@ func inside(dir, rel string) (string, error) {
 func (s *shell) Routes(mux *http.ServeMux) {
 	s.nameRoutes(mux)
 	mux.HandleFunc("GET "+roomsPath, s.roomsSocket)
-	mux.HandleFunc("GET "+roomsModule, roomsClient)
+	mux.HandleFunc("GET "+roomsModule, pageModule("rooms.js"))
+	s.offerRoutes(mux)
 	s.makingRoutes(mux)
 	s.storageRoutes(mux)
+	s.catalogueRoutes(mux)
+	s.connectorRoutes(mux)
 	page, _ := fs.Sub(pageFiles, "page")
 	files := http.FileServer(http.FS(page))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -527,6 +567,10 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-cache")
+		if s.changed(id, servedPath(r.URL.Path, id)) {
+			refuseChanged(w, r)
+			return
+		}
 		if app, ok := s.installed(id); ok && sandboxed(app, r.URL.Path) {
 			h := w.Header()
 			fa := "'self'"
@@ -549,6 +593,9 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		type appView struct {
 			AppInfo
 			appMeta
+			Changed bool       `json:"changed,omitempty"` // locked, and changed outside WebApps since (seal.go)
+			Status  *appStatus `json:"status,omitempty"`  // what waits for the person, works or ended since they last looked
+			Tools   []string   `json:"tools,omitempty"`   // the graph's names of what it offers agents (offers.go)
 		}
 		who := callerOf(r)
 		meta := map[string]appMeta{}
@@ -556,6 +603,10 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			metaMu.Lock()
 			meta = readMeta(s.data)
 			metaMu.Unlock()
+		}
+		var status map[string]appStatus
+		if who == "" {
+			status = s.turns.status(s.srv.Waiting(), s.seenAt)
 		}
 		apps := []appView{}
 		for _, app := range s.Apps() {
@@ -571,10 +622,34 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			if who == "" {
 				app.URL += "#token=" + s.appToken(app.ID)
 			}
-			apps = append(apps, appView{app, meta[app.ID]})
+			v := appView{AppInfo: app, appMeta: meta[app.ID], Changed: who == "" && meta[app.ID].Locked && s.changed(app.ID, "")}
+			if st, ok := status[app.ID]; ok {
+				v.Status = &st
+			}
+			if who == "" {
+				for _, n := range s.g.ClientNodes(offerClient(app.ID)) {
+					v.Tools = append(v.Tools, n.Name)
+				}
+			}
+			apps = append(apps, v)
 		}
 		writeJSON(w, 200, map[string]any{"apps": apps})
 	}))
+	// The person opened the app: how its last turn ended is seen.
+	mux.HandleFunc("POST /shell/apps/{id}/seen", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if _, ok := s.installed(id); !ok {
+			writeJSON(w, 404, map[string]any{"error": "no such app"})
+			return
+		}
+		s.seenMu.Lock()
+		if s.seen == nil {
+			s.seen = map[string]time.Time{}
+		}
+		s.seen[id] = time.Now()
+		s.seenMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})))
 	mux.HandleFunc("GET /shell/apps/{id}/state", s.guard(forApp("id", func(w http.ResponseWriter, r *http.Request) {
 		if st := s.state(r.PathValue("id")); st != nil {
 			st.get(w)

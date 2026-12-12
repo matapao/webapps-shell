@@ -52,6 +52,7 @@ type Assistant struct {
 	Seen     time.Time `json:"seen,omitzero"`
 	Asked    bool      `json:"asked,omitempty"` // it asked before it was approved: the chat shows the person its code
 	Approved bool      `json:"approved"`
+	Apps     []string  `json:"apps,omitempty"` // the apps whose offers it may use (assistant_apps.go)
 }
 
 type assistantKey struct{}
@@ -268,6 +269,7 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 		}
 		delete(rm.assistants, id)
 		delete(rm.aiServers, id)
+		delete(rm.aiOffers, id)
 		if err := rm.saveLocked(); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
@@ -283,12 +285,12 @@ const assistantInstructions = `WebApps runs web apps on the person's own compute
 // assistantServer is the chat's MCP server, made as it first asks.
 func (rm *remote) assistantServer(id string) *mcp.Server {
 	rm.mu.Lock()
-	defer rm.mu.Unlock()
 	if srv := rm.aiServers[id]; srv != nil {
+		rm.mu.Unlock()
 		return srv
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version},
-		&mcp.ServerOptions{Instructions: assistantInstructions})
+		&mcp.ServerOptions{Instructions: assistantInstructions, Capabilities: assistantCapabilities()})
 	for _, t := range rm.s.assistantTools(id) {
 		srv.AddTool(t.tool, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			if t.tool.Name != "app_api" && !rm.approved(id) {
@@ -299,6 +301,8 @@ func (rm *remote) assistantServer(id string) *mcp.Server {
 		})
 	}
 	rm.aiServers[id] = srv
+	rm.mu.Unlock()
+	rm.syncChatOffers(id, srv)
 	return srv
 }
 

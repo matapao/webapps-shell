@@ -107,6 +107,7 @@ type turn struct {
 	Ended   time.Time
 	session string
 	read    bool
+	failed  bool // ended without its work done
 
 	mu     sync.Mutex
 	cond   *sync.Cond
@@ -164,6 +165,63 @@ func (ts *turns) busy(app, folder string) bool {
 		}
 	}
 	return false
+}
+
+// appStatus is what the home shows on an app's tile: calls that wait for the
+// person, turns that work now, and how the last turn ended since the person
+// last opened it.
+type appStatus struct {
+	Waiting int  `json:"waiting,omitempty"`
+	Working int  `json:"working,omitempty"`
+	Done    bool `json:"done,omitempty"`
+	Failed  bool `json:"failed,omitempty"`
+}
+
+// status is each app's, by its id: a maker's turn counts for the app it makes.
+func (ts *turns) status(waiting map[string]int, seen func(app string) time.Time) map[string]appStatus {
+	out := map[string]appStatus{}
+	for app, n := range waiting {
+		st := out[app]
+		st.Waiting = n
+		out[app] = st
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	type end struct {
+		at     time.Time
+		failed bool
+	}
+	last := map[string]end{}
+	for _, id := range ts.order {
+		t := ts.byID[id]
+		if t == nil {
+			continue
+		}
+		app := t.spec.App
+		if t.spec.Make != "" {
+			app = t.spec.Make
+		}
+		t.mu.Lock()
+		e := end{t.Ended, t.failed}
+		t.mu.Unlock()
+		if e.at.IsZero() {
+			st := out[app]
+			st.Working++
+			out[app] = st
+			continue
+		}
+		if e.at.After(seen(app)) && e.at.After(last[app].at) {
+			last[app] = e
+		}
+	}
+	for app, e := range last {
+		st := out[app]
+		if st.Working == 0 {
+			st.Done, st.Failed = !e.failed, e.failed
+		}
+		out[app] = st
+	}
+	return out
 }
 
 // Start begins a turn: it runs in the background, its events kept.
@@ -250,6 +308,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		t.mu.Lock()
 		t.Ended = time.Now()
 		t.done = true
+		t.failed = !ok
 		t.mu.Unlock()
 		t.emit("done", data)
 		t.cancel()
@@ -283,13 +342,20 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		before = head(ts.s.data, spec.Make)
 	}
 	origin := &graph.Origin{App: spec.App, Folder: spec.Folder, Turn: t.ID}
-	// The shell's own chat is the person's own Claude Code or Codex, as they set it up: none of the graph's tools
-	// (an app's are its own turns'), the shell's own (appTools), and Claude Code's permission questions asked of
-	// the person in the chat.
+	// The shell's own chat is the person's own Claude Code or Codex, as they set it up: of the graph's tools what
+	// apps offer alone (offers.go; their connections are their own turns'), each call through the gates, the
+	// shell's own (appTools), and Claude Code's permission questions asked of the person in the chat.
 	own := spec.App == "shell"
 	permissionTool := ""
 	if own {
-		t.spec.Tools = nil
+		t.spec.Tools = slices.DeleteFunc(slices.Clone(t.spec.Tools), func(raw json.RawMessage) bool {
+			for _, u := range toolUses([]json.RawMessage{raw}) {
+				if n := ts.s.g.Node(u.node); n != nil && strings.HasSuffix(ts.s.g.ClientOf(n), ".page") {
+					return false
+				}
+			}
+			return true
+		})
 		if spec.Runtime == "claude-code" {
 			t.spec.Functions = append(t.spec.Functions, permissionFunc)
 			permissionTool = "mcp__webapps__" + permissionFunc.Name
@@ -460,7 +526,11 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 				res = ts.awaitHeld(ctx, t, h.ID, u.wait)
 			}
 			out := gs.Deliver(res)
-			t.emit("tool", map[string]any{"name": n.Name, "arguments": args, "result": out})
+			ev := map[string]any{"name": n.Name, "arguments": args, "result": out}
+			if n.Attach != nil && n.Attach.UI != nil { // an MCP Apps view, for the page to show with the result
+				ev["view"] = map[string]any{"title": n.Attach.UI.Title, "html": n.Attach.UI.HTML}
+			}
+			t.emit("tool", ev)
 			return out, nil
 		})
 	}
@@ -826,9 +896,14 @@ func (ts *turns) find(r *http.Request, id string) *turn {
 	return t
 }
 
-// othersTool says whether n is another app's than app: one no app brought
-// is no one's.
+// othersTool says whether n is another app's than app, or the person's own,
+// and not one the person lets app use on their behalf: one no app brought is
+// no one's.
 func (ts *turns) othersTool(n *graph.Node, app string) bool {
 	owner := ts.s.g.AppOf(n)
-	return owner != "" && owner != app
+	client := ts.s.g.ClientOf(n)
+	if app == "shell" && strings.HasSuffix(client, ".page") {
+		return false // what apps offer, to the person's own agent: each call through the gates
+	}
+	return owner != "" && owner != app && !ts.s.registry.Lets(client, app) && !ts.s.sharesOffers(client, app)
 }

@@ -59,6 +59,8 @@ type Client struct {
 	// refused the last one.
 	auth       func(context.Context) (map[string]string, error)
 	authFailed func()
+	// answer is a page client's: what answers its calls (SetAnswer).
+	answer func(context.Context, map[string]any) (*Outcome, error)
 
 	raw  json.RawMessage // the whole client object, for the kind
 	conn conn
@@ -89,6 +91,12 @@ func (c *Client) expand(s string) string {
 // carries now, and failed is told when the service refuses them.
 func (c *Client) SetAuth(auth func(context.Context) (map[string]string, error), failed func()) {
 	c.auth, c.authFailed = auth, failed
+}
+
+// SetAnswer gives a page client what answers its calls: the payload, as
+// planned and approved, in; the outcome out.
+func (c *Client) SetAnswer(answer func(context.Context, map[string]any) (*Outcome, error)) {
+	c.answer = answer
 }
 
 // Service is how people name the client: its title, or its name in words.
@@ -505,6 +513,26 @@ func (g *Graph) AppOf(n *Node) string {
 		}
 		if app, _, ok := strings.Cut(n.importer, "."); ok {
 			return app
+		}
+		n = g.lookup(n.importer)
+	}
+	return ""
+}
+
+// ClientOf names the app's client a node is of, as AppOf finds its app: its
+// own ("<app>.<name>"), or that of the node that found it; "" for none.
+func (g *Graph) ClientOf(n *Node) string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	for i := 0; n != nil && i < 64; i++ {
+		if b := n.Behind; b != nil && strings.Contains(b.Client, ".") {
+			return b.Client
+		}
+		if strings.HasPrefix(n.importer, "app:") {
+			return ""
+		}
+		if strings.Contains(n.importer, ".") {
+			return n.importer
 		}
 		n = g.lookup(n.importer)
 	}

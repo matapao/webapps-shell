@@ -38,7 +38,21 @@ function decideAssistant(a) {
     });
     return h("span", { class: "remote-device-actions" }, code, h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: approve }), h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE") }));
 }
-function assistantRow(a) {
+/** The apps that offer agents tools, each a switch: whether the chat may use them. */
+function chatApps(a, apps) {
+    const offering = apps.filter((x) => x.offers);
+    if (!a.approved || !offering.length)
+        return null;
+    const on = new Set(a.apps ?? []);
+    return h("div", { class: "conn-use" }, h("span", { class: "muted small", text: w("aiAppsTools") }), h("span", { class: "conn-chips" }, offering.map((x) => h("button", { type: "button", class: "conn-chip", "aria-pressed": String(on.has(x.id)), text: x.name, onclick: () => {
+            if (on.has(x.id))
+                on.delete(x.id);
+            else
+                on.add(x.id);
+            void act("/shell/remote/assistants/" + encodeURIComponent(a.id) + "/apps", "POST", { apps: [...on] });
+        } }))));
+}
+function assistantRow(a, apps) {
     const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
     let status;
     if (a.approved)
@@ -47,7 +61,7 @@ function assistantRow(a) {
         status = [w("aiEnterCode")];
     else
         status = [w("aiNotUsed")];
-    return h("li", { class: "remote-device" + (!a.approved && a.asked ? " waiting" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: a.label, title: a.client ?? "" }), h("span", { class: "muted small remote-device-status" }, status)), !a.approved && a.asked
+    return h("li", { class: "remote-device" + (!a.approved && a.asked ? " waiting" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: a.label, title: a.client ?? "" }), h("span", { class: "muted small remote-device-status" }, status), chatApps(a, apps)), !a.approved && a.asked
         ? decideAssistant(a)
         : h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("aiRemove"), onclick: () => void act(path, "DELETE") })));
 }
@@ -82,7 +96,7 @@ function renderAssistants(r) {
         h("h3", { text: w("aiTitle") }),
         h("p", { class: "muted small", text: w("aiHelp") }),
         shownAddress,
-        list.length ? h("ul", { class: "remote-devices" }, list.map(assistantRow)) : h("p", { class: "muted small", text: w("aiNone") }),
+        list.length ? h("ul", { class: "remote-devices" }, list.map((a) => assistantRow(a, r.apps ?? []))) : h("p", { class: "muted small", text: w("aiNone") }),
         made
             ? null
             : h("div", { class: "remote-device-actions ai-add" }, label, h("button", { type: "button", class: "button", text: w("aiAdd"), onclick: add })),
@@ -344,11 +358,12 @@ function render(r) {
     $("remote-direct", HTMLInputElement).checked = r.direct === true;
     $("remote-direct-status").textContent = r.direct ? w("directOn") : w("directOff");
     // The hub's switch, there to see either way: greyed until it is set up.
-    $("remote-master").hidden = r.direct === undefined && !r.joined;
-    $("remote-master").classList.toggle("disabled", !r.joined);
-    $("remote-on", HTMLInputElement).disabled = !r.joined;
+    const usable = r.joined || r.canJoin === true;
+    $("remote-master").hidden = r.direct === undefined && !usable;
+    $("remote-master").classList.toggle("disabled", !usable);
+    $("remote-on", HTMLInputElement).disabled = !usable;
     $("remote-on", HTMLInputElement).checked = r.on === true;
-    $("remote-status").textContent = !r.joined ? w("remoteNotJoined") : !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteConnected") : w("remoteOffline");
+    $("remote-status").textContent = !r.joined ? w(r.canJoin ? "remoteCanJoin" : "remoteNotJoined") : !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteConnected") : w("remoteOffline");
     const devices = r.devices ?? [];
     $("remote-devices-card").hidden = !present(r);
     $("remote-add", HTMLButtonElement).disabled = !anyWay(r);
@@ -415,7 +430,12 @@ export function setupRemote() {
     $("remote-add").textContent = w("remoteAdd");
     $("remote-add").addEventListener("click", addDevice);
     $("device-dialog").addEventListener("close", () => (step = null));
-    $("remote-on").addEventListener("change", (e) => void act("/shell/remote", "PUT", { on: e.target.checked }));
+    $("remote-on").addEventListener("change", (e) => {
+        const on = e.target.checked;
+        if (on && !last.joined)
+            $("remote-status").textContent = w("remoteJoining");
+        void act("/shell/remote", "PUT", { on });
+    });
     $("remote-direct").addEventListener("change", (e) => void act("/shell/remote/direct", "PUT", { on: e.target.checked }));
     document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible")

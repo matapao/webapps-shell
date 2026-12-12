@@ -5,6 +5,7 @@ package shell
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -31,6 +32,8 @@ type Options struct {
 	AskIn      string // which boxes a client that declares elicitation is asked about: none, outbox or both
 	Rules      string // the file approvers' rules are kept in (default: rules.json in Data)
 	Log        string // the file the decision log is appended to (default: log.jsonl in Data)
+	Catalogue  string // the catalogue of apps shown first (default: webapps.sh's)
+	Enroll     string // where a shell never at a hub enrolls as its hub switch is turned on (enroll.go): an EnrollConf's file
 }
 
 // Serve runs the shell until ctx ends, its HTTP server fails or, with Stdio,
@@ -76,6 +79,14 @@ func Serve(ctx context.Context, o Options) error {
 	s, err := openShell(ctx, srv, o.Data, o.Addr)
 	if err != nil {
 		return err
+	}
+	if o.Catalogue != "" {
+		s.catalogue = o.Catalogue
+	}
+	if o.Enroll != "" {
+		if s.enroll, err = ReadEnroll(o.Enroll); err != nil {
+			return err
+		}
 	}
 	// The person's name for it, given again to what an installer made anew.
 	if err := s.namer.Apply(); err != nil {
@@ -131,7 +142,11 @@ func Serve(ctx context.Context, o Options) error {
 
 // Open makes sure a shell answers at addr, starting one in the background
 // when none does, and opens its page in the person's browser.
-func Open(ctx context.Context, addr, data, app string) error {
+//
+// With what, a package file or an address (a package's, a catalogue's, a
+// webapps: link) opened with WebApps, it opens on what that offers, to install
+// at the person's word.
+func Open(ctx context.Context, addr, data, app, what string) error {
 	up := func() bool {
 		req, err := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/shell/index.html", nil)
 		if err != nil {
@@ -178,7 +193,50 @@ func Open(ctx context.Context, addr, data, app string) error {
 	if app != "" {
 		page += "&app=" + url.QueryEscape(app)
 	}
+	switch st, err := os.Stat(what); {
+	case what == "":
+	case err == nil && st.Mode().IsRegular():
+		// A file: the page can't read it, so the shell is given it here.
+		id, err := offerFile(ctx, addr, tok, what)
+		if err != nil {
+			return err
+		}
+		page += "&offer=" + url.QueryEscape(id)
+	default:
+		page += "&add=" + url.QueryEscape(what)
+	}
 	return browse(ctx, page)
+}
+
+// offerFile gives the running shell a package file, as an offer.
+func offerFile(ctx context.Context, addr, tok, file string) (string, error) {
+	f, err := os.Open(file) //nolint:gosec // the file the person opened with WebApps
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/shell/offers", f)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = res.Body.Close() }()
+	var got struct {
+		Offer struct {
+			ID string `json:"id"`
+		} `json:"offer"`
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&got)
+	if res.StatusCode != http.StatusOK || got.Offer.ID == "" {
+		return "", fmt.Errorf("%s isn't an app WebApps installs: %s", filepath.Base(file), got.Error)
+	}
+	return got.Offer.ID, nil
 }
 
 func browse(ctx context.Context, page string) error {

@@ -152,7 +152,7 @@ func (s *shell) hosts(next http.Handler) http.Handler {
 			http.Error(w, "this is the shell at 127.0.0.1", http.StatusMisdirectedRequest)
 		case app == "" && under("/apps"):
 			http.NotFound(w, r)
-		case app != "" && !under("/apps/"+app) && !under("/shell") && !under("/boxes") && p != roomsPath && p != roomsModule:
+		case app != "" && !under("/apps/"+app) && !under("/shell") && !under("/boxes") && p != roomsPath && p != roomsModule && p != offersPath && p != offersModule:
 			http.NotFound(w, r)
 		default:
 			next.ServeHTTP(w, r)

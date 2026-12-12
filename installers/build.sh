@@ -6,7 +6,7 @@
 #   <file>-<version>-windows-{x64,arm64}-setup.exe          (Inno Setup, run under wine in Docker)
 #   <file>-<version>-linux-{amd64,arm64}.run                (self-extracting shell script)
 # <file> and <version> are webapps-shell and VERSION, or the app's id and version. Runs on macOS with Go, python3, the Xcode command line tools (lipo,
-# pkgbuild, productbuild, iconutil, sips) and Docker; windows and linux also run on Linux with Go, python3 and Docker,
+# pkgbuild, productbuild, iconutil, sips, codesign; osacompile is macOS's own) and Docker; windows and linux also run on Linux with Go, python3 and Docker,
 # with the icons made on macOS (the icons target).
 #
 #   installers/build.sh                    all three
@@ -118,11 +118,15 @@ build_macos() {
 
 	say "macOS: $NAME.app (macOS $min or later)"
 	local root="$WORK/mac-root" app="$WORK/mac-root/$NAME.app"
-	mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources" "$WORK/mac-res"
+	mkdir -p "$root" "$WORK/mac-res"
+	# Its executable is an AppleScript droplet, the one kind of launcher that, without a program of its own, is given
+	# the .webapp files and webapps: links opened with it; it gives each to the program.
+	fill "$HERE/macos/launcher.applescript" "$WORK/launcher.applescript" "OPEN=$OPEN"
+	osacompile -o "$app" "$WORK/launcher.applescript"
+	rm -rf "$app/Contents/_CodeSignature" "$app/Contents/Resources/droplet.icns" "$app/Contents/Resources/Assets.car"
+	mkdir -p "$app/Contents/Helpers"
 	lipo -create -output "$app/Contents/Helpers/webapps-shell" "$WORK/darwin-arm64" "$WORK/darwin-amd64"
 	ship "$app/Contents/Helpers"
-	fill "$HERE/macos/launcher.sh" "$app/Contents/MacOS/$NAME" "OPEN=$OPEN"
-	chmod 755 "$app/Contents/MacOS/$NAME"
 	local with="" added=""
 	if [ -n "$CARRIES" ]; then
 		with=", with <b>$CARRIES</b> in it"
@@ -139,6 +143,9 @@ build_macos() {
 	done
 	iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$set"
 	xattr -cr "$root"
+	# Signed anew for itself (ad hoc), as its Info.plist and files are now: the program first, then the app.
+	codesign --force --sign - "$app/Contents/Helpers/webapps-shell"
+	codesign --force --sign - "$app"
 
 	say "macOS: package"
 	pkgbuild --analyze --root "$root" "$WORK/component.plist" >/dev/null

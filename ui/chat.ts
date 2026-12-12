@@ -3,6 +3,7 @@
 // permission questions come as calls of the turn's "permission" function, asked here and answered with the
 // person's word; the page's own functions (what the assistant may do in this window) are answered by the page.
 
+import { type ViewSpec, viewFrame } from "./appview.js";
 import { w } from "./words.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, stream, text, type StreamEvent } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
@@ -21,13 +22,15 @@ interface Runtime {
   detail?: string;
 }
 
-type Role = "user" | "agent" | "error" | "note";
+type Role = "user" | "agent" | "error" | "note" | "view";
 
 interface Message {
   role: Role;
   text: string;
   at: string;
   runtime?: string;
+  /** A tool's result came with a view (MCP Apps): shown here. */
+  view?: ViewSpec;
 }
 
 /** The turn being read: its id once the shell names it, and the last event read. */
@@ -102,6 +105,8 @@ export interface ConvOptions {
   onDone?: (end: TurnEnd) => void;
   /** What the agent may do in this window, as functions of its turns. */
   functions?: readonly PageFunction[];
+  /** The graph's tools its turns get: what apps offer, each call through the gates. */
+  tools?: () => readonly string[];
 }
 
 // ------------------------------------------------------------ runtimes ---
@@ -322,7 +327,7 @@ export class Conversation {
   // ---------------------------------------------------------- messages ---
 
   /** Adds a message of the page's own, as a note or an error. */
-  add(role: Role, msg: string, extra: { runtime?: string } = {}): void {
+  add(role: Role, msg: string, extra: { runtime?: string; view?: ViewSpec } = {}): void {
     this.state.messages.push({ role, text: msg, at: new Date().toISOString(), ...extra });
     this.save();
     this.renderMessages();
@@ -334,7 +339,12 @@ export class Conversation {
     clear(list);
     if (!this.state.messages.length) list.append(this.o.empty());
     for (const m of this.state.messages) {
-      const names: Record<Role, string> = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "" };
+      if (m.role === "view" && m.view) {
+        list.append(h("div", { class: "msg view" }, h("div", { class: "msg-meta" }, h("span", { text: m.text }), timeEl(m.at)),
+          viewFrame(m.view, (said) => this.say(said))));
+        continue;
+      }
+      const names: Record<Role, string> = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "", view: "" };
       const who = names[m.role] ?? "";
       list.append(
         h(
@@ -408,6 +418,14 @@ export class Conversation {
 
   // ------------------------------------------------------------- turns ---
 
+  /** What a view says in the chat, as the person: sent, unless a turn runs now; then it waits in the composer. */
+  private say(said: string): void {
+    this.els.input.value = said;
+    this.autosize();
+    if (!this.busy) void this.send();
+    else this.updateComposer();
+  }
+
   private async send(): Promise<void> {
     const input = this.els.input;
     const prompt = input.value.trim();
@@ -421,6 +439,8 @@ export class Conversation {
     const session = this.state.sessions[runtime];
     if (session) body.session = session;
     if (this.o.functions?.length) body.functions = this.o.functions.map(({ name, description, input }) => ({ name, description, input }));
+    const tools = this.o.tools?.() ?? [];
+    if (tools.length) body.tools = tools.map((name) => ({ name, mode: "ask" }));
     this.state.running = { turn: "", lastId: "", runtime };
     this.save();
     await this.follow((signal, onEvent) => stream("/shell/turns", { body, signal, onEvent }));
@@ -451,6 +471,11 @@ export class Conversation {
           break;
         case "tool":
           if (text(d.name)) this.status(w("used", text(d.name)));
+          if (isRecord(d.view) && typeof d.view.html === "string") {
+            const view: ViewSpec = { tool: text(d.name), title: text(d.view.title), html: d.view.html,
+              input: isRecord(d.arguments) ? d.arguments : {}, result: d.result };
+            this.add("view", view.title || view.tool, { runtime: running.runtime, view });
+          }
           break;
         case "ask":
           if (d.state === "started") this.status(w("asking", text(d.node) || w("anotherAgent")));
@@ -591,6 +616,8 @@ export interface ChatOptions {
   isStopped: () => boolean;
   /** What the assistant may do in the window. */
   functions: readonly PageFunction[];
+  /** What apps offer, by the graph's names. */
+  tools?: () => readonly string[];
   /** On a device, whose assistant changes no setting. */
   device?: boolean;
 }
@@ -612,6 +639,6 @@ export function setupChat(opts: ChatOptions): Conversation {
       send: $("chat-send", HTMLButtonElement),
       stop: $("chat-stop", HTMLButtonElement),
     },
-    { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(opts.device === true), isStopped: opts.isStopped, functions: opts.functions },
+    { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(opts.device === true), isStopped: opts.isStopped, functions: opts.functions, ...(opts.tools ? { tools: opts.tools } : {}) },
   );
 }

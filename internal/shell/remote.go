@@ -163,6 +163,7 @@ type remote struct {
 
 	assistants map[string]*Assistant  // the AI chats the person added, by id
 	aiServers  map[string]*mcp.Server // each one's MCP server, made as it first asks
+	aiOffers   map[string]chatOffers  // what of apps' offers each one's server has (assistant_apps.go)
 	aiMCP      http.Handler           // their MCP, served at the connector's name
 }
 
@@ -247,7 +248,7 @@ func openRemote(s *shell) (*remote, error) {
 	dir := remoteDir(s.data)
 	rm := &remote{s: s, dir: dir, names: map[string]string{}, devices: map[string]*Device{}, passes: map[string]pass{},
 		ports: map[string]int{}, fronts: map[string]*directFront{}, conns: map[net.Conn]string{}, live: map[string]int{}, ring: make(chan struct{}),
-		assistants: map[string]*Assistant{}, aiServers: map[string]*mcp.Server{}}
+		assistants: map[string]*Assistant{}, aiServers: map[string]*mcp.Server{}, aiOffers: map[string]chatOffers{}}
 	rm.aiMCP = rm.assistantsMCP()
 	b, err := os.ReadFile(filepath.Join(dir, "remote.json")) //nolint:gosec // the shell's own data folder
 	switch {
@@ -611,7 +612,7 @@ func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Han
 	// socket, which a browser opens with no token, from its page alone.
 	p := path.Clean("/" + r.URL.Path)
 	if p != "/apps/"+app && !strings.HasPrefix(p, "/apps/"+app+"/") && p != roomsPath && p != roomsModule &&
-		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		p != offersPath && p != offersModule && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 		http.Error(w, "only the app's page asks this", http.StatusUnauthorized)
 		return
 	}
@@ -887,8 +888,9 @@ func (rm *remote) redeem(code, label string, direct bool) (id, secret string, er
 
 // remoteApp is an app as the person chooses it for a device.
 type remoteApp struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Offers bool   `json:"offers,omitempty"` // it offers agents tools (offers.go)
 }
 
 // remoteView is what the person's page shows, and the ring that rings when it
@@ -900,7 +902,7 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 	}
 	apps := []remoteApp{}
 	for _, a := range s.Apps() {
-		apps = append(apps, remoteApp{ID: a.ID, Name: a.Name})
+		apps = append(apps, remoteApp{ID: a.ID, Name: a.Name, Offers: len(a.Offers) > 0})
 	}
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
@@ -914,7 +916,7 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 		devices = append(devices, &cp)
 	}
 	sort.Slice(devices, func(i, j int) bool { return devices[i].Added.Before(devices[j].Added) })
-	v := map[string]any{"joined": rm.joined, "on": rm.joined && !rm.off, "connected": rm.atHubLocked(), "direct": rm.direct,
+	v := map[string]any{"joined": rm.joined, "on": rm.joined && !rm.off, "canJoin": !rm.joined && s.enroll != nil, "connected": rm.atHubLocked(), "direct": rm.direct,
 		"apps": apps, "devices": devices, "ai": rm.joined && rm.conf.Zone != "", "assistants": rm.assistantsViewLocked()}
 	if rm.code.code != "" && time.Now().Before(rm.code.until) {
 		v["code"] = rm.code.code
@@ -992,7 +994,8 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		})
 	}))
 	// The relay's switch: off, the shell leaves the hub.
-	mux.HandleFunc("PUT /shell/remote", joined(func(w http.ResponseWriter, r *http.Request) {
+	// Turned on at a shell never at a hub: it enrolls (enroll.go), then goes there.
+	mux.HandleFunc("PUT /shell/remote", devices(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			On bool `json:"on"`
 		}
@@ -1003,6 +1006,23 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		rm := s.remote
 		rm.switching.Lock()
 		defer rm.switching.Unlock()
+		rm.mu.Lock()
+		joinedNow := rm.joined
+		rm.mu.Unlock()
+		if !joinedNow {
+			if !body.On {
+				w.WriteHeader(204)
+				return
+			}
+			if err := rm.enroll(r.Context(), s.enroll); err != nil {
+				status := 502
+				if errors.Is(err, errNoEnroll) {
+					status = 409
+				}
+				writeJSON(w, status, map[string]any{"error": err.Error()})
+				return
+			}
+		}
 		rm.mu.Lock()
 		rm.off = !body.On
 		if rm.off && !rm.direct {
@@ -1150,6 +1170,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		})
 	}))
 	s.assistantRoutes(mux, joined)
+	s.assistantAppRoutes(mux, joined)
 }
 
 func (rm *remote) change(w http.ResponseWriter, id string, f func(*remote, *Device)) {

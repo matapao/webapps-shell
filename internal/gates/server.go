@@ -160,6 +160,16 @@ func (s *Server) OnDecision(fn func(BoxItem)) {
 	s.boxes.mu.Unlock()
 }
 
+// Waiting is how many items wait for the person, by the app they are of ("":
+// the person's own).
+func (s *Server) Waiting() map[string]int {
+	out := map[string]int{}
+	for _, it := range s.boxes.List(true, "") {
+		out[it.App]++
+	}
+	return out
+}
+
 // Held is a snapshot of the held call of that id.
 func (s *Server) Held(id string) (Held, bool) { return s.boxes.Held(id) }
 

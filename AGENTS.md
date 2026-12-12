@@ -40,12 +40,19 @@ Stop it afterwards.
 - `internal/gates`: the MCP server, and the outbox, inbox and rules every call goes through.
 - `internal/shell`: the server, apps, their versions (git) and storage, turns, connections, sign-in, the name, other
   devices (`direct.go` on this computer's networks, `relay.go` through the hub, the one part that knows of it;
-  `seat.go` what a device may ask at its home), saved views, public names, and the page.
+  `seat.go` what a device may ask at its home), saved views, public names, apps from elsewhere (`catalogue.go`:
+  `.webapp` packages, catalogues, offers the person installs), sealed apps (`seal.go`: a locked app runs only as it
+  was locked), connectors (`connectors.go`: the person's own, the apps
+  that may use each, what their agents reach), what apps offer agents (`offers.go`; `assistant_apps.go` gives them to
+  AI chats), enrolling at a hub (`enroll.go`, and the hub's enrollment service), and the page (`ui/appview.ts` shows
+  an MCP Apps view).
 - `internal/tunnel`: a byte stream over NATS subjects, and the gateway that ends a device's TLS for a random name (or
   passes a fixed name's unread) and passes what it sent to its host.
 - `internal/rooms`: an app's pages' rooms, live messaging as CloudEvents; it knows no app.
 - `ui/`: the page's TypeScript, built into `internal/shell/page/js/` (committed).
-- `installers/`: every installer installs WebApps, or updates the one there; an app's carries the app.
+- `installers/`: every installer installs WebApps, or updates the one there; an app's carries the app. Each makes
+  `.webapp` files and `webapps:` links open with WebApps (`webapps-shell open <file or link>`): on macOS its executable
+  is an AppleScript droplet (`launcher.applescript`), as only such a launcher is given what is opened with it.
 
 ## Rules
 
@@ -57,8 +64,19 @@ Stop it afterwards.
 - An app's turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. The chat is
   the person's own Claude Code or Codex as they set it up, with the shell's MCP server added. No sandbox,
   permission mode or wrapper of a harness.
-- An app reaches only its own: its origin, token, tools, connections, folders and document.
+- An app reaches only its own: its origin, token, tools, connections, folders and document, and the connectors the
+  person lets it use. What it sends with one of those waits for the person: an app's rule is for its own tools alone.
+- The person's keys are given in Settings, never in a chat; one an agent of theirs holds is copied by the shell, never
+  passed through the page.
+- Every call of an app's that reaches a service passes the outbox and the inbox: an app's clients and nodes never get a
+  zone of their own. An app from elsewhere is installed only at the person's word, after they saw what it reaches.
 - Secrets are never shown, logged or put in a request the person approves.
+- A locked app is served only while its files are as they were locked; nothing of the shell's or an agent's changes
+  one, and one its maker locked ("editable": false) is unlocked, copied or replaced by nothing but what comes after it
+  where it came from. No signatures or keys of the shell's own.
+- What an app offers is MCP's own (a tool's name, title, description, schemas and annotations; a view of MCP Apps),
+  passed on as it is: nothing of the shell's is added to a tool or a view.
+- Enrolling at a hub sends a key's public half alone, and the service keeps and logs nothing of an ask.
 - Nothing here names a particular app, or shapes one: what WebApps tells an agent is what an app can use, never how it
   looks.
 - The page's words are for anyone, of any trade: plain words in English, bokmål and nynorsk (`ui/words.ts`).

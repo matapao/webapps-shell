@@ -40,20 +40,6 @@ func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
 	s.rooms.Serve(w, r, app, page)
 }
 
-// roomsClient serves the rooms' client to any app's page.
-func roomsClient(w http.ResponseWriter, r *http.Request) {
-	b, err := pageFiles.ReadFile("page/js/rooms.js")
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	h := w.Header()
-	h.Set("Content-Type", "text/javascript; charset=utf-8")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("X-Content-Type-Options", "nosniff")
-	_, _ = w.Write(b)
-}
-
 // qrImage is a QR code of text, as a PNG data URL.
 func qrImage(text string) (string, error) {
 	c, err := qr.Encode(text, qr.M)

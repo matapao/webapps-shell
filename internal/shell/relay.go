@@ -59,9 +59,14 @@ func RemoteJoin(data string, conf RemoteConf, credsFile, caFile string) (RemoteC
 		if ca, err = os.ReadFile(caFile); err != nil { //nolint:gosec // the file the person names
 			return conf, err
 		}
-		if !x509.NewCertPool().AppendCertsFromPEM(ca) {
-			return conf, fmt.Errorf("%s: no PEM certificate", caFile)
-		}
+	}
+	return joinWith(data, conf, creds, ca)
+}
+
+// joinWith is RemoteJoin with the credentials and the CA as they are.
+func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error) {
+	if ca != nil && !x509.NewCertPool().AppendCertsFromPEM(ca) {
+		return conf, errors.New("the hub's CA: no PEM certificate")
 	}
 	tok, err := jwt.ParseDecoratedJWT(creds)
 	if err != nil {

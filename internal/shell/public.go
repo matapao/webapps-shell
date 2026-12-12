@@ -2,8 +2,9 @@ package shell
 
 // Public names: the home and the apps this shell serves to anyone through the
 // gateway, as a web server does. A visitor gets the home's page and its apps'
-// icons, and a public app's own files: never the person's API, an app's API,
-// a device's pairing, or anything kept.
+// icons, a public app's own files, and the public apps as packages to install
+// in another WebApps, with their catalogue (catalogue.go): never the person's
+// API, an app's API, a device's pairing, or anything kept.
 
 import (
 	"context"
@@ -77,6 +78,22 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		h.Set("Cache-Control", "no-cache")
 		writeJSON(w, 200, map[string]any{"name": rm.s.namer.Name(), "apps": rm.publicApps()})
 		return
+	case p == wellKnown:
+		// The apps it offers to install, as a catalogue any WebApps reads (catalogue.go), and any page may.
+		h.Set("Cache-Control", "no-cache")
+		h.Set("Access-Control-Allow-Origin", "*")
+		writeJSON(w, 200, rm.catalogue(name, app, home))
+		return
+	case strings.HasPrefix(p, packagesAt) && strings.HasSuffix(p, ".webapp"):
+		id := strings.TrimSuffix(strings.TrimPrefix(p, packagesAt), ".webapp")
+		a, ok := rm.s.installed(id)
+		if !ok || !rm.offered(id, app, home) {
+			http.NotFound(w, r)
+			return
+		}
+		h.Set("Access-Control-Allow-Origin", "*")
+		servePackage(w, a, appDir(rm.s.data, id))
+		return
 	case home && homeFile(p):
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		local = rm.s.addr
@@ -107,4 +124,36 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		q.Header.Set("Origin", "http://"+local)
 	}
 	next.ServeHTTP(w, q)
+}
+
+// offered says whether a public name offers the app id: the home its public
+// apps, an app's name that app.
+func (rm *remote) offered(id, app string, home bool) bool {
+	if !home {
+		return id == app
+	}
+	for _, a := range rm.conf.Public {
+		if a == id {
+			return true
+		}
+	}
+	return false
+}
+
+// catalogue is what a public name offers to install: the home its public
+// apps, an app's name that app, each package at the name asked.
+func (rm *remote) catalogue(name, app string, home bool) catalogue {
+	c := catalogue{Name: rm.s.namer.Name(), Apps: []listing{}}
+	for _, p := range rm.publicApps() {
+		if !rm.offered(p.ID, app, home) {
+			continue
+		}
+		sum, err := packageSum(appDir(rm.s.data, p.ID))
+		if err != nil {
+			continue
+		}
+		c.Apps = append(c.Apps, listing{ID: p.ID, Name: p.Name, Version: p.Version, Description: p.Description, Icon: p.Icon,
+			Package: "https://" + name + packagesAt + p.ID + ".webapp", SHA256: sum})
+	}
+	return c
 }

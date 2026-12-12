@@ -18,6 +18,8 @@ import { makeMaker } from "./maker.js";
 import { setupTour } from "./tour.js";
 import { assistantFunctions } from "./assistant.js";
 import { openStorage } from "./storage.js";
+import { openAdd, sharePackage, installLink } from "./catalogue.js";
+import { showConnectors } from "./connectors.js";
 const prefs = {
     /** The preference saved under key, or undefined when there is none. */
     get(key) {
@@ -108,6 +110,8 @@ function route() {
     if (v.kind !== "home")
         setMode("none");
     view = v;
+    if (v.kind === "panes")
+        markSeen(v.panes);
     // Back on the home: the apps as they are now, one an agent installed meanwhile too.
     if (cameHome && appsLoaded)
         void loadApps();
@@ -129,6 +133,7 @@ function route() {
     if (v.kind === "settings") {
         $("name-input", HTMLInputElement).value = shellName;
         $("name-saved").textContent = "";
+        void showConnectors($("connectors"));
     }
     setTitle();
     for (const fn of viewListeners)
@@ -209,9 +214,18 @@ function paneName(k) {
     const name = (id) => apps.find((a) => a.id === id)?.name || id;
     return made ? w("making", name(made)) : name(k);
 }
+// The tab's count: the person's own calls waiting (the cards), and those of apps' turns (each tile's).
 let pendingTotal = 0;
+let ownPending = 0;
+let appsPending = 0;
 function setPendingTotal(n) {
-    pendingTotal = n;
+    ownPending = n;
+    pendingTotal = ownPending + appsPending;
+    setTitle();
+}
+function setAppsPending(n) {
+    appsPending = n;
+    pendingTotal = ownPending + appsPending;
     setTitle();
 }
 // ----------------------------------------------------------------- chat ---
@@ -237,12 +251,93 @@ function closeChat() {
 let tour = null;
 const tourDue = () => !publicMode && named && prefs.get("tour") === undefined && appsLoaded;
 // ----------------------------------------------------------------- home ---
+/** An app's status on its tile: one mark, the most pressing first, its words for whoever doesn't see it. */
+function statusOf(app) {
+    const st = app.status;
+    if (!st)
+        return null;
+    let kind = "";
+    let text = "";
+    let mark = "";
+    if (st.waiting) {
+        kind = "waiting";
+        text = w("statusWaiting").replace("{n}", String(st.waiting));
+        mark = String(st.waiting);
+    }
+    else if (st.working) {
+        kind = "working";
+        text = w("statusWorking");
+    }
+    else if (st.failed) {
+        kind = "failed";
+        text = w("statusFailed");
+        mark = "!";
+    }
+    else if (st.done) {
+        kind = "done";
+        text = w("statusDone");
+    }
+    else
+        return null;
+    return h("span", { class: "app-status " + kind, title: text }, h("span", { "aria-hidden": "true", text: mark }), h("span", { class: "visually-hidden", text: ", " + text }));
+}
+/** The home's tiles told how each app is now, in place: nothing else of them changes, nor where focus is. */
+function showStatus() {
+    let waiting = 0;
+    for (const app of apps) {
+        waiting += app.status?.waiting ?? 0;
+        const tile = $("app-grid").querySelector(`a.app-tile[data-app="${CSS.escape(app.id)}"]`);
+        if (!tile)
+            continue;
+        tile.querySelector(".app-status")?.remove();
+        const mark = statusOf(app);
+        if (mark)
+            tile.append(mark);
+    }
+    setAppsPending(waiting);
+}
+let statusTimer = 0;
+/** While the home shows, how each app is now: every few seconds. */
+async function pollStatus() {
+    clearTimeout(statusTimer);
+    if (stopped || publicMode || document.visibilityState !== "visible")
+        return;
+    if (view.kind === "home" && appsLoaded) {
+        try {
+            const now = listIn(await api("/shell/apps"), "apps");
+            for (const app of apps) {
+                const st = now.find((a) => a.id === app.id)?.status;
+                if (st)
+                    app.status = st;
+                else
+                    delete app.status;
+            }
+            showStatus();
+        }
+        catch {
+            // The next one tries again.
+        }
+    }
+    statusTimer = window.setTimeout(() => void pollStatus(), 4000);
+}
+/** The person opened these apps: how their last turns ended is seen. */
+function markSeen(panes) {
+    if (publicMode)
+        return;
+    for (const k of panes) {
+        const id = makeOf(k) || k;
+        const app = apps.find((a) => a.id === id);
+        if (app?.status) {
+            app.status.done = false;
+            app.status.failed = false;
+        }
+        void api("/shell/apps/" + encodeURIComponent(id) + "/seen", { method: "POST" }).catch(() => undefined);
+    }
+}
 function tileFor(app) {
     const letter = h("span", { class: "app-letter", text: (app.name || app.id || "?").trim().charAt(0).toUpperCase() });
     letter.style.setProperty("--hue", String(hue(app.id)));
     const art = h("span", { class: "app-art", "aria-hidden": "true" }, letter);
-    if (app.locked)
-        art.append(h("span", { class: "app-lock" }, icon(icons.lock)));
     if (app.icon) {
         const img = h("img", { src: app.icon, alt: "", width: 64, height: 64, loading: "lazy", draggable: "false" });
         img.addEventListener("load", () => art.classList.add("has-image"));
@@ -356,7 +451,8 @@ function renderApps() {
         const chosen = picked.indexOf(app.id);
         const href = mode === "edit" ? "#make=" + encodeURIComponent(app.id) : "#app=" + encodeURIComponent(app.id);
         const link = h("a", { class: "app-tile" + (chosen >= 0 ? " picked" : ""), href, title: app.version ? `${app.name} ${app.version}` : app.name,
-            "aria-pressed": mode === "split" ? String(chosen >= 0) : null, role: mode === "split" ? "button" : null }, tileFor(app), h("span", { class: "app-name", text: app.name || app.id }), mode === "split" && chosen >= 0 ? h("span", { class: "pick-mark", "aria-hidden": "true", text: String(chosen + 1) }) : null, mode === "edit" ? h("span", { class: "edit-mark" }, icon(icons.pencil), w("changeShort")) : null, app.locked ? h("span", { class: "visually-hidden", text: ", " + w("locked") }) : null);
+            "aria-pressed": mode === "split" ? String(chosen >= 0) : null, role: mode === "split" ? "button" : null }, tileFor(app), h("span", { class: "app-name", text: app.name || app.id }), mode === "split" && chosen >= 0 ? h("span", { class: "pick-mark", "aria-hidden": "true", text: String(chosen + 1) }) : null, mode === "edit" ? h("span", { class: "edit-mark" }, icon(icons.pencil), w("changeShort")) : null, app.locked ? h("span", { class: "visually-hidden", text: ", " + w("locked") }) : null, app.changed ? h("span", { class: "app-changed", text: w("changedOutside") }) : null, statusOf(app));
+        link.dataset.app = app.id;
         if (mode === "split") {
             link.addEventListener("click", (e) => {
                 e.preventDefault();
@@ -369,7 +465,11 @@ function renderApps() {
                 grid.querySelector(`a[href="#app=${CSS.escape(encodeURIComponent(app.id))}"]`)?.focus();
             });
         }
-        grid.append(h("li", {}, link));
+        // A public home offers its apps to whoever has WebApps (catalogue.go): a link that opens it on the app, to install.
+        const install = publicMode
+            ? h("a", { class: "install-link small", href: installLink(location.origin + "/.well-known/webapps.json", app.id), text: w("installInWebApps") })
+            : null;
+        grid.append(h("li", {}, link, install));
     }
     // Apps saved together, as long as each is installed: opened as they were arranged, or in Edit, removed.
     if (mode !== "split") {
@@ -395,11 +495,34 @@ function renderApps() {
     if (canEdit() && (mode === "edit" || (mode === "none" && apps.length === 0))) {
         const make = h("button", { class: "app-tile make-tile", type: "button", onclick: openMake }, h("span", { class: "app-art make-art", "aria-hidden": "true" }, icon(icons.newChat)), h("span", { class: "app-name", text: w("make") }));
         grid.append(h("li", {}, make));
+        // Beside it, adding an app from elsewhere: this computer's alone, as its settings are.
+        if (!seat) {
+            const add = h("button", { class: "app-tile make-tile", type: "button", onclick: () => showAdd() }, h("span", { class: "app-art make-art", "aria-hidden": "true" }, icon(icons.download)), h("span", { class: "app-name", text: w("addTitle") }));
+            grid.append(h("li", {}, add));
+        }
     }
     $("apps-empty").hidden = apps.length > 0;
     // Side by side takes two apps at least.
     $("to-split", HTMLButtonElement).disabled = apps.length < 2;
     renderModeBar();
+}
+// ------------------------------------------------------------------ add ---
+/** Add an app: from a catalogue, an address, a file; or where the page was opened to start (#add=, #offer=). */
+function showAdd(start = {}) {
+    openAdd({ appsChanged: loadApps, open: (id) => go({ kind: "panes", layout: "cols", panes: [id], sizes: [100] }) }, start);
+}
+/** What webapps-shell open was given (a .webapp file, a webapps: link), taken from the address: shown in Add an app. */
+function takeAddStart() {
+    const params = new URLSearchParams(location.hash.slice(1));
+    const add = params.get("add");
+    const offer = params.get("offer");
+    if (!add && !offer)
+        return null;
+    params.delete("add");
+    params.delete("offer");
+    const rest = params.toString();
+    history.replaceState(null, "", location.pathname + location.search + (rest ? "#" + rest : ""));
+    return offer ? { offer } : { add: add ?? "" };
 }
 // ----------------------------------------------------------------- make ---
 /** The dialog that asks a new app's name, and makes it. */
@@ -450,6 +573,7 @@ function makerFor(id) {
                         stage?.reload(id);
                         makers.get(id)?.changed();
                     }),
+                    share: () => sharePackage(id),
                 }),
         });
         makers.set(id, m);
@@ -466,6 +590,7 @@ async function loadApps() {
         if (views)
             saved = listIn(views, "views");
         appsLoaded = true;
+        setAppsPending(apps.reduce((n, a) => n + (a.status?.waiting ?? 0), 0));
         $("apps-error").hidden = true;
     }
     catch (err) {
@@ -570,7 +695,7 @@ async function start() {
         ["name-title", "nameTitle"], ["name-label", "nameLabel"], ["name-help", "nameHelp"], ["name-save", "save"],
         ["tour-again-title", "tourAgainTitle"], ["tour-again-help", "tourAgainHelp"], ["tour-again", "tourAgain"],
         ["to-split-label", "sideBySide"], ["to-edit-label", "edit"],
-        ["activity-title", "activity"], ["activity-empty", "activityNone"],
+        ["activity-title", "activity"], ["activity-empty", "activityNone"], ["connectors-title", "connTitle"],
     ])
         $(id).textContent = w(key);
     $("apps-none").textContent = w("appsNone");
@@ -645,6 +770,7 @@ async function start() {
         ? setupChat({
             isStopped: () => stopped,
             functions: assistantFunctions({ apps: () => apps, views: () => saved, go, saveView, removeView, tour: showTour, ...computer }),
+            tools: () => apps.flatMap((a) => a.tools ?? []),
             device: seat !== null,
         })
         : null;
@@ -657,6 +783,7 @@ async function start() {
     document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") {
             void pollActivity();
+            void pollStatus();
             void boxes?.poll();
         }
     });
@@ -666,12 +793,29 @@ async function start() {
         if (view.kind === "home")
             void loadApps();
     });
+    const adding = seat ? null : takeAddStart();
+    // A .webapp file dropped on the home is offered as one chosen in Add an app.
+    if (!seat) {
+        document.addEventListener("dragover", (e) => {
+            if (view.kind === "home" && e.dataTransfer?.types.includes("Files"))
+                e.preventDefault();
+        });
+        document.addEventListener("drop", (e) => {
+            const f = e.dataTransfer?.files[0];
+            if (view.kind !== "home" || !f || document.querySelector("dialog[open]"))
+                return;
+            e.preventDefault();
+            showAdd({ file: f });
+        });
+    }
     route();
+    if (adding)
+        showAdd(adding);
     void loadName().then(() => {
         if (view.kind === "settings")
             $("name-input", HTMLInputElement).value = shellName;
     });
-    void loadApps();
+    void loadApps().then(() => pollStatus());
     void boxes?.poll();
     chat?.start();
 }

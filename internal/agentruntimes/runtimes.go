@@ -106,6 +106,12 @@ func (r Runtime) SignedIn(ctx context.Context, p string) bool {
 	return err == nil
 }
 
+// Output is what the runtime's program at p writes when run with args, as
+// SignedIn runs it: its own command, a short while at most.
+func (r Runtime) Output(ctx context.Context, p string, args ...string) (string, error) {
+	return runQuiet(ctx, p, args...)
+}
+
 // ------------------------------------------------------------ report ---
 
 // Report is `webapps-shell runtimes`: what is installed, whether it is

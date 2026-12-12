@@ -1,0 +1,114 @@
+package shell
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
+
+	"github.com/matapao/webapps-shell/internal/tunnel"
+)
+
+// A shell never at a hub joins one as its hub switch is turned on: a name of
+// its own, which may take the streams to it alone, its key's seed kept here.
+func TestEnroll(t *testing.T) {
+	ns, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ns.Start()
+	if !ns.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats server not ready")
+	}
+	t.Cleanup(ns.Shutdown)
+
+	// The hub's enrollment service, signing with the account's key.
+	account, _ := nkeys.CreateAccount()
+	svc, err := nats.Connect(ns.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Close)
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	go func() { _ = ServeEnroll(ctx, svc, account, "") }()
+	_ = svc.Flush()
+
+	e := newShell(t)
+	// Nowhere to enroll: the switch says so, and nothing changes.
+	if res, b := e.do("PUT", "/shell/remote", `{"on":true}`, nil); res.StatusCode != 409 {
+		t.Fatalf("no hub to join: %d %s", res.StatusCode, b)
+	}
+	if v, _ := e.s.remoteView(); v["joined"] != false || v["canJoin"] != false {
+		t.Fatalf("view: %v", v)
+	}
+
+	// Public credentials that may ask to enroll (the test server checks none, as the hub does).
+	ukp, _ := nkeys.CreateUser()
+	upub, _ := ukp.PublicKey()
+	tok, _ := jwt.NewUserClaims(upub).Encode(account)
+	seed, _ := ukp.Seed()
+	public, _ := jwt.FormatUserConfig(tok, seed)
+	e.s.enroll = &EnrollConf{Hub: ns.ClientURL(), Zone: "w.example", Creds: string(public)}
+	if v, _ := e.s.remoteView(); v["canJoin"] != true {
+		t.Fatalf("view: %v", v)
+	}
+
+	// Off with nothing set up: nothing happens.
+	if res, _ := e.do("PUT", "/shell/remote", `{"on":false}`, nil); res.StatusCode != 204 || e.s.remote.joined {
+		t.Fatalf("off: %d", res.StatusCode)
+	}
+	if res, b := e.do("PUT", "/shell/remote", `{"on":true}`, nil); res.StatusCode != 204 {
+		t.Fatalf("on: %d %s", res.StatusCode, b)
+	}
+	rm := e.s.remote
+	rm.mu.Lock()
+	conf, joined, off := rm.conf, rm.joined, rm.off
+	rm.mu.Unlock()
+	if !joined || off || conf.Hub != ns.ClientURL() || conf.Zone != "w.example" || !tunnel.ValidHost(conf.Host) {
+		t.Fatalf("joined %v off %v conf %+v", joined, off, conf)
+	}
+
+	// Its credentials: its own key, its name, the streams to it alone.
+	creds, err := os.ReadFile(filepath.Join(remoteDir(e.data), "host.creds"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	htok, _ := jwt.ParseDecoratedJWT(creds)
+	uc, err := jwt.DecodeUserClaims(htok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apub, _ := account.PublicKey()
+	h := conf.Host
+	if uc.Name != h || uc.Issuer != apub || uc.Subject == upub ||
+		!uc.Sub.Allow.Contains("tunnel."+h+".open") || !uc.Sub.Allow.Contains("tunnel."+h+".*.up") ||
+		!uc.Pub.Allow.Contains("tunnel."+h+".*.down") || len(uc.Pub.Allow) != 1 || len(uc.Sub.Allow) != 2 {
+		t.Fatalf("claims: %+v", uc)
+	}
+	kp, err := jwt.ParseDecoratedNKey(creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pub, _ := kp.PublicKey(); pub != uc.Subject {
+		t.Fatal("its seed isn't its key's")
+	}
+	b, _ := os.ReadFile(filepath.Join(remoteDir(e.data), "remote.json"))
+	var kept RemoteConf
+	if json.Unmarshal(b, &kept) != nil || kept.Host != h {
+		t.Fatalf("remote.json: %s", b)
+	}
+
+	// The service refuses what isn't a user's key.
+	msg, err := svc.Request(enrollSubject, []byte(`{"key":"nope"}`), 5*time.Second)
+	if err != nil || string(msg.Data) != `{"error":"send a user's public key"}` {
+		t.Fatalf("refused: %v %s", err, msg.Data)
+	}
+}

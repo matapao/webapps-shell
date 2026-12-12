@@ -2,12 +2,13 @@
 // a chat with their own agent (Claude Code or Codex), and holds every call
 // that leaves the computer until the person lets it through.
 //
-//	webapps-shell open                  start it if it isn't running, and open it
-//	webapps-shell install ./some-app    install a folder with its app.json
+//	webapps-shell open [file | address] start it if it isn't running, and open it (on an app to install)
+//	webapps-shell install ./some-app    install a folder with its app.json, a package (.webapp) or an address
 //	webapps-shell serve                 serve in the foreground
 //	webapps-shell runtimes              which agents are installed and signed in
 //	webapps-shell remote join ...       reach apps from remote devices, through a hub
 //	webapps-shell gateway               pass remote devices' TLS to their hosts (run on a public server)
+//	webapps-shell enroll-service        give each new shell its credentials at the hub (run beside it)
 package main
 
 import (
@@ -25,6 +26,7 @@ import (
 	"github.com/matapao/webapps-shell/internal/shell"
 	"github.com/matapao/webapps-shell/internal/tunnel"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nkeys"
 )
 
 // fatal says why the command can't go on, and ends it.
@@ -56,25 +58,27 @@ func main() {
 		addr := fs.String("addr", "127.0.0.1:8099", "the shell's address")
 		data := fs.String("data", shell.DefaultData(), "the shell's data folder")
 		app := fs.String("app", "", "the id of an installed app to open, in place of the shell's first page")
-		_ = fs.Parse(args)
+		_ = fs.Parse(reorder(args))
 		if err := os.MkdirAll(*data, 0o700); err != nil {
 			fatal(cmd+" failed", "err", err)
 		}
 		if _, err := shell.InstallShipped(*data); err != nil { // for a shell that is running already
 			fatal(cmd+" failed", "err", err)
 		}
-		if err := shell.Open(context.Background(), *addr, *data, *app); err != nil {
+		// A package file or an address opened with WebApps (a .webapp, a webapps: link): offered to install.
+		if err := shell.Open(context.Background(), *addr, *data, *app, fs.Arg(0)); err != nil {
 			fatal(cmd+" failed", "err", err)
 		}
 		return
 	case "install":
 		fs := flag.NewFlagSet("install", flag.ExitOnError)
 		data := fs.String("data", shell.DefaultData(), "the shell's data folder")
+		id := fs.String("id", "", "the app to install, of a catalogue that offers several")
 		_ = fs.Parse(reorder(args))
 		if fs.NArg() != 1 {
-			fatal("usage: webapps-shell install [-data D] <app folder>")
+			fatal("usage: webapps-shell install [-data D] [-id APP] <app folder | package file | address>")
 		}
-		app, err := shell.Install(*data, fs.Arg(0))
+		app, err := shell.InstallFrom(context.Background(), *data, fs.Arg(0), *id)
 		if err != nil {
 			fatal(cmd+" failed", "err", err)
 		}
@@ -88,6 +92,11 @@ func main() {
 			fatal(cmd+" failed", "err", err)
 		}
 		return
+	case "enroll-service":
+		if err := enrollService(args); err != nil {
+			fatal(cmd+" failed", "err", err)
+		}
+		return
 	case "gateway":
 		if err := gateway(args); err != nil {
 			fatal(cmd+" failed", "err", err)
@@ -98,7 +107,7 @@ func main() {
 			slog.Warn("the login shell's PATH isn't read", "err", err)
 		}
 	default:
-		fatal("unknown command: serve, open, install, runtimes, remote or gateway", "command", cmd)
+		fatal("unknown command: serve, open, install, runtimes, remote, gateway or enroll-service", "command", cmd)
 	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	var o shell.Options
@@ -111,6 +120,8 @@ func main() {
 	fs.StringVar(&o.AskIn, "ask-in-client", "none", "also ask clients that declare elicitation, in their own UI: none (approvers only), outbox, or both. Only for clients that show the question to a person: some answer on their own in unattended modes")
 	fs.StringVar(&o.Rules, "rules", "", "file that keeps rules added by approvers across restarts (default: rules.json in the data folder)")
 	fs.StringVar(&o.Log, "log", "", "file the decision log is appended to, JSON lines (default: log.jsonl in the data folder)")
+	fs.StringVar(&o.Catalogue, "catalogue", shell.DefaultCatalogue, "the catalogue of apps to add that the shell shows first (webapps.json)")
+	fs.StringVar(&o.Enroll, "enroll", "", "a file saying where the shell enrolls at a hub as its hub switch is turned on: {hub, zone, creds, ca}")
 	_ = fs.Parse(args)
 	// Interrupted, told to stop or its terminal closed, the shell stops its
 	// turns' runtimes first.
@@ -197,6 +208,41 @@ func gateway(args []string) error {
 }
 
 // remoteJoin keeps the hub and this shell's credentials, for remote devices.
+// enrollService is the hub's enrollment service: each shell turned on with
+// nothing set up gets credentials of its own here (internal/shell/enroll.go).
+func enrollService(args []string) error {
+	fs := flag.NewFlagSet("enroll-service", flag.ExitOnError)
+	hub := fs.String("hub", "", "the NATS hub's URL")
+	creds := fs.String("creds", "", "the service's own NATS credentials: it hears on webapps.enroll")
+	signer := fs.String("signer", "", "the file with the account's key, or one of its signing keys, that signs each host's credentials")
+	account := fs.String("account", "", "the account's public key, when -signer is a signing key")
+	ca := fs.String("ca", "", "the hub's own CA (PEM)")
+	_ = fs.Parse(reorder(args))
+	if *hub == "" || *creds == "" || *signer == "" {
+		return fmt.Errorf("usage: webapps-shell enroll-service -hub URL -creds FILE -signer FILE [-account KEY] [-ca FILE]")
+	}
+	seed, err := os.ReadFile(*signer)
+	if err != nil {
+		return err
+	}
+	kp, err := nkeys.FromSeed([]byte(strings.TrimSpace(string(seed))))
+	if err != nil {
+		return fmt.Errorf("the signer: %w", err)
+	}
+	opts := []nats.Option{nats.UserCredentials(*creds), nats.MaxReconnects(-1), nats.Name("enroll"), nats.RetryOnFailedConnect(true)}
+	if *ca != "" {
+		opts = append(opts, nats.RootCAs(*ca))
+	}
+	nc, err := nats.Connect(*hub, opts...)
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return shell.ServeEnroll(ctx, nc, kp, *account)
+}
+
 func remoteJoin(args []string) error {
 	fs := flag.NewFlagSet("remote join", flag.ExitOnError)
 	data := fs.String("data", shell.DefaultData(), "the shell's data folder")

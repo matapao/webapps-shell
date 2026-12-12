@@ -55,6 +55,8 @@ SetupIconFile={#Stage}\icon.ico
 UninstallDisplayIcon={app}\icon.ico
 UninstallDisplayName={#Title}
 CloseApplications=force
+; A .webapp file and a webapps: link open with WebApps (the [Registry] entries, the user's own).
+ChangesAssociations=yes
 Compression=lzma2/max
 SolidCompression=yes
 OutputDir=out
@@ -74,6 +76,18 @@ Source: "{#Stage}\apps\*"; DestDir: "{app}\apps"; Flags: ignoreversion recursesu
 ; The shortcut runs "webapps-shell.exe open": start WebApps if it isn't running, then open it in the browser. Its
 ; console window starts minimized, since it only waits for WebApps to answer.
 Name: "{autoprograms}\{#Title}"; Filename: "{app}\webapps-shell.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized
+
+[Registry]
+; A .webapp file (an app's package) and a webapps: link (an app to install, on a site) open with WebApps, which offers
+; the app to install: "webapps-shell.exe open <the file or the link>". The user's own classes, gone with WebApps.
+Root: HKCU; Subkey: "Software\Classes\.webapp"; ValueType: string; ValueName: ""; ValueData: "WebApps.App"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\WebApps.App"; ValueType: string; ValueName: ""; ValueData: "WebApps app"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\WebApps.App\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"
+Root: HKCU; Subkey: "Software\Classes\WebApps.App\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\webapps-shell.exe"" open ""%1"""
+Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: ""; ValueData: "URL:WebApps link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\webapps\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"
+Root: HKCU; Subkey: "Software\Classes\webapps\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\webapps-shell.exe"" open ""%1"""
 
 [Run]
 Filename: "{app}\webapps-shell.exe"; Parameters: "{#FirstArgs}"; Description: "Open {#FirstTitle}"; Flags: postinstall nowait skipifsilent runminimized

@@ -16,6 +16,7 @@ export interface MakerApp {
   name: string;
   url: string;
   locked?: boolean;
+  maker?: boolean;
   copyOf?: string;
 }
 
@@ -50,6 +51,8 @@ export interface MakerOptions {
   open: (hash: string) => void;
   /** Opens where the app is kept besides this computer: this computer's alone, so none on a device. */
   storage?: () => void;
+  /** Saves the app as a file to send (catalogue.ts): this computer's alone, as storage is. */
+  share?: () => Promise<void>;
 }
 
 export interface Maker {
@@ -142,7 +145,16 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
     ? h("button", { class: "button", type: "button", onclick: storage }, icon(icons.storage), w("storage"))
     : null;
   const headError = h("p", { class: "error-line", role: "alert", hidden: true });
-  const head = h("header", { class: "maker-head" }, h("div", { class: "maker-names" }, title, sub), h("div", { class: "maker-actions" }, lockButton, copyButton, storageButton), headError);
+  const share = o.share;
+  const shareButton = share
+    ? h("button", { class: "button", type: "button", title: w("shareOf", app().name), onclick: () => {
+        void share().catch((err: unknown) => {
+          headError.textContent = errorMessage(err);
+          headError.hidden = false;
+        });
+      } }, icon(icons.share), w("share"))
+    : null;
+  const head = h("header", { class: "maker-head" }, h("div", { class: "maker-names" }, title, sub), h("div", { class: "maker-actions" }, lockButton, copyButton, storageButton, shareButton), headError);
 
   const tabButtons = new Map<Tab, HTMLButtonElement>();
   const panels = new Map<Tab, HTMLElement>();
@@ -185,7 +197,10 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
     key: "webapps-shell-make-" + id,
     body: { make: id },
     isStopped: o.isStopped,
-    blocked: () => (locked() ? w("lockedNote", app().name) : ""),
+    blocked: () => {
+      if (app().maker) return w("makerLockedNote", app().name);
+      return locked() ? w("lockedNote", app().name) : "";
+    },
     empty: () => h("div", { class: "chat-empty" }, h("p", { text: w("makeEmpty", app().name) }), h("p", { class: "muted small", text: w("makeEmptyMore") })),
     onDone: (end) => {
       // Whatever the turn did, the app as it is now.
@@ -343,8 +358,10 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
     sub.textContent = a.copyOf ? w("aCopy", o.nameOf(a.copyOf)) : "";
     sub.hidden = !a.copyOf;
     clear(lockButton);
-    lockButton.append(icon(icons.lock), w(a.locked ? "locked" : "lock"));
+    lockButton.append(icon(icons.lock), w(a.maker ? "makerLocked" : a.locked ? "locked" : "lock"));
     lockButton.setAttribute("aria-pressed", String(Boolean(a.locked)));
+    lockButton.disabled = Boolean(a.maker);
+    lockButton.title = a.maker ? w("makerLockedNote", a.name) : "";
     clear(copyButton);
     copyButton.append(icon(icons.copy), w("makeCopy"));
     copyButton.title = w("makeCopyOf", a.name);
@@ -366,7 +383,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
       .then(() => o.appsChanged())
       .catch((err: unknown) => failed(w("lockError"), err))
       .finally(() => {
-        lockButton.disabled = false;
+        lockButton.disabled = Boolean(app().maker);
       });
   });
   copyButton.addEventListener("click", () => {

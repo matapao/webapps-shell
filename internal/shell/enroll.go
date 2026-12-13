@@ -124,7 +124,9 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 		return err
 	}
 	rm.mu.Lock()
+	rm.confMu.Lock()
 	rm.conf, rm.joined = conf, true
+	rm.confMu.Unlock()
 	rm.changedLocked()
 	rm.mu.Unlock()
 	return nil

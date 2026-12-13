@@ -4,25 +4,29 @@
 // result; the view may call tools, open a link or say something in the chat). WebApps adds nothing to the view.
 import { api, errorMessage } from "./api.js";
 import { h } from "./dom.js";
+import { w } from "./words.js";
 const PROTOCOL = "2026-01-26";
 // The extension's default when a view declares no CSP: nothing reached, its own inline script and style alone.
 const CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
     "media-src 'self' data:; connect-src 'none'; object-src 'none'";
-/** The view's document with the policy at its head, where a browser takes it. */
+/** The view's document with the policy first, before anything of the view's: where a browser takes it, whatever the
+ * view's own markup says (a meta a browser meets outside the head, or after a script ran, binds nothing). */
 function withPolicy(html) {
     const meta = `<meta http-equiv="Content-Security-Policy" content="${CSP}">`;
-    const head = /<head[^>]*>/i.exec(html);
-    if (head)
-        return html.slice(0, head.index + head[0].length) + meta + html.slice(head.index + head[0].length);
-    const root = /<html[^>]*>/i.exec(html);
-    if (root)
-        return html.slice(0, root.index + root[0].length) + "<head>" + meta + "</head>" + html.slice(root.index + root[0].length);
-    return meta + html;
+    const doctype = /^\s*<!doctype[^>]*>/i.exec(html);
+    const at = doctype ? doctype[0].length : 0;
+    return html.slice(0, at) + meta + html.slice(at);
 }
-/** The view in its frame; say is given what the view says in the chat as the person. */
+/** The view in its frame; say is given what the view says in the chat, for the person to send or not. */
 export function viewFrame(v, say) {
     const frame = h("iframe", { class: "app-view", sandbox: "allow-scripts", title: v.title || v.tool });
     frame.srcdoc = withPolicy(v.html);
+    // The view is the document the frame loads first; a frame that loads another (it went elsewhere, out of the
+    // policy) is no longer the view, and gets no answer.
+    let loads = 0;
+    frame.addEventListener("load", () => {
+        loads++;
+    });
     const post = (m) => frame.contentWindow?.postMessage({ jsonrpc: "2.0", ...m }, "*");
     const reply = (id, result) => post({ id, result });
     const fail = (id, message, code = -32603) => post({ id, error: { code, message } });
@@ -31,7 +35,7 @@ export function viewFrame(v, say) {
             window.removeEventListener("message", onMessage);
             return;
         }
-        if (e.source !== frame.contentWindow || !e.data || typeof e.data !== "object")
+        if (e.source !== frame.contentWindow || loads > 1 || !e.data || typeof e.data !== "object")
             return;
         const m = e.data;
         if (m.jsonrpc !== "2.0" || typeof m.method !== "string")
@@ -67,16 +71,22 @@ export function viewFrame(v, say) {
             case "tools/call":
                 if (id === undefined)
                     return;
-                api("/shell/offers/call", { method: "POST", body: { name: p.name, arguments: p.arguments ?? {} } })
+                // Only what the view's own app offers: the server holds it to that app's.
+                api("/shell/offers/call", { method: "POST", body: { view: v.tool, name: p.name, arguments: p.arguments ?? {} } })
                     .then((res) => reply(id, res), (err) => fail(id, errorMessage(err)));
                 return;
             case "ui/open-link": {
                 if (id === undefined)
                     return;
                 const url = typeof p.url === "string" ? p.url : "";
-                if (/^https?:\/\//i.test(url))
-                    window.open(url, "_blank", "noopener");
-                reply(id, {});
+                // The person says whether it opens: a view takes no one anywhere on its own.
+                const open = /^https:\/\//i.test(url) && confirm(w("viewOpenLink", url));
+                if (open)
+                    window.open(url, "_blank", "noopener,noreferrer");
+                if (open)
+                    reply(id, {});
+                else
+                    fail(id, "The person didn't open it.");
                 return;
             }
             case "ui/message": {

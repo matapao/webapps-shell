@@ -16,15 +16,20 @@ import (
 // installNotes installs an app that offers a read, an action and a view.
 func installNotes(t *testing.T, e *shellEnv) {
 	t.Helper()
-	src := t.TempDir()
-	app := map[string]any{"id": "notes", "name": "Notes", "version": "1.0.0",
+	installOffering(t, e, map[string]any{"id": "notes", "name": "Notes", "version": "1.0.0",
 		"offers": map[string]any{
 			"list_notes": map[string]any{"title": "List notes", "description": "The notes, newest first.", "read": "/notes"},
 			"add_note": map[string]any{"title": "Add a note", "description": "Adds a note.", "view": "views/added.html",
 				"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}}},
-		}}
+		}})
+}
+
+// installOffering installs the app app.json describes, with a page and a view.
+func installOffering(t *testing.T, e *shellEnv, app map[string]any) {
+	t.Helper()
+	src := t.TempDir()
 	b, _ := json.Marshal(app)
-	files := map[string]string{"app.json": string(b), "index.html": "<p>notes</p>", "views/added.html": "<p>Added</p>"}
+	files := map[string]string{"app.json": string(b), "index.html": "<p>page</p>", "views/added.html": "<p>Added</p>"}
 	for name, body := range files {
 		p := filepath.Join(src, name)
 		_ = os.MkdirAll(filepath.Dir(p), 0o700)
@@ -140,14 +145,29 @@ func TestOffers(t *testing.T) {
 	if e.s.turns.othersTool(add, "shell") {
 		t.Fatal("the person's own agent refused")
 	}
-	if r, b := e.do("POST", "/shell/offers/call", `{"name":"notes_list"}`, nil); r.StatusCode != 200 || !strings.Contains(b, `milk`) {
+	if r, b := e.do("POST", "/shell/offers/call", `{"view":"notes_add_note","name":"notes_list"}`, nil); r.StatusCode != 200 || !strings.Contains(b, `milk`) {
 		t.Fatalf("a view's read: %d %s", r.StatusCode, b)
 	}
-	if r, b := e.do("POST", "/shell/offers/call", `{"name":"notes_add_note","arguments":{"text":"x"}}`, nil); r.StatusCode != 200 || !strings.Contains(b, "waits for your OK") {
+	if r, b := e.do("POST", "/shell/offers/call", `{"view":"notes_add_note","name":"notes_add_note","arguments":{"text":"x"}}`, nil); r.StatusCode != 200 || !strings.Contains(b, "waits for your OK") {
 		t.Fatalf("a view's action: %d %s", r.StatusCode, b)
 	}
-	if r, _ := e.do("POST", "/shell/offers/call", `{"name":"demo_send"}`, nil); r.StatusCode != 404 {
+	if r, _ := e.do("POST", "/shell/offers/call", `{"view":"notes_add_note","name":"demo_send"}`, nil); r.StatusCode != 404 {
 		t.Fatalf("a tool no app offers: %d", r.StatusCode)
+	}
+	// A view calls what its own app offers alone: not another app's, and nothing without its app.
+	installOffering(t, e, map[string]any{"id": "jots", "name": "Jots", "version": "1.0.0",
+		"offers": map[string]any{"show_jot": map[string]any{"description": "Shows a jot.", "view": "views/added.html"}}})
+	for _, body := range []string{`{"view":"jots_show_jot","name":"notes_list"}`, `{"name":"notes_list"}`, `{"view":"nothing","name":"notes_list"}`} {
+		if r, b := e.do("POST", "/shell/offers/call", body, nil); r.StatusCode != 404 {
+			t.Fatalf("%s: %d %s", body, r.StatusCode, b)
+		}
+	}
+	// An app's service or connection named page is never what it offers.
+	if _, ok := e.s.offerOwner("demo.page"); ok {
+		t.Fatal("a client no app's offers made counts as offers")
+	}
+	if _, err := e.s.registry.Put(&connection{App: "notes", ID: "page", Kind: "mcp", URL: "https://example.com/mcp"}); err == nil {
+		t.Fatal("a connection took the offers' name")
 	}
 
 	// The client every page imports.

@@ -103,8 +103,17 @@ func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error
 // ours says whether n is a name of this shell under its zone: one made before
 // a join to another zone or as another host is none.
 func (rm *remote) ours(n string) bool {
-	host, ok := tunnel.HostOf(n, rm.conf.Zone)
-	return ok && host == rm.conf.Host && n == strings.ToLower(n)
+	conf, _ := rm.confNow()
+	host, ok := tunnel.HostOf(n, conf.Zone)
+	return ok && host == conf.Host && n == strings.ToLower(n)
+}
+
+// confNow is the hub's settings as joined, and whether the shell is: for
+// what doesn't hold mu (enroll changes them while the shell serves).
+func (rm *remote) confNow() (RemoteConf, bool) {
+	rm.confMu.RLock()
+	defer rm.confMu.RUnlock()
+	return rm.conf, rm.joined
 }
 
 // nameLocked makes key's random name (an app's, or deviceHome's), if it has
@@ -139,10 +148,11 @@ func (rm *remote) keyFor(name string) string {
 // publicFor is what a public name serves: the home, or an installed app.
 func (rm *remote) publicFor(name string) (app string, home, ok bool) {
 	name = strings.ToLower(name)
-	if rm.conf.Home != "" && name == rm.conf.Home {
+	conf, _ := rm.confNow()
+	if conf.Home != "" && name == conf.Home {
 		return "", true, true
 	}
-	app = rm.conf.Public[name]
+	app = conf.Public[name]
 	if app == "" {
 		return "", false, false
 	}
@@ -170,11 +180,12 @@ func (rm *remote) connect(ctx context.Context) error {
 	if pin := filepath.Join(rm.dir, hubCA); exists(pin) {
 		opts = append(opts, nats.RootCAs(pin)) // the hub's own CA, and no other
 	}
-	nc, err := nats.Connect(rm.conf.Hub, opts...)
+	conf, _ := rm.confNow()
+	nc, err := nats.Connect(conf.Hub, opts...)
 	if err != nil {
 		return err
 	}
-	ln, err := tunnel.Listen(nc, rm.conf.Host)
+	ln, err := tunnel.Listen(nc, conf.Host)
 	if err != nil {
 		nc.Close()
 		return err
@@ -220,6 +231,7 @@ func (rm *remote) connect(ctx context.Context) error {
 	go func() {
 		<-ctx.Done()
 		_ = hs.Close()
+		_ = ln.Close() // ends the accepting below
 		nc.Close()
 		close(stopped)
 	}()

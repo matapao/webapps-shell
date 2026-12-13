@@ -27,7 +27,8 @@ type publicApp struct {
 // publicApps are the public apps installed, by name.
 func (rm *remote) publicApps() []publicApp {
 	out := []publicApp{}
-	for name, id := range rm.conf.Public {
+	conf, _ := rm.confNow()
+	for name, id := range conf.Public {
 		a, ok := rm.s.installed(id)
 		if !ok {
 			continue
@@ -103,8 +104,8 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 	case !home && (p == "/apps/"+app || strings.HasPrefix(p, "/apps/"+app+"/") || p == roomsModule):
 		// Opened from the home, in its frame, or on its own.
 		fa := "'self'"
-		if rm.conf.Home != "" {
-			fa += " https://" + rm.conf.Home
+		if conf, _ := rm.confNow(); conf.Home != "" {
+			fa += " https://" + conf.Home
 		}
 		h.Set("Content-Security-Policy", "frame-ancestors "+fa)
 		local = strings.TrimPrefix(rm.s.appOrigin(app), "http://")
@@ -132,7 +133,8 @@ func (rm *remote) offered(id, app string, home bool) bool {
 	if !home {
 		return id == app
 	}
-	for _, a := range rm.conf.Public {
+	conf, _ := rm.confNow()
+	for _, a := range conf.Public {
 		if a == id {
 			return true
 		}

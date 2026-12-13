@@ -435,6 +435,9 @@ func (r *registry) Put(c *connection) (connView, error) {
 	if c.App == "" || len(graph.Terms(c.ID)) == 0 {
 		return connView{}, fmt.Errorf("a connection needs an app and an id")
 	}
+	if c.ID == "page" {
+		return connView{}, fmt.Errorf("the id page is what the app offers (its page): give the connection another")
+	}
 	if old := r.conns[c.client()]; old != nil {
 		c.Revision, c.Names, c.Apps = old.Revision+1, old.Names, old.Apps
 		if c.From == "" {
@@ -559,6 +562,11 @@ func (s *shell) registryRoutes(mux *http.ServeMux) {
 		}
 		if !mine(w, req, c.App) {
 			return
+		}
+		if callerOf(req) != "" {
+			// Which other apps use it, and which of the person's agents it
+			// came from, are the person's to say, never an app's.
+			c.Apps, c.From = nil, ""
 		}
 		v, err := r.Put(&c) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 		if err != nil {

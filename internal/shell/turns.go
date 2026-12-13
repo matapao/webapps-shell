@@ -350,8 +350,10 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	if own {
 		t.spec.Tools = slices.DeleteFunc(slices.Clone(t.spec.Tools), func(raw json.RawMessage) bool {
 			for _, u := range toolUses([]json.RawMessage{raw}) {
-				if n := ts.s.g.Node(u.node); n != nil && strings.HasSuffix(ts.s.g.ClientOf(n), ".page") {
-					return false
+				if n := ts.s.g.Node(u.node); n != nil {
+					if _, offered := ts.s.offeredBy(n); offered {
+						return false
+					}
 				}
 			}
 			return true
@@ -902,7 +904,7 @@ func (ts *turns) find(r *http.Request, id string) *turn {
 func (ts *turns) othersTool(n *graph.Node, app string) bool {
 	owner := ts.s.g.AppOf(n)
 	client := ts.s.g.ClientOf(n)
-	if app == "shell" && strings.HasSuffix(client, ".page") {
+	if _, offered := ts.s.offerOwner(client); app == "shell" && offered {
 		return false // what apps offer, to the person's own agent: each call through the gates
 	}
 	return owner != "" && owner != app && !ts.s.registry.Lets(client, app) && !ts.s.sharesOffers(client, app)

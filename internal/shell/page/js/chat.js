@@ -35,6 +35,20 @@ function withCode(sentence, code) {
     return [before, h("code", { text: code }), after];
 }
 /** A tool's name as the person reads it: an MCP server's tool without Claude Code's mcp__<server>__ before it. */
+/** Makes list's children nodes, in order, moving none it keeps: those not in nodes go, the new ones go in around them. */
+function keepInPlace(list, nodes) {
+    const keep = new Set(nodes);
+    for (const c of [...list.childNodes])
+        if (!keep.has(c))
+            c.remove();
+    let at = list.firstChild;
+    for (const n of nodes) {
+        if (n === at)
+            at = at.nextSibling;
+        else
+            list.insertBefore(n, at);
+    }
+}
 function toolName(tool) {
     if (!tool.startsWith("mcp__"))
         return tool;
@@ -66,6 +80,7 @@ export class Conversation {
     state;
     controller = null; // aborts the open stream
     busy = false;
+    views = new WeakMap(); // each view's message, made once
     els;
     o;
     constructor(els, o) {
@@ -232,20 +247,27 @@ export class Conversation {
     renderMessages() {
         const list = this.els.messages;
         const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
-        clear(list);
+        const nodes = [];
         if (!this.state.messages.length)
-            list.append(this.o.empty());
+            nodes.push(this.o.empty());
         for (const m of this.state.messages) {
             if (m.role === "view" && m.view) {
-                list.append(h("div", { class: "msg view" }, h("div", { class: "msg-meta" }, h("span", { text: m.text }), timeEl(m.at)), viewFrame(m.view, (said) => this.say(said))));
+                // A view is made once and stays where it is: a frame taken out of the page and put back starts over.
+                let el = this.views.get(m);
+                if (!el) {
+                    el = h("div", { class: "msg view" }, h("div", { class: "msg-meta" }, h("span", { text: m.text }), timeEl(m.at)), viewFrame(m.view, (said) => this.say(said)));
+                    this.views.set(m, el);
+                }
+                nodes.push(el);
                 continue;
             }
             const names = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "", view: "" };
             const who = names[m.role] ?? "";
-            list.append(h("div", { class: "msg " + m.role }, who || m.at ? h("div", { class: "msg-meta" }, who ? h("span", { text: who }) : null, m.at ? timeEl(m.at) : null) : null, h("div", { class: "msg-text", text: m.text })));
+            nodes.push(h("div", { class: "msg " + m.role }, who || m.at ? h("div", { class: "msg-meta" }, who ? h("span", { text: who }) : null, m.at ? timeEl(m.at) : null) : null, h("div", { class: "msg-text", text: m.text })));
         }
         for (const a of this.state.asks)
-            list.append(this.askCard(a));
+            nodes.push(this.askCard(a));
+        keepInPlace(list, nodes);
         if (atBottom || this.busy || this.state.asks.length)
             list.scrollTop = list.scrollHeight;
     }
@@ -296,14 +318,12 @@ export class Conversation {
         this.updateComposer();
     }
     // ------------------------------------------------------------- turns ---
-    /** What a view says in the chat, as the person: sent, unless a turn runs now; then it waits in the composer. */
+    /** What a view says in the chat: in the composer, for the person to send or not. A view never speaks as them. */
     say(said) {
         this.els.input.value = said;
         this.autosize();
-        if (!this.busy)
-            void this.send();
-        else
-            this.updateComposer();
+        this.updateComposer();
+        this.els.input.focus();
     }
     async send() {
         const input = this.els.input;

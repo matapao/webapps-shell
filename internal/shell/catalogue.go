@@ -798,27 +798,27 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 			Keep bool `json:"keep"`
 		}
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
-		of := s.offers.get(r.PathValue("id"))
+		// Taken first, so it installs once; what is installed under its id
+		// is looked at now, not as it was when the offer came.
+		of := s.offers.take(r.PathValue("id"))
 		if of == nil {
 			writeJSON(w, 404, map[string]any{"error": "no such offer"})
 			return
 		}
+		defer func() { _ = os.RemoveAll(of.dir) }()
 		src := of.src
-		if of.Installed != nil && body.Keep {
+		_, installed := s.installed(of.App.ID)
+		if installed && body.Keep {
 			id := freeID(s.data, of.App.ID)
 			if err := rewriteManifest(of.dir, id, of.App.Name); err != nil {
 				writeJSON(w, 500, map[string]any{"error": err.Error()})
 				return
 			}
 			src = nil // what comes after it there is the other's
-		} else if of.Installed != nil {
-			if err := replaceable(s.data, of.App.ID, of.src); err != nil {
-				writeJSON(w, 409, map[string]any{"error": err.Error()})
-				return
-			}
+		} else if err := replaceable(s.data, of.App.ID, of.src); err != nil {
+			writeJSON(w, 409, map[string]any{"error": err.Error()})
+			return
 		}
-		s.offers.take(of.ID)
-		defer func() { _ = os.RemoveAll(of.dir) }()
 		where := "a file"
 		if of.Site != "" {
 			where = of.Site

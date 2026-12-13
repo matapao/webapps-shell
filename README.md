@@ -79,8 +79,9 @@ ways, each with its own switch:
   (`serve -enroll FILE`, which an installer can set): the computer makes a key of its own and gets a random name at the
   hub, which may take only what is sent to that name; only the key's public half is sent. The home and each app get a
   random name under the gateway's zone, which says nothing of the app, the computer or you. The gateway ends the
-  device's TLS with the zone's one certificate and passes what it sent over a NATS hub to this computer, encrypted on
-  the way. It reads none of it, adds nothing and logs nothing, and nothing is kept on the way.
+  device's TLS with the zone's one certificate and passes what it sent over a NATS hub to this computer, encrypted
+  between each of them, so the gateway and the hub have it as it is: run them, or use ones you trust. They read none
+  of it, add nothing and log nothing, and nothing is kept on the way.
 
 Both ways are off until you turn them on. A device paired one way reaches the computer that way alone. The icon in the
 top bar shows whether devices can reach the computer now.
@@ -208,7 +209,9 @@ sandboxed for its own pages to frame). Its page gets an origin and a token of it
 
 **Tools it offers.** `offers` names each tool in MCP's own words: `title`, `description`, `inputSchema`,
 `outputSchema`, `annotations`, and optionally `view`, one of its HTML files, a view of MCP's Apps extension
-(`text/html;profile=mcp-app`) shown with the result where views are shown: in the Assistant and in AI chats that show them. WebApps passes both on as they are. One with
+(`text/html;profile=mcp-app`) shown with the result where views are shown: in the Assistant and in AI chats that show them. WebApps passes both on as they are. In the Assistant
+a view runs in a sandboxed frame, under the extension's default policy, and may call only its own app's tools; what it
+says goes in the chat's box for you to send, and a link it opens asks you first. One with
 `read`, a JSON pointer into its document, only reads, and is answered from the document. Any other is done by its page,
 open here or on a device: `import { offer } from "/.webapps/offers.js"`, then `offer("add_note", async (args) => …)`,
 whose return is the result; with no page open, the agent is told to open the app. They are the app's tools, in the

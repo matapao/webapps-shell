@@ -135,11 +135,12 @@ type pass struct {
 type remote struct {
 	s           *shell
 	dir         string
-	conf        RemoteConf  // as joined; never changed while the shell serves
-	joined      bool        // `remote join` ran: the relay may be on
-	tls         *tls.Config // nil: certificates from Let's Encrypt
-	directIP    string      // the address apps' direct listeners listen on: "" for all of this computer's
-	directFirst int         // the first port apps' direct listeners are given: 0 for directFirstPort
+	confMu      sync.RWMutex // conf and joined: written under it and mu, read under either
+	conf        RemoteConf   // as joined; changed only as the hub switch enrolls
+	joined      bool         // `remote join` ran: the relay may be on
+	tls         *tls.Config  // nil: certificates from Let's Encrypt
+	directIP    string       // the address apps' direct listeners listen on: "" for all of this computer's
+	directFirst int          // the first port apps' direct listeners are given: 0 for directFirstPort
 
 	switching sync.Mutex // one change of the relay or the direct listeners at a time
 	ctx       context.Context
@@ -507,19 +508,47 @@ func (rm *remote) open(w http.ResponseWriter, r *http.Request, d *Device, asked 
 	http.Redirect(w, r, origin+enterPath+"?pass="+p, http.StatusSeeOther)
 }
 
+// lowerExt is a file's extension, in lower case.
+func lowerExt(name string) string { return strings.ToLower(path.Ext(name)) }
+
+// iconTypes are the files an icon may be: pictures, never a page.
+var iconTypes = map[string]bool{".svg": true, ".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".avif": true, ".ico": true}
+
 // icon is an app's icon, for a device's home to show: as the app's own page
-// has it.
+// has it, as a picture alone. It is served on the home's address, so nothing
+// in it runs there: not a page, and an SVG's script sandboxed.
 func (rm *remote) icon(w http.ResponseWriter, r *http.Request, d *Device, app string) {
 	a, ok := rm.s.installed(app)
-	if !ok || !d.reaches(app) || a.Icon == "" || r.Method != http.MethodGet {
+	if !ok || !d.reaches(app) || a.Icon == "" || r.Method != http.MethodGet || !iconTypes[lowerExt(a.Icon)] {
 		http.NotFound(w, r)
 		return
 	}
+
 	q := r.Clone(r.Context())
 	q.URL.Path, q.URL.RawPath, q.URL.RawQuery = a.Icon, "", ""
 	q.Host, q.RemoteAddr, q.TLS = strings.TrimPrefix(rm.s.appOrigin(app), "http://"), "127.0.0.1:0", nil
 	q.Header = http.Header{}
-	rm.next.ServeHTTP(noStore{w}, q)
+	rm.next.ServeHTTP(pictureOnly{noStore{w}}, q)
+}
+
+// pictureOnly answers with a picture's headers, whatever the handler set:
+// nothing in it runs, and it is never read as anything else.
+type pictureOnly struct{ noStore }
+
+func (p pictureOnly) set() {
+	h := p.Header()
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	h.Set("X-Content-Type-Options", "nosniff")
+}
+
+func (p pictureOnly) WriteHeader(code int) {
+	p.set()
+	p.noStore.WriteHeader(code)
+}
+
+func (p pictureOnly) Write(b []byte) (int, error) {
+	p.set()
+	return p.noStore.Write(b)
 }
 
 // enter takes a pass at app's own address: the device's secret there, as a
@@ -973,7 +1002,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 	}
 	joined := func(h http.HandlerFunc) http.HandlerFunc {
 		return devices(func(w http.ResponseWriter, r *http.Request) {
-			if !s.remote.joined {
+			if _, joined := s.remote.confNow(); !joined {
 				writeJSON(w, 409, map[string]any{"error": "not joined to a hub: webapps-shell remote join"})
 				return
 			}

@@ -123,7 +123,9 @@ func (rm *remote) assistantsMCP() http.Handler {
 		return rm.assistantServer(id) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 	}
 	stateless := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true})
-	sessions := mcp.NewStreamableHTTPHandler(getServer, nil)
+	// A session no request came for in an hour goes, so none is kept for
+	// ever; its chat starts a new one, as MCP says it does.
+	sessions := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{SessionTimeout: time.Hour})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Mcp-Protocol-Version") >= "2026-07-28" || r.Header.Get("Mcp-Method") != "" {
 			stateless.ServeHTTP(w, r)
@@ -200,7 +202,7 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 	// A new chat: its address, with its key, is in this answer alone.
 	mux.HandleFunc("POST /shell/remote/assistants", joined(func(w http.ResponseWriter, r *http.Request) {
 		rm := s.remote
-		if rm.conf.Zone == "" {
+		if conf, _ := rm.confNow(); conf.Zone == "" {
 			writeJSON(w, 409, map[string]any{"error": "no zone for random names: webapps-shell remote join -zone DOMAIN"})
 			return
 		}

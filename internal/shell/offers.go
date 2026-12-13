@@ -377,9 +377,24 @@ func pageModule(file string) http.HandlerFunc {
 
 // ------------------------------------------------------- what's shared ---
 
+// offerOwner is the app whose offers client is the graph's client of that
+// name: one placeOffers made, of the page kind, and not a connection or a
+// service the app reaches that is named so.
+func (s *shell) offerOwner(client string) (string, bool) {
+	owner, ok := strings.CutSuffix(client, ".page")
+	if !ok || owner == "" {
+		return "", false
+	}
+	c := s.g.Client(client)
+	return owner, c != nil && c.Kind == "page"
+}
+
+// offeredBy says whether n is something an app offers.
+func (s *shell) offeredBy(n *graph.Node) (string, bool) { return s.offerOwner(s.g.ClientOf(n)) }
+
 // sharesOffers says whether the person lets app use what owner offers.
 func (s *shell) sharesOffers(client, app string) bool {
-	owner, ok := strings.CutSuffix(client, ".page")
+	owner, ok := s.offerOwner(client)
 	return ok && app != "" && slices.Contains(metaOf(s.data, owner).Shares, app)
 }
 
@@ -399,10 +414,11 @@ func (s *shell) offerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+offersPath, s.offersStream)
 	mux.HandleFunc("POST "+offersPath, s.offersAnswer)
 	mux.HandleFunc("GET "+offersModule, pageModule("offers.js"))
-	// A view the person's page shows calls a tool an app offers: through the
-	// gates, as the person's own agent's calls go.
+	// A view the person's page shows calls a tool its own app offers, and no
+	// other app's: through the gates, as the person's own agent's calls go.
 	mux.HandleFunc("POST /shell/offers/call", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
+			View      string         `json:"view"` // the tool whose result the view came with
 			Name      string         `json:"name"`
 			Arguments map[string]any `json:"arguments"`
 		}
@@ -410,9 +426,17 @@ func (s *shell) offerRoutes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
+		var viewApp, app string
+		var ok bool
+		if v := s.g.Node(body.View); v != nil {
+			viewApp, _ = s.offeredBy(v)
+		}
 		n := s.g.Node(body.Name)
-		if n == nil || !strings.HasSuffix(s.g.ClientOf(n), ".page") {
-			writeJSON(w, 404, map[string]any{"error": "no app offers " + body.Name})
+		if n != nil {
+			app, ok = s.offeredBy(n)
+		}
+		if !ok || viewApp == "" || app != viewApp {
+			writeJSON(w, 404, map[string]any{"error": "the view's app offers no " + body.Name})
 			return
 		}
 		req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: n.Name}}

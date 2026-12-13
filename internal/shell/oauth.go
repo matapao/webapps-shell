@@ -186,6 +186,26 @@ func filled(c *connection, v string) (string, error) {
 	return out, nil
 }
 
+// signInAddress is a sign-in or token address filled in, refused unless it
+// is https (or http to this computer): the person's page opens it, and the
+// token request carries their values to it.
+func signInAddress(c *connection, v string) (string, error) {
+	out, err := filled(c, v)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(out)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("not a web address: %s", v)
+	}
+	host := u.Hostname()
+	loopback := host == "localhost" || net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback()
+	if u.Scheme != "https" && (u.Scheme != "http" || !loopback) {
+		return "", fmt.Errorf("a sign-in address must be https: %s", v)
+	}
+	return out, nil
+}
+
 // oauthOf is the connection's OAuth 2 client as its recipe has it: its
 // client, its addresses and how it proves itself; the recipe's own form
 // values for its token requests; and ctx with the HTTP client that sends
@@ -194,11 +214,11 @@ func oauthOf(ctx context.Context, c *connection) (*oauth2.Config, url.Values, co
 	a := c.Auth
 	conf := &oauth2.Config{Scopes: a.Scopes, Endpoint: oauth2.Endpoint{AuthStyle: oauth2.AuthStyleInParams}}
 	var err error
-	if conf.Endpoint.TokenURL, err = filled(c, a.TokenURL); err != nil {
+	if conf.Endpoint.TokenURL, err = signInAddress(c, a.TokenURL); err != nil {
 		return nil, nil, ctx, err
 	}
 	if a.AuthorizationURL != "" {
-		if conf.Endpoint.AuthURL, err = filled(c, a.AuthorizationURL); err != nil {
+		if conf.Endpoint.AuthURL, err = signInAddress(c, a.AuthorizationURL); err != nil {
 			return nil, nil, ctx, err
 		}
 	}
@@ -288,7 +308,7 @@ func tokenOf(t *oauth2.Token, err error, ttl int) (*token, error) {
 // from its answer: the values in its JSON body, and in its query too.
 func (r *registry) login(ctx context.Context, c *connection) (*token, error) {
 	a := c.Auth
-	tokenURL, err := filled(c, a.TokenURL)
+	tokenURL, err := signInAddress(c, a.TokenURL)
 	if err != nil {
 		return nil, err
 	}

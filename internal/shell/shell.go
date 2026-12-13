@@ -305,8 +305,8 @@ func (s *shell) placeApp(app AppInfo) error {
 	}
 	g := s.g
 	for name, c := range app.Graph.Clients {
-		if c.Kind == "page" {
-			return fmt.Errorf("its client %s: what an app's page does is in its offers", name)
+		if c.Kind == "page" || name == "page" {
+			return fmt.Errorf("its client %s: what an app's page does is in its offers, under that name", name)
 		}
 		if c.RunsHere() {
 			return fmt.Errorf("its client %s would start a program here: an app's clients are services it reaches", name)
@@ -399,8 +399,14 @@ func InstallShipped(data string) ([]AppInfo, error) {
 		self = real
 	}
 	dir := filepath.Dir(self)
+	places := []string{filepath.Join(dir, "apps")}
+	// The macOS app carries it in its Resources, beside Helpers where the
+	// program is: only there, never a folder beside some other program's.
+	if runtime.GOOS == "darwin" && filepath.Base(dir) == "Helpers" && strings.HasSuffix(filepath.Dir(filepath.Dir(dir)), ".app") {
+		places = append(places, filepath.Join(dir, "..", "Resources", "apps"))
+	}
 	var done []AppInfo
-	for _, shipped := range []string{filepath.Join(dir, "apps"), filepath.Join(dir, "..", "Resources", "apps")} {
+	for _, shipped := range places {
 		got, err := installFrom(data, shipped)
 		done = append(done, got...)
 		if err != nil {

@@ -2,9 +2,9 @@
 
 For people and coding agents who change this repository.
 
-## Check your work
+## Checks
 
-All of these must pass (CI runs the same). Say what you ran and what it said.
+All of these must pass (CI runs the same). Report what ran and what it said.
 
 ```sh
 gofmt -l .                                    # prints nothing
@@ -59,7 +59,7 @@ Stop it afterwards.
   (`github.com/go-git/go-git/v5`, on this computer only); for other devices `rsc.io/qr`, and for the relay
   NATS's Go client (with its jwt and nkeys) and `golang.org/x/crypto` (ACME) (nats-server in tests only); for rooms
   `github.com/coder/websocket` and CloudEvents' Go SDK (`github.com/cloudevents/sdk-go/v2`).
-  Where a maintained, standard library does a job, use it rather than writing your own. The page uses no library.
+  Where a maintained, standard library does a job, use it rather than a hand-written one. The page uses no library.
 - An app's turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. The chat is
   the person's own Claude Code or Codex as they set it up, with the shell's MCP server added. No sandbox,
   permission mode or wrapper of a harness.

@@ -64,8 +64,9 @@ the one in front of you. You can change what a device may do, or forget it, at a
 
 The device gets the same home as this computer, with the apps it may open, alone or **Side by side**. Its tiles of
 apps saved together are its own, as its screen suits: it doesn't show this computer's, and this computer doesn't show
-its. One you let change apps also has **Edit**, to take those apps back to a version, lock them and copy them. A
-device never starts a turn: it has no Assistant, makes no app with one, and starts none of your agents on this computer.
+its. One you let change apps also has **Edit**, to take those apps back to a version, lock them and copy them. On a
+device, WebApps' own home starts nothing: it has no Assistant and makes no app with one. An app's page there does what
+its maker made it do, as on this computer, its tasks included: what it reaches waits for your OK the same way.
 A device never has the devices or the settings: those stay on this computer. A device reaches the computer one of two
 ways, each with its own switch:
 

@@ -65,9 +65,9 @@ the one in front of you. You can change what a device may do, or forget it, at a
 
 The device gets the same home as this computer, with the apps it may open, alone or **Side by side**. Its tiles of
 apps saved together are its own, as its screen suits: it doesn't show this computer's, and this computer doesn't show
-its. One you let make and change apps also has **Edit** and the
-**Assistant**, which is your own Claude Code or Codex on this computer, so leave that off for a device others use. A
-device never has the devices or the settings: those stay on this computer. A device reaches the computer one of two
+its. One you let change apps also has **Edit**, to take those apps back to a version, lock them and copy them. A
+device never starts a turn: it has no Assistant, makes no app with one, and starts none of your agents on this computer.
+A device never has the devices or the settings: those stay on this computer. A device reaches the computer one of two
 ways, each with its own switch:
 
 - **Directly**, with nothing else set up: a device on the same Wi-Fi or hotspot as this computer, or on a VPN you run

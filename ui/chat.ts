@@ -626,8 +626,8 @@ export function conversationDom(key: string): { root: HTMLElement; els: ConvEls 
 // ---------------------------------------------------------------- chat ---
 
 /** The chat's empty conversation: what it is. */
-function chatEmpty(device: boolean): HTMLElement {
-  return h("div", { class: "chat-empty" }, h("p", { text: w(device ? "chatEmptyDevice" : "chatEmptyOwn") }),
+function chatEmpty(): HTMLElement {
+  return h("div", { class: "chat-empty" }, h("p", { text: w("chatEmptyOwn") }),
     h("p", { class: "muted small", text: w("chatEmptyOwnMore") }));
 }
 
@@ -637,8 +637,6 @@ export interface ChatOptions {
   functions: readonly PageFunction[];
   /** What apps offer, by the graph's names. */
   tools?: () => readonly string[];
-  /** On a device, whose assistant changes no setting. */
-  device?: boolean;
 }
 
 /** The chat, in the page's own pane. */
@@ -658,6 +656,6 @@ export function setupChat(opts: ChatOptions): Conversation {
       send: $("chat-send", HTMLButtonElement),
       stop: $("chat-stop", HTMLButtonElement),
     },
-    { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(opts.device === true), isStopped: opts.isStopped, functions: opts.functions, ...(opts.tools ? { tools: opts.tools } : {}) },
+    { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(), isStopped: opts.isStopped, functions: opts.functions, ...(opts.tools ? { tools: opts.tools } : {}) },
   );
 }

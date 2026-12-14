@@ -3,20 +3,18 @@ package shell
 // A device's seat: at its home, the shell's own page, as this computer has
 // it, with what a device may do there and nothing more. It opens the apps it
 // reaches, alone or side by side, and the views it saved of them, its own
-// alone. One the person let make and change apps (Device.Edit) also makes and
-// changes those apps, and uses the assistant: the person's own agent on this
-// computer, as they set it up. The devices, the settings and the computer's
-// name are this computer's alone. The page leaves out what a device can't do,
+// alone. One the person lets change apps (Device.Edit) also takes those apps
+// back to a version, locks them and copies them. A device never starts a turn:
+// no assistant, no maker, no agent of this computer's at all. The devices, the
+// settings and the computer's name are this computer's alone. The page leaves out what a device can't do,
 // and the server refuses it all the same.
 
 import (
-	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -130,70 +128,15 @@ func (rm *remote) seatApps(w http.ResponseWriter, d *Device, wy way) {
 	writeJSON(w, 200, map[string]any{"apps": apps})
 }
 
-// seatTurn is the body of an assistant's turn a device starts: what the
-// shell's page sends, nothing more.
-type seatTurn struct {
-	App       string     `json:"app"`
-	Runtime   string     `json:"runtime"`
-	Prompt    string     `json:"prompt"`
-	Folder    string     `json:"folder,omitempty"`
-	Session   string     `json:"session,omitempty"`
-	Functions []funcSpec `json:"functions,omitempty"`
-	Keep      bool       `json:"keep,omitempty"`
-	Make      string     `json:"make,omitempty"`
-}
-
-// seatEdit serves a device that may make and change apps: the assistant's
-// turns, and the maker's, of the apps it reaches, asked of the shell as the
-// person asks them.
+// seatEdit serves a device that may change apps: the versions of the apps it
+// reaches, their lock, and copies of them, asked of the shell as the person
+// asks them. Never a turn.
 func (rm *remote) seatEdit(w http.ResponseWriter, r *http.Request, d *Device, p string) {
 	app, rest := "", ""
 	if after, ok := strings.CutPrefix(p, "/shell/apps/"); ok {
 		app, rest, _ = strings.Cut(after, "/")
 	}
 	switch m := r.Method; {
-	case m == http.MethodGet && p == "/shell/runtimes":
-		rm.asPerson(w, r, true)
-	case m == http.MethodPost && p == "/shell/turns":
-		var t seatTurn
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&t); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
-			return
-		}
-		if t.App != "shell" || (t.Folder != "" && t.Folder != "chat") || (t.Make != "" && !d.reaches(t.Make)) {
-			writeJSON(w, 404, map[string]any{"error": "no such app"})
-			return
-		}
-		b, _ := json.Marshal(t)
-		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(b)), int64(len(b))
-		rm.asPerson(w, r, true)
-	case m == http.MethodGet && p == "/shell/turns":
-		if !rm.seatsTurn(d, r.URL.Query().Get("turn")) {
-			writeJSON(w, 404, map[string]any{"error": "no such turn"})
-			return
-		}
-		rm.asPerson(w, r, true)
-	case m == http.MethodPost && (p == "/shell/turns/answer" || p == "/shell/turns/stop"):
-		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
-		var body struct {
-			ID   string `json:"id"`
-			Turn string `json:"turn"`
-		}
-		if err == nil {
-			err = json.Unmarshal(b, &body)
-		}
-		turn := body.Turn
-		if p == "/shell/turns/answer" {
-			turn = turnOfCall(body.ID)
-		}
-		if err != nil || !rm.seatsTurn(d, turn) {
-			writeJSON(w, 404, map[string]any{"error": "no such turn"})
-			return
-		}
-		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(b)), int64(len(b))
-		rm.asPerson(w, r, true)
-	case m == http.MethodPost && p == "/shell/apps/new":
-		rm.made(w, r, d)
 	case app != "" && d.reaches(app) && (m == http.MethodGet && (rest == "revisions" || strings.HasPrefix(rest, "revisions/")) ||
 		m == http.MethodPost && rest == "restore" || m == http.MethodPut && rest == "lock"):
 		rm.asPerson(w, r, true)
@@ -204,18 +147,8 @@ func (rm *remote) seatEdit(w http.ResponseWriter, r *http.Request, d *Device, p 
 	}
 }
 
-// seatsTurn says whether d may follow, answer or stop the turn id: the
-// assistant's, of an app it reaches when it makes one.
-func (rm *remote) seatsTurn(d *Device, id string) bool {
-	ts := rm.s.turns
-	ts.mu.Lock()
-	t := ts.byID[id]
-	ts.mu.Unlock()
-	return t != nil && t.spec.App == "shell" && (t.spec.Make == "" || d.reaches(t.spec.Make))
-}
-
-// made asks the shell for an app made new, or copied, as the person asks it;
-// one that d doesn't reach yet then joins the apps it reaches.
+// made asks the shell for an app copied, as the person asks it; one that d
+// doesn't reach yet then joins the apps it reaches.
 func (rm *remote) made(w http.ResponseWriter, r *http.Request, d *Device) {
 	rec := httptest.NewRecorder()
 	rm.asPerson(rec, r, true)

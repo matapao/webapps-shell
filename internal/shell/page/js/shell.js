@@ -51,7 +51,8 @@ let publicMode = false;
  */
 let seat = null;
 /** Whether this page may make and change apps, with the person's own agent. */
-const canEdit = () => !publicMode && (seat === null || seat.edit);
+// Making and changing apps with the agent: this computer's alone. A device never starts a turn.
+const canEdit = () => !publicMode && seat === null;
 function showNoToken() {
     stopped = true;
     stage?.hide();
@@ -679,9 +680,9 @@ async function start() {
     if (seat) {
         for (const id of ["to-settings", "to-remote", "welcome"])
             $(id).hidden = true;
+        $("to-chat").hidden = true;
         if (!seat.edit)
-            for (const id of ["to-chat", "to-edit"])
-                $(id).hidden = true;
+            $("to-edit").hidden = true;
     }
     else
         setupRemote();
@@ -771,7 +772,6 @@ async function start() {
             isStopped: () => stopped,
             functions: assistantFunctions({ apps: () => apps, views: () => saved, go, saveView, removeView, tour: showTour, ...computer }),
             tools: () => apps.flatMap((a) => a.tools ?? []),
-            device: seat !== null,
         })
         : null;
     viewListeners.push(() => {

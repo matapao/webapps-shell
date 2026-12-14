@@ -105,52 +105,35 @@ func TestDeviceSeat(t *testing.T) {
 		t.Fatalf("removing its own: %d", st)
 	}
 
-	// Let make and change its apps: the assistant's turns of the shell's own,
-	// and the maker's of its apps alone.
+	// Let change its apps: their versions, their lock and copies of them.
+	// Never a turn: no assistant, no maker, no agent of this computer's.
 	if res, _ := r.do("PUT", "/shell/remote/devices/"+id, `{"apps":["demo"],"edit":true}`, nil); res.StatusCode != 204 {
 		t.Fatalf("letting it change apps: %d", res.StatusCode)
 	}
 	seat = r.seat()
-	if st, _, _ := r.home("GET", "/shell/runtimes", "", seat); st != 200 {
-		t.Fatalf("the runtimes: %d", st)
-	}
-	for _, body := range []string{`{"app":"demo","runtime":"codex","prompt":"x"}`, `{"app":"shell","make":"other","runtime":"codex","prompt":"x"}`,
-		`{"app":"shell","folder":"elsewhere","runtime":"codex","prompt":"x"}`} {
-		if st, _, _ := r.home("POST", "/shell/turns", body, seat); st != 404 {
-			t.Fatalf("a turn %s: %d", body, st)
-		}
-	}
-	// One it may start goes on to the shell's own checks: no such runtime here.
-	if st, b, _ := r.home("POST", "/shell/turns", `{"app":"shell","runtime":"nope","prompt":"x"}`, seat); st != 400 {
-		t.Fatalf("the assistant's turn: %d %s", st, b)
-	}
-	for _, c := range [][2]string{{"GET", "/shell/turns"}, {"GET", "/shell/turns?turn=nope"}, {"POST", "/shell/turns/stop"},
+	for _, c := range [][2]string{{"GET", "/shell/runtimes"}, {"POST", "/shell/turns"}, {"GET", "/shell/turns"}, {"GET", "/shell/turns?turn=nope"},
+		{"POST", "/shell/turns/answer"}, {"POST", "/shell/turns/stop"}, {"POST", "/shell/apps/new"},
 		{"POST", "/shell/apps/other/copy"}, {"GET", "/shell/apps/other/revisions"}, {"GET", "/boxes"}, {"PUT", "/shell/name"}} {
-		if st, _, _ := r.home(c[0], c[1], `{}`, seat); st != 404 {
+		if st, _, _ := r.home(c[0], c[1], `{"app":"shell","runtime":"codex","prompt":"x"}`, seat); st != 404 {
 			t.Fatalf("%s %s from a device that changes apps: %d", c[0], c[1], st)
 		}
 	}
 	if st, b, _ := r.home("GET", "/shell/apps/demo/revisions", "", seat); st != 200 {
 		t.Fatalf("its app's versions: %d %s", st, b)
 	}
-	// An app it makes, and a copy, are its own too.
-	st, b, _ := r.home("POST", "/shell/apps/new", `{"name":"Notes"}`, seat)
-	var made struct{ ID string }
-	if st != 200 || json.Unmarshal([]byte(b), &made) != nil || made.ID == "" {
-		t.Fatalf("making an app: %d %s", st, b)
-	}
-	st, b, _ = r.home("POST", "/shell/apps/demo/copy", `{"name":"Demo again"}`, seat)
+	// A copy it makes is its own too.
+	st, b, _ := r.home("POST", "/shell/apps/demo/copy", `{"name":"Demo again"}`, seat)
 	var copied struct{ ID string }
 	if st != 200 || json.Unmarshal([]byte(b), &copied) != nil || copied.ID == "" {
 		t.Fatalf("copying its app: %d %s", st, b)
 	}
-	if got := r.seatApps(); !slices.Contains(got, made.ID) || !slices.Contains(got, copied.ID) || slices.Contains(got, "other") {
+	if got := r.seatApps(); !slices.Contains(got, copied.ID) || slices.Contains(got, "other") {
 		t.Fatalf("its apps after making: %v", got)
 	}
 	r.s.remote.mu.Lock()
 	kept := slices.Clone(r.s.remote.devices[id].Apps)
 	r.s.remote.mu.Unlock()
-	if !slices.Contains(kept, made.ID) || !slices.Contains(kept, copied.ID) {
+	if !slices.Contains(kept, copied.ID) {
 		t.Fatalf("kept: %v", kept)
 	}
 

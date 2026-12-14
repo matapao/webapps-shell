@@ -771,7 +771,6 @@ async function start() {
         ? setupChat({
             isStopped: () => stopped,
             functions: assistantFunctions({ apps: () => apps, views: () => saved, go, saveView, removeView, tour: showTour, ...computer }),
-            tools: () => apps.flatMap((a) => a.tools ?? []),
         })
         : null;
     viewListeners.push(() => {

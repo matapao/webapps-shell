@@ -92,12 +92,12 @@ func TestAssistant(t *testing.T) {
 	for _, tl := range tools.Tools {
 		names[tl.Name] = true
 	}
-	for _, want := range []string{"app_api", "list_apps", "read_app", "deploy_app", "app_history", "app_changes", "restore_version", "get_state", "put_state"} {
+	for _, want := range []string{"app_api", "list_apps", "read_app", "deploy_app", "app_history", "app_changes", "restore_version"} {
 		if !names[want] {
 			t.Errorf("no tool %s", want)
 		}
 	}
-	if names["install_app"] || names["graph_run"] {
+	if names["install_app"] || names["graph_run"] || names["get_state"] || names["put_state"] {
 		t.Errorf("a tool beyond the apps: %v", names)
 	}
 
@@ -165,19 +165,6 @@ func TestAssistant(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(r.data, "apps", "to-do", "js", "app.js")); err == nil {
 		t.Error("restored, and the file it didn't have is there")
-	}
-
-	// Its data, over the revision read.
-	got, _ := call(t, cs, "get_state", map[string]any{"app": "to-do"})
-	rev := strings.TrimPrefix(strings.SplitN(got, "\n", 2)[0], "revision: ")
-	if text, bad := call(t, cs, "put_state", map[string]any{"app": "to-do", "revision": rev, "document": map[string]any{"items": []string{"milk"}}}); bad {
-		t.Fatalf("put_state: %s", text)
-	}
-	if text, bad := call(t, cs, "put_state", map[string]any{"app": "to-do", "revision": rev, "document": map[string]any{}}); !bad || !strings.Contains(text, "get_state") {
-		t.Errorf("over a stale revision: %s", text)
-	}
-	if b, _ := os.ReadFile(filepath.Join(r.data, "state", "to-do.json")); string(b) != `{"items":["milk"]}` {
-		t.Errorf("its data: %s", b)
 	}
 
 	// Locked, it stays as it is.

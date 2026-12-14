@@ -69,8 +69,6 @@ type shell struct {
 
 	enroll *EnrollConf // where it enrolls at a hub, when it was never at one (enroll.go)
 
-	answering offerHub // its apps' open pages that do what they offer (offers.go)
-
 	seenMu sync.Mutex
 	seen   map[string]time.Time // when the person last opened each app, for its tile's status
 
@@ -114,8 +112,6 @@ type AppInfo struct {
 	// Editable: false when its maker keeps it as it is (seal.go): it is
 	// installed locked, and stays so.
 	Editable *bool `json:"editable,omitempty"`
-	// Offers: the tools it offers agents, by name (offers.go).
-	Offers map[string]*Offer `json:"offers,omitempty"`
 }
 
 // Grant is one address an app may reach: its own plumbing (a licence, its
@@ -281,9 +277,6 @@ func readApp(dir string) (AppInfo, error) {
 			return app, fmt.Errorf("app.json: sandboxed %q must be one of its folders, by its name", f)
 		}
 	}
-	if err := checkOffers(app.Offers); err != nil {
-		return app, err
-	}
 	app.URL = "/apps/" + app.ID + "/"
 	if app.Icon != "" {
 		app.Icon = app.URL + strings.TrimPrefix(path.Clean("/"+app.Icon), "/")
@@ -297,17 +290,11 @@ func readApp(dir string) (AppInfo, error) {
 // gates (no zone of their own); what they discover waits in the outbox, as
 // the app asks for it, and in the inbox.
 func (s *shell) placeApp(app AppInfo) error {
-	if err := s.placeOffers(app); err != nil {
-		return err
-	}
 	if app.Graph == nil {
 		return nil
 	}
 	g := s.g
 	for name, c := range app.Graph.Clients {
-		if c.Kind == "page" || name == "page" {
-			return fmt.Errorf("its client %s: what an app's page does is in its offers, under that name", name)
-		}
 		if c.RunsHere() {
 			return fmt.Errorf("its client %s would start a program here: an app's clients are services it reaches", name)
 		}
@@ -555,7 +542,6 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	s.nameRoutes(mux)
 	mux.HandleFunc("GET "+roomsPath, s.roomsSocket)
 	mux.HandleFunc("GET "+roomsModule, pageModule("rooms.js"))
-	s.offerRoutes(mux)
 	s.makingRoutes(mux)
 	s.storageRoutes(mux)
 	s.catalogueRoutes(mux)
@@ -611,7 +597,6 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			appMeta
 			Changed bool       `json:"changed,omitempty"` // locked, and changed outside WebApps since (seal.go)
 			Status  *appStatus `json:"status,omitempty"`  // what waits for the person, works or ended since they last looked
-			Tools   []string   `json:"tools,omitempty"`   // the graph's names of what it offers agents (offers.go)
 		}
 		who := callerOf(r)
 		meta := map[string]appMeta{}
@@ -641,11 +626,6 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			v := appView{AppInfo: app, appMeta: meta[app.ID], Changed: who == "" && meta[app.ID].Locked && s.changed(app.ID, "")}
 			if st, ok := status[app.ID]; ok {
 				v.Status = &st
-			}
-			if who == "" {
-				for _, n := range s.g.ClientNodes(offerClient(app.ID)) {
-					v.Tools = append(v.Tools, n.Name)
-				}
 			}
 			apps = append(apps, v)
 		}

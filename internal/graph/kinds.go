@@ -11,10 +11,8 @@ package graph
 //   - an Outcome: the text and data that came back.
 //   - discovered tools: ordinary nodes whose "call" is the kind's own JSON.
 //
-// Four kinds exist now: http, mcp, runtime (an agent runtime such as Claude
-// Code or Codex, run headless with the input as its prompt), and page (what
-// a program that holds the graph answers itself, such as an app's open page:
-// it says what does with SetAnswer). Another
+// Three kinds exist now: http, mcp, and runtime (an agent runtime such as
+// Claude Code or Codex, run headless with the input as its prompt). Another
 // kind (a queue, a database, a process, a CLI) is one more type implementing
 // clientKind and conn, registered in kinds; nothing else changes.
 
@@ -72,7 +70,7 @@ type Discovered struct {
 	Node *Node
 }
 
-var kinds = map[string]clientKind{"http": httpKind{}, "mcp": mcpKind{}, "runtime": runtimeKind{}, "page": pageKind{}}
+var kinds = map[string]clientKind{"http": httpKind{}, "mcp": mcpKind{}, "runtime": runtimeKind{}}
 
 func kindNames() []string {
 	var out []string
@@ -551,51 +549,6 @@ func (r *runtimeConn) Send(ctx context.Context, p map[string]any) (*Outcome, err
 		return nil, fmt.Errorf("%s: %w: %s", r.rt.Name, err, clip(strings.TrimSpace(errb.String()), 600))
 	}
 	return &Outcome{Text: strings.TrimSpace(out.String())}, nil
-}
-
-// ------------------------------------------------------------------ page ---
-
-// A page client is answered by whoever holds the graph (Client.SetAnswer):
-// an app's own tools, which its document or its open page answers. Its call
-// names the tool, and a read the place in the document it reads.
-
-type pageKind struct{}
-
-type pageConn struct{ c *Client }
-
-func (pageKind) Open(c *Client) (conn, error) { return &pageConn{c: c}, nil }
-
-// pageCall is the JSON of a page node's call.
-type pageCall struct {
-	Offer string `json:"offer"`
-	Read  string `json:"read,omitempty"` // a JSON pointer into the document: the call only reads
-}
-
-func (p *pageConn) Plan(call json.RawMessage, args map[string]any) (planned, error) {
-	var c pageCall
-	if err := json.Unmarshal(call, &c); err != nil || c.Offer == "" {
-		return planned{}, fmt.Errorf("page call: needs an offer")
-	}
-	payload := map[string]any{"offer": c.Offer, "arguments": args}
-	line := fmt.Sprintf("%s: %s", p.c.Service(), c.Offer)
-	if c.Read != "" {
-		payload["read"] = c.Read
-		line = fmt.Sprintf("%s: read %s", p.c.Service(), c.Read)
-	}
-	return planned{Payload: payload, Line: line, ReadOnly: c.Read != ""}, nil
-}
-
-func (p *pageConn) PlanDiscover(json.RawMessage) (planned, error) {
-	return planned{}, fmt.Errorf("a page has nothing to discover; give the node a call")
-}
-
-func (p *pageConn) Tools(json.RawMessage, *Outcome) ([]Discovered, error) { return nil, nil }
-
-func (p *pageConn) Send(ctx context.Context, payload map[string]any) (*Outcome, error) {
-	if p.c.answer == nil {
-		return nil, fmt.Errorf("nothing answers %s here", p.c.Service())
-	}
-	return p.c.answer(ctx, payload)
 }
 
 // --------------------------------------------------------------- openapi ---

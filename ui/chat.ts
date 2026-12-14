@@ -3,7 +3,6 @@
 // permission questions come as calls of the turn's "permission" function, asked here and answered with the
 // person's word; the page's own functions (what the assistant may do in this window) are answered by the page.
 
-import { type ViewSpec, viewFrame } from "./appview.js";
 import { w } from "./words.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, stream, text, type StreamEvent } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
@@ -22,15 +21,13 @@ interface Runtime {
   detail?: string;
 }
 
-type Role = "user" | "agent" | "error" | "note" | "view";
+type Role = "user" | "agent" | "error" | "note";
 
 interface Message {
   role: Role;
   text: string;
   at: string;
   runtime?: string;
-  /** A tool's result came with a view (MCP Apps): shown here. */
-  view?: ViewSpec;
 }
 
 /** The turn being read: its id once the shell names it, and the last event read. */
@@ -105,8 +102,6 @@ export interface ConvOptions {
   onDone?: (end: TurnEnd) => void;
   /** What the agent may do in this window, as functions of its turns. */
   functions?: readonly PageFunction[];
-  /** The graph's tools its turns get: what apps offer, each call through the gates. */
-  tools?: () => readonly string[];
 }
 
 // ------------------------------------------------------------ runtimes ---
@@ -139,17 +134,6 @@ function withCode(sentence: string, code: string): (string | HTMLElement)[] {
 }
 
 /** A tool's name as the person reads it: an MCP server's tool without Claude Code's mcp__<server>__ before it. */
-/** Makes list's children nodes, in order, moving none it keeps: those not in nodes go, the new ones go in around them. */
-function keepInPlace(list: HTMLElement, nodes: Node[]): void {
-  const keep = new Set(nodes);
-  for (const c of [...list.childNodes]) if (!keep.has(c)) c.remove();
-  let at: ChildNode | null = list.firstChild;
-  for (const n of nodes) {
-    if (n === at) at = at.nextSibling;
-    else list.insertBefore(n, at);
-  }
-}
-
 function toolName(tool: string): string {
   if (!tool.startsWith("mcp__")) return tool;
   const rest = tool.slice(5);
@@ -184,7 +168,6 @@ export class Conversation {
   private state: ConvState;
   private controller: AbortController | null = null; // aborts the open stream
   private busy = false;
-  private readonly views = new WeakMap<Message, HTMLElement>(); // each view's message, made once
   private readonly els: ConvEls;
   private readonly o: ConvOptions;
 
@@ -339,7 +322,7 @@ export class Conversation {
   // ---------------------------------------------------------- messages ---
 
   /** Adds a message of the page's own, as a note or an error. */
-  add(role: Role, msg: string, extra: { runtime?: string; view?: ViewSpec } = {}): void {
+  add(role: Role, msg: string, extra: { runtime?: string } = {}): void {
     this.state.messages.push({ role, text: msg, at: new Date().toISOString(), ...extra });
     this.save();
     this.renderMessages();
@@ -348,23 +331,12 @@ export class Conversation {
   private renderMessages(): void {
     const list = this.els.messages;
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
-    const nodes: Node[] = [];
-    if (!this.state.messages.length) nodes.push(this.o.empty());
+    clear(list);
+    if (!this.state.messages.length) list.append(this.o.empty());
     for (const m of this.state.messages) {
-      if (m.role === "view" && m.view) {
-        // A view is made once and stays where it is: a frame taken out of the page and put back starts over.
-        let el = this.views.get(m);
-        if (!el) {
-          el = h("div", { class: "msg view" }, h("div", { class: "msg-meta" }, h("span", { text: m.text }), timeEl(m.at)),
-            viewFrame(m.view, (said) => this.say(said)));
-          this.views.set(m, el);
-        }
-        nodes.push(el);
-        continue;
-      }
-      const names: Record<Role, string> = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "", view: "" };
+      const names: Record<Role, string> = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "" };
       const who = names[m.role] ?? "";
-      nodes.push(
+      list.append(
         h(
           "div",
           { class: "msg " + m.role },
@@ -373,8 +345,7 @@ export class Conversation {
         ),
       );
     }
-    for (const a of this.state.asks) nodes.push(this.askCard(a));
-    keepInPlace(list, nodes);
+    for (const a of this.state.asks) list.append(this.askCard(a));
     if (atBottom || this.busy || this.state.asks.length) list.scrollTop = list.scrollHeight;
   }
 
@@ -437,14 +408,6 @@ export class Conversation {
 
   // ------------------------------------------------------------- turns ---
 
-  /** What a view says in the chat: in the composer, for the person to send or not. A view never speaks as them. */
-  private say(said: string): void {
-    this.els.input.value = said;
-    this.autosize();
-    this.updateComposer();
-    this.els.input.focus();
-  }
-
   private async send(): Promise<void> {
     const input = this.els.input;
     const prompt = input.value.trim();
@@ -458,8 +421,6 @@ export class Conversation {
     const session = this.state.sessions[runtime];
     if (session) body.session = session;
     if (this.o.functions?.length) body.functions = this.o.functions.map(({ name, description, input }) => ({ name, description, input }));
-    const tools = this.o.tools?.() ?? [];
-    if (tools.length) body.tools = tools.map((name) => ({ name, mode: "ask" }));
     this.state.running = { turn: "", lastId: "", runtime };
     this.save();
     await this.follow((signal, onEvent) => stream("/shell/turns", { body, signal, onEvent }));
@@ -490,11 +451,6 @@ export class Conversation {
           break;
         case "tool":
           if (text(d.name)) this.status(w("used", text(d.name)));
-          if (isRecord(d.view) && typeof d.view.html === "string") {
-            const view: ViewSpec = { tool: text(d.name), title: text(d.view.title), html: d.view.html,
-              input: isRecord(d.arguments) ? d.arguments : {}, result: d.result };
-            this.add("view", view.title || view.tool, { runtime: running.runtime, view });
-          }
           break;
         case "ask":
           if (d.state === "started") this.status(w("asking", text(d.node) || w("anotherAgent")));
@@ -635,8 +591,6 @@ export interface ChatOptions {
   isStopped: () => boolean;
   /** What the assistant may do in the window. */
   functions: readonly PageFunction[];
-  /** What apps offer, by the graph's names. */
-  tools?: () => readonly string[];
 }
 
 /** The chat, in the page's own pane. */
@@ -656,6 +610,6 @@ export function setupChat(opts: ChatOptions): Conversation {
       send: $("chat-send", HTMLButtonElement),
       stop: $("chat-stop", HTMLButtonElement),
     },
-    { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(), isStopped: opts.isStopped, functions: opts.functions, ...(opts.tools ? { tools: opts.tools } : {}) },
+    { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(), isStopped: opts.isStopped, functions: opts.functions },
   );
 }

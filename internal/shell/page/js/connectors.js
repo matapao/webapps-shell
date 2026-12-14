@@ -140,25 +140,9 @@ export async function showConnectors(root) {
     const byApp = h("ul", { class: "conn-list" }, apps.map((a) => {
         const uses = [...a.own.map((id) => titleOf(a.id + "." + id)), ...a.uses.map(titleOf)];
         const line = (label, items) => items.length ? h("span", { class: "muted small", text: label + ": " + items.join(", ") }) : null;
-        const borrows = (a.borrows ?? []).map(appName);
-        const lines = [line(w("connUses"), uses), line(w("connBorrows"), borrows), line(w("connBrings"), a.services),
-            line(w("connPageReaches"), a.reaches), line(w("connOffers"), a.offers ?? [])].filter((x) => x !== null);
-        // What it offers agents: the other apps the person lets use it.
-        let sharing = null;
-        if (a.offers?.length) {
-            const shared = new Set(a.shares ?? []);
-            const others = apps.filter((o) => o.id !== a.id);
-            sharing = h("div", { class: "conn-use" }, h("span", { class: "muted small", text: w("connMayUse") }), others.length
-                ? h("span", { class: "conn-chips" }, others.map((o) => h("button", { type: "button", class: "conn-chip", "aria-pressed": String(shared.has(o.id)), text: o.name, onclick: () => {
-                        if (shared.has(o.id))
-                            shared.delete(o.id);
-                        else
-                            shared.add(o.id);
-                        change(() => api("/shell/apps/" + encodeURIComponent(a.id) + "/shares", { method: "POST", body: { apps: [...shared] } }));
-                    } })))
-                : h("span", { class: "muted small", text: w("connNoOtherApps") }));
-        }
-        return h("li", { class: "conn-row conn-app" }, h("strong", { text: a.name }), lines.length ? h("span", { class: "conn-lines" }, lines) : h("span", { class: "muted small", text: w("connNothing") }), sharing);
+        const lines = [line(w("connUses"), uses), line(w("connBrings"), a.services), line(w("connPageReaches"), a.reaches)]
+            .filter((x) => x !== null);
+        return h("li", { class: "conn-row conn-app" }, h("strong", { text: a.name }), lines.length ? h("span", { class: "conn-lines" }, lines) : h("span", { class: "muted small", text: w("connNothing") }));
     }));
     root.replaceChildren(h("div", { class: "conn-body" }, h("p", { class: "muted", text: w("connIntro") }), error, h("h3", { text: w("connYours") }), yours.length ? h("ul", { class: "conn-list" }, yours.map(row)) : h("p", { class: "muted small", text: w("connYoursNone") }), theirs.length ? h("h3", { text: w("connAppsOwn") }) : null, theirs.length ? h("ul", { class: "conn-list" }, theirs.map(row)) : null, h("h3", { text: w("connAdd") }), add, h("p", { class: "muted small", text: w("connWebApi") }), h("h3", { text: w("connAgents") }), agents, h("p", { class: "muted small", text: w("connClaudeAi") }), apps.length ? h("h3", { text: w("connByApp") }) : null, apps.length ? byApp : null));
 }

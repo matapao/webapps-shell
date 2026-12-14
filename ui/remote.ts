@@ -32,8 +32,6 @@ interface Device {
 interface RemoteApp {
   id: string;
   name: string;
-  /** It offers agents tools. */
-  offers?: boolean;
 }
 
 /** An AI chat in a browser (Claude, ChatGPT) the person added: it works with the apps here as a connector. */
@@ -47,8 +45,6 @@ interface Assistant {
   /** It asked before it was approved: the chat shows the person its code. */
   asked?: boolean;
   approved: boolean;
-  /** The apps whose tools it may use. */
-  apps?: string[];
 }
 
 interface Remote {
@@ -112,21 +108,7 @@ function decideAssistant(a: Assistant): HTMLElement {
   );
 }
 
-/** The apps that offer agents tools, each a switch: whether the chat may use them. */
-function chatApps(a: Assistant, apps: RemoteApp[]): HTMLElement | null {
-  const offering = apps.filter((x) => x.offers);
-  if (!a.approved || !offering.length) return null;
-  const on = new Set(a.apps ?? []);
-  return h("div", { class: "conn-use" }, h("span", { class: "muted small", text: w("aiAppsTools") }),
-    h("span", { class: "conn-chips" }, offering.map((x) =>
-      h("button", { type: "button", class: "conn-chip", "aria-pressed": String(on.has(x.id)), text: x.name, onclick: () => {
-        if (on.has(x.id)) on.delete(x.id);
-        else on.add(x.id);
-        void act("/shell/remote/assistants/" + encodeURIComponent(a.id) + "/apps", "POST", { apps: [...on] });
-      } }))));
-}
-
-function assistantRow(a: Assistant, apps: RemoteApp[]): HTMLElement {
+function assistantRow(a: Assistant): HTMLElement {
   const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
   let status: (Node | string)[];
   if (a.approved) status = a.seen ? [w("aiLastUsed"), " ", timeEl(a.seen)] : [w("aiApproved")];
@@ -140,7 +122,6 @@ function assistantRow(a: Assistant, apps: RemoteApp[]): HTMLElement {
       { class: "remote-device-text" },
       h("strong", { text: a.label, title: a.client ?? "" }),
       h("span", { class: "muted small remote-device-status" }, status),
-      chatApps(a, apps),
     ),
     !a.approved && a.asked
       ? decideAssistant(a)
@@ -195,7 +176,7 @@ function renderAssistants(r: Remote): void {
       h("h3", { text: w("aiTitle") }),
       h("p", { class: "muted small", text: w("aiHelp") }),
       shownAddress,
-      list.length ? h("ul", { class: "remote-devices" }, list.map((a) => assistantRow(a, r.apps ?? []))) : h("p", { class: "muted small", text: w("aiNone") }),
+      list.length ? h("ul", { class: "remote-devices" }, list.map((a) => assistantRow(a))) : h("p", { class: "muted small", text: w("aiNone") }),
       made
         ? null
         : h("div", { class: "remote-device-actions ai-add" }, label,

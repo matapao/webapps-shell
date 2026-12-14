@@ -342,22 +342,13 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		before = head(ts.s.data, spec.Make)
 	}
 	origin := &graph.Origin{App: spec.App, Folder: spec.Folder, Turn: t.ID}
-	// The shell's own chat is the person's own Claude Code or Codex, as they set it up: of the graph's tools what
-	// apps offer alone (offers.go; their connections are their own turns'), each call through the gates, the
-	// shell's own (appTools), and Claude Code's permission questions asked of the person in the chat.
+	// The shell's own chat is the person's own Claude Code or Codex, as they set it up: none of the graph's tools
+	// (an app's are its own turns', and no assistant uses an app), the shell's own (appTools), and Claude Code's
+	// permission questions asked of the person in the chat.
 	own := spec.App == "shell"
 	permissionTool := ""
 	if own {
-		t.spec.Tools = slices.DeleteFunc(slices.Clone(t.spec.Tools), func(raw json.RawMessage) bool {
-			for _, u := range toolUses([]json.RawMessage{raw}) {
-				if n := ts.s.g.Node(u.node); n != nil {
-					if _, offered := ts.s.offeredBy(n); offered {
-						return false
-					}
-				}
-			}
-			return true
-		})
+		t.spec.Tools = nil
 		if spec.Runtime == "claude-code" {
 			t.spec.Functions = append(t.spec.Functions, permissionFunc)
 			permissionTool = "mcp__webapps__" + permissionFunc.Name
@@ -528,11 +519,7 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 				res = ts.awaitHeld(ctx, t, h.ID, u.wait)
 			}
 			out := gs.Deliver(res)
-			ev := map[string]any{"name": n.Name, "arguments": args, "result": out}
-			if n.Attach != nil && n.Attach.UI != nil { // an MCP Apps view, for the page to show with the result
-				ev["view"] = map[string]any{"title": n.Attach.UI.Title, "html": n.Attach.UI.HTML}
-			}
-			t.emit("tool", ev)
+			t.emit("tool", map[string]any{"name": n.Name, "arguments": args, "result": out})
 			return out, nil
 		})
 	}
@@ -903,9 +890,5 @@ func (ts *turns) find(r *http.Request, id string) *turn {
 // no one's.
 func (ts *turns) othersTool(n *graph.Node, app string) bool {
 	owner := ts.s.g.AppOf(n)
-	client := ts.s.g.ClientOf(n)
-	if _, offered := ts.s.offerOwner(client); app == "shell" && offered {
-		return false // what apps offer, to the person's own agent: each call through the gates
-	}
-	return owner != "" && owner != app && !ts.s.registry.Lets(client, app) && !ts.s.sharesOffers(client, app)
+	return owner != "" && owner != app && !ts.s.registry.Lets(ts.s.g.ClientOf(n), app)
 }

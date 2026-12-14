@@ -80,8 +80,8 @@ type Device struct {
 	// All: it reaches every app, those added later too; else Apps alone.
 	All  bool     `json:"all,omitempty"`
 	Apps []string `json:"apps,omitempty"`
-	// Edit: it may also make and change the apps it reaches, and use the
-	// assistant, the person's own agent on this computer (seat.go).
+	// Edit: it may also take the apps it reaches back to a version, lock and
+	// copy them (seat.go). It never starts a turn.
 	Edit bool `json:"edit,omitempty"`
 	// Keys: the hash of its secret at each address it has (its home's,
 	// deviceHome, and each app's it opened); the secrets are the device's alone.
@@ -164,7 +164,6 @@ type remote struct {
 
 	assistants map[string]*Assistant  // the AI chats the person added, by id
 	aiServers  map[string]*mcp.Server // each one's MCP server, made as it first asks
-	aiOffers   map[string]chatOffers  // what of apps' offers each one's server has (assistant_apps.go)
 	aiMCP      http.Handler           // their MCP, served at the connector's name
 }
 
@@ -249,7 +248,7 @@ func openRemote(s *shell) (*remote, error) {
 	dir := remoteDir(s.data)
 	rm := &remote{s: s, dir: dir, names: map[string]string{}, devices: map[string]*Device{}, passes: map[string]pass{},
 		ports: map[string]int{}, fronts: map[string]*directFront{}, conns: map[net.Conn]string{}, live: map[string]int{}, ring: make(chan struct{}),
-		assistants: map[string]*Assistant{}, aiServers: map[string]*mcp.Server{}, aiOffers: map[string]chatOffers{}}
+		assistants: map[string]*Assistant{}, aiServers: map[string]*mcp.Server{}}
 	rm.aiMCP = rm.assistantsMCP()
 	b, err := os.ReadFile(filepath.Join(dir, "remote.json")) //nolint:gosec // the shell's own data folder
 	switch {
@@ -641,7 +640,7 @@ func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Han
 	// socket, which a browser opens with no token, from its page alone.
 	p := path.Clean("/" + r.URL.Path)
 	if p != "/apps/"+app && !strings.HasPrefix(p, "/apps/"+app+"/") && p != roomsPath && p != roomsModule &&
-		p != offersPath && p != offersModule && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 		http.Error(w, "only the app's page asks this", http.StatusUnauthorized)
 		return
 	}
@@ -917,9 +916,8 @@ func (rm *remote) redeem(code, label string, direct bool) (id, secret string, er
 
 // remoteApp is an app as the person chooses it for a device.
 type remoteApp struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Offers bool   `json:"offers,omitempty"` // it offers agents tools (offers.go)
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // remoteView is what the person's page shows, and the ring that rings when it
@@ -931,7 +929,7 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 	}
 	apps := []remoteApp{}
 	for _, a := range s.Apps() {
-		apps = append(apps, remoteApp{ID: a.ID, Name: a.Name, Offers: len(a.Offers) > 0})
+		apps = append(apps, remoteApp{ID: a.ID, Name: a.Name})
 	}
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
@@ -1199,7 +1197,6 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		})
 	}))
 	s.assistantRoutes(mux, joined)
-	s.assistantAppRoutes(mux, joined)
 }
 
 func (rm *remote) change(w http.ResponseWriter, id string, f func(*remote, *Device)) {

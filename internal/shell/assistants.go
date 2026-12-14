@@ -52,7 +52,6 @@ type Assistant struct {
 	Seen     time.Time `json:"seen,omitzero"`
 	Asked    bool      `json:"asked,omitempty"` // it asked before it was approved: the chat shows the person its code
 	Approved bool      `json:"approved"`
-	Apps     []string  `json:"apps,omitempty"` // the apps whose offers it may use (assistant_apps.go)
 }
 
 type assistantKey struct{}
@@ -271,7 +270,6 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 		}
 		delete(rm.assistants, id)
 		delete(rm.aiServers, id)
-		delete(rm.aiOffers, id)
 		if err := rm.saveLocked(); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
@@ -282,7 +280,7 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 
 // ------------------------------------------------------- its tools ---
 
-const assistantInstructions = `WebApps runs web apps on the person's own computer: each app a folder of static files (app.json, index.html and what it loads), with one JSON document of its data. With these tools you read and change those apps. Every change you deploy is kept as a version the person can go back to. app_api says what an app's page can use. The person sees an app in WebApps on their computer, and sees a deployed change the next time they open or reload the app: nothing more is needed from you.`
+const assistantInstructions = `WebApps runs web apps on the person's own computer: each app a folder of static files (app.json, index.html and what it loads), with one JSON document of its data, which is the app's own: you never read or change it. With these tools you make apps and change their files. Every change you deploy is kept as a version the person can go back to. app_api says what an app's page can use. The person sees an app in WebApps on their computer, and sees a deployed change the next time they open or reload the app: nothing more is needed from you.`
 
 // assistantServer is the chat's MCP server, made as it first asks.
 func (rm *remote) assistantServer(id string) *mcp.Server {
@@ -292,7 +290,7 @@ func (rm *remote) assistantServer(id string) *mcp.Server {
 		return srv
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version},
-		&mcp.ServerOptions{Instructions: assistantInstructions, Capabilities: assistantCapabilities()})
+		&mcp.ServerOptions{Instructions: assistantInstructions})
 	for _, t := range rm.s.assistantTools(id) {
 		srv.AddTool(t.tool, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			if t.tool.Name != "app_api" && !rm.approved(id) {
@@ -304,7 +302,6 @@ func (rm *remote) assistantServer(id string) *mcp.Server {
 	}
 	rm.aiServers[id] = srv
 	rm.mu.Unlock()
-	rm.syncChatOffers(id, srv)
 	return srv
 }
 
@@ -374,15 +371,6 @@ func (s *shell) assistantTools(id string) []appTool {
 			Description: "Put an app's files back as one of its versions had them, as a new version: nothing after it is lost.",
 			InputSchema: objectSchema(map[string]any{"app": appProp(), "revision": strProp("The revision, as app_history says it")}, "app", "revision")},
 			run: func(args map[string]any) *mcp.CallToolResult { return s.restoreTool(label(), args) }},
-		{tool: &mcp.Tool{Name: "get_state", Title: "Read an app's data", Annotations: ro,
-			Description: "An app's one JSON document (its data; null before anything was saved), and its revision, which put_state names.",
-			InputSchema: objectSchema(map[string]any{"app": appProp()}, "app")},
-			run: func(args map[string]any) *mcp.CallToolResult { return s.getStateTool(args) }},
-		{tool: &mcp.Tool{Name: "put_state", Title: "Save an app's data",
-			Description: "Save an app's whole JSON document over the revision get_state said. Refused when the app saved since: read it again and make the change again.",
-			InputSchema: objectSchema(map[string]any{"app": appProp(), "document": map[string]any{"description": "The whole document, any JSON"},
-				"revision": strProp("The revision get_state said")}, "app", "document", "revision")},
-			run: func(args map[string]any) *mcp.CallToolResult { return s.putStateTool(label(), args) }},
 	}
 }
 
@@ -609,43 +597,4 @@ func (s *shell) restoreTool(who string, args map[string]any) *mcp.CallToolResult
 	s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("%s took %s back to an earlier version", who, app.Name)})
 	s.reinstalled(app.ID)
 	return textResult(fmt.Sprintf("%s is back as that version had it, as version %s. The person sees it the next time they open or reload the app.", app.Name, rev))
-}
-
-func (s *shell) getStateTool(args map[string]any) *mcp.CallToolResult {
-	app, bad := s.appArg(args)
-	if bad != nil {
-		return bad
-	}
-	st := s.state(app.ID)
-	st.mu.Lock()
-	b, rev, err := st.read()
-	st.mu.Unlock()
-	if err != nil {
-		return errorResult("%s", err.Error())
-	}
-	return textResult(fmt.Sprintf("revision: %s\n%s", rev, b))
-}
-
-func (s *shell) putStateTool(who string, args map[string]any) *mcp.CallToolResult {
-	app, bad := s.appArg(args)
-	if bad != nil {
-		return bad
-	}
-	doc, ok := args["document"]
-	if !ok {
-		return errorResult("Give document, the whole JSON document.")
-	}
-	b, err := json.Marshal(doc)
-	if err != nil {
-		return errorResult("%s", err.Error())
-	}
-	rev, _, err := s.state(app.ID).write(b, str(args, "revision"))
-	if errors.Is(err, errStale) {
-		return errorResult("%s's data changed since that revision: read it again with get_state, and make the change again.", app.Name)
-	}
-	if err != nil {
-		return errorResult("%s", err.Error())
-	}
-	s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("%s saved %s's data", who, app.Name)})
-	return textResult(fmt.Sprintf("Saved; its revision is now %s. An open page of the app sees it when it next reads its data.", rev))
 }

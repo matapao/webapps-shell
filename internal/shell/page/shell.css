@@ -3124,17 +3124,3 @@ body.resizing .maker-frame {
     border-color: var(--accent);
   }
 }
-
-/* A tool's view (MCP Apps) in the chat: its own frame, as tall as it says. */
-.msg.view {
-  align-self: stretch;
-}
-
-.app-view {
-  display: block;
-  width: 100%;
-  height: 160px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: #fff;
-}

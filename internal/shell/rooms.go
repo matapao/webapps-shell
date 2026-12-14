@@ -49,3 +49,19 @@ func qrImage(text string) (string, error) {
 	c.Scale = 8
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(c.PNG()), nil
 }
+
+// pageModule serves a client the shell's page has for any app's page.
+func pageModule(file string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		b, err := pageFiles.ReadFile("page/js/" + file)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Type", "text/javascript; charset=utf-8")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write(b)
+	}
+}

@@ -22,15 +22,14 @@ Code or Codex, as you have set it up: it makes and changes apps, and arranges th
   your behalf; add one by its address, describe one to the Assistant, or add one your Claude Code or Codex reaches.
 - **Your OK** on what leaves: every call to a service waits in the **outbox** until you let it go, and what comes back
   waits in the **inbox** when WebApps finds something in it to ask you about. Your rules let a tool through for good.
-- **The Assistant** on the home, your Claude Code or Codex, which arranges apps and makes them for you, and uses the
-  tools your apps offer, their views shown in the chat.
-- **AI chats**: Claude's or ChatGPT's chat in a browser works with your apps through the hub, with the tools of the
-  apps you choose for it, and their views where the chat shows them.
+- **The Assistant** on the home, your Claude Code or Codex, which arranges apps and makes them for you. It never uses
+  an app: an app that wants an assistant has one of its own.
+- **AI chats**: Claude's or ChatGPT's chat in a browser makes and changes your apps through the hub. It never uses an
+  app or reads its data.
 - **Other devices**: any browser reaches the apps you choose, directly on this network or through the hub.
 - **Public names**: apps anyone may open, and install in their own WebApps.
 
-**For an app to build on:** tools of its own it offers agents (with views), its document, its folders, tasks run by
-your agent with the app's tools, the services
+**For an app to build on:** its document, its folders, tasks run by your agent with the app's tools, the services
 it connects (whose keys and sign-in WebApps keeps), its calls waiting for you to show on its own cards, and rooms where
 its pages meet live, on this computer and on other devices. Its tools are nodes of the **graph**: each tool and the
 service behind it (a web API or an MCP server), which your agent and the app's tasks call through the outbox and inbox,
@@ -162,9 +161,8 @@ had stays among its versions.
 
 **Settings** lists every connector: yours, and each app's own. Each says where it came from, whether it is on, how many
 tools it has, and which apps may use it on your behalf; a press on an app's name lets it or takes that back. **What each
-app uses** shows, for every app, the connectors it uses, the tools it offers agents and the other apps that may use
-them, the services its graph brings and the addresses its page reaches without asking. Under **AI chats**, each
-approved chat gets the tools of the apps you press there.
+app uses** shows, for every app, the connectors it uses, the services its graph brings and the addresses its page
+reaches without asking.
 
 - **Add a connector** takes an MCP server's address, and its key if it asks for one.
 - **In your agents** shows the MCP servers your Claude Code and Codex reach, read from their settings without starting
@@ -190,8 +188,7 @@ touches sign-ins and keys: those are yours alone. On a device it renames nothing
 
 ## An app
 
-An app is a folder of static files with an `app.json` (`id`, `name`, `version`, `icon`; optionally `offers`, the tools
-it offers agents, `graph`, its tools,
+An app is a folder of static files with an `app.json` (`id`, `name`, `version`, `icon`; optionally `graph`, its tools,
 `https`, the addresses its page may reach, and `sandboxed`, its folders of content it hosts but doesn't trust, served
 sandboxed for its own pages to frame). Its page gets an origin and a token of its own, and this API:
 
@@ -206,17 +203,6 @@ sandboxed for its own pages to frame). Its page gets an origin and a token of it
   [CloudEvent](https://cloudevents.io) in its JSON format; binary messages are `[channel][to][flags][bytes]`, flags 1
   for a droppable one, which a reader already behind doesn't get. Its client:
   `import { connect } from "/.webapps/rooms.js"`.
-
-**Tools it offers.** `offers` names each tool in MCP's own words: `title`, `description`, `inputSchema`,
-`outputSchema`, `annotations`, and optionally `view`, one of its HTML files, a view of MCP's Apps extension
-(`text/html;profile=mcp-app`) shown with the result where views are shown: in the Assistant and in AI chats that show them. WebApps passes both on as they are. In the Assistant
-a view runs in a sandboxed frame, under the extension's default policy, and may call only its own app's tools; what it
-says goes in the chat's box for you to send, and a link it opens asks you first. One with
-`read`, a JSON pointer into its document, only reads, and is answered from the document. Any other is done by its page,
-open here or on a device: `import { offer } from "/.webapps/offers.js"`, then `offer("add_note", async (args) => …)`,
-whose return is the result; with no page open, the agent is told to open the app. They are the app's tools, in the
-graph as `<app>_<name>`: its own tasks use them, the Assistant and the AI chats you choose do, and another app only if
-you let it in Settings; what does more than read waits for your OK.
 
 An app uses what it needs of these, and none is required. One thing an app can't leave out: whatever reaches a
 service, through its `graph` or its connections, by its page or by an agent's turn, passes the outbox and, as its answer

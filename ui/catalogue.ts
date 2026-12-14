@@ -25,7 +25,7 @@ interface Catalogue {
 
 interface Offer {
   id: string;
-  app: { id: string; name: string; version?: string; description?: string; editable?: boolean; offers?: Record<string, { title?: string }> };
+  app: { id: string; name: string; version?: string; description?: string; editable?: boolean };
   icon?: string;
   site?: string;
   reaches: string[];
@@ -238,9 +238,6 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
           : h("p", { class: "muted small", text: w("addReachesNone") }),
         h("p", { class: "muted small", text: w("addAsks") })),
       a.editable === false ? h("p", { class: "note", text: w("addFixed") }) : null,
-      a.offers && Object.keys(a.offers).length
-        ? h("p", { class: "muted small", text: w("addOffers") + Object.entries(a.offers).map(([k, o]) => o.title || k).join(", ") })
-        : null,
       has?.same ? h("p", { class: "note", text: w(again ? "addAgain" : "addSame", has.version ? `${has.name} ${has.version}` : has.name) }) : null,
       choice,
       h("div", { class: "dialog-actions" },

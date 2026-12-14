@@ -260,14 +260,6 @@ func cmpOr(a, b string) string {
 	return b
 }
 
-// orEmpty is a list as JSON shows it: [] when there is nothing.
-func orEmpty(l []string) []string {
-	if l == nil {
-		return []string{}
-	}
-	return l
-}
-
 // appUse is an app as Settings shows it: the connections it registered, the
 // person's and others' it may use, and what it reaches of its own.
 type appUse struct {
@@ -277,26 +269,12 @@ type appUse struct {
 	Uses     []string `json:"uses"`     // others' it may use: "<owner>.<id>"
 	Reaches  []string `json:"reaches"`  // the addresses its page reaches without asking
 	Services []string `json:"services"` // the services its graph brings
-	Offers   []string `json:"offers"`   // the tools it offers agents, by title (offers.go)
-	Shares   []string `json:"shares"`   // the other apps that may use them
-	Borrows  []string `json:"borrows"`  // the apps whose offers it may use
 }
 
 func (s *shell) appUses(conns []connView) []appUse {
 	out := []appUse{}
-	offered := s.offered()
-	metaMu.Lock()
-	meta := readMeta(s.data)
-	metaMu.Unlock()
 	for _, a := range s.Apps() {
-		u := appUse{ID: a.ID, Name: a.Name, Own: []string{}, Uses: []string{}, Reaches: []string{}, Services: []string{},
-			Offers: orEmpty(offered[a.ID]), Shares: orEmpty(meta[a.ID].Shares), Borrows: []string{}}
-		for owner, m := range meta {
-			if _, ok := offered[owner]; ok && slices.Contains(m.Shares, a.ID) {
-				u.Borrows = append(u.Borrows, owner)
-			}
-		}
-		slices.Sort(u.Borrows)
+		u := appUse{ID: a.ID, Name: a.Name, Own: []string{}, Uses: []string{}, Reaches: []string{}, Services: []string{}}
 		for _, c := range conns {
 			if c.App == a.ID {
 				u.Own = append(u.Own, c.ID)

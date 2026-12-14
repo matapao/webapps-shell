@@ -34,8 +34,6 @@ interface App {
   maker?: boolean;
   changed?: boolean;
   copyOf?: string;
-  /** The graph's names of the tools it offers agents. */
-  tools?: string[];
   /** What waits for the person, works or ended since they last opened it (the person's home only). */
   status?: AppStatus;
 }
@@ -848,7 +846,6 @@ async function start(): Promise<void> {
     ? setupChat({
         isStopped: () => stopped,
         functions: assistantFunctions({ apps: () => apps, views: () => saved, go, saveView, removeView, tour: showTour, ...computer }),
-        tools: () => apps.flatMap((a) => a.tools ?? []),
       })
     : null;
   viewListeners.push(() => {

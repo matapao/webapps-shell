@@ -38,21 +38,7 @@ function decideAssistant(a) {
     });
     return h("span", { class: "remote-device-actions" }, code, h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: approve }), h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE") }));
 }
-/** The apps that offer agents tools, each a switch: whether the chat may use them. */
-function chatApps(a, apps) {
-    const offering = apps.filter((x) => x.offers);
-    if (!a.approved || !offering.length)
-        return null;
-    const on = new Set(a.apps ?? []);
-    return h("div", { class: "conn-use" }, h("span", { class: "muted small", text: w("aiAppsTools") }), h("span", { class: "conn-chips" }, offering.map((x) => h("button", { type: "button", class: "conn-chip", "aria-pressed": String(on.has(x.id)), text: x.name, onclick: () => {
-            if (on.has(x.id))
-                on.delete(x.id);
-            else
-                on.add(x.id);
-            void act("/shell/remote/assistants/" + encodeURIComponent(a.id) + "/apps", "POST", { apps: [...on] });
-        } }))));
-}
-function assistantRow(a, apps) {
+function assistantRow(a) {
     const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
     let status;
     if (a.approved)
@@ -61,7 +47,7 @@ function assistantRow(a, apps) {
         status = [w("aiEnterCode")];
     else
         status = [w("aiNotUsed")];
-    return h("li", { class: "remote-device" + (!a.approved && a.asked ? " waiting" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: a.label, title: a.client ?? "" }), h("span", { class: "muted small remote-device-status" }, status), chatApps(a, apps)), !a.approved && a.asked
+    return h("li", { class: "remote-device" + (!a.approved && a.asked ? " waiting" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: a.label, title: a.client ?? "" }), h("span", { class: "muted small remote-device-status" }, status)), !a.approved && a.asked
         ? decideAssistant(a)
         : h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("aiRemove"), onclick: () => void act(path, "DELETE") })));
 }
@@ -96,7 +82,7 @@ function renderAssistants(r) {
         h("h3", { text: w("aiTitle") }),
         h("p", { class: "muted small", text: w("aiHelp") }),
         shownAddress,
-        list.length ? h("ul", { class: "remote-devices" }, list.map((a) => assistantRow(a, r.apps ?? []))) : h("p", { class: "muted small", text: w("aiNone") }),
+        list.length ? h("ul", { class: "remote-devices" }, list.map((a) => assistantRow(a))) : h("p", { class: "muted small", text: w("aiNone") }),
         made
             ? null
             : h("div", { class: "remote-device-actions ai-add" }, label, h("button", { type: "button", class: "button", text: w("aiAdd"), onclick: add })),

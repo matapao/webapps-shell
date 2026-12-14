@@ -500,8 +500,6 @@ type appMeta struct {
 	Storage string `json:"storage,omitempty"`
 	// Source: where it was installed from (catalogue.go), to offer what comes after it there.
 	Source *source `json:"source,omitempty"`
-	// Shares: the other apps the person lets use what it offers (offers.go).
-	Shares []string `json:"shares,omitempty"`
 }
 
 var metaMu sync.Mutex

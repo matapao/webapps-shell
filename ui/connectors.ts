@@ -36,9 +36,6 @@ interface AppUse {
   uses: string[];
   reaches: string[];
   services: string[];
-  offers?: string[];
-  shares?: string[];
-  borrows?: string[];
 }
 
 interface Found {
@@ -204,26 +201,10 @@ export async function showConnectors(root: HTMLElement): Promise<void> {
     const uses = [...a.own.map((id) => titleOf(a.id + "." + id)), ...a.uses.map(titleOf)];
     const line = (label: string, items: string[]): HTMLElement | null =>
       items.length ? h("span", { class: "muted small", text: label + ": " + items.join(", ") }) : null;
-    const borrows = (a.borrows ?? []).map(appName);
-    const lines = [line(w("connUses"), uses), line(w("connBorrows"), borrows), line(w("connBrings"), a.services),
-      line(w("connPageReaches"), a.reaches), line(w("connOffers"), a.offers ?? [])].filter((x) => x !== null);
-    // What it offers agents: the other apps the person lets use it.
-    let sharing: HTMLElement | null = null;
-    if (a.offers?.length) {
-      const shared = new Set(a.shares ?? []);
-      const others = apps.filter((o) => o.id !== a.id);
-      sharing = h("div", { class: "conn-use" }, h("span", { class: "muted small", text: w("connMayUse") }),
-        others.length
-          ? h("span", { class: "conn-chips" }, others.map((o) =>
-              h("button", { type: "button", class: "conn-chip", "aria-pressed": String(shared.has(o.id)), text: o.name, onclick: () => {
-                if (shared.has(o.id)) shared.delete(o.id);
-                else shared.add(o.id);
-                change(() => api("/shell/apps/" + encodeURIComponent(a.id) + "/shares", { method: "POST", body: { apps: [...shared] } }));
-              } })))
-          : h("span", { class: "muted small", text: w("connNoOtherApps") }));
-    }
+    const lines = [line(w("connUses"), uses), line(w("connBrings"), a.services), line(w("connPageReaches"), a.reaches)]
+      .filter((x) => x !== null);
     return h("li", { class: "conn-row conn-app" }, h("strong", { text: a.name }),
-      lines.length ? h("span", { class: "conn-lines" }, lines) : h("span", { class: "muted small", text: w("connNothing") }), sharing);
+      lines.length ? h("span", { class: "conn-lines" }, lines) : h("span", { class: "muted small", text: w("connNothing") }));
   }));
 
   root.replaceChildren(h("div", { class: "conn-body" },

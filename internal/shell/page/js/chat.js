@@ -2,7 +2,6 @@
 // message a turn (POST /shell/turns, read as a stream): the assistant's, and each app's maker's. Claude Code's own
 // permission questions come as calls of the turn's "permission" function, asked here and answered with the
 // person's word; the page's own functions (what the assistant may do in this window) are answered by the page.
-import { viewFrame } from "./appview.js";
 import { w } from "./words.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, stream, text } from "./api.js";
 import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
@@ -35,20 +34,6 @@ function withCode(sentence, code) {
     return [before, h("code", { text: code }), after];
 }
 /** A tool's name as the person reads it: an MCP server's tool without Claude Code's mcp__<server>__ before it. */
-/** Makes list's children nodes, in order, moving none it keeps: those not in nodes go, the new ones go in around them. */
-function keepInPlace(list, nodes) {
-    const keep = new Set(nodes);
-    for (const c of [...list.childNodes])
-        if (!keep.has(c))
-            c.remove();
-    let at = list.firstChild;
-    for (const n of nodes) {
-        if (n === at)
-            at = at.nextSibling;
-        else
-            list.insertBefore(n, at);
-    }
-}
 function toolName(tool) {
     if (!tool.startsWith("mcp__"))
         return tool;
@@ -80,7 +65,6 @@ export class Conversation {
     state;
     controller = null; // aborts the open stream
     busy = false;
-    views = new WeakMap(); // each view's message, made once
     els;
     o;
     constructor(els, o) {
@@ -247,27 +231,16 @@ export class Conversation {
     renderMessages() {
         const list = this.els.messages;
         const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
-        const nodes = [];
+        clear(list);
         if (!this.state.messages.length)
-            nodes.push(this.o.empty());
+            list.append(this.o.empty());
         for (const m of this.state.messages) {
-            if (m.role === "view" && m.view) {
-                // A view is made once and stays where it is: a frame taken out of the page and put back starts over.
-                let el = this.views.get(m);
-                if (!el) {
-                    el = h("div", { class: "msg view" }, h("div", { class: "msg-meta" }, h("span", { text: m.text }), timeEl(m.at)), viewFrame(m.view, (said) => this.say(said)));
-                    this.views.set(m, el);
-                }
-                nodes.push(el);
-                continue;
-            }
-            const names = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "", view: "" };
+            const names = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "" };
             const who = names[m.role] ?? "";
-            nodes.push(h("div", { class: "msg " + m.role }, who || m.at ? h("div", { class: "msg-meta" }, who ? h("span", { text: who }) : null, m.at ? timeEl(m.at) : null) : null, h("div", { class: "msg-text", text: m.text })));
+            list.append(h("div", { class: "msg " + m.role }, who || m.at ? h("div", { class: "msg-meta" }, who ? h("span", { text: who }) : null, m.at ? timeEl(m.at) : null) : null, h("div", { class: "msg-text", text: m.text })));
         }
         for (const a of this.state.asks)
-            nodes.push(this.askCard(a));
-        keepInPlace(list, nodes);
+            list.append(this.askCard(a));
         if (atBottom || this.busy || this.state.asks.length)
             list.scrollTop = list.scrollHeight;
     }
@@ -318,13 +291,6 @@ export class Conversation {
         this.updateComposer();
     }
     // ------------------------------------------------------------- turns ---
-    /** What a view says in the chat: in the composer, for the person to send or not. A view never speaks as them. */
-    say(said) {
-        this.els.input.value = said;
-        this.autosize();
-        this.updateComposer();
-        this.els.input.focus();
-    }
     async send() {
         const input = this.els.input;
         const prompt = input.value.trim();
@@ -341,9 +307,6 @@ export class Conversation {
             body.session = session;
         if (this.o.functions?.length)
             body.functions = this.o.functions.map(({ name, description, input }) => ({ name, description, input }));
-        const tools = this.o.tools?.() ?? [];
-        if (tools.length)
-            body.tools = tools.map((name) => ({ name, mode: "ask" }));
         this.state.running = { turn: "", lastId: "", runtime };
         this.save();
         await this.follow((signal, onEvent) => stream("/shell/turns", { body, signal, onEvent }));
@@ -378,11 +341,6 @@ export class Conversation {
                 case "tool":
                     if (text(d.name))
                         this.status(w("used", text(d.name)));
-                    if (isRecord(d.view) && typeof d.view.html === "string") {
-                        const view = { tool: text(d.name), title: text(d.view.title), html: d.view.html,
-                            input: isRecord(d.arguments) ? d.arguments : {}, result: d.result };
-                        this.add("view", view.title || view.tool, { runtime: running.runtime, view });
-                    }
                     break;
                 case "ask":
                     if (d.state === "started")
@@ -541,5 +499,5 @@ export function setupChat(opts) {
         input: $("chat-input", HTMLTextAreaElement),
         send: $("chat-send", HTMLButtonElement),
         stop: $("chat-stop", HTMLButtonElement),
-    }, { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(), isStopped: opts.isStopped, functions: opts.functions, ...(opts.tools ? { tools: opts.tools } : {}) });
+    }, { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(), isStopped: opts.isStopped, functions: opts.functions });
 }

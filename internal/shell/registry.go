@@ -435,9 +435,6 @@ func (r *registry) Put(c *connection) (connView, error) {
 	if c.App == "" || len(graph.Terms(c.ID)) == 0 {
 		return connView{}, fmt.Errorf("a connection needs an app and an id")
 	}
-	if c.ID == "page" {
-		return connView{}, fmt.Errorf("the id page is what the app offers (its page): give the connection another")
-	}
 	if old := r.conns[c.client()]; old != nil {
 		c.Revision, c.Names, c.Apps = old.Revision+1, old.Names, old.Apps
 		if c.From == "" {

@@ -59,8 +59,6 @@ type Client struct {
 	// refused the last one.
 	auth       func(context.Context) (map[string]string, error)
 	authFailed func()
-	// answer is a page client's: what answers its calls (SetAnswer).
-	answer func(context.Context, map[string]any) (*Outcome, error)
 
 	raw  json.RawMessage // the whole client object, for the kind
 	conn conn
@@ -91,12 +89,6 @@ func (c *Client) expand(s string) string {
 // carries now, and failed is told when the service refuses them.
 func (c *Client) SetAuth(auth func(context.Context) (map[string]string, error), failed func()) {
 	c.auth, c.authFailed = auth, failed
-}
-
-// SetAnswer gives a page client what answers its calls: the payload, as
-// planned and approved, in; the outcome out.
-func (c *Client) SetAnswer(answer func(context.Context, map[string]any) (*Outcome, error)) {
-	c.answer = answer
 }
 
 // Service is how people name the client: its title, or its name in words.

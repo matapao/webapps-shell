@@ -43,9 +43,8 @@ Stop it afterwards.
   `seat.go` what a device may ask at its home), saved views, public names, apps from elsewhere (`catalogue.go`:
   `.webapp` packages, catalogues, offers the person installs), sealed apps (`seal.go`: a locked app runs only as it
   was locked), connectors (`connectors.go`: the person's own, the apps
-  that may use each, what their agents reach), what apps offer agents (`offers.go`; `assistant_apps.go` gives them to
-  AI chats), enrolling at a hub (`enroll.go`, and the hub's enrollment service), and the page (`ui/appview.ts` shows
-  an MCP Apps view).
+  that may use each, what their agents reach), AI chats (`assistants.go`: they make and change apps, and never use
+  one), and enrolling at a hub (`enroll.go`, and the hub's enrollment service).
 - `internal/tunnel`: a byte stream over NATS subjects, and the gateway that ends a device's TLS for a random name (or
   passes a fixed name's unread) and passes what it sent to its host.
 - `internal/rooms`: an app's pages' rooms, live messaging as CloudEvents; it knows no app.
@@ -74,8 +73,8 @@ Stop it afterwards.
 - A locked app is served only while its files are as they were locked; nothing of the shell's or an agent's changes
   one, and one its maker locked ("editable": false) is unlocked, copied or replaced by nothing but what comes after it
   where it came from. No signatures or keys of the shell's own.
-- What an app offers is MCP's own (a tool's name, title, description, schemas and annotations; a view of MCP Apps),
-  passed on as it is: nothing of the shell's is added to a tool or a view.
+- No assistant uses an app (the Assistant, an AI chat, a device): an app that wants one has its own. Its tools are its
+  own turns', and another app's only where the person lets it in Settings.
 - Enrolling at a hub sends a key's public half alone, and the service keeps and logs nothing of an ask.
 - Nothing here names a particular app, or shapes one: what WebApps tells an agent is what an app can use, never how it
   looks.

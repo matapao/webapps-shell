@@ -147,7 +147,7 @@ func (r *registry) named(c *connection) string {
 func startDiscovery(srv *gates.Server, g *graph.Graph, n *graph.Node, app, askedBy, by string, autoInbox bool) {
 	srv.ClaimDiscovery(n.Name)
 	if req, err := g.Plan(n, nil); err == nil && req != nil {
-		req.AskedBy, req.Origin, req.AutoInbox = askedBy, &graph.Origin{App: app, RequirePerson: app != "" && by == ""}, autoInbox
+		req.AskedBy, req.Origin, req.AutoInbox = askedBy, &graph.Origin{App: app}, autoInbox
 		srv.Start(n, req, by)
 	}
 }
@@ -313,7 +313,7 @@ func (r *registry) place(c *connection) error {
 		if c.App == yours {
 			startDiscovery(r.srv, g, n, "", "you (your connector "+c.ID+")", "you", true)
 		} else {
-			startDiscovery(r.srv, g, n, c.App, c.App+" (its connection "+c.ID+")", "", false)
+			startDiscovery(r.srv, g, n, c.App, c.App+" (its connection "+c.ID+")", c.App, true)
 		}
 	}
 	return nil
@@ -368,8 +368,10 @@ type connView struct {
 	Apps        []string        `json:"apps,omitempty"` // the person's view: the other apps that may use it
 }
 
+// view is a connection as its owner sees it: the app, or the person for their
+// own, who gave its address. Anyone else sees it shortened (seenByOthers).
 func (r *registry) view(c *connection) connView {
-	v := connView{App: c.App, ID: c.ID, Kind: c.Kind, Title: c.Title, URL: displayAddress(c.URL), BaseURL: displayAddress(c.BaseURL), Headers: []string{},
+	v := connView{App: c.App, ID: c.ID, Kind: c.Kind, Title: c.Title, URL: c.URL, BaseURL: c.BaseURL, Headers: []string{},
 		Enabled: c.Enabled, Revision: c.Revision, Tools: []connTool{}, Filled: []string{}, Meta: c.Meta, From: c.From}
 	for k := range c.Inputs {
 		v.Filled = append(v.Filled, k)
@@ -399,6 +401,15 @@ func (r *registry) view(c *connection) connView {
 	return v
 }
 
+// seenByOthers is a connection as an app or agent other than its owner sees
+// it, or the person among every app's: its address without the path or query
+// that may hold a key.
+func (r *registry) seenByOthers(c *connection) connView {
+	v := r.view(c)
+	v.URL, v.BaseURL = displayAddress(c.URL), displayAddress(c.BaseURL)
+	return v
+}
+
 // List is an app's connections.
 func (r *registry) List(app string) []connView {
 	r.mu.Lock()
@@ -420,7 +431,7 @@ func (r *registry) Shared(app string) []connView {
 	out := []connView{}
 	for _, c := range r.sorted() {
 		if c.App != app && slices.Contains(c.Apps, app) {
-			v := r.view(c)
+			v := r.seenByOthers(c)
 			v.Meta = nil
 			out = append(out, v)
 		}
@@ -435,7 +446,7 @@ func (r *registry) All() []connView {
 	defer r.mu.Unlock()
 	out := []connView{}
 	for _, c := range r.sorted() {
-		v := r.view(c)
+		v := r.seenByOthers(c)
 		v.Apps = append([]string{}, c.Apps...)
 		out = append(out, v)
 	}
@@ -518,7 +529,7 @@ func (r *registry) SetApps(owner, id string, apps, expected []string, revision i
 	if err := r.commit(c.client(), &c, false); err != nil {
 		return connView{}, err
 	}
-	v := r.view(&c)
+	v := r.seenByOthers(&c)
 	v.Apps = slices.Clone(c.Apps)
 	return v, nil
 }

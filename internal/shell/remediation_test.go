@@ -89,7 +89,12 @@ func TestConnectionChangesAreScopedAndDurable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.BaseURL != "https://stock.example/…" {
+	// Its owner gave the address and sees it as given; anyone else, and the
+	// person's view of every app's, without the path that may hold a key.
+	if c.BaseURL != address || r.List(yours)[0].BaseURL != address {
+		t.Fatal("its owner's address changed")
+	}
+	if r.All()[0].BaseURL != "https://stock.example/…" {
 		t.Fatal("service path shown")
 	}
 	old := e.s.g.Node("stock_find")

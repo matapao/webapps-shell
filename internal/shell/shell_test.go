@@ -555,7 +555,8 @@ func TestShellConnection(t *testing.T) {
 	}
 }
 
-// Startup does not duplicate an app's pending discovery or authorize it.
+// An app's own connection finds its tools on the app's word, once: nothing of
+// it waits for the person, and startup doesn't send it again.
 func TestShellConnectionDiscoveredOnce(t *testing.T) {
 	srv := mcpStandIn()
 	t.Cleanup(srv.Close)
@@ -566,8 +567,20 @@ func TestShellConnectionDiscoveredOnce(t *testing.T) {
 	e.s.srv.StartDiscoveries()
 	_, body := e.do("GET", "/boxes?all=1", "", nil)
 	var items []gates.BoxItem
-	if json.Unmarshal([]byte(body), &items) != nil || len(items) != 1 || items[0].App != "demo" || items[0].Box != "outbox" || items[0].Status != "pending" {
-		t.Fatalf("discovery needs a single approval: %s", body)
+	outbox := 0
+	if json.Unmarshal([]byte(body), &items) != nil {
+		t.Fatal(body)
+	}
+	for _, it := range items {
+		if it.App != "demo" || it.Status == "pending" || it.Box == "outbox" && it.DecidedBy != "demo" {
+			t.Fatalf("an item not the app's, waiting, or not its decision: %s", body)
+		}
+		if it.Box == "outbox" {
+			outbox++
+		}
+	}
+	if outbox != 1 {
+		t.Fatalf("discovered %d times: %s", outbox, body)
 	}
 }
 

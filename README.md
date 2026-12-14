@@ -160,7 +160,8 @@ In **Edit**, **Add an app** shows the apps webapps.sh offers, and takes a site's
 `.webapp` file, picked or dropped on the home. Nothing is installed before you say so: it shows the app, where it came
 from and what its page reaches without asking, and you install it, or keep it beside an app of yours with the same id.
 WebApps remembers where each app came from, and **Add an app** says when there is a newer version there; the version you
-had stays among its versions.
+had stays among its versions. WebApps reads a site's apps, their icons and packages itself: your browser asks the site
+nothing.
 
 An app put in place of one from elsewhere (another site, or a file) starts over, after you confirm it: the one it
 replaces is removed with its data, folders, versions and lock, its connectors and their keys, the apps you let it use or
@@ -173,8 +174,9 @@ A download is limited to 128 MiB, and a pending offer expires after 15 minutes.
 - A `.webapp` file is the zip of an app's folder, its `app.json` at the root. An app's **Share**, in **Edit**, saves one
   to send to someone who has WebApps.
 - A site offers apps with a catalogue at `/.well-known/webapps.json`:
-  `{"name", "apps": [{"id", "name", "version", "description", "package", "sha256"}]}`, each `package` the address of
-  its `.webapp` (or one relative to the catalogue's), and `sha256` the package's SHA-256, which WebApps checks. Any page
+  `{"name", "apps": [{"id", "name", "version", "description", "icon", "package", "sha256"}]}`, each `package` the address
+  of its `.webapp` (or one relative to the catalogue's), `icon` a picture's the same way (SVG, PNG, JPEG, GIF, WebP or
+  AVIF, at most 1 MiB), and `sha256` the package's SHA-256, which WebApps checks. Any page
   of the site leads to it. A shell serving public apps offers them so, as webapps.sh does.
 - A site's install button is a link: `webapps://install?from=<the catalogue's or the package's address>&id=<the app>`.
   The installers make WebApps open such links, and `.webapp` files opened from your downloads, on that app.

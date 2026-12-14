@@ -43,6 +43,7 @@ const DefaultCatalogue = "https://webapps.sh" + wellKnown
 const (
 	maxAppEntries = 10000
 	maxPackage    = 128 << 20
+	maxIcon       = 1 << 20 // a listed app's icon
 	maxExpanded   = 512 << 20
 	wellKnown     = "/.well-known/webapps.json"
 	packagesAt    = "/.well-known/webapps/" // <id>.webapp: a public app's package
@@ -268,6 +269,10 @@ func safeReference(base, target *url.URL) bool {
 }
 
 func fetch(ctx context.Context, addr string) ([]byte, string, error) {
+	return fetchUpTo(ctx, addr, maxPackage)
+}
+
+func fetchUpTo(ctx context.Context, addr string, limit int64) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", addr, nil) //nolint:gosec // the requested catalogue is checked below, including redirects and DNS at dial time
 	if err != nil || !reachable(req.URL) {
 		return nil, "", errors.New("unsafe catalogue address")
@@ -282,8 +287,49 @@ func fetch(ctx context.Context, addr string) ([]byte, string, error) {
 	if res.StatusCode != http.StatusOK {
 		return nil, "", fmt.Errorf("%s answered %s", req.URL.Host, res.Status)
 	}
-	b, err := readLimit(res.Body, maxPackage)
+	b, err := readLimit(res.Body, limit)
 	return b, res.Request.URL.String(), err
+}
+
+// withIcons puts each listed app's icon in c as a data: address, fetched by
+// the shell as the catalogue was, so the person's browser asks the site
+// nothing. One that can't be read, or isn't a picture, is left out: the app
+// shows by its letter.
+func withIcons(ctx context.Context, c *catalogue) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := range c.Apps {
+		l := &c.Apps[i]
+		at := l.Icon
+		l.Icon = ""
+		if at == "" {
+			continue
+		}
+		wg.Go(func() { l.Icon = iconAt(ctx, at) })
+	}
+	wg.Wait()
+}
+
+// iconAt is the picture at addr as a data: address, or "".
+func iconAt(ctx context.Context, addr string) string {
+	b, final, err := fetchUpTo(ctx, addr, maxIcon)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	ct := ""
+	if u, err := url.Parse(final); err == nil {
+		ct = mime.TypeByExtension(path.Ext(u.Path))
+	}
+	if ct == "" {
+		ct = http.DetectContentType(b)
+	}
+	ct, _, _ = strings.Cut(ct, ";")
+	switch ct {
+	case "image/svg+xml", "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif":
+		return "data:" + ct + ";base64," + base64.StdEncoding.EncodeToString(b)
+	}
+	return ""
 }
 
 func (s *shell) installedFingerprint(id string) string {
@@ -875,6 +921,7 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 			return
 		}
 		s.mark(c)
+		withIcons(r.Context(), c)
 		writeJSON(w, 200, c)
 	})))
 	// An offer: a package as the body, or {"from": an address or a webapps:
@@ -911,6 +958,7 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 		}
 		if f.list != nil {
 			s.mark(f.list)
+			withIcons(r.Context(), f.list)
 			writeJSON(w, 200, map[string]any{"catalogue": f.list})
 			return
 		}

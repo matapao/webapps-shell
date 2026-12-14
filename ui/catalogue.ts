@@ -12,6 +12,8 @@ interface Listing {
   name: string;
   version?: string;
   description?: string;
+  /** Its icon, as a data: address the shell fetched. */
+  icon?: string;
   installed?: boolean;
   have?: string;
   here?: boolean;
@@ -127,7 +129,7 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
       const updates = l.here && l.have !== l.version;
       const done = l.here && !updates;
       return h("li", { class: "add-row" },
-        letterArt(l.name),
+        l.icon?.startsWith("data:image/") ? h("img", { class: "add-icon", src: l.icon, alt: "", width: 56, height: 56 }) : letterArt(l.name),
         h("span", { class: "add-names" },
           h("b", { text: l.name }),
           l.description ? h("span", { class: "muted small", text: l.description }) : null,

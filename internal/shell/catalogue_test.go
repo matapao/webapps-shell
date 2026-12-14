@@ -312,3 +312,46 @@ func TestPublicCatalogue(t *testing.T) {
 		}
 	}
 }
+
+// A catalogue's icons come to the page from the shell, as data: addresses:
+// the person's browser asks the site nothing. What isn't a picture, or isn't
+// the site's, shows as the app's letter.
+func TestCatalogueIcons(t *testing.T) {
+	e := newShell(t)
+	s := newSite(t)
+	s.offer(t, "1.0.0", "1.0.0")
+	s.mu.Lock()
+	s.pkgs["/icons/notes.svg"] = []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`)
+	apps := s.cat["apps"].([]any) //nolint:forcetypeassert // the site's own catalogue, set just above
+	for _, a := range apps {
+		l := a.(map[string]any) //nolint:forcetypeassert // the site's own catalogue, set just above
+		switch l["id"] {
+		case "notes":
+			l["icon"] = "/icons/notes.svg"
+		case "timer":
+			l["icon"] = "/about"
+		}
+	}
+	apps = append(apps, map[string]any{"id": "elsewhere", "name": "Elsewhere", "version": "1.0.0", "package": "/pkg/notes.webapp", "icon": "http://192.0.2.1/icon.png"})
+	s.cat["apps"] = apps
+	s.mu.Unlock()
+	for _, path := range []string{"/shell/catalogue?from=" + s.URL + wellKnown, ""} {
+		var c *catalogue
+		raw := ""
+		if path != "" {
+			_, raw = e.do("GET", path, "", nil)
+			_ = json.Unmarshal([]byte(raw), &c)
+		} else if st, got := e.offer(t, `{"from":"`+s.URL+`/about"}`, asJSON); st == 200 {
+			c = got.Catalogue
+		}
+		if c == nil || len(c.Apps) != 3 {
+			t.Fatalf("%q: %+v %s", path, c, raw)
+		}
+		for _, l := range c.Apps {
+			want := l.ID == "notes"
+			if got := strings.HasPrefix(l.Icon, "data:image/svg+xml;base64,"); got != want || !want && l.Icon != "" {
+				t.Errorf("%q: %s's icon: %.60s", path, l.ID, l.Icon)
+			}
+		}
+	}
+}

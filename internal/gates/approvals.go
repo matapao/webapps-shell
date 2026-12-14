@@ -254,17 +254,13 @@ func (s *Server) item(w http.ResponseWriter, r *http.Request) (BoxItem, string, 
 		WriteJSON(w, 404, map[string]any{"error": "no such item"})
 		return BoxItem{}, "", false
 	}
-	if app != "" && it.PersonOnly {
-		WriteJSON(w, 403, map[string]any{"error": "only the person decides this call"})
-		return BoxItem{}, "", false
-	}
 	return it, app, true
 }
 
 // ItemOf is the box item id, when who ("" the person) may see it.
 func (s *Server) ItemOf(id, who string) (BoxItem, bool) {
 	it, ok := s.boxes.Get(id)
-	return it, ok && Sees(who, it.App) && (who == "" || !it.PersonOnly)
+	return it, ok && Sees(who, it.App)
 }
 
 // An incomplete edit must never turn into an approval of the original.

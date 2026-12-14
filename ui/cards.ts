@@ -57,7 +57,7 @@ interface CallRequest {
 /** A call in the outbox or the inbox (gates.BoxItem). */
 interface BoxItem {
   id: string;
-  personOnly?: boolean;
+  borrowed?: boolean;
   box: Box;
   call: string;
   node: string;
@@ -95,7 +95,7 @@ const ALWAYS: Record<Box, ReadonlyArray<readonly [scope: Scope, label: string, h
 };
 
 // The shell's own: its chat's turns, and calls no app made.
-const own = (it: BoxItem): boolean => !it.app || it.app === "shell" || it.personOnly === true;
+const own = (it: BoxItem): boolean => !it.app || it.app === "shell";
 
 const STATUS_WORD: Record<Box, Partial<Record<Status, string>>> = {
   outbox: { approved: "Sent", rejected: "Declined" },
@@ -180,7 +180,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
   }
 
   function signature(it: BoxItem): string {
-    return JSON.stringify([it.status, it.app, it.node, it.created, it.personOnly, it.request?.digest, it.content?.digest, it.flags, working.has(it.id)]);
+    return JSON.stringify([it.status, it.app, it.node, it.created, it.borrowed, it.request?.digest, it.content?.digest, it.flags, working.has(it.id)]);
   }
 
   // ----------------------------------------------------------- a card ---
@@ -342,7 +342,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       const cancel = h("button", { class: "button", type: "button", onclick: () => toggleEdit(false) }, "Cancel");
       editor.append(area, h("div", { class: "card-actions" }, deliverEdited, cancel));
       const edit = h("button", { class: "button", type: "button", disabled: isBusy, "aria-expanded": "false", onclick: () => toggleEdit(Boolean(editor.hidden)) }, "Edit…");
-      const menu = it.personOnly ? null : alwaysMenu(it, decide);
+      const menu = it.borrowed ? null : alwaysMenu(it, decide);
       function toggleEdit(on: boolean): void {
         editor.hidden = !on;
         edit.setAttribute("aria-expanded", String(on));
@@ -358,7 +358,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       const wrap = h("div", { class: "card-decide" }, row, editor);
       return wrap;
     }
-    if (!it.personOnly) row.append(alwaysMenu(it, decide));
+    if (!it.borrowed) row.append(alwaysMenu(it, decide));
     return row;
   }
 

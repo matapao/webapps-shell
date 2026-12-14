@@ -89,25 +89,26 @@ func startAs(t *testing.T, s *Server, n *graph.Node, o *graph.Origin, by string)
 	return s.boxes.Settle(h.ID)
 }
 
-func TestOnlyPersonDecidesBorrowedTool(t *testing.T) {
+// A borrowed call (an app's, on what another owns) waits for the person on
+// the app's own cards: its own rule doesn't send it, the owner never sees it,
+// and the borrowing app decides it there.
+func TestBorrowedToolWaitsOnItsAppsCards(t *testing.T) {
 	s, mux, n, count := localMux(t)
 	h := startAs(t, s, n, &graph.Origin{App: "borrower", Turn: "turn"}, "borrower's rule")
 	for _, box := range []string{"outbox", "inbox"} {
-		it, ok := s.ItemOf(h.Waiting, "")
-		if !ok || it.Box != box || !it.PersonOnly || len(s.boxes.List(true, "borrower")) != 0 {
+		it, ok := s.ItemOf(h.Waiting, "borrower")
+		if !ok || it.Box != box || !it.Borrowed || len(s.boxes.List(true, "borrower")) != 1 || len(s.boxes.List(true, "provider")) != 0 {
 			t.Fatalf("wrong card %+v", it)
 		}
-		for _, actor := range []string{"borrower", "provider"} {
-			for _, action := range []string{"approve", "reject", "always"} {
-				if code := command(mux, actor, "/boxes/"+it.ID+"/"+action, `{"scope":"tool"}`); code != 403 && code != 404 {
-					t.Fatalf("%s %s %s: %d", actor, box, action, code)
-				}
+		for _, action := range []string{"approve", "reject", "always"} {
+			if code := command(mux, "provider", "/boxes/"+it.ID+"/"+action, `{"scope":"tool"}`); code != 404 {
+				t.Fatalf("provider %s %s: %d", box, action, code)
 			}
 		}
 		if box == "outbox" && count.Load() != 0 {
 			t.Fatal("sent before consent")
 		}
-		if code := command(mux, "person", "/boxes/"+it.ID+"/approve", "{}"); code != 200 {
+		if code := command(mux, "borrower", "/boxes/"+it.ID+"/approve", "{}"); code != 200 {
 			t.Fatal(code)
 		}
 		h = s.boxes.Settle(h.ID)

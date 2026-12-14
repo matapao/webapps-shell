@@ -21,7 +21,7 @@ const ALWAYS = {
     ],
 };
 // The shell's own: its chat's turns, and calls no app made.
-const own = (it) => !it.app || it.app === "shell" || it.personOnly === true;
+const own = (it) => !it.app || it.app === "shell";
 const STATUS_WORD = {
     outbox: { approved: "Sent", rejected: "Declined" },
     inbox: { approved: "Delivered", rejected: "Withheld" },
@@ -92,7 +92,7 @@ export function setupBoxes({ visible, onPending, isStopped }) {
         refreshTimes($("held"));
     }
     function signature(it) {
-        return JSON.stringify([it.status, it.app, it.node, it.created, it.personOnly, it.request?.digest, it.content?.digest, it.flags, working.has(it.id)]);
+        return JSON.stringify([it.status, it.app, it.node, it.created, it.borrowed, it.request?.digest, it.content?.digest, it.flags, working.has(it.id)]);
     }
     // ----------------------------------------------------------- a card ---
     function card(it) {
@@ -184,7 +184,7 @@ export function setupBoxes({ visible, onPending, isStopped }) {
             const cancel = h("button", { class: "button", type: "button", onclick: () => toggleEdit(false) }, "Cancel");
             editor.append(area, h("div", { class: "card-actions" }, deliverEdited, cancel));
             const edit = h("button", { class: "button", type: "button", disabled: isBusy, "aria-expanded": "false", onclick: () => toggleEdit(Boolean(editor.hidden)) }, "Edit…");
-            const menu = it.personOnly ? null : alwaysMenu(it, decide);
+            const menu = it.borrowed ? null : alwaysMenu(it, decide);
             function toggleEdit(on) {
                 editor.hidden = !on;
                 edit.setAttribute("aria-expanded", String(on));
@@ -204,7 +204,7 @@ export function setupBoxes({ visible, onPending, isStopped }) {
             const wrap = h("div", { class: "card-decide" }, row, editor);
             return wrap;
         }
-        if (!it.personOnly)
+        if (!it.borrowed)
             row.append(alwaysMenu(it, decide));
         return row;
     }

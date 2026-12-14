@@ -135,7 +135,7 @@ func (s *Server) Start(n *graph.Node, r *graph.Request, outboxBy string) *Held {
 	if ob == nil {
 		return h
 	}
-	if outboxBy != "" && !ob.PersonOnly {
+	if outboxBy != "" && !ob.Borrowed {
 		_, _ = s.boxes.Decide(ob.ID, true, outboxBy, "", nil)
 	}
 	go s.pipeline(h, n, r, ob.ID)
@@ -203,7 +203,7 @@ func (s *Server) view(req *mcp.CallToolRequest, n *graph.Node, args map[string]a
 		return h.Final
 	}
 	it, ok := s.boxes.Get(h.Waiting)
-	if !ok || h.Owner != principal(req) || it.PersonOnly {
+	if !ok || h.Owner != principal(req) {
 		return ErrorResult("That call is no longer available.")
 	}
 	if !s.canAsk(req) || (it.Box == "inbox" && s.askIn != "both") {

@@ -73,7 +73,6 @@ type Request struct {
 type Origin struct {
 	App, Folder, Turn string
 	CanSend           func() bool
-	RequirePerson     bool
 }
 
 // A call chain travels with every request (as _meta for MCP, a header for

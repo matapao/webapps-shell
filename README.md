@@ -198,8 +198,9 @@ never their data) and whether it may make new ones.
 - **The Assistant** adds one you describe: an MCP server, or a web API and its calls. It is added off, and you turn it
   on and give its key or sign in here; keys are never asked for in the chat.
 
-An app uses its own connections, and the ones you let it use. What it sends with one of yours waits for your OK: its own
-rules are for its own tools alone. An app's request to discover tools at a service also waits for your approval.
+An app uses its own connections, and the ones you let it use. What it sends with one it doesn't own waits for your OK on
+that app's own cards, as the app shows them: its own rules are for its own tools alone. Its own connections find their
+tools on its word. The home's Assistant never shows or decides an app's calls; an app's tile counts what waits there.
 Changing a connector's destination or credentials clears sharing. Review access again in Settings.
 
 ## Arrange apps

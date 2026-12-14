@@ -50,31 +50,31 @@ type Received struct {
 // BoxItem is a call waiting in the outbox, or its answer in the inbox, and
 // how it was decided.
 type BoxItem struct {
-	PersonOnly bool           `json:"personOnly,omitempty"`
-	ID         string         `json:"id"`
-	Box        string         `json:"box"` // outbox | inbox
-	Call       string         `json:"call"`
-	Node       string         `json:"node"`
-	Status     string         `json:"status"` // pending | approved | rejected
-	DecidedBy  string         `json:"decidedBy,omitempty"`
-	Note       string         `json:"note,omitempty"`
-	Edited     bool           `json:"edited,omitempty"`
-	Created    time.Time      `json:"created"`
-	Decided    time.Time      `json:"decided,omitzero"`
-	Request    *graph.Request `json:"request"`
-	Content    *Received      `json:"content,omitempty"`
-	Flags      []Flag         `json:"flags,omitempty"`
-	App        string         `json:"app,omitempty"`    // the app whose turn made the call
-	Folder     string         `json:"folder,omitempty"` // the folder that turn works in
-	Turn       string         `json:"turn,omitempty"`
-	Settled    *bool          `json:"settled,omitempty"` // the person's word on whether a call cut off as it went arrived
-	held       *mcp.CallToolResult
+	Borrowed  bool           `json:"borrowed,omitempty"`
+	ID        string         `json:"id"`
+	Box       string         `json:"box"` // outbox | inbox
+	Call      string         `json:"call"`
+	Node      string         `json:"node"`
+	Status    string         `json:"status"` // pending | approved | rejected
+	DecidedBy string         `json:"decidedBy,omitempty"`
+	Note      string         `json:"note,omitempty"`
+	Edited    bool           `json:"edited,omitempty"`
+	Created   time.Time      `json:"created"`
+	Decided   time.Time      `json:"decided,omitzero"`
+	Request   *graph.Request `json:"request"`
+	Content   *Received      `json:"content,omitempty"`
+	Flags     []Flag         `json:"flags,omitempty"`
+	App       string         `json:"app,omitempty"`    // the app whose turn made the call
+	Folder    string         `json:"folder,omitempty"` // the folder that turn works in
+	Turn      string         `json:"turn,omitempty"`
+	Settled   *bool          `json:"settled,omitempty"` // the person's word on whether a call cut off as it went arrived
+	held      *mcp.CallToolResult
 }
 
 // matches reports whether the rule decides the item.
 func matches(r *graph.Rule, it *BoxItem) bool {
 	o := it.Request
-	if r.Decision == "allow" && it.PersonOnly && (r.Caller == "" || r.Target == "" || o.Origin.RequirePerson) {
+	if r.Decision == "allow" && it.Borrowed && (r.Caller == "" || r.Target == "") {
 		return false
 	}
 	return (r.Caller == "" || r.Caller == o.Caller) && (r.Target == "" || r.Target == o.Target) && r.Box == it.Box && (r.Node == "" || r.Node == "*" || r.Node == it.Node) && (r.Client == "" || r.Client == o.Client) &&
@@ -197,7 +197,7 @@ func (b *boxStore) add(box string, call string, r *graph.Request, held *mcp.Call
 		Created: time.Now(), Request: r, held: held}
 	if o := r.Origin; o != nil {
 		it.App, it.Folder, it.Turn = o.App, o.Folder, o.Turn
-		it.PersonOnly = personOnly(r)
+		it.Borrowed = borrowed(r)
 	}
 	if box == "outbox" {
 		it.Flags = outboxFlags(r)
@@ -213,9 +213,13 @@ func (b *boxStore) add(box string, call string, r *graph.Request, held *mcp.Call
 	return it
 }
 
-func personOnly(r *graph.Request) bool {
+// borrowed is a call of an app's on what another owns (the person's own
+// connector, or another app's, that the person lets it use): it waits for the
+// person on the app's own cards, and no broad rule or answer taken unasked
+// decides it.
+func borrowed(r *graph.Request) bool {
 	o := r.Origin
-	return o != nil && (o.RequirePerson || (o.App != "" && o.App != "shell" && (o.App != r.Owner || r.Discover)))
+	return o != nil && o.App != "" && o.App != "shell" && o.App != r.Owner
 }
 
 func (b *boxStore) applyRules(it *BoxItem) {
@@ -245,7 +249,7 @@ func (b *boxStore) applyRules(it *BoxItem) {
 		return
 	}
 	// An app's turn takes an answer without a warning as an allow rule would.
-	if it.Box == "inbox" && !it.PersonOnly && it.Request.AutoInbox && !warned && it.Status == "pending" {
+	if it.Box == "inbox" && !it.Borrowed && it.Request.AutoInbox && !warned && it.Status == "pending" {
 		b.decide(it, true, "the app's rule", "", nil)
 	}
 }
@@ -362,7 +366,7 @@ func (b *boxStore) List(pendingOnly bool, who string) []*BoxItem {
 	defer b.mu.Unlock()
 	out := []*BoxItem{}
 	for _, it := range b.items {
-		if (!pendingOnly || it.Status == "pending") && Sees(who, it.App) && (who == "" || !it.PersonOnly) {
+		if (!pendingOnly || it.Status == "pending") && Sees(who, it.App) {
 			c := *it
 			out = append(out, &c)
 		}

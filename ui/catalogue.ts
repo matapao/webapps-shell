@@ -64,7 +64,7 @@ function letterArt(name: string): HTMLElement {
 
 /** POSTs a file to the shell, as the body. */
 async function postFile(path: string, file: Blob): Promise<unknown> {
-  const res = await fetch(path, { method: "POST", headers: { Authorization: "Bearer " + token(), "Content-Type": "application/octet-stream" }, body: file });
+  const res = await fetch(path, { method: "POST", redirect: "error", headers: { Authorization: "Bearer " + token(), "Content-Type": "application/octet-stream" }, body: file });
   const got: unknown = await res.json().catch(() => null);
   if (!res.ok) throw new Error(isRecord(got) && text(got.error) ? text(got.error) : res.statusText);
   return got;
@@ -210,10 +210,12 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
     const again = Boolean(has?.same && has.version === a.version);
     const install = h("button", { type: "button", class: "button primary", text: w(again ? "addReinstall" : has?.same ? "addUpdate" : "addInstall") });
     install.addEventListener("click", () => {
+      const confirmReplace = Boolean(has && !has.same && !keep);
+      if (confirmReplace && !confirm(w("addReplaceConfirm", has?.name ?? a.id))) return;
       install.disabled = true;
       void (async () => {
         try {
-          const got = await api("/shell/offers/" + encodeURIComponent(of.id), { method: "POST", body: { keep } });
+          const got = await api("/shell/offers/" + encodeURIComponent(of.id), { method: "POST", body: { keep, confirmReplace } });
           shown = null;
           const id = isRecord(got) ? text(got.id) : "";
           await o.appsChanged();
@@ -228,7 +230,7 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
     body.replaceChildren(h("div", { class: "storage-body" },
       h("div", { class: "add-offer" }, art,
         h("span", { class: "add-names" },
-          h("b", { text: a.version ? `${a.name} ${a.version}` : a.name }),
+          h("b", { text: (a.version ? `${a.name} ${a.version}` : a.name) + " (" + a.id + ")" }),
           a.description ? h("span", { class: "muted small", text: a.description }) : null,
           h("span", { class: "muted small", text: of.site ? w("addFrom", of.site) : w("addFromFile") }))),
       h("section", { class: "add-section" },

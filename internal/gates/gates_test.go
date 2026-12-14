@@ -218,8 +218,14 @@ func (e *env) serve(askIn, rulesFile, restURL, mcpURL string) *env {
 		}
 	}
 	mux := http.NewServeMux()
+	e.app.SetMCPAuth(func(r *http.Request) (string, bool) { return Bearer(r), Bearer(r) != "" })
 	e.app.Routes(mux)
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" && r.Header.Get("Authorization") == "" {
+			r.Header.Set("Authorization", "Bearer fixture")
+		}
+		mux.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
 	e.base, e.url = srv.URL, srv.URL+"/mcp"
 	return e
@@ -776,7 +782,8 @@ func TestErrorsGoThroughTheInbox(t *testing.T) {
 	id := heldID(t, text)
 	e.decide(e.waitItem("outbox", "report_fail").ID, "approve", nil)
 	ib := e.waitItem("inbox", "report_fail")
-	if !ib.Content.IsError || !hasFlag(ib.Flags, "password, key or token") {
+	mustNot(t, ib.Content.Text, "hunter2")
+	if !ib.Content.IsError || !strings.Contains(ib.Content.Text, "HTTP 500") {
 		t.Fatalf("%+v %+v", ib.Content, ib.Flags)
 	}
 	status, _ := c.call(t, "graph_result", map[string]any{"id": id})
@@ -1057,6 +1064,7 @@ func TestLongContent(t *testing.T) {
 // Tasks: a client that declares the Tasks extension (and not elicitation)
 // gets a task that moves through the boxes.
 func TestTasksFollowTheBoxes(t *testing.T) {
+	principal := "fixture"
 	e := newEnv(t, "outbox", "")
 	call := func(method string, params map[string]any) map[string]any {
 		params["_meta"] = map[string]any{
@@ -1073,6 +1081,7 @@ func TestTasksFollowTheBoxes(t *testing.T) {
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		req.Header.Set("MCP-Protocol-Version", "2026-07-28")
 		req.Header.Set("Mcp-Method", method)
+		req.Header.Set("Authorization", "Bearer "+principal)
 		if n, ok := params["name"].(string); ok {
 			req.Header.Set("Mcp-Name", n)
 		}
@@ -1091,6 +1100,12 @@ func TestTasksFollowTheBoxes(t *testing.T) {
 			t.Fatalf("%s: %s", method, b)
 		}
 		r, _ := out["result"].(map[string]any)
+		if principal != "fixture" {
+			if r != nil || out["error"] == nil {
+				t.Fatalf("other client could %s: %v", method, out)
+			}
+			return nil
+		}
 		if r == nil {
 			t.Fatalf("%s: %s", method, b)
 		}
@@ -1101,6 +1116,10 @@ func TestTasksFollowTheBoxes(t *testing.T) {
 		t.Fatalf("%v", r)
 	}
 	task, _ := r["taskId"].(string)
+	principal = "other"
+	call("tasks/get", map[string]any{"taskId": task})
+	call("tasks/cancel", map[string]any{"taskId": task})
+	principal = "fixture"
 	e.decide(e.waitItem("outbox", "orders_get").ID, "approve", nil)
 	ib := e.waitItem("inbox", "orders_get")
 	r = call("tasks/get", map[string]any{"taskId": task})
@@ -1189,7 +1208,8 @@ func TestDecisionLog(t *testing.T) {
 		t.Fatalf("%d lines:\n%s", len(lines), raw)
 	}
 	must(t, lines[0], `"by":"Kari"`)
-	must(t, lines[0], `\"order\":\"L1\"`) // the payload that was sent
+	mustNot(t, lines[0], "L1")
+	must(t, lines[0], `"request":"`)
 	must(t, lines[1], `"status":"rejected"`)
 	must(t, lines[1], `"answer":"`)
 	must(t, lines[2], `"event":"rule added"`)

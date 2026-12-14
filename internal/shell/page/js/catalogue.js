@@ -12,7 +12,7 @@ function letterArt(name) {
 }
 /** POSTs a file to the shell, as the body. */
 async function postFile(path, file) {
-    const res = await fetch(path, { method: "POST", headers: { Authorization: "Bearer " + token(), "Content-Type": "application/octet-stream" }, body: file });
+    const res = await fetch(path, { method: "POST", redirect: "error", headers: { Authorization: "Bearer " + token(), "Content-Type": "application/octet-stream" }, body: file });
     const got = await res.json().catch(() => null);
     if (!res.ok)
         throw new Error(isRecord(got) && text(got.error) ? text(got.error) : res.statusText);
@@ -142,10 +142,13 @@ export function openAdd(o, start = {}) {
         const again = Boolean(has?.same && has.version === a.version);
         const install = h("button", { type: "button", class: "button primary", text: w(again ? "addReinstall" : has?.same ? "addUpdate" : "addInstall") });
         install.addEventListener("click", () => {
+            const confirmReplace = Boolean(has && !has.same && !keep);
+            if (confirmReplace && !confirm(w("addReplaceConfirm", has?.name ?? a.id)))
+                return;
             install.disabled = true;
             void (async () => {
                 try {
-                    const got = await api("/shell/offers/" + encodeURIComponent(of.id), { method: "POST", body: { keep } });
+                    const got = await api("/shell/offers/" + encodeURIComponent(of.id), { method: "POST", body: { keep, confirmReplace } });
                     shown = null;
                     const id = isRecord(got) ? text(got.id) : "";
                     await o.appsChanged();
@@ -159,7 +162,7 @@ export function openAdd(o, start = {}) {
                 }
             })();
         });
-        body.replaceChildren(h("div", { class: "storage-body" }, h("div", { class: "add-offer" }, art, h("span", { class: "add-names" }, h("b", { text: a.version ? `${a.name} ${a.version}` : a.name }), a.description ? h("span", { class: "muted small", text: a.description }) : null, h("span", { class: "muted small", text: of.site ? w("addFrom", of.site) : w("addFromFile") }))), h("section", { class: "add-section" }, h("h3", { text: w("addReaches") }), of.reaches.length
+        body.replaceChildren(h("div", { class: "storage-body" }, h("div", { class: "add-offer" }, art, h("span", { class: "add-names" }, h("b", { text: (a.version ? `${a.name} ${a.version}` : a.name) + " (" + a.id + ")" }), a.description ? h("span", { class: "muted small", text: a.description }) : null, h("span", { class: "muted small", text: of.site ? w("addFrom", of.site) : w("addFromFile") }))), h("section", { class: "add-section" }, h("h3", { text: w("addReaches") }), of.reaches.length
             ? h("ul", { class: "add-reaches" }, of.reaches.map((r) => h("li", { text: r })))
             : h("p", { class: "muted small", text: w("addReachesNone") }), h("p", { class: "muted small", text: w("addAsks") })), a.editable === false ? h("p", { class: "note", text: w("addFixed") }) : null, has?.same ? h("p", { class: "note", text: w(again ? "addAgain" : "addSame", has.version ? `${has.name} ${has.version}` : has.name) }) : null, choice, h("div", { class: "dialog-actions" }, h("button", { type: "button", class: "button", text: w("cancel"), onclick: () => {
                 void api("/shell/offers/" + encodeURIComponent(of.id), { method: "DELETE" }).catch(() => undefined);

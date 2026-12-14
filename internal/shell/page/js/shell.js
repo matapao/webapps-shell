@@ -46,7 +46,7 @@ let stopped = false;
 let publicMode = false;
 /**
  * A device's seat, at its home (seat.go): the apps it reaches, alone, side by side or saved together; and with edit,
- * making and changing them with the assistant. Never the devices or the settings, which are the computer's. Null on
+ * managing their versions and locks. Never the devices or the settings, which are the computer's. Null on
  * the computer itself.
  */
 let seat = null;
@@ -90,7 +90,7 @@ function route() {
         const known = v.panes.filter((k) => {
             // A public home makes no app, nor a device that changes nothing.
             const made = makeOf(k);
-            if (made && !canEdit())
+            if (made && !canEdit() && !seat?.edit)
                 return false;
             return apps.some((a) => a.id === (made || k));
         });
@@ -561,6 +561,7 @@ function makerFor(id) {
     let m = makers.get(id);
     if (!m) {
         m = makeMaker(id, {
+            agent: canEdit(),
             app: () => apps.find((a) => a.id === id),
             nameOf: (other) => apps.find((a) => a.id === other)?.name || other,
             isStopped: () => stopped,
@@ -664,14 +665,15 @@ async function start() {
         onUnauthorised(() => location.reload()); // forgotten, or no longer approved: its home says what to do
     }
     // A tab opened from another (Cmd or Ctrl and click) asks that one for the token.
-    const tok = takeToken() || (await askPeers());
+    const tok = (await takeToken()) || (await askPeers());
     if (!tok && (await startPublic()))
         return;
     if (!tok) {
         showNoToken();
         // The shell's own address with its token, given to this tab after all (webapps-shell open): start again with it.
         window.addEventListener("hashchange", () => {
-            if (new URLSearchParams(location.hash.slice(1)).has("token"))
+            const params = new URLSearchParams(location.hash.slice(1));
+            if (params.has("token") || params.has("launch"))
                 location.reload();
         });
         return;

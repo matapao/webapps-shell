@@ -126,12 +126,21 @@ type funcAnswer struct {
 
 func (t *turn) emit(name string, data map[string]any) {
 	t.mu.Lock()
+	t.emitLocked(name, data)
+	t.mu.Unlock()
+}
+
+func (t *turn) ended() bool { t.mu.Lock(); defer t.mu.Unlock(); return !t.Ended.IsZero() }
+
+func (t *turn) emitLocked(name string, data map[string]any) {
+	if t.done {
+		return
+	}
 	t.events = append(t.events, event{ID: len(t.events) + 1, Name: name, Data: data})
 	if name == "session" {
 		t.session, _ = data["session"].(string)
 	}
 	t.cond.Broadcast()
-	t.mu.Unlock()
 }
 
 // say tells the turn's stream what its runtime does.
@@ -139,13 +148,14 @@ func (t *turn) say(text string) { t.emit("activity", map[string]any{"text": text
 
 // turns are the shell's turns, and the MCP servers of those that run.
 type turns struct {
-	s       *shell
-	base    context.Context // ends as the shell does, and every turn with it
-	running sync.WaitGroup
-	mu      sync.Mutex
-	byID    map[string]*turn
-	order   []string
-	servers map[string]http.Handler // by key, for /mcp/turn/{key}
+	s        *shell
+	base     context.Context // ends as the shell does, and every turn with it
+	running  sync.WaitGroup
+	mu       sync.Mutex
+	byID     map[string]*turn
+	order    []string
+	stopping bool
+	servers  map[string]http.Handler // by key, for /mcp/turn/{key}
 }
 
 func newTurns(ctx context.Context, s *shell) *turns {
@@ -153,11 +163,9 @@ func newTurns(ctx context.Context, s *shell) *turns {
 }
 
 // busy says whether a turn of the app works in the folder now.
-func (ts *turns) busy(app, folder string) bool {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
+func (ts *turns) busyLocked(app, folder string) bool {
 	for _, t := range ts.byID {
-		if !t.Ended.IsZero() {
+		if t.ended() {
 			continue
 		}
 		if t.spec.App == app && t.spec.Folder == folder {
@@ -241,6 +249,17 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	if len(theirs) > 0 {
 		return nil, fmt.Errorf("these tools are another app's: %s", strings.Join(theirs, ", "))
 	}
+	if err := validateTurnTools(spec); err != nil {
+		return nil, err
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if spec.App == "" || spec.App == yours || !ts.s.activeApp(spec.App) {
+		return nil, errors.New("no such app")
+	}
+	if ts.stopping || ts.base.Err() != nil {
+		return nil, errors.New("WebApps is closing")
+	}
 	if spec.Make != "" {
 		if spec.App != "shell" {
 			return nil, errors.New("only WebApps' own turns make apps")
@@ -256,7 +275,10 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	if spec.Folder == "" {
 		spec.Folder = "none"
 	}
-	if spec.Folder != "none" && ts.busy(spec.App, spec.Folder) {
+	if spec.Folder != "none" && spec.Session != "" && !ts.ownsSession(spec) {
+		return nil, errors.New("this session is not available in this folder")
+	}
+	if spec.Folder != "none" && ts.busyLocked(spec.App, spec.Folder) {
 		return nil, errBusy
 	}
 	t := &turn{ID: "turn-" + randID()[:12], spec: spec, Started: time.Now(), calls: map[string]chan funcAnswer{}}
@@ -268,18 +290,16 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	t.asks = make(chan struct{}, most)
 	ctx, cancel := context.WithTimeout(ts.base, 3*time.Hour)
 	t.cancel = cancel
-	ts.mu.Lock()
 	ts.byID[t.ID] = t
 	ts.order = append(ts.order, t.ID)
 	for len(ts.order) > 200 {
 		old := ts.byID[ts.order[0]]
-		if old != nil && old.Ended.IsZero() {
+		if old != nil && !old.ended() {
 			break
 		}
 		delete(ts.byID, ts.order[0])
 		ts.order = ts.order[1:]
 	}
-	ts.mu.Unlock()
 	ts.s.note(activity{Kind: "turn", App: spec.App, Folder: spec.Folder, Text: "A turn of " + runtimeName(spec.Runtime) + " started"})
 	ts.running.Go(func() { ts.run(ctx, t) })
 	return t, nil
@@ -307,10 +327,10 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		}
 		t.mu.Lock()
 		t.Ended = time.Now()
+		t.emitLocked("done", data)
 		t.done = true
 		t.failed = !ok
 		t.mu.Unlock()
-		t.emit("done", data)
 		t.cancel()
 		word := "ended"
 		if !ok {
@@ -367,7 +387,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	t.emit("turn", turnEvent)
 	srv := ts.server(t, origin, exposed, "")
 	if own {
-		ts.s.addAppTools(srv) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		ts.s.addAppTools(srv)
 	}
 	key, stop := ts.serve(srv)
 	defer stop()
@@ -389,7 +409,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		Session: map[bool]string{true: "", false: spec.Session}[spec.Folder == "none"], Model: spec.Model, MCPURL: url,
 		Own: own, PermissionTool: permissionTool,
 		OnSession: func(id string) {
-			if spec.Folder != "none" {
+			if spec.Folder != "none" && ts.rememberSession(spec, id) {
 				t.emit("session", map[string]any{"session": id})
 			}
 		},
@@ -403,8 +423,11 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		if now := head(ts.s.data, spec.Make); revision == "" && now != before {
 			revision = now // the agent installed it itself (install_app): its revision is the turn's
 		}
-		if revision != "" {
-			ts.s.reinstalled(spec.Make) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		if revision != "" || err != nil {
+			if reloadErr := ts.s.reloadApp(spec.Make); reloadErr != nil {
+				res.OK = false
+				res.Err = strings.TrimSpace(res.Err + " The app's tools could not be loaded: " + reloadErr.Error())
+			}
 		}
 	}
 	// What the turn wrote in the app's folders, or in the app it made, is kept where the app is kept.
@@ -502,9 +525,8 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 			continue
 		}
 		srv.AddTool(gs.Tool(n), func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			n := g.Node(u.node)
-			if n == nil {
-				return errorResult("%s is no longer in the graph.", u.node), nil
+			if g.Node(u.node) != n {
+				return errorResult("%s changed or is no longer in the graph. Start a new turn.", u.node), nil
 			}
 			if ts.othersTool(n, origin.App) {
 				return errorResult("%s is another app's now.", u.node), nil
@@ -514,7 +536,11 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 			if unasked(u, g.AppOf(n), origin.App) {
 				by = origin.App + "'s rule for " + n.Name
 			}
-			res, h := gs.Dispatch(req, n, args, origin, by) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+			callOrigin := *origin
+			callOrigin.CanSend = func() bool {
+				return g.Node(u.node) == n && !ts.othersTool(n, origin.App) && ts.s.activeApp(origin.App) && ts.s.activeApp(g.AppOf(n))
+			}
+			res, h := gs.Dispatch(req, n, args, &callOrigin, by) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 			if h != nil {
 				res = ts.awaitHeld(ctx, t, h.ID, u.wait)
 			}
@@ -559,7 +585,10 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 func (ts *turns) awaitHeld(ctx context.Context, t *turn, id string, wait time.Duration) *mcp.CallToolResult {
 	deadline := time.Now().Add(wait)
 	for {
-		h, _ := ts.s.srv.Held(id)
+		h, ok := ts.s.srv.Held(id)
+		if !ok || h.Owner != t.ID {
+			return errorResult("This held call is no longer available.")
+		}
 		if h.Done {
 			return h.Final
 		}
@@ -586,7 +615,11 @@ func (ts *turns) function(ctx context.Context, t *turn, name string, args map[st
 	ch := make(chan funcAnswer, 1)
 	t.calls[id] = ch
 	t.mu.Unlock()
+	permission := t.spec.App == "shell" && name == permissionFunc.Name
 	data := map[string]any{"id": id, "name": name, "arguments": args}
+	if permission {
+		data["arguments"] = graph.Redact(args)
+	}
 	if ask != "" {
 		data["ask"] = ask
 	}
@@ -600,6 +633,14 @@ func (ts *turns) function(ctx context.Context, t *turn, name string, args map[st
 	case a := <-ch:
 		if a.Error != "" {
 			return errorResult("%s", a.Error)
+		}
+		if permission {
+			answer, _ := a.Result.(map[string]any)
+			if answer["behavior"] == "allow" {
+				a.Result = map[string]any{"behavior": "allow", "updatedInput": args["input"]}
+			} else {
+				a.Result = map[string]any{"behavior": "deny", "message": "Permission denied"}
+			}
 		}
 		if s, ok := a.Result.(string); ok {
 			return textResult(s)
@@ -638,11 +679,18 @@ func (ts *turns) askNode(ctx context.Context, t *turn, origin *graph.Origin, n g
 	}
 	key, stop := ts.serve(ts.server(t, origin, exposed, id))
 	defer stop()
-	dir, err := ts.s.folder(t.spec.App, t.spec.Folder, true)
-	if t.spec.Folder == "none" || err != nil {
-		tmp, _ := os.MkdirTemp("", "webapps-shell-ask-")
-		dir = tmp
-		defer func() { _ = os.RemoveAll(tmp) }()
+	var dir string
+	var err error
+	if t.spec.Folder == "none" {
+		dir, err = os.MkdirTemp("", "webapps-shell-ask-")
+		if err == nil {
+			defer func() { _ = os.RemoveAll(dir) }()
+		}
+	} else {
+		dir, err = ts.s.folder(t.spec.App, t.spec.Folder, true)
+	}
+	if err != nil {
+		return errorResult("could not open the working folder: %s", err)
 	}
 	runtime := t.spec.Runtime
 	if _, ok := agentruntimes.ForTurn(n.Run.Runtime); ok {
@@ -708,6 +756,10 @@ func strProp(desc string) map[string]any {
 func (ts *turns) Routes(mux *http.ServeMux) {
 	s := ts.s
 	mux.HandleFunc("POST /shell/turns", s.guard(func(w http.ResponseWriter, r *http.Request) {
+		if r.Context().Value(deviceKey{}) != nil {
+			http.NotFound(w, r)
+			return
+		}
 		var spec turnSpec
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&spec); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
@@ -734,7 +786,18 @@ func (ts *turns) Routes(mux *http.ServeMux) {
 				writeJSON(w, 404, map[string]any{"error": "no such turn"})
 				return
 			}
-			after, _ := strconv.Atoi(r.URL.Query().Get("after"))
+			after := 0
+			if value := r.URL.Query().Get("after"); value != "" {
+				n, err := strconv.Atoi(value)
+				t.mu.Lock()
+				size := len(t.events)
+				t.mu.Unlock()
+				if err != nil || n < 0 || n > size {
+					http.Error(w, "invalid event cursor", http.StatusBadRequest)
+					return
+				}
+				after = n
+			}
 			ts.stream(w, r, t, after, false)
 			return
 		}
@@ -792,7 +855,7 @@ func (ts *turns) Routes(mux *http.ServeMux) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		t := ts.find(r, body.Turn)
-		if t == nil || !t.Ended.IsZero() {
+		if t == nil || t.ended() {
 			writeJSON(w, 404, map[string]any{"error": "no such turn running"})
 			return
 		}
@@ -843,7 +906,10 @@ func (ts *turns) stream(w http.ResponseWriter, r *http.Request, t *turn, after i
 		for _, e := range batch {
 			b, _ := json.Marshal(e.Data)
 			if _, err := fmt.Fprintf(w, "event: %s\nid: %d\ndata: %s\n\n", e.Name, e.ID, b); err != nil {
-				break
+				if stopOnLeave && !done {
+					t.cancel()
+				}
+				return
 			}
 			i = e.ID
 		}
@@ -890,5 +956,12 @@ func (ts *turns) find(r *http.Request, id string) *turn {
 // no one's.
 func (ts *turns) othersTool(n *graph.Node, app string) bool {
 	owner := ts.s.g.AppOf(n)
-	return owner != "" && owner != app && !ts.s.registry.Lets(ts.s.g.ClientOf(n), app)
+	client := ts.s.g.ClientOf(n)
+	if n == nil {
+		return false
+	}
+	if owner == "" {
+		return app != "shell"
+	}
+	return owner != app && !ts.s.registry.Lets(client, app)
 }

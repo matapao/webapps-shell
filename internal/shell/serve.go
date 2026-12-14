@@ -6,6 +6,7 @@ package shell
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -39,9 +40,15 @@ type Options struct {
 // Serve runs the shell until ctx ends, its HTTP server fails or, with Stdio,
 // the stdio client ends.
 func Serve(ctx context.Context, o Options) error {
+	if !localAddr(o.Addr) {
+		return errors.New("the shell must listen on a loopback address")
+	}
 	ctx, stop := context.WithCancel(ctx) // however it ends, its turns end with it
 	defer stop()
 	if err := os.MkdirAll(o.Data, 0o700); err != nil {
+		return err
+	}
+	if err := recoverUpdates(o.Data); err != nil {
 		return err
 	}
 	if _, err := InstallShipped(o.Data); err != nil { // before the apps' graphs are placed
@@ -106,6 +113,7 @@ func Serve(ctx context.Context, o Options) error {
 		}()
 	}
 	done := make(chan error, 2)
+	hs := &http.Server{Handler: s.hosts(mux), ReadHeaderTimeout: 30 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", o.Addr)
 	if err != nil {
 		if !o.Stdio {
@@ -113,12 +121,11 @@ func Serve(ctx context.Context, o Options) error {
 		}
 		slog.Warn("HTTP not started; stdio only", "err", err)
 	} else {
-		hs := &http.Server{Handler: s.hosts(mux), ReadHeaderTimeout: 30 * time.Second}
 		go func() { done <- hs.Serve(ln) }()
 		slog.Info("MCP (Streamable HTTP)", "url", "http://"+o.Addr+"/mcp")
 		slog.Info("approvals API", "url", "http://"+o.Addr+"/boxes", "askedInClient", o.AskIn)
 		slog.Info("data", "folder", o.Data)
-		fmt.Fprintf(os.Stderr, "open %s\n", s.URL())
+		slog.Info("Use webapps-shell open to open this profile")
 	}
 
 	// Discoveries the graph file configures run in the background, so no
@@ -133,9 +140,18 @@ func Serve(ctx context.Context, o Options) error {
 	case <-ctx.Done():
 	}
 	// The turns end with the shell: each runtime stopped, and what it started.
+	s.turns.mu.Lock()
+	s.turns.stopping = true
+	s.turns.mu.Unlock()
 	stop()
+	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if shutdownErr := hs.Shutdown(drain); shutdownErr != nil {
+		_ = hs.Close()
+		err = errors.Join(err, shutdownErr)
+	}
 	s.turns.running.Wait()
-	return err
+	return errors.Join(err, s.storage.flush())
 }
 
 // ------------------------------------------------------------- open ---
@@ -147,20 +163,24 @@ func Serve(ctx context.Context, o Options) error {
 // webapps: link) opened with WebApps, it opens on what that offers, to install
 // at the person's word.
 func Open(ctx context.Context, addr, data, app, what string) error {
-	up := func() bool {
-		req, err := http.NewRequestWithContext(ctx, "GET", "http://"+addr+"/shell/index.html", nil)
-		if err != nil {
-			return false
-		}
-		c := http.Client{Timeout: time.Second}
-		res, err := c.Do(req)
-		if err != nil {
-			return false
-		}
-		_ = res.Body.Close()
-		return res.StatusCode == 200
+	if !localAddr(addr) {
+		return errors.New("WebApps opens at a loopback address only")
 	}
-	if !up() {
+	if err := os.MkdirAll(data, 0700); err != nil {
+		return err
+	}
+	fromEnv := os.Getenv("WEBAPPS_SHELL_APPROVER_TOKEN")
+	tok, err := readToken(data)
+	if err != nil {
+		return err
+	}
+	client := launcherClient()
+	defer func() { client.CloseIdleConnections() }()
+	ticket, err := launchTicket(ctx, client, addr, tok, data)
+	if errors.Is(err, errWrongShell) {
+		return err
+	}
+	if err != nil {
 		self, err := os.Executable()
 		if err != nil {
 			return err
@@ -168,7 +188,11 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 		logf, _ := os.OpenFile(filepath.Join(data, "shell.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // the log in the shell's data folder
 		// The shell itself, started to outlive this command.
 		cmd := exec.CommandContext(context.WithoutCancel(ctx), self, "serve", "-addr", addr, "-data", data) //nolint:gosec // the shell's own program
+		if fromEnv != "" {
+			cmd.Env = append(os.Environ(), "WEBAPPS_SHELL_APPROVER_TOKEN="+fromEnv)
+		}
 		if logf != nil {
+			defer func() { _ = logf.Close() }()
 			cmd.Stdout, cmd.Stderr = logf, logf
 		}
 		detach(cmd)
@@ -178,18 +202,23 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 		_ = cmd.Process.Release()
 		wait, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		for !up() {
+		for {
+			client.CloseIdleConnections()
+			client = launcherClient()
+			ticket, err = launchTicket(wait, client, addr, tok, data)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, errWrongShell) {
+				return err
+			}
 			if wait.Err() != nil {
 				return fmt.Errorf("the shell didn't start at %s: see %s", addr, filepath.Join(data, "shell.log"))
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
-	tok, err := readToken(data)
-	if err != nil {
-		return err
-	}
-	page := "http://" + addr + "/#token=" + tok
+	page := "http://" + addr + "/#launch=" + url.QueryEscape(ticket)
 	if app != "" {
 		page += "&app=" + url.QueryEscape(app)
 	}
@@ -197,7 +226,7 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 	case what == "":
 	case err == nil && st.Mode().IsRegular():
 		// A file: the page can't read it, so the shell is given it here.
-		id, err := offerFile(ctx, addr, tok, what)
+		id, err := offerFile(ctx, client, addr, tok, what)
 		if err != nil {
 			return err
 		}
@@ -209,7 +238,7 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 }
 
 // offerFile gives the running shell a package file, as an offer.
-func offerFile(ctx context.Context, addr, tok, file string) (string, error) {
+func offerFile(ctx context.Context, client *http.Client, addr, tok, file string) (string, error) {
 	f, err := os.Open(file) //nolint:gosec // the file the person opened with WebApps
 	if err != nil {
 		return "", err
@@ -221,7 +250,7 @@ func offerFile(ctx context.Context, addr, tok, file string) (string, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/octet-stream")
-	res, err := http.DefaultClient.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}

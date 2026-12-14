@@ -9,28 +9,31 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/matapao/webapps-shell/internal/graph"
 )
 
+type resultPage struct {
+	text, owner string
+	expires     time.Time
+}
 type resultStore struct {
 	mu   sync.Mutex
-	seq  int
-	data map[string]string
+	data map[string]resultPage
 	ord  []string
 }
 
-func (r *resultStore) Put(text string) string {
+func (r *resultStore) Put(text, owner string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.data == nil {
-		r.data = map[string]string{}
+		r.data = map[string]resultPage{}
 	}
-	r.seq++
-	id := fmt.Sprintf("r%d", r.seq)
-	r.data[id] = text
+	id := "r-" + randID()
+	r.data[id] = resultPage{text, owner, time.Now().Add(heldLifetime)}
 	r.ord = append(r.ord, id)
 	if len(r.ord) > 200 {
 		delete(r.data, r.ord[0])
@@ -39,11 +42,14 @@ func (r *resultStore) Put(text string) string {
 	return id
 }
 
-func (r *resultStore) Get(id string) (string, bool) {
+func (r *resultStore) Get(id, owner string) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	t, ok := r.data[id]
-	return t, ok
+	if !ok || t.owner != owner || !time.Now().Before(t.expires) {
+		return "", false
+	}
+	return t.text, true
 }
 
 // signature: name(required, optional?)
@@ -106,7 +112,9 @@ func (s *Server) find(terms string, limit int) *mcp.CallToolResult {
 		roots := s.g.Roots()
 		fmt.Fprintf(&b, "%d entry points of %d tools.\n", len(roots), s.g.Count())
 		for _, r := range roots {
-			b.WriteString(line(s.g.Node(r)) + "\n")
+			if n := s.g.Node(r); n != nil {
+				b.WriteString(line(n) + "\n")
+			}
 		}
 		return TextResult(b.String())
 	}
@@ -124,7 +132,9 @@ func (s *Server) find(terms string, limit int) *mcp.CallToolResult {
 			b.WriteString("closest by name and description:\n")
 			shownClose = true
 		}
-		b.WriteString(line(s.g.Node(h.Name)) + "\n")
+		if n := s.g.Node(h.Name); n != nil {
+			b.WriteString(line(n) + "\n")
+		}
 	}
 	if len(hits) == 0 {
 		b.WriteString("Nothing matches. Try fewer terms.\n")
@@ -167,7 +177,7 @@ func (s *Server) revealed(n *graph.Node, tools []*graph.Node) *mcp.CallToolResul
 		b.WriteString(line(t) + "\n")
 		list = append(list, map[string]any{"name": t.Name, "title": t.Title, "description": t.Description})
 	}
-	r := TextResult(s.cut(b.String()))
+	r := TextResult(b.String())
 	r.StructuredContent = map[string]any{"tools": list}
 	return r
 }
@@ -175,7 +185,9 @@ func (s *Server) revealed(n *graph.Node, tools []*graph.Node) *mcp.CallToolResul
 // Deliver prepares a result for the caller: long text is cut and the rest
 // kept for graph_result. It runs after the inbox, so an approver always sees
 // all of what the caller can read. Running it twice changes nothing.
-func (s *Server) Deliver(r *mcp.CallToolResult) *mcp.CallToolResult {
+func (s *Server) Deliver(r *mcp.CallToolResult) *mcp.CallToolResult { return s.deliver(r, "shell") }
+
+func (s *Server) deliver(r *mcp.CallToolResult, owner string) *mcp.CallToolResult {
 	if r == nil {
 		return nil
 	}
@@ -183,18 +195,18 @@ func (s *Server) Deliver(r *mcp.CallToolResult) *mcp.CallToolResult {
 	out.Content = make([]mcp.Content, len(r.Content))
 	for i, c := range r.Content {
 		if t, ok := c.(*mcp.TextContent); ok && len(t.Text) > s.maxChars+200 {
-			c = &mcp.TextContent{Text: s.cut(t.Text)}
+			c = &mcp.TextContent{Text: s.cut(t.Text, owner)}
 		}
 		out.Content[i] = c
 	}
 	return &out
 }
 
-func (s *Server) cut(text string) string {
+func (s *Server) cut(text, owner string) string {
 	if len(text) <= s.maxChars+200 {
 		return text
 	}
-	id := s.results.Put(text)
+	id := s.results.Put(text, owner)
 	more := "continue with graph_result {\"id\": %q, \"offset\": %d}"
 	if !s.graphTools {
 		more = "result %q continues at offset %d"
@@ -202,8 +214,8 @@ func (s *Server) cut(text string) string {
 	return text[:s.maxChars] + fmt.Sprintf("\n… cut at %d of %d characters; "+more, s.maxChars, len(text), id, s.maxChars)
 }
 
-func (s *Server) page(id string, offset int) *mcp.CallToolResult {
-	t, ok := s.results.Get(id)
+func (s *Server) page(id string, offset int, owner string) *mcp.CallToolResult {
+	t, ok := s.results.Get(id, owner)
 	if !ok {
 		return ErrorResult("No result %q (the latest 200 are kept).", id)
 	}

@@ -7,14 +7,20 @@
 // one-time code (as a QR and as letters). What the shell has is pushed here as
 // it changes (one event stream), never asked for again.
 import { api, errorMessage, errorStatus, listIn, objectOf, stream } from "./api.js";
-import { byId as $, h, icon, refreshTimes, timeEl } from "./dom.js";
+import { byId as $, h, icon, refreshTimes, timeEl, grantButtons } from "./dom.js";
 import { icons } from "./icons.js";
 import { w } from "./words.js";
 let last = { joined: false };
 let listening = null;
 /** An AI chat just added: its address, shown here once, until the person is done with it. */
 let made = null;
+let creating = false;
+const drafts = new Map();
+const saving = new Set();
 async function addAssistant(label) {
+    if (creating || made)
+        return;
+    creating = true;
     try {
         const got = objectOf(await api("/shell/remote/assistants", { method: "POST", body: { label } }));
         if (got)
@@ -24,6 +30,7 @@ async function addAssistant(label) {
     catch (err) {
         showError(errorMessage(err));
     }
+    creating = false;
     render(last);
 }
 /** Approve and Remove for an AI chat asking to connect: approving takes the code the chat shows. */
@@ -31,14 +38,40 @@ function decideAssistant(a) {
     const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
     const code = h("input", { type: "text", class: "remote-confirm", inputmode: "numeric", autocomplete: "off", maxlength: 7,
         placeholder: "000 000", "aria-label": w("aiCodeLabel"), dataset: { key: "ai:" + a.id } });
-    const approve = () => void act(path + "/approve", "POST", { code: code.value });
+    const approve = () => void act(path + "/approve", "POST", { code: code.value, ...drafts.get(a.id) });
     code.addEventListener("keydown", (e) => {
         if (e.key === "Enter")
             approve();
     });
     return h("span", { class: "remote-device-actions" }, code, h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: approve }), h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE") }));
 }
-function assistantRow(a) {
+/** What the chat may do: change the apps chosen, and make new ones. It never reads or changes an app's data. */
+function chatApps(a, apps) {
+    if (!a.approved && !a.asked)
+        return null;
+    const draft = a.approved ? undefined : drafts.get(a.id);
+    const manage = draft?.manage ?? a.manage ?? [];
+    const create = draft?.create ?? a.create ?? false;
+    const busy = saving.has(a.id);
+    const change = async (patch) => {
+        if (saving.has(a.id))
+            return;
+        const next = { manage, create, ...patch };
+        if (!a.approved) {
+            drafts.set(a.id, next);
+            render(last);
+            return;
+        }
+        saving.add(a.id);
+        render(last);
+        await act("/shell/remote/assistants/" + encodeURIComponent(a.id) + "/apps", "POST", { version: a.version, ...next });
+        saving.delete(a.id);
+        render(last);
+    };
+    return h("div", { class: "conn-use" }, h("p", { class: "muted small", text: w("aiManage") }), grantButtons(apps, manage, (next) => void change({ manage: next }), busy), h("button", { type: "button", class: "conn-chip", disabled: busy, "aria-pressed": String(create),
+        text: w("aiCreate"), onclick: () => void change({ create: !create }) }));
+}
+function assistantRow(a, apps) {
     const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
     let status;
     if (a.approved)
@@ -47,7 +80,7 @@ function assistantRow(a) {
         status = [w("aiEnterCode")];
     else
         status = [w("aiNotUsed")];
-    return h("li", { class: "remote-device" + (!a.approved && a.asked ? " waiting" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: a.label, title: a.client ?? "" }), h("span", { class: "muted small remote-device-status" }, status)), !a.approved && a.asked
+    return h("li", { class: "remote-device" + (!a.approved && a.asked ? " waiting" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: a.label, title: a.client ?? "" }), h("span", { class: "muted small remote-device-status" }, status), chatApps(a, apps)), !a.approved && a.asked
         ? decideAssistant(a)
         : h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("aiRemove"), onclick: () => void act(path, "DELETE") })));
 }
@@ -60,8 +93,15 @@ function renderAssistants(r) {
         return;
     }
     const list = r.assistants ?? [];
-    if (made && !list.some((a) => a.id === made?.id))
-        made = null;
+    if (made) {
+        if (list.some((a) => a.id === made?.id))
+            made.listed = true;
+        else if (made.listed)
+            made = null; // only a previously listed chat can have been removed
+    }
+    for (const id of drafts.keys())
+        if (!list.some((a) => a.id === id && !a.approved))
+            drafts.delete(id);
     const label = h("input", { type: "text", maxlength: 40, placeholder: "Claude", "aria-label": w("aiName"), dataset: { key: "ai-label" } });
     const add = () => void addAssistant(label.value);
     label.addEventListener("keydown", (e) => {
@@ -82,7 +122,7 @@ function renderAssistants(r) {
         h("h3", { text: w("aiTitle") }),
         h("p", { class: "muted small", text: w("aiHelp") }),
         shownAddress,
-        list.length ? h("ul", { class: "remote-devices" }, list.map((a) => assistantRow(a))) : h("p", { class: "muted small", text: w("aiNone") }),
+        list.length ? h("ul", { class: "remote-devices" }, list.map((a) => assistantRow(a, r.apps ?? []))) : h("p", { class: "muted small", text: w("aiNone") }),
         made
             ? null
             : h("div", { class: "remote-device-actions ai-add" }, label, h("button", { type: "button", class: "button", text: w("aiAdd"), onclick: add })),
@@ -105,6 +145,10 @@ function showError(text = "") {
 async function act(path, method, body) {
     try {
         await api(path, { method, body });
+        if (method === "DELETE" && made && path === "/shell/remote/assistants/" + encodeURIComponent(made.id)) {
+            made = null;
+            render(last);
+        }
         showError();
     }
     catch (err) {
@@ -118,8 +162,8 @@ function scopePicker(apps, all, chosen, edit) {
     const name = "scope-" + Math.random().toString(36).slice(2);
     const allBox = h("input", { type: "radio", name, checked: all });
     const someBox = h("input", { type: "radio", name, checked: !all });
-    const checks = apps.map((a) => h("input", { type: "checkbox", value: a.id, checked: chosen.includes(a.id), "aria-label": a.name || a.id }));
-    const list = h("ul", { class: "scope-apps" }, apps.map((a, i) => h("li", null, h("label", { class: "scope-app" }, checks[i] ?? null, h("span", { text: a.name || a.id })))));
+    const checks = apps.map((a) => h("input", { type: "checkbox", value: a.id, checked: chosen.includes(a.id), "aria-label": a.name && a.name !== a.id ? `${a.name} (${a.id})` : a.id }));
+    const list = h("ul", { class: "scope-apps" }, apps.map((a, i) => h("li", null, h("label", { class: "scope-app" }, checks[i] ?? null, h("span", { text: a.name && a.name !== a.id ? `${a.name} (${a.id})` : a.id })))));
     const sync = () => {
         list.hidden = allBox.checked;
     };
@@ -228,7 +272,7 @@ function decide(d) {
 }
 /** The apps a device reaches, in words. */
 function appsOf(d) {
-    const names = new Map((last.apps ?? []).map((a) => [a.id, a.name || a.id]));
+    const names = new Map((last.apps ?? []).map((a) => [a.id, a.name && a.name !== a.id ? `${a.name} (${a.id})` : a.id]));
     const apps = d.all ? w("deviceAllApps") : (d.apps ?? []).map((id) => names.get(id) ?? id).join(", ");
     return d.edit ? apps + " · " + w("deviceEdits") : apps;
 }
@@ -281,7 +325,7 @@ function renderMenu(r) {
     const asking = devices.filter((d) => !d.approved);
     const live = devices.filter((d) => d.approved && d.connected);
     const parts = [
-        menuSwitch("direct", w("directSwitch"), "", r.direct === true, (on) => void act("/shell/remote/direct", "PUT", { on })),
+        menuSwitch("direct", w("directSwitch"), w("directOn"), r.direct === true, (on) => void act("/shell/remote/direct", "PUT", { on })),
         r.joined
             ? menuSwitch("on", w("remoteSwitch"), relay.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on }))
             : null,
@@ -342,7 +386,7 @@ function render(r) {
     $("remote-direct-row").hidden = r.direct === undefined;
     renderAssistants(r);
     $("remote-direct", HTMLInputElement).checked = r.direct === true;
-    $("remote-direct-status").textContent = r.direct ? w("directOn") : w("directOff");
+    $("remote-direct-status").textContent = (r.direct ? "" : w("directOff") + " ") + w("directOn");
     // The hub's switch, there to see either way: greyed until it is set up.
     const usable = r.joined || r.canJoin === true;
     $("remote-master").hidden = r.direct === undefined && !usable;
@@ -389,7 +433,7 @@ async function listen() {
                     if (!got)
                         return;
                     wait = 1000;
-                    showError();
+                    showError(got.saveFailed ? w("remoteSaveFailed") : "");
                     render({ ...got, apps: listIn(got, "apps"), devices: listIn(got, "devices"), assistants: listIn(got, "assistants") });
                 },
             });

@@ -3,7 +3,7 @@
 // added with a click where WebApps can call it. Keys go to the shell and are never shown back.
 import { w } from "./words.js";
 import { api, errorMessage, listIn, text } from "./api.js";
-import { h, clear } from "./dom.js";
+import { h, clear, grantButtons } from "./dom.js";
 const YOURS = "_you";
 const FROM = {
     "": "connFromHere",
@@ -48,6 +48,20 @@ export async function showConnectors(root) {
         say("");
         void run().then(again, (err) => say(w("connError") + errorMessage(err)));
     };
+    function grants(owner, path, expected, revision) {
+        const others = apps.filter((a) => a.id !== owner);
+        if (!others.length)
+            return h("span", { class: "muted small", text: w("connNoOtherApps") });
+        const chips = grantButtons(others, expected, (next) => {
+            for (const b of chips.querySelectorAll("button"))
+                b.disabled = true;
+            void api(path, { method: "POST", body: { apps: next, expected, revision } }).then(again, async (err) => {
+                await showConnectors(root);
+                root.prepend(h("p", { class: "error-line", role: "alert", text: w("connError") + errorMessage(err) }));
+            });
+        });
+        return chips;
+    }
     /** One connector: what it is, where it came from, on or off, its key or sign-in, and the apps that may use it. */
     function row(c) {
         const mine = c.app === YOURS;
@@ -57,22 +71,9 @@ export async function showConnectors(root) {
             state = c.discovering ? w("connFinding") : w("connTools", String(c.tools.length));
         const on = h("input", { type: "checkbox", role: "switch", checked: c.enabled, "aria-label": nameOf(c) });
         on.addEventListener("change", () => change(() => api(path(c, on.checked ? "enable" : "disable"), { method: "POST" })));
-        const others = apps.filter((a) => a.id !== c.app);
-        const allowed = new Set(c.apps ?? []);
-        const chips = others.length
-            ? h("span", { class: "conn-chips" }, others.map((a) => h("button", {
-                type: "button", class: "conn-chip", "aria-pressed": String(allowed.has(a.id)), text: a.name,
-                onclick: () => {
-                    if (allowed.has(a.id))
-                        allowed.delete(a.id);
-                    else
-                        allowed.add(a.id);
-                    change(() => api(path(c, "apps"), { method: "POST", body: { apps: [...allowed] } }));
-                },
-            })))
-            : h("span", { class: "muted small", text: w("connNoOtherApps") });
+        const chips = grants(c.app, path(c, "apps"), c.apps ?? [], c.revision);
         const actions = h("div", { class: "conn-actions" });
-        if (c.grant && !c.signedIn) {
+        if (c.grant === "code" && !c.signedIn) {
             actions.append(h("button", { type: "button", class: "button", text: w("connSignIn"), onclick: () => {
                     void api(path(c, "signin"), { method: "POST" }).then((got) => {
                         const u = got && typeof got === "object" ? text(got.url) : "";

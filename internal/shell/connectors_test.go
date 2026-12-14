@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -129,7 +130,7 @@ func TestConnectorsFromAgents(t *testing.T) {
 	if res, _ := e.do("POST", "/shell/connectors/_you/standin/apps", `{"apps":["nope"]}`, nil); res.StatusCode != 400 {
 		t.Fatalf("an app not installed: %d", res.StatusCode)
 	}
-	if res, body := e.do("POST", "/shell/connectors/_you/standin/apps", `{"apps":["demo","demo"]}`, nil); res.StatusCode != 200 || !strings.Contains(body, `"apps":["demo"]`) {
+	if res, body := e.do("POST", "/shell/connectors/_you/standin/apps", fmt.Sprintf(`{"apps":["demo","demo"],"revision":%d}`, v.Revision), nil); res.StatusCode != 200 || !strings.Contains(body, `"apps":["demo"]`) {
 		t.Fatalf("let demo: %d %s", res.StatusCode, body)
 	}
 	if e.s.turns.othersTool(n, "demo") || !e.s.turns.othersTool(n, "other") {
@@ -162,7 +163,7 @@ func TestConnectorsFromAgents(t *testing.T) {
 		t.Fatalf("an app read the connectors: %d", res.StatusCode)
 	}
 	// Taken back, and removed.
-	if res, _ := e.do("POST", "/shell/connectors/_you/standin/apps", `{"apps":[]}`, nil); res.StatusCode != 200 || !e.s.turns.othersTool(n, "demo") {
+	if res, _ := e.do("POST", "/shell/connectors/_you/standin/apps", fmt.Sprintf(`{"apps":[],"expected":["demo"],"revision":%d}`, v.Revision+1), nil); res.StatusCode != 200 || !e.s.turns.othersTool(n, "demo") {
 		t.Fatal("taking it back")
 	}
 	if res, _ := e.do("POST", "/shell/connectors/_you/standin/remove", "", nil); res.StatusCode != 200 || e.s.g.Node(tool) != nil {

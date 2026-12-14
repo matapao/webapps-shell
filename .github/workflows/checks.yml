@@ -44,8 +44,11 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: The page's TypeScript compiles to the JavaScript the program embeds
         run: |
-          npm run build
-          git diff --exit-code -- internal/shell/page/js
+          output="$(mktemp -d)"
+          node_modules/.bin/tsc -p ui --outDir "$output"
+          node_modules/.bin/tsc -p ui/tsconfig.rooms.json --outDir "$output"
+          diff -ru internal/shell/page/js "$output"
+          node --test ui/tests/*.mjs
 
   test:
     name: Tests (${{ matrix.os }})

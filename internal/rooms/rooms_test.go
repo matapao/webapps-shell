@@ -3,6 +3,7 @@ package rooms
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -189,9 +190,8 @@ func TestHandshake(t *testing.T) {
 	}
 }
 
-// TestNoCaps: a message of any size, and as many rooms, places and messages
-// as an app's pages ask for.
-func TestNoCaps(t *testing.T) {
+// Typical large messages and bursts remain possible within the budgets.
+func TestBurst(t *testing.T) {
 	_, addr := serve(t)
 	a := dial(t, addr)
 	for range 20 {
@@ -255,7 +255,7 @@ func TestRoom(t *testing.T) {
 
 	// A wrong code, then the code as a person types it.
 	a := dial(t, addr)
-	a.send(TypeJoin, map[string]any{"code": "zzzzz", "role": "pad"})
+	a.send(TypeJoin, map[string]any{"code": "00000", "role": "pad"})
 	if _, d := a.next(TypeError); d.Code != "forbidden" {
 		t.Fatalf("wrong code: %v", d)
 	}
@@ -293,9 +293,9 @@ func TestRoom(t *testing.T) {
 	}
 
 	// To everyone but its sender, to the leader, to one member.
-	b.send(TypeSend, map[string]int{"x": 1}, func(e *wire) { e.Channel = 7 })
+	b.send(TypeSend, map[string]int{"x": 1}, func(e *wire) { e.Channel = 7; e.InReplyTo = "pending" })
 	for _, p := range []*peer{a, c, screen} {
-		if e, _ := p.next(TypeMessage); e.From != 3 || e.Channel != 7 || string(e.Data) != `{"x":1}` {
+		if e, _ := p.next(TypeMessage); e.From != 3 || e.Channel != 7 || e.InReplyTo != "" || string(e.Data) != `{"x":1}` {
 			t.Fatalf("to all: %+v", e)
 		}
 	}
@@ -390,14 +390,14 @@ func TestLeaderHandsOn(t *testing.T) {
 	b.send(TypeJoin, map[string]any{"room": id})
 	b.next(TypeWelcome)
 	_ = a.ws.CloseNow()
-	_ = b.skip(TypeMembers)
+	b.next(TypeMembers) // both online
+	b.next(TypeMembers) // a went away
 	// The leader's grace, past.
 	m.mu.Lock()
 	r := m.apps["games"].rooms[id]
-	for r.leaderAway.IsZero() {
+	if r.leaderAway.IsZero() {
 		m.mu.Unlock()
-		time.Sleep(10 * time.Millisecond)
-		m.mu.Lock()
+		t.Fatal("leader should be away")
 	}
 	r.leaderAway = time.Now().Add(-leaderGrace - time.Second)
 	m.mu.Unlock()
@@ -477,8 +477,10 @@ func TestWrongCodes(t *testing.T) {
 // and a reliable one never does.
 func TestDroppable(t *testing.T) {
 	r := &room{members: map[int]*member{}}
+	m := &Manager{}
+	a := &appRooms{}
 	reader := func(n, waiting int) *client {
-		c := &client{out: make(chan frame, queued), done: make(chan struct{})}
+		c := &client{m: m, group: a, out: make(chan frame, queued), done: make(chan struct{})}
 		for range waiting {
 			c.out <- frame{}
 		}
@@ -486,7 +488,7 @@ func TestDroppable(t *testing.T) {
 		return c
 	}
 	sender := reader(1, 0)
-	sender.m, sender.room, sender.me = &Manager{}, r, r.members[1]
+	sender.room, sender.me = r, r.members[1]
 	slow, fast := reader(2, behind+1), reader(3, 0)
 	for _, flags := range []byte{1, 0} {
 		if err := sender.binary([]byte{4, 0, flags, 9}); err != nil {
@@ -498,5 +500,99 @@ func TestDroppable(t *testing.T) {
 	}
 	if err := sender.binary([]byte{4, 0}); err == nil {
 		t.Fatal("a message without its flags")
+	}
+}
+
+func TestShutdownUnjoined(t *testing.T) {
+	m, addr := serve(t)
+	p := dial(t, addr)
+	p.send(TypeTime, nil)
+	p.next(TypeTime)
+	m.Close()
+	if _, _, err := p.read(); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown left an unjoined socket open: %v", err)
+	}
+}
+
+func TestOnlyOnlineParticipantsLead(t *testing.T) {
+	m, addr := serve(t)
+	p := dial(t, addr)
+	d := opened(t, p, map[string]any{"open": true})
+	m.mu.Lock()
+	r := m.apps["games"].rooms[d.Room]
+	r.members[1] = &member{n: 1, away: time.Now()}
+	r.leader = 1
+	r.leaderAway = time.Now().Add(-2 * leaderGrace)
+	m.members++
+	m.apps["games"].members++
+	m.electLocked(r)
+	next := r.leader
+	m.mu.Unlock()
+	if next != 0 {
+		t.Fatalf("elected offline member %d", next)
+	}
+	p.send(TypeJoin, map[string]string{"room": d.Room})
+	if _, welcome := p.next(TypeWelcome); welcome.Leader != welcome.You.N {
+		t.Fatal("online participant did not take the lead")
+	}
+}
+
+func TestRoomBudgets(t *testing.T) {
+	m, addr := serve(t)
+	p := dial(t, addr)
+	r := opened(t, p, map[string]any{"open": true})
+	p.send(TypeJoin, map[string]string{"room": r.Room})
+	p.next(TypeWelcome)
+	p.next(TypeMembers)
+	for _, kind := range []string{TypeOpen, TypeState, TypeMeta} {
+		p.send(kind, map[string]string{"meta": strings.Repeat("x", maxState+1)})
+		if _, d := p.next(TypeError); d.Code != "limit" {
+			t.Fatalf("%s: %v", kind, d)
+		}
+	}
+	m.mu.Lock()
+	a := m.apps["games"]
+	for i := range maxTickets {
+		a.rooms[r.Room].tickets[strconv.Itoa(i)] = ticket{until: time.Now().Add(time.Minute)}
+	}
+	m.mu.Unlock()
+	p.send(TypeLink, nil)
+	if _, d := p.next(TypeError); d.Code != "limit" {
+		t.Fatal("ticket limit")
+	}
+	for i := 1; i < appRoomLimit; i++ {
+		opened(t, p, nil)
+	}
+	p.send(TypeOpen, nil)
+	if _, d := p.next(TypeError); d.Code != "limit" {
+		t.Fatal("room limit")
+	}
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.Serve(w, r, "second", origin) }))
+	defer other.Close()
+	opened(t, dial(t, "ws"+strings.TrimPrefix(other.URL, "http")), nil)
+}
+
+func TestRoomTraffic(t *testing.T) {
+	m := &Manager{}
+	a := &appRooms{}
+	c := &client{m: m, group: a}
+	if !c.charge(maxFrame, maxFrame) || c.charge(maxFrame, maxFrame) {
+		t.Fatal("queue bytes limit")
+	}
+	c.release(maxFrame)
+	if !c.charge(maxFrame, maxFrame) {
+		t.Fatal("released bytes not available")
+	}
+	a.traffic.count = 2048 * 4
+	if c.accept(1) {
+		t.Fatal("app rate")
+	}
+	sibling := &client{m: m, group: &appRooms{}}
+	if !sibling.accept(1) {
+		t.Fatal("one app blocked another")
+	}
+	m.traffic.count = 2048 * 16
+	if sibling.accept(1) {
+		t.Fatal("global rate")
 	}
 }

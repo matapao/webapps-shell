@@ -113,16 +113,21 @@ func TestAssistant(t *testing.T) {
 	if as, _ := view["assistants"].([]Assistant); len(as) != 1 || !as[0].Asked || as[0].Approved || as[0].Hash != "" || as[0].Seen.IsZero() {
 		t.Fatalf("the person sees: %+v", view["assistants"])
 	}
-	if res, _ := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"code":"000 000"}`, nil); res.StatusCode != 403 && code != "000 000" {
+	if res, _ := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"code":"invalid"}`, nil); res.StatusCode != 403 {
 		t.Fatalf("a wrong code approved it: %d", res.StatusCode)
 	}
-	if res, b := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"code":"`+code+`"}`, nil); res.StatusCode != 204 {
+	if res, b := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"code":"`+code+`","manage":["demo"],"create":true}`, nil); res.StatusCode != 204 {
 		t.Fatalf("approve: %d %s", res.StatusCode, b)
 	}
 
 	// Approved: the apps.
-	if text, bad := call(t, cs, "list_apps", nil); bad || !strings.Contains(text, "demo:") {
+	if text, bad := call(t, cs, "list_apps", nil); bad || !strings.Contains(text, "demo:") || strings.Contains(text, "other:") {
 		t.Fatalf("list_apps: %v %s", bad, text)
+	}
+	for _, name := range []string{"read_app", "app_history"} {
+		if _, bad := call(t, cs, name, map[string]any{"app": "other"}); !bad {
+			t.Fatalf("%s reached unselected app", name)
+		}
 	}
 	text, bad := call(t, cs, "deploy_app", map[string]any{"name": "To-do", "note": "a list",
 		"files": []map[string]any{{"path": "index.html", "text": "<h1>To-do</h1>"}, {"path": "js/app.js", "text": "// app"}}})
@@ -138,8 +143,11 @@ func TestAssistant(t *testing.T) {
 	if text, _ := call(t, cs, "read_app", map[string]any{"app": "to-do", "path": "../../token"}); !strings.Contains(text, "No file") {
 		t.Errorf("outside the app: %s", text)
 	}
-	if _, bad := call(t, cs, "deploy_app", map[string]any{"app": "to-do", "files": []map[string]any{{"path": "../evil.html", "text": "x"}}}); bad {
-		t.Error("a path with .. is the app's own")
+	if _, bad := call(t, cs, "deploy_app", map[string]any{"app": "to-do", "files": []map[string]any{{"path": "../evil.html", "text": "x"}}}); !bad {
+		t.Error("accepted a path with ..")
+	}
+	if _, bad := call(t, cs, "deploy_app", map[string]any{"app": "to-do", "files": []map[string]any{{"path": "extra.html", "text": "x"}}}); bad {
+		t.Fatal("ordinary edit failed")
 	}
 	if _, err := os.Stat(filepath.Join(r.data, "apps", "evil.html")); err == nil {
 		t.Fatal("a file outside the app")
@@ -219,5 +227,95 @@ func TestAssistantConnectorName(t *testing.T) {
 	}
 	if reopened, err := openRemote(r.s); err != nil || reopened.conn != u.Host {
 		t.Fatalf("read again: %v %q", err, reopened.conn)
+	}
+}
+
+func TestAssistantReach(t *testing.T) {
+	e := newShell(t)
+	dir := appDir(e.data, "demo")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile("app.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(string(b), "http://127.0.0.1:", "http://localhost:", 1)
+	if changed == string(b) {
+		t.Fatal("no demo URL")
+	}
+	if _, _, err := e.s.deploy("chat", "demo", false, []deployFile{{Path: "app.json", Text: changed}}, nil, "change"); err == nil || !strings.Contains(err.Error(), "reaches") {
+		t.Fatalf("changing only a base URL: %v", err)
+	}
+	if err := root.WriteFile("app.json", []byte(changed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := commitApp(e.data, "demo", "other destination")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile("app.json", b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := commitApp(e.data, "demo", "current destination"); err != nil {
+		t.Fatal(err)
+	}
+	if res := e.s.restoreTool("chat", "chat", map[string]any{"app": "demo", "revision": old}); !res.IsError || !strings.Contains(textOf(res), "reaches") {
+		t.Fatalf("restoring an older destination: %s", textOf(res))
+	}
+	if current, err := readAppFile(dir, "app.json"); err != nil || string(current) != string(b) {
+		t.Fatal("manifest changed")
+	}
+}
+
+func TestAssistantConfinedRead(t *testing.T) {
+	e := newShell(t)
+	dir := appDir(e.data, "demo")
+	if err := os.WriteFile(filepath.Join(dir, ".hidden"), []byte("hidden"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("index.html", filepath.Join(dir, "link")); err != nil {
+		t.Skip(err)
+	}
+	for _, path := range []string{"link", ".hidden", "../demo/index.html"} {
+		if !e.s.readAppTool(map[string]any{"app": "demo", "path": path}).IsError {
+			t.Errorf("read disallowed path %s", path)
+		}
+	}
+}
+
+// What a chat may do is the person's: the apps it may change and whether it
+// may make one, changed only over the permissions the page saw, and never
+// before the chat is approved.
+func TestAssistantPermissions(t *testing.T) {
+	r := newRemote(t)
+	installAnother(t, r.shellEnv, `{"id":"other","name":"Other"}`)
+	id, address := r.addAssistant("Claude")
+	path := "/shell/remote/assistants/" + id + "/apps"
+	if res, _ := r.do("POST", path, `{"manage":["demo"],"version":1}`, nil); res.StatusCode != 403 {
+		t.Fatalf("before it is approved: %d", res.StatusCode)
+	}
+	code := r.s.remote.assistantCode(id)
+	if res, b := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"code":"`+code+`","manage":["demo"]}`, nil); res.StatusCode != 204 {
+		t.Fatalf("approve: %d %s", res.StatusCode, b)
+	}
+	cs := r.chat(address)
+	if text, _ := call(t, cs, "list_apps", nil); !strings.Contains(text, "demo:") || strings.Contains(text, "other:") {
+		t.Fatalf("as approved: %s", text)
+	}
+	if res, b := r.do("POST", path, `{"manage":["other","nope","other"],"create":true,"version":1}`, nil); res.StatusCode != 200 ||
+		!strings.Contains(b, `"manage":["other"]`) || !strings.Contains(b, `"version":2`) {
+		t.Fatalf("changed: %d %s", res.StatusCode, b)
+	}
+	if text, _ := call(t, cs, "list_apps", nil); strings.Contains(text, "demo:") || !strings.Contains(text, "other:") {
+		t.Fatalf("after the change: %s", text)
+	}
+	if res, _ := r.do("POST", path, `{"manage":["demo"],"version":1}`, nil); res.StatusCode != 409 {
+		t.Fatalf("over permissions the page didn't see: %d", res.StatusCode)
+	}
+	if _, bad := call(t, cs, "read_app", map[string]any{"app": "demo"}); !bad {
+		t.Fatal("an app taken away is still read")
 	}
 }

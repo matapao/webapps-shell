@@ -33,7 +33,10 @@ func TestReplacedFromElsewhere(t *testing.T) {
 	if res, b := e.do("POST", "/shell/connections", `{"app":"other","id":"y","kind":"http","base_url":"https://y.example"}`, e.as("other", nil)); res.StatusCode != 200 {
 		t.Fatalf("another's connection: %d %s", res.StatusCode, b)
 	}
-	if _, err := e.s.registry.SetApps("other", "y", []string{"demo"}); err != nil {
+	e.s.registry.mu.Lock()
+	rev := e.s.registry.conns["other.y"].Revision
+	e.s.registry.mu.Unlock()
+	if _, err := e.s.registry.SetApps("other", "y", []string{"demo"}, nil, rev); err != nil {
 		t.Fatal(err)
 	}
 	n := e.s.g.Node("demo_send")
@@ -58,7 +61,7 @@ func TestReplacedFromElsewhere(t *testing.T) {
 	if st != 200 || got.Offer == nil || got.Offer.Installed == nil || got.Offer.Installed.Same {
 		t.Fatalf("the file: %d %+v", st, got)
 	}
-	if res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON); res.StatusCode != 200 {
+	if res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false,"confirmReplace":true}`, asJSON); res.StatusCode != 200 {
 		t.Fatalf("replace: %d %s", res.StatusCode, b)
 	}
 
@@ -77,7 +80,7 @@ func TestReplacedFromElsewhere(t *testing.T) {
 	if own != nil || theirs == nil || len(theirs.Apps) != 0 {
 		t.Errorf("connections: its own %v, another's apps %v", own, theirs)
 	}
-	if e.s.g.Client("demo.x") != nil || e.s.g.Client("demo.api") != nil || e.s.g.Node("demo_send") != nil {
+	if e.s.g.Client("demo.x") != nil || e.s.g.Client("demo.manifest.api") != nil || e.s.g.Node("demo_send") != nil {
 		t.Error("its clients and tools are in the graph")
 	}
 	_, rules := e.do("GET", "/rules", "", nil)
@@ -100,7 +103,7 @@ func TestSameSourceKeeps(t *testing.T) {
 	s := newSite(t)
 	s.offer(t, "1.0.0", "1.0.0")
 	_, got := e.offer(t, `{"from":"`+s.URL+wellKnown+`","id":"notes"}`, asJSON)
-	if res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON); res.StatusCode != 200 {
+	if res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false}`, asJSON); res.StatusCode != 200 {
 		t.Fatalf("install: %d %s", res.StatusCode, b)
 	}
 	e.save("notes", `{"mine":true}`)
@@ -109,7 +112,7 @@ func TestSameSourceKeeps(t *testing.T) {
 	if got.Offer == nil || got.Offer.Installed == nil || !got.Offer.Installed.Same {
 		t.Fatalf("its update: %+v", got)
 	}
-	if res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON); res.StatusCode != 200 {
+	if res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false}`, asJSON); res.StatusCode != 200 {
 		t.Fatalf("update: %d %s", res.StatusCode, b)
 	}
 	if _, b := e.do("GET", "/shell/apps/notes/state", "", nil); !strings.Contains(b, "mine") {

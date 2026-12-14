@@ -45,6 +45,10 @@ func ValidHost(h string) bool {
 // hello is how long a device has to say which name it wants.
 const hello = 10 * time.Second
 
+// A vanished peer cannot send EOF. Bound the lifetime of either direction
+// even when the surviving peer continues to write.
+const streamLifetime = 12 * time.Hour
+
 // GatewayConf is what a gateway routes.
 type GatewayConf struct {
 	Routes map[string]string // fixed names, lower-case: name -> host; TLS passes through
@@ -106,12 +110,19 @@ func pass(ctx context.Context, c net.Conn, nc *nats.Conn, conf GatewayConf, tc *
 		return
 	}
 	defer func() { _ = t.Close() }()
+	bridge(ctx, dev, t, streamLifetime)
+}
+
+func bridge(ctx context.Context, dev, t net.Conn, lifetime time.Duration) {
+	timer := time.NewTimer(lifetime)
+	defer timer.Stop()
 	done := make(chan struct{}, 2)
 	go func() { _, _ = io.Copy(t, dev); done <- struct{}{} }()
 	go func() { _, _ = io.Copy(dev, t); done <- struct{}{} }()
 	select {
 	case <-done: // either end closed: both go
 	case <-ctx.Done():
+	case <-timer.C:
 	}
 }
 

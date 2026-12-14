@@ -192,7 +192,7 @@ func gateway(args []string) error {
 	if *ca != "" {
 		opts = append(opts, nats.RootCAs(*ca))
 	}
-	nc, err := nats.Connect(*hub, opts...)
+	nc, err := tunnel.ConnectHub(*hub, opts...)
 	if err != nil {
 		return err
 	}
@@ -233,7 +233,7 @@ func enrollService(args []string) error {
 	if *ca != "" {
 		opts = append(opts, nats.RootCAs(*ca))
 	}
-	nc, err := nats.Connect(*hub, opts...)
+	nc, err := tunnel.ConnectHub(*hub, opts...)
 	if err != nil {
 		return err
 	}
@@ -263,6 +263,6 @@ func remoteJoin(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("joined %s as %s; restart the shell, then turn remote devices on for an app\n", got.Hub, got.Host)
+	fmt.Printf("joined the hub as %s; restart the shell to use the new settings\n", got.Host)
 	return nil
 }

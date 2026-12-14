@@ -42,6 +42,9 @@ jobs:
           printf '{"id":"demo","name":"Demo","version":"1.0.0","icon":"icon.svg"}' >demo/app.json
           printf '<!doctype html><html><p>demo page</p></html>' >demo/index.html
           cp installers/icon/icon.svg demo/
+          printf 'private' > demo/.env
+          mkdir demo/.git
+          printf 'private' > demo/.git/config
           APP=demo DIST=carried installers/build.sh windows linux
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -100,6 +103,7 @@ jobs:
           $setup = Get-ChildItem carried -Filter "demo-*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
           Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
           if (-not (Test-Path (Join-Path $env:dir 'apps\demo\app.json'))) { throw "the app isn't carried in $env:dir" }
+          if ((Test-Path (Join-Path $env:dir 'apps\demo\.env')) -or (Test-Path (Join-Path $env:dir 'apps\demo\.git'))) { throw 'shipped private files' }
           # One WebApps, updated: one uninstaller, one Start menu entry, and none of the app's own.
           if (Test-Path (Join-Path $env:dir 'unins001.exe')) { throw 'a second WebApps' }
           $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
@@ -174,13 +178,29 @@ jobs:
           sh carried/demo-*-linux-"$ARCH".run --yes
           test -f ~/.local/opt/webapps-shell/apps/demo/app.json
           # One WebApps, updated: its one menu entry opens WebApps, and the app has none of its own.
-          grep -q '^Exec=.* open$' ~/.local/share/applications/webapps-shell.desktop
+          grep -Fxq "Exec=\"$HOME/.local/opt/webapps-shell/webapps-shell\" open %u" ~/.local/share/applications/webapps-shell.desktop
+          test ! -e ~/.local/opt/webapps-shell/apps/demo/.env
+          test ! -e ~/.local/opt/webapps-shell/apps/demo/.git
           test ! -e ~/.local/share/applications/demo.desktop
           NAME='Mitt kontor' SHIPPED=demo installers/smoke.sh ~/.local/bin/webapps-shell
           grep -qx 'Name=Mitt kontor' ~/.local/share/applications/webapps-shell.desktop
           sh carried/demo-*-linux-"$ARCH".run --uninstall --yes
           test ! -e ~/.local/bin/webapps-shell
           test ! -e ~/.local/opt/webapps-shell
+      - name: Preserve unrelated files when no app was carried
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sh dist/webapps-shell-*-linux-"$ARCH".run --yes
+          root="$HOME/.local/opt/webapps-shell"
+          mkdir "$root/apps"
+          printf 'keep me\n' > "$root/apps/unrelated"
+          if sh carried/demo-*-linux-"$ARCH".run --yes; then exit 1; fi
+          test ! -e "$root/apps/demo"
+          sh dist/webapps-shell-*-linux-"$ARCH".run --yes --uninstall
+          grep -Fxq 'keep me' "$root/apps/unrelated"
+          test ! -e "$root/webapps-shell"
+          test ! -L ~/.local/bin/webapps-shell
 
   release:
     name: Draft release

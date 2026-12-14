@@ -1,6 +1,6 @@
 // What waits for the person in the shell itself: the calls of its own chat,
 // and those no app made, waiting to be sent or delivered, as cards above the
-// chat's composer. An app's own calls are the app's to show, through /boxes.
+// chat's composer. Calls using a borrowed tool need the person's decision here too.
 // Polls GET /boxes and renders each pending one as a card.
 
 import { w } from "./words.js";
@@ -57,6 +57,7 @@ interface CallRequest {
 /** A call in the outbox or the inbox (gates.BoxItem). */
 interface BoxItem {
   id: string;
+  personOnly?: boolean;
   box: Box;
   call: string;
   node: string;
@@ -94,7 +95,7 @@ const ALWAYS: Record<Box, ReadonlyArray<readonly [scope: Scope, label: string, h
 };
 
 // The shell's own: its chat's turns, and calls no app made.
-const own = (it: BoxItem): boolean => !it.app || it.app === "shell";
+const own = (it: BoxItem): boolean => !it.app || it.app === "shell" || it.personOnly === true;
 
 const STATUS_WORD: Record<Box, Partial<Record<Status, string>>> = {
   outbox: { approved: "Sent", rejected: "Declined" },
@@ -132,6 +133,9 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
         items = Array.isArray(got) ? listIn<BoxItem>(got) : listIn<BoxItem>(got, "items");
         $("held-error").hidden = true;
       } catch (err) {
+        items = [];
+        cache.clear();
+        $("held-cards").replaceChildren();
         if (errorStatus(err) !== 401) {
           $("held-error").textContent = "Couldn't read what waits: " + errorMessage(err);
           $("held-error").hidden = false;
@@ -176,7 +180,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
   }
 
   function signature(it: BoxItem): string {
-    return [it.status, it.decidedBy, it.decided, it.note, it.edited, it.content?.digest, (it.flags || []).length, working.has(it.id)].join("|");
+    return JSON.stringify([it.status, it.app, it.node, it.created, it.personOnly, it.request?.digest, it.content?.digest, it.flags, working.has(it.id)]);
   }
 
   // ----------------------------------------------------------- a card ---
@@ -236,8 +240,8 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       "details",
       { class: "exact" },
       h("summary", { text: box === "inbox" ? "What was asked, exactly" : "Exactly what is sent" }),
-      req.line ? h("pre", { class: "line", text: req.line }) : null,
-      req.payload ? h("pre", { class: "payload", text: pretty(req.payload) }) : null,
+      req.line ? h("pre", { class: "payload", text: req.line }) : null,
+      req.payload ? h("pre", { class: "payload", text: JSON.stringify(req.payload, null, 2) }) : null,
       h(
         "p",
         { class: "muted small" },
@@ -266,8 +270,8 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
   }
 
   function contentBlock(c: Received): HTMLElement {
-    let text = c.text || "";
-    if (c.json) text = pretty(text);
+    // Keep the reviewed bytes visible. Parsing JSON here can round numbers or collapse repeated keys.
+    const text = c.text || "";
     return h(
       "div",
       { class: "content" + (c.isError ? " is-error" : "") },
@@ -299,17 +303,18 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     const isBusy = working.has(it.id);
     const row = h("div", { class: "card-actions" });
     const decide: Decide = (path, body) => async () => {
-      if (working.has(it.id)) return;
+      if (working.has(it.id) || !row.isConnected) return;
       const next = nextFocusIndex(it);
       working.add(it.id);
       errLine.hidden = true;
       for (const b of row.querySelectorAll("button")) b.disabled = true;
       try {
-        const got = await api(`/boxes/${encodeURIComponent(it.id)}/${path}`, { method: "POST", body: { by: BY, ...body } });
+        const digest = it.content?.digest ?? it.request?.digest;
+        const got = await api(`/boxes/${encodeURIComponent(it.id)}/${path}`, { method: "POST", body: { by: BY, digest, ...body } });
         const fresh = objectOf<BoxItem>(got); // the item as it is now
         if (fresh && fresh.id) items = items.map((x) => (x.id === fresh.id ? fresh : x));
       } catch (err) {
-        errLine.textContent = errorStatus(err) === 409 ? "Already decided: " + errorMessage(err) : "Couldn't decide: " + errorMessage(err);
+        errLine.textContent = "Couldn't decide: " + errorMessage(err);
         errLine.hidden = false;
         for (const b of row.querySelectorAll("button")) b.disabled = false;
       } finally {
@@ -325,7 +330,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     const reject = h("button", { class: "button", type: "button", disabled: isBusy, onclick: decide("reject", {}) }, box === "outbox" ? "Decline" : "Withhold");
     row.append(approve, reject);
 
-    if (box === "inbox" && it.content) {
+    if (box === "inbox" && it.content && !it.request?.discover) {
       const editor = h("div", { class: "editor", hidden: true });
       const area = h("textarea", { class: "edit-text", rows: 8, "aria-label": "The answer to deliver instead", spellcheck: "false" });
       area.value = it.content.text || "";
@@ -337,23 +342,23 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       const cancel = h("button", { class: "button", type: "button", onclick: () => toggleEdit(false) }, "Cancel");
       editor.append(area, h("div", { class: "card-actions" }, deliverEdited, cancel));
       const edit = h("button", { class: "button", type: "button", disabled: isBusy, "aria-expanded": "false", onclick: () => toggleEdit(Boolean(editor.hidden)) }, "Edit…");
-      const menu = alwaysMenu(it, decide);
+      const menu = it.personOnly ? null : alwaysMenu(it, decide);
       function toggleEdit(on: boolean): void {
         editor.hidden = !on;
         edit.setAttribute("aria-expanded", String(on));
         approve.hidden = on;
         reject.hidden = on;
         edit.hidden = on;
-        menu.hidden = on;
+        if (menu) menu.hidden = on;
         if (on) area.focus();
         else edit.focus();
       }
       row.append(edit);
-      row.append(menu);
+      if (menu) row.append(menu);
       const wrap = h("div", { class: "card-decide" }, row, editor);
       return wrap;
     }
-    row.append(alwaysMenu(it, decide));
+    if (!it.personOnly) row.append(alwaysMenu(it, decide));
     return row;
   }
 
@@ -444,15 +449,6 @@ function effectClass(req: Partial<CallRequest>): string {
   if (req.effect === "destructive write") return "destructive";
   if (req.effect === "write") return "write";
   return "read";
-}
-
-function pretty(v: unknown): string {
-  if (typeof v !== "string") return JSON.stringify(v, null, 2);
-  try {
-    return JSON.stringify(JSON.parse(v), null, 2);
-  } catch {
-    return v;
-  }
 }
 
 /** Puts els into container in order, moving only what is out of place. */

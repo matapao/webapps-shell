@@ -10,9 +10,7 @@ import (
 
 // A device's page at its home asks the shell what a device may: the apps it
 // reaches, and the views saved of them; never the devices, the settings or
-// the name. One the person lets make and change apps also has the
-// assistant's turns and the maker, of its apps alone, and an app it makes
-// joins them.
+// the name. An editor may manage its apps and copy them.
 func TestDeviceSeat(t *testing.T) {
 	r := newRemote(t)
 	code, _ := r.code() // demo alone, changing nothing
@@ -29,7 +27,7 @@ func TestDeviceSeat(t *testing.T) {
 
 	// Its page's API: with the token its home gives its page, and from that
 	// page alone.
-	for _, bad := range []map[string]string{nil, {"Authorization": "Bearer " + r.s.token}, {"Authorization": "Bearer " + r.s.remote.deviceToken(id)}} {
+	for _, bad := range []map[string]string{nil, {"Authorization": "Bearer " + r.s.token}, {"Authorization": "Bearer " + r.s.remote.deviceToken(id, "demo", false)}} {
 		if st, _, _ := r.home("GET", "/shell/apps", "", bad); st != 401 {
 			t.Fatalf("its apps asked with %v: %d", bad, st)
 		}
@@ -120,6 +118,15 @@ func TestDeviceSeat(t *testing.T) {
 	}
 	if st, b, _ := r.home("GET", "/shell/apps/demo/revisions", "", seat); st != 200 {
 		t.Fatalf("its app's versions: %d %s", st, b)
+	}
+	if err := setMeta(r.data, "demo", func(m *appMeta) { m.Storage = "private/path"; m.CopyOf = "other" }); err != nil {
+		t.Fatal(err)
+	}
+	if st, b, _ := r.home("GET", "/shell/apps", "", seat); st != 200 || strings.Contains(b, "private/path") || strings.Contains(b, "copyOf") {
+		t.Fatalf("device metadata: %d %s", st, b)
+	}
+	if err := setMeta(r.data, "demo", func(m *appMeta) { m.Storage = ""; m.CopyOf = "" }); err != nil {
+		t.Fatal(err)
 	}
 	// A copy it makes is its own too.
 	st, b, _ := r.home("POST", "/shell/apps/demo/copy", `{"name":"Demo again"}`, seat)

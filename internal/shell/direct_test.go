@@ -244,6 +244,13 @@ func TestDirectDevice(t *testing.T) {
 		t.Fatalf("another app's page: %v %v", res, err)
 	}
 
+	for _, path := range []string{"/shell/turns", "/shell/turns?turn=missing", "/shell/turns/answer", "/shell/turns/stop"} {
+		for _, method := range []string{"GET", "POST"} {
+			if res, err := d.get(method, base, path, `{"app":"demo","runtime":"not-installed"}`, map[string]string{"Authorization": token}); err != nil || res.StatusCode != 404 {
+				t.Fatalf("%s %s on a device: %v %v", method, path, res, err)
+			}
+		}
+	}
 	// The device is one directly alone: its cookie, sent through the relay, is
 	// no device there.
 	req, _ := http.NewRequestWithContext(t.Context(), "GET", "https://x.test/", nil)
@@ -252,10 +259,17 @@ func TestDirectDevice(t *testing.T) {
 		t.Fatal("a direct device's cookie through the relay")
 	}
 
+	device := *d.device
+	device.Timeout = 0
+	ws, status := roomsAt(t, &device, "ws"+strings.TrimPrefix(base, "http")+roomsPath, base)
+	if status != 101 {
+		t.Fatalf("direct room: %d", status)
+	}
 	// Off: nothing listens; on again, the same ports.
 	if res, _ := d.do("PUT", "/shell/remote/direct", `{"on":false}`, nil); res.StatusCode != 204 {
 		t.Fatalf("direct off: %d", res.StatusCode)
 	}
+	requireRoomClosed(t, ws)
 	if n := d.fronts(); n != 0 {
 		t.Fatalf("%d still listening, direct off", n)
 	}

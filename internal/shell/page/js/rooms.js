@@ -26,7 +26,7 @@ var __rest = (this && this.__rest) || function (s, e) {
         }
     return t;
 };
-var _Rooms_instances, _Rooms_url, _Rooms_WS, _Rooms_ws, _Rooms_pending, _Rooms_handlers, _Rooms_rejoin, _Rooms_ended, _Rooms_tries, _Rooms_emit, _Rooms_heard, _Rooms_lost, _Rooms_send, _Rooms_ask;
+var _Rooms_instances, _Rooms_url, _Rooms_WS, _Rooms_ws, _Rooms_pending, _Rooms_handlers, _Rooms_rejoin, _Rooms_ended, _Rooms_reconnect, _Rooms_tries, _Rooms_emit, _Rooms_heard, _Rooms_closed, _Rooms_lost, _Rooms_send, _Rooms_ask;
 const PROTOCOL = "webapps.rooms.v1";
 const PATH = "/.webapps/rooms";
 /** Bytes waiting to go, past which a droppable message isn't sent. */
@@ -38,6 +38,14 @@ export class RoomsError extends Error {
         this.code = code;
     }
 }
+const replies = {
+    "webapps.room.open": "webapps.room.opened",
+    "webapps.room.join": "webapps.room.welcome",
+    "webapps.room.link": "webapps.room.linked",
+    "webapps.room.list": "webapps.room.rooms",
+    "webapps.time": "webapps.time",
+    "webapps.qr": "webapps.qrcode",
+};
 let seq = 0;
 const nextID = () => `${Date.now().toString(36)}-${(++seq).toString(36)}`;
 /** The rooms of this page's app, on one socket. */
@@ -51,6 +59,7 @@ export class Rooms {
         _Rooms_handlers.set(this, new Map());
         _Rooms_rejoin.set(this, null);
         _Rooms_ended.set(this, false);
+        _Rooms_reconnect.set(this, 0);
         _Rooms_tries.set(this, 0);
         /** This page's place, once joined. */
         this.you = null;
@@ -74,19 +83,24 @@ export class Rooms {
     }
     /** Opens the socket: resolves once it is open. */
     start() {
+        if (__classPrivateFieldGet(this, _Rooms_ended, "f") || __classPrivateFieldGet(this, _Rooms_ws, "f"))
+            return Promise.reject(new RoomsError("unavailable", "this socket can't be started"));
         return new Promise((resolve, reject) => {
             const ws = new (__classPrivateFieldGet(this, _Rooms_WS, "f"))(__classPrivateFieldGet(this, _Rooms_url, "f"), PROTOCOL);
+            __classPrivateFieldSet(this, _Rooms_ws, ws, "f");
             ws.binaryType = "arraybuffer";
             let opened = false;
             ws.onopen = () => {
+                if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
+                    return;
                 opened = true;
                 __classPrivateFieldSet(this, _Rooms_tries, 0, "f");
-                __classPrivateFieldSet(this, _Rooms_ws, ws, "f");
                 __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "connection", { connected: true });
                 resolve();
             };
             ws.onmessage = (ev) => __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_heard).call(this, ev.data);
             ws.onclose = (ev) => {
+                __classPrivateFieldSet(this, _Rooms_ws, null, "f");
                 if (!opened) {
                     reject(new RoomsError("unreachable", "the rooms can't be reached"));
                     return;
@@ -192,17 +206,22 @@ export class Rooms {
     /** Closes the socket for good. */
     end() {
         var _a;
+        if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
+            return;
         __classPrivateFieldSet(this, _Rooms_ended, true, "f");
+        clearTimeout(__classPrivateFieldGet(this, _Rooms_reconnect, "f"));
         __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
         (_a = __classPrivateFieldGet(this, _Rooms_ws, "f")) === null || _a === void 0 ? void 0 : _a.close(1000);
     }
 }
-_Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap(), _Rooms_pending = new WeakMap(), _Rooms_handlers = new WeakMap(), _Rooms_rejoin = new WeakMap(), _Rooms_ended = new WeakMap(), _Rooms_tries = new WeakMap(), _Rooms_instances = new WeakSet(), _Rooms_emit = function _Rooms_emit(type, e) {
+_Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap(), _Rooms_pending = new WeakMap(), _Rooms_handlers = new WeakMap(), _Rooms_rejoin = new WeakMap(), _Rooms_ended = new WeakMap(), _Rooms_reconnect = new WeakMap(), _Rooms_tries = new WeakMap(), _Rooms_instances = new WeakSet(), _Rooms_emit = function _Rooms_emit(type, e) {
     var _a;
     for (const fn of (_a = __classPrivateFieldGet(this, _Rooms_handlers, "f").get(type)) !== null && _a !== void 0 ? _a : [])
         fn(e);
 }, _Rooms_heard = function _Rooms_heard(raw) {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q;
+    if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
+        return;
     if (raw instanceof ArrayBuffer) {
         const b = new Uint8Array(raw);
         if (b.length >= 3)
@@ -222,7 +241,8 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
         return;
     }
     const waiting = e.inreplyto === undefined ? undefined : __classPrivateFieldGet(this, _Rooms_pending, "f").get(e.inreplyto);
-    if (waiting && e.inreplyto !== undefined) {
+    if (waiting && e.inreplyto !== undefined && e.source === "/apps/" + location.pathname.split("/")[2] + "/rooms"
+        && (e.type === waiting.expected || e.type === "webapps.room.error")) {
         __classPrivateFieldGet(this, _Rooms_pending, "f").delete(e.inreplyto);
         if (e.type === "webapps.room.error") {
             const d = ((_d = e.data) !== null && _d !== void 0 ? _d : {});
@@ -258,10 +278,14 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
             __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "state", { from: (_p = e.from) !== null && _p !== void 0 ? _p : 0, data: e.data });
             break;
         case "webapps.room.closed":
-            __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
-            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "closed", { reason: String((_q = d["reason"]) !== null && _q !== void 0 ? _q : "") });
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_closed).call(this, String((_q = d["reason"]) !== null && _q !== void 0 ? _q : ""));
             break;
     }
+}, _Rooms_closed = function _Rooms_closed(reason) {
+    if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
+        return;
+    this.end();
+    __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "closed", { reason });
 }, _Rooms_lost = function _Rooms_lost(code, reason) {
     var _a, _b;
     __classPrivateFieldSet(this, _Rooms_ws, null, "f");
@@ -269,22 +293,25 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
         p.reject(new RoomsError("disconnected", reason || "the connection went"));
     __classPrivateFieldGet(this, _Rooms_pending, "f").clear();
     __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "connection", { connected: false, code, reason });
-    if (code === 4002) {
-        __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
-        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "closed", { reason: reason || "ended" });
-    }
+    if (code === 4002)
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_closed).call(this, reason || "ended");
     if (__classPrivateFieldGet(this, _Rooms_ended, "f") || code === 4001 || code === 1008)
         return;
     const wait = Math.min(10000, 250 * 2 ** (__classPrivateFieldSet(this, _Rooms_tries, (_b = __classPrivateFieldGet(this, _Rooms_tries, "f"), _a = _b++, _b), "f"), _a));
-    setTimeout(() => {
+    __classPrivateFieldSet(this, _Rooms_reconnect, setTimeout(() => {
+        if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
+            return;
         this.start()
             .then(async () => {
             const again = __classPrivateFieldGet(this, _Rooms_rejoin, "f");
             if (again)
-                await this.join(again).catch(() => __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "closed", { reason: "expired" }));
+                await this.join(again).catch(() => {
+                    if (__classPrivateFieldGet(this, _Rooms_ws, "f"))
+                        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_closed).call(this, "expired");
+                });
         })
             .catch(() => __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_lost).call(this, 1006, ""));
-    }, wait);
+    }, wait), "f");
 }, _Rooms_send = function _Rooms_send(type, data, ext = {}) {
     const ws = __classPrivateFieldGet(this, _Rooms_ws, "f");
     if (!ws || ws.readyState !== WebSocket.OPEN)
@@ -296,9 +323,10 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
     return e.id;
 }, _Rooms_ask = function _Rooms_ask(type, data) {
     return new Promise((resolve, reject) => {
+        var _a;
         try {
             const id = __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_send).call(this, type, data);
-            __classPrivateFieldGet(this, _Rooms_pending, "f").set(id, { resolve: (d) => resolve(d), reject });
+            __classPrivateFieldGet(this, _Rooms_pending, "f").set(id, { expected: (_a = replies[type]) !== null && _a !== void 0 ? _a : "webapps.room.ok", resolve: (d) => resolve(d), reject });
         }
         catch (err) {
             reject(err);

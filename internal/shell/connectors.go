@@ -98,7 +98,7 @@ type codexServer struct {
 func (s *shell) findInAgents(ctx context.Context) []agentServer {
 	var out []agentServer
 	add := func(f agentServer) {
-		if u, err := url.Parse(f.URL); f.URL != "" && (err != nil || !reachable(u)) {
+		if f.URL != "" && graph.ValidateAddress(f.URL) != nil {
 			f.Usable, f.Why = false, "address"
 		}
 		out = append(out, f)
@@ -156,11 +156,13 @@ func (s *shell) findInAgents(ctx context.Context) []agentServer {
 		}
 	}
 	have := map[string]bool{}
-	for _, c := range s.registry.All() {
+	s.registry.mu.Lock()
+	for _, c := range s.registry.conns {
 		if c.App == yours && c.URL != "" {
 			have[c.URL] = true
 		}
 	}
+	s.registry.mu.Unlock()
 	for i := range out {
 		out[i].Added = out[i].URL != "" && have[out[i].URL]
 	}
@@ -190,11 +192,7 @@ func (r *registry) freeConnector(name string) string {
 // addressOK says whether the shell calls an address: https, or http on this
 // computer.
 func addressOK(addr string) error {
-	u, err := url.Parse(strings.TrimSpace(addr))
-	if err != nil || u.Host == "" || !reachable(u) {
-		return errors.New("an address the shell calls is https, or http on this computer")
-	}
-	return nil
+	return graph.ValidateAddress(strings.TrimSpace(addr))
 }
 
 // callSpec is one call of a web API, as the Assistant describes it.
@@ -283,7 +281,7 @@ func (s *shell) appUses(conns []connView) []appUse {
 			}
 		}
 		for _, g := range a.HTTPS {
-			u.Reaches = append(u.Reaches, g.URL)
+			u.Reaches = append(u.Reaches, displayAddress(g.URL))
 		}
 		u.Services = servicesIn(filepath.Join(s.data, "apps", a.ID))
 		out = append(out, u)
@@ -297,7 +295,7 @@ func (s *shell) appUses(conns []connView) []appUse {
 //   - GET /shell/connectors/found: {found}, what the person's agents reach.
 //   - POST /shell/connectors: {title, url, key?}, an MCP server of their own;
 //     or {from, name, where?}, one their agent reaches.
-//   - POST /shell/connectors/{owner}/{id}/apps {apps}: the other apps that may use it.
+//   - POST /shell/connectors/{owner}/{id}/apps {apps, expected, revision}: the other apps that may use it.
 //   - POST /shell/connectors/{owner}/{id}/{action}: enable, disable, rediscover,
 //     signin, signout, key {key}; remove, for one of the person's own.
 func (s *shell) connectorRoutes(mux *http.ServeMux) {
@@ -316,6 +314,9 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 		list := s.findInAgents(req.Context())
 		if list == nil {
 			list = []agentServer{}
+		}
+		for i := range list {
+			list[i].URL = displayAddress(list[i].URL)
 		}
 		writeJSON(w, 200, map[string]any{"found": list})
 	})))
@@ -348,13 +349,13 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 				writeJSON(w, 400, map[string]any{"error": "WebApps can't call that one: only your agent reaches it"})
 				return
 			}
-			v, err = s.addConnector(f.Name, f.URL, "", nil, f.headers, f.From, true) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+			v, err = s.addConnector(f.Name, f.URL, "", nil, f.headers, f.From, true)
 		} else {
 			var headers map[string]string
 			if k := strings.TrimSpace(body.Key); k != "" {
 				headers = map[string]string{"Authorization": "Bearer " + k}
 			}
-			v, err = s.addConnector(body.Title, body.URL, "", nil, headers, "", true) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+			v, err = s.addConnector(body.Title, body.URL, "", nil, headers, "", true)
 		}
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
@@ -364,7 +365,9 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 	})))
 	mux.HandleFunc("POST /shell/connectors/{owner}/{id}/apps", s.guard(personOnly(func(w http.ResponseWriter, req *http.Request) {
 		var body struct {
-			Apps []string `json:"apps"`
+			Apps     []string `json:"apps"`
+			Expected []string
+			Revision int
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
@@ -376,7 +379,11 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 				return
 			}
 		}
-		v, err := r.SetApps(req.PathValue("owner"), req.PathValue("id"), body.Apps)
+		v, err := r.SetApps(req.PathValue("owner"), req.PathValue("id"), body.Apps, body.Expected, body.Revision)
+		if errors.Is(err, errChanged) {
+			writeJSON(w, 409, map[string]any{"error": err.Error()})
+			return
+		}
 		if errors.Is(err, errNotFound) {
 			writeJSON(w, 404, map[string]any{"error": err.Error()})
 			return

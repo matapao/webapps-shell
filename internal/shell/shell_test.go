@@ -167,7 +167,7 @@ func TestShellAppsAndState(t *testing.T) {
 	if res, b := e.do("GET", "/apps/demo/", "", map[string]string{"Host": strings.TrimPrefix(origin, "http://")}); res.StatusCode != 200 || b != "<p>demo</p>" {
 		t.Fatalf("page: %d %q", res.StatusCode, b)
 	}
-	if e.s.g.Node("demo_send") == nil || e.s.g.Client("demo.api") == nil {
+	if e.s.g.Node("demo_send") == nil || e.s.g.Client("demo.manifest.api") == nil {
 		t.Fatal("the app's graph wasn't added")
 	}
 	if res, _ := e.do("GET", "/shell/apps/demo/state", "", map[string]string{"Authorization": "Bearer wrong"}); res.StatusCode != 401 {
@@ -555,9 +555,7 @@ func TestShellConnection(t *testing.T) {
 	}
 }
 
-// An app's MCP server, as the shell starts again: its tools are found once,
-// by its connection, tagged with its app and let in; the graph file's own
-// startup pass leaves it, so nothing of it waits for the person.
+// Startup does not duplicate an app's pending discovery or authorize it.
 func TestShellConnectionDiscoveredOnce(t *testing.T) {
 	srv := mcpStandIn()
 	t.Cleanup(srv.Close)
@@ -566,27 +564,10 @@ func TestShellConnectionDiscoveredOnce(t *testing.T) {
 		t.Fatalf("add: %d %s", res.StatusCode, body)
 	}
 	e.s.srv.StartDiscoveries()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		_, body := e.do("GET", "/boxes?all=1", "", nil)
-		var items []gates.BoxItem
-		_ = json.Unmarshal([]byte(body), &items)
-		inbox := 0
-		for _, it := range items {
-			if it.App != "demo" || it.Status == "pending" {
-				t.Fatalf("an item not the app's, or waiting: %+v", it)
-			}
-			if it.Box == "inbox" {
-				inbox++
-			}
-		}
-		if len(items) == 2 && inbox == 1 {
-			break
-		}
-		if len(items) > 2 || time.Now().After(deadline) {
-			t.Fatalf("items: %s", body)
-		}
-		time.Sleep(20 * time.Millisecond)
+	_, body := e.do("GET", "/boxes?all=1", "", nil)
+	var items []gates.BoxItem
+	if json.Unmarshal([]byte(body), &items) != nil || len(items) != 1 || items[0].App != "demo" || items[0].Box != "outbox" || items[0].Status != "pending" {
+		t.Fatalf("discovery needs a single approval: %s", body)
 	}
 }
 
@@ -714,7 +695,7 @@ func TestOwnToolsAtMCP(t *testing.T) {
 	e := newShell(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	c, err := mcp.NewClient(&mcp.Implementation{Name: "stand-in", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: e.base + "/mcp"}, nil)
+	c, err := mcp.NewClient(&mcp.Implementation{Name: "stand-in", Version: "1"}, nil).Connect(ctx, e.mcpTransport(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,4 +743,15 @@ func TestShippedApps(t *testing.T) {
 	if got, _ := installFrom(data, shipped); len(got) != 1 || page() != "two" {
 		t.Fatalf("new version: %v %q", got, page())
 	}
+}
+
+func (e *shellEnv) mcpTransport() *mcp.StreamableClientTransport {
+	e.t.Helper()
+	tok, err := os.ReadFile(filepath.Join(e.data, "mcp-tokens"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+	return &mcp.StreamableClientTransport{Endpoint: e.base + "/mcp", HTTPClient: &http.Client{Transport: withHeaders{h, http.DefaultTransport}}}
 }

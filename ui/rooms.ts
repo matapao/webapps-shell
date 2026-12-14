@@ -139,9 +139,19 @@ interface Envelope {
 }
 
 interface Pending {
+  expected: string;
   resolve: (data: unknown) => void;
   reject: (err: Error) => void;
 }
+
+const replies: Record<string, string> = {
+  "webapps.room.open": "webapps.room.opened",
+  "webapps.room.join": "webapps.room.welcome",
+  "webapps.room.link": "webapps.room.linked",
+  "webapps.room.list": "webapps.room.rooms",
+  "webapps.time": "webapps.time",
+  "webapps.qr": "webapps.qrcode",
+};
 
 type Events = {
   message: Message;
@@ -166,6 +176,7 @@ export class Rooms {
   #handlers = new Map<keyof Events, Set<(e: never) => void>>();
   #rejoin: JoinOptions | null = null;
   #ended = false;
+  #reconnect = 0;
   #tries = 0;
 
   /** This page's place, once joined. */
@@ -198,19 +209,22 @@ export class Rooms {
 
   /** Opens the socket: resolves once it is open. */
   start(): Promise<void> {
+    if (this.#ended || this.#ws) return Promise.reject(new RoomsError("unavailable", "this socket can't be started"));
     return new Promise((resolve, reject) => {
       const ws = new this.#WS(this.#url, PROTOCOL);
+      this.#ws = ws;
       ws.binaryType = "arraybuffer";
       let opened = false;
       ws.onopen = () => {
+        if (this.#ended) return;
         opened = true;
         this.#tries = 0;
-        this.#ws = ws;
         this.#emit("connection", { connected: true });
         resolve();
       };
       ws.onmessage = (ev: MessageEvent) => this.#heard(ev.data);
       ws.onclose = (ev: CloseEvent) => {
+        this.#ws = null;
         if (!opened) {
           reject(new RoomsError("unreachable", "the rooms can't be reached"));
           return;
@@ -221,6 +235,7 @@ export class Rooms {
   }
 
   #heard(raw: unknown): void {
+    if (this.#ended) return;
     if (raw instanceof ArrayBuffer) {
       const b = new Uint8Array(raw);
       if (b.length >= 3)
@@ -239,7 +254,8 @@ export class Rooms {
       return;
     }
     const waiting = e.inreplyto === undefined ? undefined : this.#pending.get(e.inreplyto);
-    if (waiting && e.inreplyto !== undefined) {
+    if (waiting && e.inreplyto !== undefined && e.source === "/apps/" + location.pathname.split("/")[2] + "/rooms"
+        && (e.type === waiting.expected || e.type === "webapps.room.error")) {
       this.#pending.delete(e.inreplyto);
       if (e.type === "webapps.room.error") {
         const d = (e.data ?? {}) as { code?: string; message?: string };
@@ -274,10 +290,15 @@ export class Rooms {
         this.#emit("state", { from: e.from ?? 0, data: e.data });
         break;
       case "webapps.room.closed":
-        this.#rejoin = null;
-        this.#emit("closed", { reason: String(d["reason"] ?? "") });
+        this.#closed(String(d["reason"] ?? ""));
         break;
     }
+  }
+
+  #closed(reason: string): void {
+    if (this.#ended) return;
+    this.end();
+    this.#emit("closed", { reason });
   }
 
   // The socket went: every request fails, and unless the room ended or the
@@ -287,17 +308,17 @@ export class Rooms {
     for (const p of this.#pending.values()) p.reject(new RoomsError("disconnected", reason || "the connection went"));
     this.#pending.clear();
     this.#emit("connection", { connected: false, code, reason });
-    if (code === 4002) {
-      this.#rejoin = null;
-      this.#emit("closed", { reason: reason || "ended" });
-    }
+    if (code === 4002) this.#closed(reason || "ended");
     if (this.#ended || code === 4001 || code === 1008) return;
     const wait = Math.min(10_000, 250 * 2 ** this.#tries++);
-    setTimeout(() => {
+    this.#reconnect = setTimeout(() => {
+      if (this.#ended) return;
       this.start()
         .then(async () => {
           const again = this.#rejoin;
-          if (again) await this.join(again).catch(() => this.#emit("closed", { reason: "expired" }));
+          if (again) await this.join(again).catch(() => {
+            if (this.#ws) this.#closed("expired");
+          });
         })
         .catch(() => this.#lost(1006, ""));
     }, wait);
@@ -316,7 +337,7 @@ export class Rooms {
     return new Promise((resolve, reject) => {
       try {
         const id = this.#send(type, data);
-        this.#pending.set(id, { resolve: (d) => resolve(d as T), reject });
+        this.#pending.set(id, { expected: replies[type] ?? "webapps.room.ok", resolve: (d) => resolve(d as T), reject });
       } catch (err) {
         reject(err as Error);
       }
@@ -425,7 +446,9 @@ export class Rooms {
 
   /** Closes the socket for good. */
   end(): void {
+    if (this.#ended) return;
     this.#ended = true;
+    clearTimeout(this.#reconnect);
     this.#rejoin = null;
     this.#ws?.close(1000);
   }

@@ -34,21 +34,21 @@ TARGETS=("$@")
 # opens the app in it once installed (FIRST). CARRIES says in the installers' words what it carries.
 NAME=WebApps OPEN=open VERSION="${VERSION:-0.1.0}"
 FILE=webapps-shell FILE_VERSION="$VERSION" FIRST=open CARRIES="" APP_NAME=WebApps
-if [ -n "$APP" ]; then
-	APP="$(cd "$APP" && pwd)"
-	manifest() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$APP/app.json" "$1"; }
-	FILE="$(manifest id)"
-	FILE_VERSION="$(manifest version)"
-	APP_NAME="$(manifest name)"
-	FIRST="open -app $FILE"
-	CARRIES="$APP_NAME"
-fi
 BUNDLE_ID="${BUNDLE_ID:-local.webapps-shell}"
 ICONS="${ICONS:-$HERE/icon}"
 SVG="$ICONS/icon.svg"
-
+[[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,62}$ && "$VERSION" != *. ]] || { echo "Invalid version" >&2; exit 2; }
+[[ "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || { echo "Invalid bundle id" >&2; exit 2; }
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/webapps-shell-installers.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+if [ -n "$APP" ]; then
+	# Only the checked id and version enter filenames or executable templates. The display name stays in app.json.
+	python3 "$HERE/stage.py" "$APP" "$WORK" >"$WORK/metadata"
+	{ read -r FILE; read -r FILE_VERSION; } <"$WORK/metadata"
+	FIRST="open -app $FILE"
+	CARRIES="$FILE"
+	APP_NAME="$FILE"
+fi
 mkdir -p "$DIST"
 
 say() { printf '\n== %s\n' "$*"; }
@@ -74,8 +74,7 @@ gobuild() {
 # ship DIR: the app, in DIR/apps/<its id>, where the program installs it from when it opens.
 ship() {
 	[ -n "$APP" ] || return 0
-	mkdir -p "$1/apps"
-	cp -R "$APP" "$1/apps/$FILE"
+	cp -R "$WORK/apps" "$WORK/carried-files" "$1/"
 }
 
 # Icons, from the SVG (macOS's sips draws SVG); without sips, the Windows and Linux ones kept in ICONS.

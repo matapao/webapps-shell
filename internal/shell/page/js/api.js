@@ -1,15 +1,34 @@
 // The shell's API: the token, authorised requests, and Server-Sent Events read
 // from a fetch (EventSource cannot POST or send headers).
 const TOKEN_KEY = "webapps-shell-token";
-/** Reads #token= (and leaves the rest of the fragment), stores it, strips it. */
-export function takeToken() {
+/** Remove the launch credential before any network request. Keep the app or offer to open. */
+export async function takeToken() {
     const params = new URLSearchParams(location.hash.slice(1));
+    const launch = params.get("launch");
     const fresh = params.get("token");
-    if (fresh) {
-        sessionStorage.setItem(TOKEN_KEY, fresh);
+    if (launch || fresh) {
+        params.delete("launch");
         params.delete("token");
         const rest = params.toString();
         history.replaceState(null, "", location.pathname + location.search + (rest ? "#" + rest : ""));
+        if (launch) {
+            try {
+                const res = await fetch("/shell/launch", {
+                    method: "POST", redirect: "error", cache: "no-store", headers: { Authorization: "Bearer " + launch },
+                });
+                if (!res.ok)
+                    return "";
+                const got = await res.json();
+                if (!isRecord(got) || !text(got.token))
+                    return "";
+                useToken(text(got.token));
+            }
+            catch {
+                return "";
+            }
+        }
+        else if (fresh)
+            useToken(fresh);
     }
     return sessionStorage.getItem(TOKEN_KEY) || "";
 }
@@ -130,7 +149,7 @@ async function failure(res) {
 }
 /** The request a call sends: its method, headers and JSON body. */
 function request(method, body, signal, extra) {
-    const init = { method, headers: headers(extra), cache: "no-store" };
+    const init = { method, headers: headers(extra), cache: "no-store", redirect: "error" };
     if (signal)
         init.signal = signal;
     if (body !== undefined) {

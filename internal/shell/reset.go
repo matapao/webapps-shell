@@ -13,6 +13,7 @@ package shell
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -59,20 +60,19 @@ func (s *shell) resetApp(id string) error {
 			nodes[name] = true
 		}
 	}
-	s.srv.ForgetApp(id, func(r graph.Rule) bool {
+	if err := s.srv.ForgetApp(id, func(r graph.Rule) bool {
 		return strings.HasPrefix(r.Client, prefix) || nodes[r.Node]
-	})
+	}); err != nil {
+		return err
+	}
 	if s.registry != nil {
 		if err := s.registry.ForgetApp(id); err != nil {
 			return err
 		}
 	}
-	for _, name := range s.g.ClientNames() {
-		if strings.HasPrefix(name, prefix) {
-			s.g.RemoveClient(name)
-		}
+	if err := s.g.Replace("app:"+id, nil, nil); err != nil { // what its app.json placed
+		return err
 	}
-	s.g.RemoveClient("app:" + id) // the nodes its app.json placed, by their importer
 	if s.remote != nil {
 		if err := s.remote.forgetApp(id); err != nil {
 			return err
@@ -98,23 +98,25 @@ func (s *shell) resetApp(id string) error {
 	return setMeta(s.data, id, func(m *appMeta) { *m = appMeta{} })
 }
 
-// ForgetApp removes app's own connections, and app from those of others it
-// was let use.
+// ForgetApp removes app's own connections (their keys and sign-in with
+// them), and app from those of others it was let use.
 func (r *registry) ForgetApp(app string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for name, c := range r.conns {
-		if c.App == app {
-			r.g.RemoveClient(name)
-			delete(r.conns, name)
-			continue
-		}
-		if i := slices.Index(c.Apps, app); i >= 0 {
-			c.Apps = slices.Delete(c.Apps, i, i+1)
-			c.Revision++
+	var errs []error
+	for _, key := range slices.Sorted(maps.Keys(r.conns)) {
+		c := r.conns[key]
+		switch {
+		case c.App == app:
+			errs = append(errs, r.commit(key, nil, true))
+		case slices.Contains(c.Apps, app):
+			next := *c
+			next.Apps = slices.DeleteFunc(slices.Clone(c.Apps), func(a string) bool { return a == app })
+			next.Revision++
+			errs = append(errs, r.commit(key, &next, false))
 		}
 	}
-	return r.save()
+	return errors.Join(errs...)
 }
 
 // forgetApp takes the app from the devices it was given to, and closes their

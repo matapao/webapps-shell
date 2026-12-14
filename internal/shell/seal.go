@@ -18,13 +18,13 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"strings"
-	"sync"
 )
 
 // errMakerLocked: an app its maker keeps as it is.
@@ -46,6 +46,9 @@ func filesOf(dir string) ([]string, error) {
 			}
 			return nil
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fs.ErrPermission
+		}
 		if !d.Type().IsRegular() {
 			return nil
 		}
@@ -64,17 +67,22 @@ func sumsOf(dir string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	root, err := confinedRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
 	out := map[string]string{}
 	for _, rel := range files {
-		if out[rel], err = hashFile(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
+		if out[rel], err = hashFile(root, rel); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
-func hashFile(p string) (string, error) {
-	f, err := os.Open(p) //nolint:gosec // a file of an app the shell keeps
+func hashFile(root *os.Root, rel string) (string, error) {
+	f, err := appFile(root, rel)
 	if err != nil {
 		return "", err
 	}
@@ -117,12 +125,12 @@ func sealAsMade(data string, app AppInfo) error {
 	m := metaOf(data, app.ID)
 	switch {
 	case byMaker:
-		if err := setMeta(data, app.ID, func(m *appMeta) { m.Locked, m.Maker = true, true }); err != nil {
+		if err := setMeta(data, app.ID, func(m *appMeta) { m.Locked, m.Maker, m.LockedVersion = true, true, app.Version }); err != nil {
 			return err
 		}
 		return seal(data, app.ID)
 	case m.Maker:
-		if err := setMeta(data, app.ID, func(m *appMeta) { m.Locked, m.Maker = false, false }); err != nil {
+		if err := setMeta(data, app.ID, func(m *appMeta) { m.Locked, m.Maker, m.LockedVersion = false, false, "" }); err != nil {
 			return err
 		}
 		return unseal(data, app.ID)
@@ -148,32 +156,6 @@ func replaceable(data, id string, src *source) error {
 	return errLocked
 }
 
-// seals checks sealed apps' files, each summed again only once it changed.
-type seals struct {
-	mu   sync.Mutex
-	sums map[string]fileSum // by file (storage.go's kind)
-}
-
-func (c *seals) sum(p string, st os.FileInfo) (string, error) {
-	c.mu.Lock()
-	k, ok := c.sums[p]
-	c.mu.Unlock()
-	if ok && k.size == st.Size() && k.mod.Equal(st.ModTime()) {
-		return k.sum, nil
-	}
-	sum, err := hashFile(p)
-	if err != nil {
-		return "", err
-	}
-	c.mu.Lock()
-	if c.sums == nil {
-		c.sums = map[string]fileSum{}
-	}
-	c.sums[p] = fileSum{size: st.Size(), mod: st.ModTime(), sum: sum}
-	c.mu.Unlock()
-	return sum, nil
-}
-
 func readSums(data, id string) map[string]string {
 	b, err := os.ReadFile(sealFile(data, id))
 	if err != nil {
@@ -186,45 +168,42 @@ func readSums(data, id string) map[string]string {
 	return sums
 }
 
-// changed says whether the locked app id was changed since it was sealed:
-// its file rel, or, for its page ("" or a folder's), any of it. One locked
-// before seals were kept is sealed as it is now.
-func (s *shell) changed(id, rel string) bool {
-	if !metaOf(s.data, id).Locked {
-		return false
-	}
-	sums := readSums(s.data, id)
-	if sums == nil {
-		_ = seal(s.data, id)
-		return false
-	}
-	dir := appDir(s.data, id)
-	is := func(rel string) bool {
-		want, listed := sums[rel]
-		if !filepath.IsLocal(filepath.FromSlash(rel)) {
-			return true
-		}
-		st, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))) //nolint:gosec // G703: rel is a path in the app's folder (servedPath cleans it; IsLocal above)
-		if err != nil {
-			return listed // a file of its gone; one it never had is a 404
-		}
-		if st.IsDir() {
-			return false
-		}
-		if !listed {
-			return true // a file added
-		}
-		got, err := s.seals.sum(filepath.Join(dir, filepath.FromSlash(rel)), st)
-		return err != nil || got != want
-	}
-	if rel != "" && !strings.HasSuffix(rel, "/") {
-		return is(rel)
-	}
-	now, err := filesOf(dir)
-	if err != nil || len(now) != len(sums) {
+// A missing seal requires explicit recovery. Never trust a fresh digest
+// just because the earlier verification record is unreadable.
+func (s *shell) changed(id, _ string) bool {
+	if _, err := readMetaChecked(s.data); err != nil {
 		return true
 	}
-	return slices.ContainsFunc(now, is)
+	m := metaOf(s.data, id)
+	if !m.Locked {
+		_, err := os.Lstat(sealFile(s.data, id))
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	want := readSums(s.data, id)
+	if want["app.json"] == "" {
+		return true
+	}
+	now, err := sumsOf(appDir(s.data, id))
+	return err != nil || !maps.Equal(now, want)
+}
+
+func (s *shell) verifiedApp(id string) (AppInfo, bool) {
+	app, ok := s.installed(id)
+	if !ok || s.changed(id, "") {
+		return AppInfo{}, false
+	}
+	if metaOf(s.data, id).Locked && hex.EncodeToString(app.manifestSum[:]) != readSums(s.data, id)["app.json"] {
+		return AppInfo{}, false
+	}
+	return app, true
+}
+
+func (s *shell) activeApp(id string) bool {
+	if id == "" || id == yours || id == "shell" {
+		return true
+	}
+	_, ok := s.verifiedApp(id)
+	return ok
 }
 
 // servedPath is the file of an app's an address asks for: "" or a folder's
@@ -255,4 +234,41 @@ func refuseChanged(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusConflict)
 	_, _ = io.WriteString(w, `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">`+
 		`<body style="font:16px system-ui,sans-serif;margin:2rem;max-width:36rem;line-height:1.5"><p>`+text+`</p></body>`)
+}
+
+// Automatic updates require a demonstrably later dotted numeric release.
+// Unordered version labels are never silently treated as upgrades.
+func newer(next, previous string) bool {
+	parts := func(s string) ([]uint64, bool) {
+		var out []uint64
+		for item := range strings.SplitSeq(strings.TrimPrefix(s, "v"), ".") {
+			n, err := strconv.ParseUint(item, 10, 64)
+			if err != nil {
+				return nil, false
+			}
+			out = append(out, n)
+		}
+		return out, true
+	}
+	a, ok := parts(next)
+	if !ok {
+		return false
+	}
+	b, ok := parts(previous)
+	if !ok {
+		return false
+	}
+	for i := range max(len(a), len(b)) {
+		var x, y uint64
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if x != y {
+			return x > y
+		}
+	}
+	return false
 }

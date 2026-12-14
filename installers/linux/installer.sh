@@ -68,14 +68,85 @@ desktop_quote() {
 	printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/`/\\\\`/g; s/\$/\\\\$/g; s/%/%%/g')"
 }
 
+fail() { echo "$*" >&2; exit 1; }
+
+# Installer-owned destinations only. Never follow a launcher to choose the root.
+check_root() {
+	case "$DIR" in /*) ;; *) DIR="$PWD/$DIR" ;; esac
+	case "$DIR" in *'
+'*) fail "Pick a folder without line breaks." ;; esac
+	[ ! -L "$DIR" ] || fail "The installation folder is a link."
+	if [ -d "$DIR" ]; then
+		DIR="$(cd "$DIR" && pwd -P)"
+		if [ -n "$(find "$DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+			[ -f "$DIR/.webapps-install" ] && [ "$(cat "$DIR/.webapps-install")" = "$DIR" ] ||
+				fail "Choose an empty folder or an existing WebApps installation."
+		fi
+	fi
+	for f in "$DIR/webapps-shell" "$DIR/icon.png" "$DIR/uninstall.sh" "$DIR/.webapps-install" "$DIR/carried-files" "$DIR/apps" "$DESKTOP" "$MIME"; do
+		[ ! -L "$f" ] || fail "Refusing to follow $f."
+	done
+}
+
+# Only the files in this installation's receipt are removable. Leave other files and nonempty folders alone.
+remove_carried() {
+	[ -d "$DIR/apps" ] || return 0
+	if [ ! -f "$DIR/carried-files" ]; then
+		# A plain WebApps installation owns nothing in a later apps folder.
+		[ "$MODE" = do_uninstall ] && return 0
+		fail "The existing apps folder has no WebApps receipt."
+	fi
+	[ -z "$(find "$DIR/apps" -type l -print -quit)" ] || fail "The apps folder contains a link."
+	(
+		cd "$DIR/apps"
+		if [ "$MODE" = do_install ]; then
+			# Check for extra or missing files before removing anything on update.
+			[ "$(find . ! -type d -print | wc -l)" -eq "$(wc -l <"$DIR/carried-files")" ] ||
+				fail "Move unrecognized files out of $DIR/apps before updating."
+		fi
+		while IFS= read -r entry; do
+			file=${entry#*  }
+			case "/$file/" in *'/../'*|*'/./'*|*'//'*) fail "Invalid app receipt." ;; esac
+			if [ ! -f "./$file" ]; then
+				[ "$MODE" = do_uninstall ] && continue
+				fail "A file in the app receipt is missing."
+			fi
+			[ "$(sha256sum -- "$file")" = "$entry" ] || fail "A carried file changed. Move it before continuing."
+		done <"$DIR/carried-files"
+		while IFS= read -r entry; do
+			file=${entry#*  }
+			rm -f -- "./$file"
+			while [ "${file%/*}" != "$file" ]; do
+				file=${file%/*}
+				rmdir -- "./$file" 2>/dev/null || break
+			done
+		done <"$DIR/carried-files"
+	)
+	rmdir "$DIR/apps" 2>/dev/null || true
+	rm -f "$DIR/carried-files"
+}
+
+stop_installed() {
+	for exe in /proc/[0-9]*/exe; do
+		[ "$exe" -ef "$DIR/webapps-shell" ] || continue
+		pid=${exe%/exe}
+		kill -TERM "${pid##*/}" 2>/dev/null || true
+		tries=0
+		while [ "$exe" -ef "$DIR/webapps-shell" ]; do
+			[ "$tries" -lt 50 ] || fail "Quit this copy of $NAME and try again."
+			sleep 0.1
+			tries=$((tries + 1))
+		done
+	done
+}
+
 do_uninstall() {
 	step "Uninstall $NAME"
 	if [ "$(basename "$0")" = uninstall.sh ]; then
 		DIR="$(cd "$(dirname "$0")" && pwd)"
-	elif [ -L "$LINK" ]; then
-		DIR="$(dirname "$(readlink "$LINK")")"
 	fi
-	if [ ! -e "$DIR/webapps-shell" ] && [ ! -e "$DESKTOP" ] && [ ! -L "$LINK" ]; then
+	check_root
+	if [ ! -f "$DIR/.webapps-install" ]; then
 		echo "$NAME isn't installed for this user (nothing at $DIR or $DESKTOP)."
 		exit 0
 	fi
@@ -85,11 +156,13 @@ do_uninstall() {
 	echo "  $DESKTOP"
 	echo "It stops $NAME first if it is running. Your data in $DATA, with its apps, is kept."
 	confirm "Remove $NAME?" || { echo "Nothing removed."; exit 1; }
-	pkill -u "$(id -u)" -x webapps-shell 2>/dev/null || true
-	rm -f "$DESKTOP" "$MIME"
+	stop_installed
+	remove_carried
+	if [ -f "$DESKTOP" ] && grep -Fxq "Exec=$(desktop_quote "$DIR/webapps-shell") $OPEN %u" "$DESKTOP"; then rm -f "$DESKTOP"; fi
+	if [ -f "$MIME" ] && grep -Fq 'type="application/x-webapp"' "$MIME"; then rm -f "$MIME"; fi
 	if command -v update-mime-database >/dev/null; then update-mime-database "$MIME_DIR" >/dev/null 2>&1 || true; fi
-	if [ -L "$LINK" ]; then rm -f "$LINK"; fi
-	rm -rf "$DIR/apps"
+	if [ -L "$LINK" ] && [ "$(readlink "$LINK")" = "$DIR/webapps-shell" ]; then rm -f "$LINK"; fi
+	rm -f "$DIR/.webapps-install"
 	rm -f "$DIR/webapps-shell" "$DIR/icon.png" "$DIR/uninstall.sh"
 	rmdir "$DIR" 2>/dev/null || echo "Kept $DIR: it holds files the installer didn't put there."
 	step "Done"
@@ -114,7 +187,14 @@ do_install() {
 
 	step "2. Where"
 	DIR="$(ask "Install the program in" "$DIR")"
-	case "$DIR" in /*) ;; *) DIR="$PWD/$DIR" ;; esac
+	check_root
+	if [ -e "$LINK" ] || [ -L "$LINK" ]; then
+		[ -L "$LINK" ] && [ "$(readlink "$LINK")" = "$DIR/webapps-shell" ] || fail "Another program already uses $LINK."
+	fi
+	if { [ -e "$DESKTOP" ] && ! grep -Fxq "Exec=$(desktop_quote "$DIR/webapps-shell") $OPEN %u" "$DESKTOP"; } ||
+		{ [ -e "$MIME" ] && ! grep -Fq 'type="application/x-webapp"' "$MIME"; }; then
+		fail "A menu entry for WebApps already exists. Update that installation instead."
+	fi
 	echo "It will add:"
 	echo "  $DIR/                 the program (webapps-shell), its icon and what it carries"
 	echo "  $LINK   a link to it, to run it as \"webapps-shell\""
@@ -132,12 +212,16 @@ do_install() {
 	line="$(awk '/^__PAYLOAD__$/ { print NR + 1; exit }' "$0")"
 	tail -n +"$line" "$0" | tar -xzf - -C "$tmp"
 	mkdir -p "$DIR" "$APPS_DIR"
-	cp "$tmp/webapps-shell" "$DIR/webapps-shell.new"
-	chmod 755 "$DIR/webapps-shell.new"
-	mv -f "$DIR/webapps-shell.new" "$DIR/webapps-shell"
+	DIR="$(cd "$DIR" && pwd -P)"
+	remove_carried
+	[ ! -e "$DIR/apps" ] || fail "Move the remaining files in $DIR/apps before updating."
+	printf '%s\n' "$DIR" >"$DIR/.webapps-install"
+	new="$(mktemp "$DIR/.webapps.XXXXXX")"
+	cp "$tmp/webapps-shell" "$new"
+	chmod 755 "$new"
+	mv -f "$new" "$DIR/webapps-shell"
 	cp "$tmp/icon.png" "$DIR/icon.png"
-	rm -rf "$DIR/apps"
-	if [ -d "$tmp/apps" ]; then cp -R "$tmp/apps" "$DIR/apps"; fi
+	if [ -d "$tmp/apps" ]; then cp -R "$tmp/apps" "$tmp/carried-files" "$DIR/"; fi
 	sed '/^__PAYLOAD__$/q' "$0" >"$DIR/uninstall.sh"
 	chmod 755 "$DIR/uninstall.sh"
 	echo "  program  $DIR/webapps-shell"
@@ -182,7 +266,7 @@ EOF_MIME
 	*":$BIN_DIR:"*) ;;
 	*) echo "($BIN_DIR isn't on your PATH; run it as $LINK open, or add that folder to PATH.)" ;;
 	esac
-	echo "To uninstall: sh \"$DIR/uninstall.sh\" --uninstall  (or run this installer with --uninstall)"
+	echo "To uninstall: sh \"$DIR/uninstall.sh\" --uninstall"
 }
 
 "$MODE"

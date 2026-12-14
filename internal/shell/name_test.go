@@ -1,6 +1,8 @@
 package shell
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,6 +72,10 @@ func TestRenameShortcut(t *testing.T) {
 		t.Fatal("renamed without its setup")
 	}
 	write(filepath.Join(dir, "unins000.exe"))
+	pin := fmt.Sprintf("%x", sha256.Sum256([]byte("x")))
+	if err := os.WriteFile(filepath.Join(dir, "start-menu-sha256"), []byte(pin), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := renameShortcut(programs, dir, "Kontoret"); err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +99,25 @@ func TestRenameShortcut(t *testing.T) {
 		t.Fatal(err)
 	}
 	only("Robot.lnk")
+	other := filepath.Join(programs, "Other.lnk")
+	if err := os.WriteFile(other, []byte("another program"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := renameShortcut(programs, dir, "Other"); err == nil {
+		t.Fatal("accepted an unrelated shortcut")
+	}
+	if b, _ := os.ReadFile(other); string(b) != "another program" { //nolint:gosec // test fixture
+		t.Fatalf("changed another shortcut: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, nameFile)); string(b) != "Robot" { //nolint:gosec // test fixture
+		t.Fatalf("recorded a name we do not own: %q", b)
+	}
+	if err := os.WriteFile(filepath.Join(dir, nameFile), []byte("Other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := renameShortcut(programs, dir, "New"); err != nil || exists(filepath.Join(programs, "New.lnk")) {
+		t.Fatal("trusted the recorded name without checking the shortcut")
+	}
 }
 
 // The menu entry's Name is the name, when the entry runs this program.

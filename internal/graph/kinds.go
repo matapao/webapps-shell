@@ -5,9 +5,8 @@ package graph
 // search, attachments) only ever sees what a kind returns:
 //
 //   - a payload: plain JSON that says exactly what will be sent. It is what
-//     approvers see and approve, and Send reads nothing but the payload, so
-//     what was approved is what goes out. Secrets (header values) stay in the
-//     client and are never part of a payload.
+//     binds a request to the wire. Approvers see a display copy with private
+//     fields removed. Credentials stay with the configured client.
 //   - an Outcome: the text and data that came back.
 //   - discovered tools: ordinary nodes whose "call" is the kind's own JSON.
 //
@@ -47,7 +46,7 @@ type clientKind interface {
 type conn interface {
 	// Plan turns a node's call (the kind's JSON) and arguments into the
 	// payload to send. planned.ReadOnly says whether the call only reads, when
-	// the kind can tell (an HTTP GET); annotations on the node come first.
+	// the kind can tell (an HTTP GET); annotations may only increase caution.
 	Plan(call json.RawMessage, args map[string]any) (p planned, err error)
 	// PlanDiscover does the same for finding tools.
 	PlanDiscover(spec json.RawMessage) (planned, error)
@@ -108,7 +107,11 @@ func (httpKind) Open(c *Client) (conn, error) {
 	if cfg.BaseURL == "" {
 		return nil, fmt.Errorf("http clients need base_url")
 	}
-	return &httpConn{c: c, base: cfg.BaseURL, hc: &http.Client{Timeout: timeoutOf(c), Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}}, nil
+	base := c.expand(cfg.BaseURL)
+	if err := ValidateAddress(base); err != nil {
+		return nil, err
+	}
+	return &httpConn{c: c, base: base, hc: &http.Client{Timeout: timeoutOf(c), Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}, CheckRedirect: refuseRedirect}}, nil
 }
 
 // httpCall is the JSON of an http node's call.
@@ -120,11 +123,29 @@ type httpCall struct {
 	Rename map[string]string `json:"rename,omitempty"`
 }
 
-func (h *httpConn) abs(path string) string {
-	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
-		return h.c.expand(path)
+func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+func (h *httpConn) abs(path string) (string, error) {
+	address := path
+	if !strings.HasPrefix(path, "http://") && !strings.HasPrefix(path, "https://") {
+		if path != "" && !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "?") {
+			return "", fmt.Errorf("a service path must begin with /")
+		}
+		address = strings.TrimRight(h.base, "/") + path
 	}
-	return strings.TrimRight(h.c.expand(h.base), "/") + path
+	if !sameOrigin(h.base, address) {
+		return "", fmt.Errorf("request must stay on the configured service origin")
+	}
+	return address, nil
+}
+
+func (h *httpConn) display(address string) string {
+	base := strings.TrimRight(h.base, "/")
+	path, ok := strings.CutPrefix(address, base)
+	if !ok || strings.Contains(base, "?") {
+		return displayEndpoint(address)
+	}
+	return displayEndpoint(base) + privateText.ReplaceAllString(path, "[redacted]")
 }
 
 func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, error) {
@@ -141,7 +162,7 @@ func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, err
 	var missing []string
 	path := pathParam.ReplaceAllStringFunc(c.Path, func(m string) string {
 		k := m[1 : len(m)-1]
-		v, ok := rest[k]
+		v, ok := args[k]
 		if !ok {
 			missing = append(missing, k)
 			return m
@@ -161,17 +182,25 @@ func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, err
 	q := url.Values{}
 	for _, k := range c.Query {
 		if v, ok := rest[k]; ok {
+			if q.Has(named(k)) {
+				return planned{}, fmt.Errorf("ambiguous query parameter %s", named(k))
+			}
 			q.Set(named(k), fmt.Sprint(v))
 			delete(rest, k)
 		}
 	}
+	mapped := make(map[string]any, len(rest))
 	for k, v := range rest {
-		if n := named(k); n != k {
-			delete(rest, k)
-			rest[n] = v
+		if _, ok := mapped[named(k)]; ok {
+			return planned{}, fmt.Errorf("ambiguous field %s", named(k))
 		}
+		mapped[named(k)] = v
 	}
-	u := h.abs(path)
+	rest = mapped
+	u, err := h.abs(path)
+	if err != nil {
+		return planned{}, err
+	}
 	if len(q) > 0 {
 		sep := "?"
 		if strings.Contains(u, "?") {
@@ -199,20 +228,26 @@ func (h *httpConn) PlanDiscover(spec json.RawMessage) (planned, error) {
 	if err := json.Unmarshal(spec, &s); err != nil || s.OpenAPI == "" {
 		return planned{}, fmt.Errorf("http discover needs {\"openapi\": URL or path}")
 	}
-	u := h.abs(s.OpenAPI)
+	u, err := h.abs(s.OpenAPI)
+	if err != nil {
+		return planned{}, err
+	}
 	return planned{Payload: map[string]any{"method": "GET", "url": u}, Line: "GET " + u, ReadOnly: true}, nil
 }
 
 func (h *httpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) {
 	method, _ := p["method"].(string)
 	u, _ := p["url"].(string)
+	if !sameOrigin(h.base, u) {
+		return nil, fmt.Errorf("request must stay on the configured service origin")
+	}
 	var body io.Reader
 	if b, ok := p["body"].(string); ok {
 		body = strings.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid service request")
 	}
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
@@ -235,13 +270,23 @@ func (h *httpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error)
 	}
 	resp, err := h.hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("service request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusUnauthorized && h.c.authFailed != nil {
 		h.c.authFailed()
 	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	const maxResponse = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil {
+		return nil, fmt.Errorf("incomplete service response")
+	}
+	if len(raw) > maxResponse {
+		return nil, fmt.Errorf("service response exceeds 16 MiB")
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
 	var parsed any
 	if json.Unmarshal(raw, &parsed) != nil {
 		parsed = nil
@@ -252,9 +297,6 @@ func (h *httpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error)
 		if json.Indent(&pretty, raw, "", " ") == nil {
 			text = pretty.String()
 		}
-	}
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, clip(text, 600))
 	}
 	return &Outcome{Text: text, Data: parsed}, nil
 }
@@ -288,6 +330,12 @@ func (mcpKind) Open(c *Client) (conn, error) {
 	if (cfg.URL == "") == (len(cfg.Command) == 0) {
 		return nil, fmt.Errorf("mcp clients need url or command (one of them)")
 	}
+	if cfg.URL != "" {
+		cfg.URL = c.expand(cfg.URL)
+		if err := ValidateAddress(cfg.URL); err != nil {
+			return nil, err
+		}
+	}
 	return &mcpConn{c: c, url: cfg.URL, command: cfg.Command}, nil
 }
 
@@ -296,9 +344,9 @@ func (m *mcpConn) argv() []string { return m.command }
 // where names the server for people and for payloads.
 func (m *mcpConn) where() string {
 	if argv := m.argv(); len(argv) > 0 {
-		return "stdio:" + strings.Join(argv, " ")
+		return "stdio:" + filepath.Base(argv[0])
 	}
-	return m.c.expand(m.url)
+	return displayEndpoint(m.url)
 }
 
 // mcpCall is the JSON of an mcp node's call: {"tool": "lookup"}.
@@ -335,12 +383,16 @@ func (m *mcpConn) PlanDiscover(json.RawMessage) (planned, error) {
 }
 
 type headerTransport struct {
+	origin  string
 	headers map[string]string
 	base    http.RoundTripper
 	expand  func(string) string
 }
 
 func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !sameOrigin(t.origin, r.URL.String()) {
+		return nil, fmt.Errorf("MCP request left its service origin")
+	}
 	r = r.Clone(r.Context())
 	for k, v := range t.headers {
 		r.Header.Set(k, t.expand(v))
@@ -358,8 +410,8 @@ func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, er
 		return nil, fmt.Errorf("the approved server %q is no longer this client's", u)
 	}
 	argv := m.argv()
-	var t mcp.Transport = &mcp.StreamableClientTransport{Endpoint: u,
-		HTTPClient: &http.Client{Transport: headerTransport{headers: m.c.Headers, base: &http.Transport{Proxy: nil}, expand: m.c.expand}}}
+	var t mcp.Transport = &mcp.StreamableClientTransport{Endpoint: m.url,
+		HTTPClient: &http.Client{CheckRedirect: refuseRedirect, Transport: headerTransport{origin: m.url, headers: m.c.Headers, base: &http.Transport{Proxy: nil}, expand: m.c.expand}}}
 	if len(argv) > 0 {
 		// The process lives as long as the session; it is not tied to one call.
 		// Stdio servers take configuration as environment.
@@ -370,7 +422,7 @@ func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, er
 	client := mcp.NewClient(&mcp.Implementation{Name: "webapps", Version: Version}, nil)
 	s, err := client.Connect(ctx, t, nil)
 	if err != nil {
-		return nil, fmt.Errorf("connect %s: %w", u, err)
+		return nil, fmt.Errorf("cannot connect to %s", u)
 	}
 	m.session = s
 	return s, nil
@@ -397,7 +449,7 @@ func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) 
 		for t, err := range s.Tools(ctx, nil) {
 			if err != nil {
 				m.reset()
-				return nil, err
+				return nil, fmt.Errorf("MCP discovery failed")
 			}
 			tools = append(tools, asMap(t))
 		}
@@ -412,11 +464,11 @@ func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) 
 		r, err := s.CallTool(ctx, params)
 		if err != nil {
 			m.reset()
-			return nil, err
+			return nil, fmt.Errorf("MCP call failed")
 		}
 		text := joinText(r)
 		if r.IsError {
-			return nil, fmt.Errorf("%s", text)
+			return nil, fmt.Errorf("%s", Redact(text))
 		}
 		return &Outcome{Text: text, Data: r.StructuredContent}, nil
 	}
@@ -623,6 +675,9 @@ func fromOpenAPI(text string) ([]Discovered, error) {
 	sort.Strings(paths)
 	var found []Discovered
 	for _, p := range paths {
+		if !strings.HasPrefix(p, "/") {
+			return nil, fmt.Errorf("OpenAPI paths must be relative to the service")
+		}
 		methods := make([]string, 0, len(doc.Paths[p]))
 		for m := range doc.Paths[p] {
 			methods = append(methods, m)

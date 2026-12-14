@@ -5,7 +5,8 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/matapao/webapps-shell/badge)](https://scorecard.dev/viewer/?uri=github.com/matapao/webapps-shell)
 
 WebApps runs web apps on your own computer, in your browser, and lets them work with your Claude Code or Codex.
-Anything an app sends out waits for your OK first, unless a rule of yours allows it. Its assistant is your own Claude
+Calls through a connector wait for your OK unless a rule allows them. An app's web page can also make its own
+network requests. Install apps only from sources you trust. The assistant uses your own Claude
 Code or Codex, as you have set it up: it makes and changes apps, and arranges them, as you ask.
 
 ## What it offers
@@ -24,8 +25,8 @@ Code or Codex, as you have set it up: it makes and changes apps, and arranges th
   waits in the **inbox** when WebApps finds something in it to ask you about. Your rules let a tool through for good.
 - **The Assistant** on the home, your Claude Code or Codex, which arranges apps and makes them for you. It never uses
   an app: an app that wants an assistant has one of its own.
-- **AI chats**: Claude's or ChatGPT's chat in a browser makes and changes your apps through the hub. It never uses an
-  app or reads its data.
+- **AI chats**: Claude's or ChatGPT's chat in a browser makes and changes the apps you let it, through the hub. It never
+  uses an app or reads its data.
 - **Other devices**: any browser reaches the apps you choose, directly on this network or through the hub.
 - **Public names**: apps anyone may open, and install in their own WebApps.
 
@@ -46,6 +47,19 @@ and open **WebApps**:
 
 On macOS it goes in Applications (your password is asked once); on Windows and Linux it is installed for you alone.
 The first time it opens, you can give it a name of your own.
+
+### Updating an existing installation
+
+- Open WebApps again from its launcher. The address it opens works once and expires after a minute.
+  Older logs may contain an owner token. Keep them private. If they were shared, replace the owner token
+  while WebApps is stopped and reopen your apps. Reconnect affected clients and devices.
+- A saved approval needs a known caller, tool and service. WebApps asks again for older rules that lack
+  this information. Start a new turn for sessions created before WebApps tracked their app and folder.
+- If an older Windows or Linux installation has no record of which bundled files belong to WebApps,
+  the installer may stop. Back up that installation before moving its old program files aside.
+  Keep the separate WebApps data folder.
+- If a lock record is missing, WebApps refuses to run the app. Check the files against a trusted copy
+  before unlocking and relocking an app you locked yourself. A maker lock requires the original source.
 
 ## Use
 
@@ -128,12 +142,13 @@ it was kept. The folder holds plain files, each stored once by its content's SHA
 `WebApps/<app>/files/`, and one JSON list per time kept under `WebApps/<app>/kept/`; nothing there is changed after
 it is written, so a folder synced between computers never holds half of anything.
 
-Or ask the **Assistant** on the home for one, or the Claude Code or Codex you already use once WebApps is added to it:
-
-```sh
-claude mcp add --transport http webapps http://127.0.0.1:8099/mcp
-codex mcp add webapps --url http://127.0.0.1:8099/mcp
-```
+Or ask the **Assistant** on the home for one. To add WebApps to a local MCP client, use
+`http://127.0.0.1:8099/mcp` with bearer authentication. On first start the shell creates
+`mcp-tokens` in its data folder. Configure one line as the client's private bearer token using its secret settings.
+Use a different randomly generated token of at least 32 characters per client, one per line.
+Deleting a line revokes that credential. Existing HTTP clients need this setting after updating.
+These clients can install apps and use local management tools. Give access only to trusted clients.
+Keep the separate `token` file private. Use `webapps-shell open` to open the home.
 
 The agent reads what an app can use with the `app_api` tool, writes the app's folder and installs it with `install_app`.
 WebApps asks one thing of an app: its folder holds all of it, so any framework or library it uses is copied or built
@@ -147,11 +162,13 @@ from and what its page reaches without asking, and you install it, or keep it be
 WebApps remembers where each app came from, and **Add an app** says when there is a newer version there; the version you
 had stays among its versions.
 
-An app put in place of one from elsewhere (another site, or a file) starts over: the one it replaces is removed with its
-data, folders, versions and lock, its connectors and their keys, the apps you let it use or let use it, its rules in the
-outbox and inbox, and the devices you gave it to. What it left waiting for your OK is refused, and stays yours alone.
-Your agent installing a folder of yours in place of one from elsewhere does the same. A copy kept in a folder of your
-choosing is yours, and stays.
+An app put in place of one from elsewhere (another site, or a file) starts over, after you confirm it: the one it
+replaces is removed with its data, folders, versions and lock, its connectors and their keys, the apps you let it use or
+let use it, its rules in the outbox and inbox, and the devices you gave it to. What it left waiting for your OK is
+refused, and stays yours alone. Your agent installing a folder of yours in place of one from elsewhere does the same. A
+copy kept in a folder of your choosing is yours, and stays. Keep both to keep the one you have. A maker-locked update must have a higher numeric version
+from its recorded source. Packages may contain at most 10,000 entries and 512 MiB of expanded data.
+A download is limited to 128 MiB, and a pending offer expires after 15 minutes.
 
 - A `.webapp` file is the zip of an app's folder, its `app.json` at the root. An app's **Share**, in **Edit**, saves one
   to send to someone who has WebApps.
@@ -170,7 +187,8 @@ choosing is yours, and stays.
 **Settings** lists every connector: yours, and each app's own. Each says where it came from, whether it is on, how many
 tools it has, and which apps may use it on your behalf; a press on an app's name lets it or takes that back. **What each
 app uses** shows, for every app, the connectors it uses, the services its graph brings and the addresses its page
-reaches without asking.
+reaches without asking. Under **AI chats**, you choose for each chat the apps it may change (their files and versions,
+never their data) and whether it may make new ones.
 
 - **Add a connector** takes an MCP server's address, and its key if it asks for one.
 - **In your agents** shows the MCP servers your Claude Code and Codex reach, read from their settings without starting
@@ -181,7 +199,8 @@ reaches without asking.
   on and give its key or sign in here; keys are never asked for in the chat.
 
 An app uses its own connections, and the ones you let it use. What it sends with one of yours waits for your OK: its own
-rules are for its own tools alone.
+rules are for its own tools alone. An app's request to discover tools at a service also waits for your approval.
+Changing a connector's destination or credentials clears sharing. Review access again in Settings.
 
 ## Arrange apps
 
@@ -216,7 +235,9 @@ An app uses what it needs of these, and none is required. One thing an app can't
 service, through its `graph` or its connections, by its page or by an agent's turn, passes the outbox and, as its answer
 comes back, the inbox, and waits there for your OK unless a rule of yours lets it through. `/boxes` is how an app shows
 those calls on its own cards and decides them there with you. The `https` addresses of its `app.json` are its page's own
-plumbing (a licence, its feedback): exact addresses, shown before it is installed, reached without asking.
+plumbing (a licence, its feedback). WebApps shows the service hosts before installation. These addresses
+can be reached without asking. This list covers requests through WebApps. A web page can also contact
+other sites directly through the browser.
 
 ## Build
 

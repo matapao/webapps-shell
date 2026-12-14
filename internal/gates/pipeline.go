@@ -17,6 +17,7 @@ package gates
 // Calls that stay inside (opening nodes, internal zones) skip the gates.
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -48,6 +49,9 @@ func (s *Server) run(req *mcp.CallToolRequest, n *graph.Node, args map[string]an
 // held in the gates (the held call). o names the app's turn that made it;
 // outboxBy, when set, approves its outbox up front.
 func (s *Server) Dispatch(req *mcp.CallToolRequest, n *graph.Node, args map[string]any, o *graph.Origin, outboxBy string) (*mcp.CallToolResult, *Held) {
+	if n == nil {
+		return ErrorResult("Tool unavailable"), nil
+	}
 	r, err := s.g.Plan(n, args)
 	switch {
 	case err != nil:
@@ -58,47 +62,48 @@ func (s *Server) Dispatch(req *mcp.CallToolRequest, n *graph.Node, args map[stri
 	if refused := s.enter(req, n, r); refused != nil {
 		return refused, nil
 	}
-	r.Arguments = args
-	if !s.g.External(n) {
-		return s.direct(n, r), nil
-	}
 	r.AskedBy = askedBy(req)
-	if o != nil {
+	if o == nil {
+		s.bindPrincipal(req, r)
+	} else {
 		r.Origin, r.AutoInbox = o, true
 		r.AskedBy = o.App + " (" + o.Folder + ")"
 	}
-	return nil, s.Start(n, r, outboxBy)
+	if !s.g.External(n) {
+		return s.direct(context.Background(), n, r), nil
+	}
+	h := s.Start(n, r, outboxBy)
+	if h.ID == "" {
+		return h.Final, nil
+	}
+	return nil, h
 }
 
 // editOutbox puts a person's arguments in place of those of a call waiting
 // in the outbox, planned anew, so that what they approve is what is sent.
-func (s *Server) editOutbox(id string, args map[string]any) error {
-	cur, ok := s.boxes.Get(id)
-	if !ok || cur.Box != "outbox" || cur.Status != "pending" || cur.Request == nil {
-		return errors.New("only a call waiting in the outbox takes new arguments")
-	}
-	n := s.g.Node(cur.Node)
-	if n == nil {
-		return fmt.Errorf("%s is no longer in the graph", cur.Node)
-	}
-	r, err := s.g.Plan(n, args)
-	if err != nil {
-		return err
-	}
-	if r == nil || r.Discover != cur.Request.Discover {
-		return errors.New("those arguments send nothing")
-	}
+func (s *Server) editOutbox(cur BoxItem, args map[string]any) (*graph.Request, error) {
 	old := cur.Request
-	r.Arguments = args
-	r.AskedBy, r.Chain, r.Origin, r.AutoInbox = old.AskedBy, old.Chain, old.Origin, old.AutoInbox
-	return s.boxes.replace(id, r)
+	if cur.Box != "outbox" || cur.Status != "pending" || old.Discover || !old.Current() {
+		return nil, errors.New("the original call is no longer pending or cannot be edited")
+	}
+	r, err := s.g.Plan(s.g.Node(cur.Node), args)
+	if err != nil {
+		return nil, err
+	}
+	if r == nil || r.Target != old.Target || !old.Current() {
+		return nil, errors.New("the service changed")
+	}
+	r.AskedBy, r.Caller, r.Chain, r.Origin, r.AutoInbox = old.AskedBy, old.Caller, old.Chain, old.Origin, old.AutoInbox
+	return r, nil
 }
 
 // direct sends without gates (internal traffic).
-func (s *Server) direct(n *graph.Node, r *graph.Request) *mcp.CallToolResult {
-	res, commit := s.send(n, r)
+func (s *Server) direct(ctx context.Context, n *graph.Node, r *graph.Request) *mcp.CallToolResult {
+	res, commit := s.send(ctx, n, r)
 	if commit != nil {
-		commit()
+		if err := commit(); err != nil {
+			return ErrorResult("No tools added: %v", err)
+		}
 		return s.revealed(n, s.g.Children(n))
 	}
 	return res
@@ -107,9 +112,30 @@ func (s *Server) direct(n *graph.Node, r *graph.Request) *mcp.CallToolResult {
 // Start holds a call and moves it through the gates in the background.
 // outboxBy, when set, approves the outbox up front (operator configuration).
 func (s *Server) Start(n *graph.Node, r *graph.Request, outboxBy string) *Held {
-	h := s.boxes.newHeld(n.Name)
+	if r.Caller == "" {
+		r.Caller = "operator"
+	}
+	owner := r.Caller
+	if o := r.Origin; o != nil {
+		if o.App != "" {
+			r.Caller = "app:" + o.App
+		} else if o.Turn != "" {
+			r.Caller = o.Turn
+		}
+		owner = r.Caller
+		if o.Turn != "" {
+			owner = o.Turn
+		}
+	}
+	h := s.boxes.newHeld(n.Name, owner, r.Caller)
+	if h.ID == "" {
+		return h
+	}
 	ob := s.boxes.Hold(h, "waiting in the outbox; nothing has been sent", "outbox", r, nil, nil)
-	if outboxBy != "" && ob.Status == "pending" {
+	if ob == nil {
+		return h
+	}
+	if outboxBy != "" && !ob.PersonOnly {
 		_, _ = s.boxes.Decide(ob.ID, true, outboxBy, "", nil)
 	}
 	go s.pipeline(h, n, r, ob.ID)
@@ -128,13 +154,26 @@ func (s *Server) pipeline(h *Held, n *graph.Node, r *graph.Request, ob string) {
 	if it, ok := s.boxes.Get(ob); ok && it.Request != nil {
 		r = it.Request
 	}
-	s.boxes.set(h, "sent; waiting for the answer", nil)
-	res, commit := s.send(n, r)
+	if !s.boxes.set(h, "sent; waiting for the answer", nil) {
+		return
+	}
+	if !r.Current() {
+		s.boxes.set(h, "cancelled", ErrorResult("The tool or its permission changed. Nothing was sent."))
+		return
+	}
+	res, commit := s.send(h.ctx, n, r)
 	ib := s.boxes.Hold(h, "answered; waiting in the inbox", "inbox", r, res, commit)
+	if ib == nil {
+		return
+	}
 	ok, out := s.boxes.Wait(ib.ID)
 	if !ok {
 		s.boxes.set(h, "withheld in the inbox",
 			ErrorResult("%s: the request was sent, but its answer was withheld in the inbox (%s).", n.Name, ib.ID))
+		return
+	}
+	if !r.Discover && !r.Current() {
+		s.boxes.set(h, "withheld", ErrorResult("The tool or its permission changed. The answer was withheld."))
 		return
 	}
 	s.boxes.set(h, "delivered", out)
@@ -142,8 +181,8 @@ func (s *Server) pipeline(h *Held, n *graph.Node, r *graph.Request, ob string) {
 
 // send transmits a planned request and renders what came back. For a
 // discovery the result lists what was found, and commit adds it to the graph.
-func (s *Server) send(n *graph.Node, r *graph.Request) (*mcp.CallToolResult, func()) {
-	out, err := r.Send()
+func (s *Server) send(ctx context.Context, n *graph.Node, r *graph.Request) (*mcp.CallToolResult, func() error) {
+	out, err := r.SendContext(ctx)
 	if err != nil {
 		return ErrorResult("%s failed: %v", n.Name, err), nil
 	}
@@ -154,7 +193,7 @@ func (s *Server) send(n *graph.Node, r *graph.Request) (*mcp.CallToolResult, fun
 	if err != nil {
 		return ErrorResult("%s failed: %v", n.Name, err), nil
 	}
-	return foundResult(n, found), func() { s.g.Commit(n, found) }
+	return foundResult(n, found), func() error { return s.g.Commit(n, found) }
 }
 
 // view is what the caller gets while a held call moves on.
@@ -163,7 +202,10 @@ func (s *Server) view(req *mcp.CallToolRequest, n *graph.Node, args map[string]a
 	if h.Done {
 		return h.Final
 	}
-	it, _ := s.boxes.Get(h.Waiting)
+	it, ok := s.boxes.Get(h.Waiting)
+	if !ok || h.Owner != principal(req) || it.PersonOnly {
+		return ErrorResult("That call is no longer available.")
+	}
 	if !s.canAsk(req) || (it.Box == "inbox" && s.askIn != "both") {
 		return s.heldResult(h)
 	}
@@ -171,7 +213,7 @@ func (s *Server) view(req *mcp.CallToolRequest, n *graph.Node, args map[string]a
 	if it.Box == "outbox" {
 		msg = fmt.Sprintf("Outbox %s: send this request?%s\n\n%s", it.ID, flagText(it.Flags), it.Request.Text())
 	} else {
-		msg = fmt.Sprintf("Inbox %s: %s answered. Deliver this to the caller?%s\n\n%s", it.ID, n.Name, flagText(it.Flags), clip(it.Content.Text, 1500))
+		msg = fmt.Sprintf("Inbox %s: %s answered. Deliver this to the caller?%s\n\n%s", it.ID, n.Name, flagText(it.Flags), it.Content.Text)
 	}
 	return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{it.Box: &mcp.ElicitParams{Mode: "form", Message: msg,
 		RequestedSchema: map[string]any{"type": "object",
@@ -183,7 +225,8 @@ func (s *Server) view(req *mcp.CallToolRequest, n *graph.Node, args map[string]a
 // answer continues a call with the user's answer from the client's UI.
 func (s *Server) answer(req *mcp.CallToolRequest, n *graph.Node, args map[string]any, state string) *mcp.CallToolResult {
 	hid, iid, ok := s.readState(state, n, args)
-	if !ok {
+	h, found := s.boxes.Held(hid)
+	if !ok || !found || h.Owner != principal(req) {
 		return ErrorResult("%s: the approval did not match this call; nothing was sent.", n.Name)
 	}
 	it, _ := s.boxes.Get(iid)
@@ -196,7 +239,6 @@ func (s *Server) answer(req *mcp.CallToolRequest, n *graph.Node, args map[string
 		_, _ = s.boxes.Decide(iid, r.Content["approve"] == true, by, "", nil) // already decided elsewhere: that decision stands
 		return s.view(req, n, args, hid)
 	}
-	h, _ := s.boxes.Held(hid)
 	return s.heldResult(h)
 }
 
@@ -255,9 +297,9 @@ func askedBy(req *mcp.CallToolRequest) string {
 // they find (names, descriptions and schemas written elsewhere) waits in the
 // inbox like any other answer, unless the source is internal.
 func (s *Server) StartDiscoveries() {
-	for _, name := range s.g.Names() {
-		n := s.g.Node(name)
-		if n == nil || n.Behind == nil || len(n.Behind.Discover) == 0 {
+	for _, n := range s.g.Snapshot() {
+		name := n.Name
+		if s.g.AppOf(n) != "" || n.Behind == nil || len(n.Behind.Discover) == 0 {
 			continue
 		}
 		if _, own := s.ownDiscovery.Load(name); own {
@@ -268,7 +310,7 @@ func (s *Server) StartDiscoveries() {
 			continue
 		}
 		if !s.g.External(n) {
-			s.direct(n, r)
+			s.direct(context.Background(), n, r)
 			continue
 		}
 		r.AskedBy = "graph file (at startup)"
@@ -291,7 +333,7 @@ func foundResult(n *graph.Node, found []graph.Discovered) *mcp.CallToolResult {
 			sort.Strings(params)
 		}
 		fmt.Fprintf(&b, "\n%s(%s)\n%s\n", d.Name, strings.Join(params, ", "), d.Node.Description)
-		list = append(list, map[string]any{"name": d.Name, "description": d.Node.Description, "parameters": strings.Join(params, ", ")})
+		list = append(list, map[string]any{"name": d.Name, "definition": d.Node, "client": n.Behind.Client})
 	}
 	res := TextResult(b.String())
 	res.StructuredContent = map[string]any{"tools": list}

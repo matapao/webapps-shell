@@ -3,15 +3,29 @@
 
 const TOKEN_KEY = "webapps-shell-token";
 
-/** Reads #token= (and leaves the rest of the fragment), stores it, strips it. */
-export function takeToken(): string {
+/** Remove the launch credential before any network request. Keep the app or offer to open. */
+export async function takeToken(): Promise<string> {
   const params = new URLSearchParams(location.hash.slice(1));
+  const launch = params.get("launch");
   const fresh = params.get("token");
-  if (fresh) {
-    sessionStorage.setItem(TOKEN_KEY, fresh);
+  if (launch || fresh) {
+    params.delete("launch");
     params.delete("token");
     const rest = params.toString();
     history.replaceState(null, "", location.pathname + location.search + (rest ? "#" + rest : ""));
+    if (launch) {
+      try {
+        const res = await fetch("/shell/launch", {
+          method: "POST", redirect: "error", cache: "no-store", headers: { Authorization: "Bearer " + launch },
+        });
+        if (!res.ok) return "";
+        const got: unknown = await res.json();
+        if (!isRecord(got) || !text(got.token)) return "";
+        useToken(text(got.token));
+      } catch {
+        return "";
+      }
+    } else if (fresh) useToken(fresh);
   }
   return sessionStorage.getItem(TOKEN_KEY) || "";
 }
@@ -142,7 +156,7 @@ async function failure(res: Response): Promise<ApiError> {
 
 /** The request a call sends: its method, headers and JSON body. */
 function request(method: string, body: unknown, signal: AbortSignal | undefined, extra?: Record<string, string>): RequestInit {
-  const init: RequestInit & { headers: Record<string, string> } = { method, headers: headers(extra), cache: "no-store" };
+  const init: RequestInit & { headers: Record<string, string> } = { method, headers: headers(extra), cache: "no-store", redirect: "error" };
   if (signal) init.signal = signal;
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";

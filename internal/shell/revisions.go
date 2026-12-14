@@ -259,9 +259,12 @@ func (p onePatch) Message() string               { return "" }
 
 // restore puts the app's files back as a revision had them, as a revision of
 // its own: nothing after it is lost.
-func restore(data, id, hash string) (string, error) {
+func restoreChecked(data, id, hash string, check func(AppInfo) error) (string, error) {
 	revMu.Lock()
 	defer revMu.Unlock()
+	if metaOf(data, id).Locked {
+		return "", errLocked
+	}
 	repo, err := repoOf(data, id)
 	if err != nil {
 		return "", err
@@ -274,8 +277,11 @@ func restore(data, id, hash string) (string, error) {
 		return "", err
 	}
 	dest := appDir(data, id)
-	tmp := dest + ".restoring"
-	_ = os.RemoveAll(tmp)
+	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".restoring-")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
 	files, err := c.Files()
 	if err != nil {
 		return "", err
@@ -295,20 +301,45 @@ func restore(data, id, hash string) (string, error) {
 		defer func() { _ = r.Close() }()
 		return writeFile(to, r)
 	})
-	if err == nil {
-		err = swapIn(tmp, dest)
-	}
 	if err != nil {
-		_ = os.RemoveAll(tmp)
 		return "", err
 	}
-	return commitLocked(data, id, "Back to: "+firstLine(c.Message))
+	app, err := readApp(tmp)
+	if err != nil {
+		return "", err
+	}
+	if app.ID != id {
+		current, err := readApp(dest)
+		if err != nil || current.ID != id || metaOf(data, id).CopyOf == "" {
+			return "", errors.New("the revision belongs to another app")
+		}
+		if err := rewriteManifest(tmp, id, current.Name); err != nil {
+			return "", err
+		}
+		app, err = readApp(tmp)
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := check(app); err != nil {
+		return "", err
+	}
+	var rev string
+	err = replaceAll(data, id, []string{tmp}, func() error {
+		var e error
+		rev, e = commitLocked(data, id, "Back to: "+firstLine(c.Message))
+		return e
+	})
+	return rev, err
 }
 
 // copyApp copies an app, its history and all, to a new id with name, and says what it is.
 func copyApp(data, id, name string) (AppInfo, error) {
 	revMu.Lock()
 	defer revMu.Unlock()
+	if metaOf(data, id).Locked {
+		return AppInfo{}, errLocked
+	}
 	src, err := readApp(appDir(data, id))
 	if err != nil {
 		return src, err
@@ -438,6 +469,26 @@ func rewriteManifest(dir, id, name string) error {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return fmt.Errorf("app.json: %w", err)
 	}
+	// Copies coexist with the source, including when restoring a revision
+	// inherited from it. Move all tool definitions and internal references together.
+	if m["id"] != id {
+		spec, _ := m["graph"].(map[string]any)
+		if nodes, ok := spec["nodes"].(map[string]any); ok {
+			copied := make(map[string]any, len(nodes))
+			for key, value := range nodes {
+				node, _ := value.(map[string]any)
+				behind, _ := node["behind"].(map[string]any)
+				opens, _ := behind["opens"].([]any)
+				for i, ref := range opens {
+					if s, ok := ref.(string); ok {
+						opens[i] = id + "_" + s
+					}
+				}
+				copied[id+"_"+key] = value
+			}
+			spec["nodes"] = copied
+		}
+	}
 	m["id"], m["name"] = id, name
 	out, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -448,24 +499,40 @@ func rewriteManifest(dir, id, name string) error {
 
 // copyTree copies a folder's regular files and folders to dst, which it makes.
 func copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+	root, err := confinedRoot(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	if err := os.MkdirAll(dst, 0700); err != nil {
+		return err
+	}
+	out, err := confinedRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = out.Close() }()
+	return fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, _ := filepath.Rel(src, p)
-		to := filepath.Join(dst, rel)
 		if d.IsDir() {
-			return os.MkdirAll(to, 0o755) //nolint:gosec // an app's folders hold its page, served as web files
+			return out.MkdirAll(filepath.FromSlash(rel), 0700)
 		}
 		if !d.Type().IsRegular() {
-			return nil
+			return fmt.Errorf("not a regular file: %s", rel)
 		}
-		in, err := os.Open(p) //nolint:gosec // a file of the app folder the person installs, or the shell's own
+		in, err := treeFile(root, rel)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = in.Close() }()
-		return writeFile(to, in)
+		f, err := out.OpenFile(filepath.FromSlash(rel), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(f, in)
+		return errors.Join(err, f.Close())
 	})
 }
 
@@ -481,23 +548,16 @@ func writeFile(to string, r io.Reader) error {
 	return out.Close()
 }
 
-// swapIn puts the folder tmp in dest's place.
-func swapIn(tmp, dest string) error {
-	if err := os.RemoveAll(dest); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dest)
-}
-
 // ------------------------------------------------------------- locks ---
 
 // appMeta is what the shell keeps of an app beside its folder: the person's
 // lock, the app it is a copy of, and the folder it is also kept in (storage.go).
 type appMeta struct {
-	Locked  bool   `json:"locked,omitempty"`
-	Maker   bool   `json:"maker,omitempty"` // locked by its maker (seal.go)
-	CopyOf  string `json:"copyOf,omitempty"`
-	Storage string `json:"storage,omitempty"`
+	LockedVersion string `json:"lockedVersion,omitempty"`
+	Locked        bool   `json:"locked,omitempty"`
+	Maker         bool   `json:"maker,omitempty"` // locked by its maker (seal.go)
+	CopyOf        string `json:"copyOf,omitempty"`
+	Storage       string `json:"storage,omitempty"`
 	// Source: where it was installed from (catalogue.go), to offer what comes after it there.
 	Source *source `json:"source,omitempty"`
 }
@@ -506,26 +566,59 @@ var metaMu sync.Mutex
 
 func metaFile(data string) string { return filepath.Join(data, "apps.json") }
 
-func readMeta(data string) map[string]appMeta {
+func readMetaChecked(data string) (map[string]appMeta, error) {
 	out := map[string]appMeta{}
 	b, err := os.ReadFile(metaFile(data))
-	if err == nil {
-		_ = json.Unmarshal(b, &out)
+	if errors.Is(err, fs.ErrNotExist) {
+		return out, nil
 	}
-	return out
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &out); err != nil || out == nil {
+		return nil, errors.New("could not verify app settings")
+	}
+	return out, nil
+}
+func readMeta(data string) map[string]appMeta {
+	m, _ := readMetaChecked(data)
+	return m
 }
 
 func metaOf(data, id string) appMeta {
 	metaMu.Lock()
 	defer metaMu.Unlock()
-	return readMeta(data)[id]
+	all, err := readMetaChecked(data)
+	if err != nil {
+		return appMeta{Locked: true, Maker: true}
+	}
+	m, ok := all[id]
+	if m.Maker && !m.Locked {
+		return appMeta{Locked: true, Maker: true}
+	}
+	if !ok {
+		if _, e := os.Stat(sealFile(data, id)); !errors.Is(e, fs.ErrNotExist) {
+			return appMeta{Locked: true, Maker: true}
+		}
+	}
+	if !m.Locked && !m.Maker {
+		// Losing both records cannot turn a maker-locked manifest into a
+		// locally editable app. It needs a verified source again.
+		if app, err := readApp(appDir(data, id)); err == nil && app.Editable != nil && !*app.Editable {
+			return appMeta{Locked: true, Maker: true}
+		}
+	}
+	return m
 }
 
 // setMeta changes what the shell keeps of an app.
 func setMeta(data, id string, change func(*appMeta)) error {
 	metaMu.Lock()
 	defer metaMu.Unlock()
-	all := readMeta(data)
+	all, err := readMetaChecked(data)
+	if err != nil {
+		return err
+	}
 	m := all[id]
 	change(&m)
 	if b, _ := json.Marshal(m); string(b) == "{}" {
@@ -537,9 +630,5 @@ func setMeta(data, id string, change func(*appMeta)) error {
 	if err != nil {
 		return err
 	}
-	tmp := metaFile(data) + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, metaFile(data))
+	return writeAtomic(metaFile(data), b)
 }

@@ -10,6 +10,7 @@ package shell
 // its own entry, WebApps, each start gives it the name again.
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -185,25 +186,55 @@ func renameShortcut(programs, dir, name string) error {
 	if !exists(filepath.Join(dir, "unins000.exe")) {
 		return nil // not installed by its setup: no entry of its own
 	}
-	to := filepath.Join(programs, name+".lnk")
-	from := []string{filepath.Join(programs, DefaultName+".lnk")}
-	//nolint:gosec // the file beside the program that this function writes, its name checked again as it is read
-	if b, err := os.ReadFile(filepath.Join(dir, nameFile)); err == nil {
-		if before, err := checkName(string(b)); err == nil {
-			from = append(from, filepath.Join(programs, before+".lnk"))
+	// Setup checks the target and arguments and records the shortcut's exact bytes.
+	// A changed or replaced link is no longer ours to move or remove.
+	pin, err := os.ReadFile(filepath.Join(dir, "start-menu-sha256")) //nolint:gosec // fixed setup receipt beside the program
+	if err != nil {
+		return err
+	}
+	name, err = checkName(name)
+	if err != nil {
+		return err
+	}
+	menu, err := os.OpenRoot(programs)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = menu.Close() }()
+	to := name + ".lnk"
+	ours := func(path string) bool {
+		st, e := menu.Lstat(path)
+		if e != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
+			return false
+		}
+		data, e := menu.ReadFile(path)
+		return e == nil && strings.EqualFold(string(pin), fmt.Sprintf("%x", sha256.Sum256(data)))
+	}
+	if _, err := menu.Lstat(to); err == nil && !ours(to) {
+		return fmt.Errorf("%s already belongs to another program", to)
+	}
+	from := []string{DefaultName + ".lnk"}
+	if b, err := os.ReadFile(filepath.Join(dir, nameFile)); err == nil { //nolint:gosec // fixed name beside the installed executable
+		if before, err := checkName(string(b)); err == nil && before != DefaultName {
+			from = append(from, before+".lnk")
 		}
 	}
 	for _, f := range from {
-		if f == to || !exists(f) {
+		if strings.EqualFold(f, to) || !ours(f) {
 			continue
 		}
-		// The installer's entry, made again, goes over the one named before.
-		if err := os.Rename(f, to); err != nil { //nolint:gosec // entries in the person's Start menu, by names checkName took
+		if !ours(to) {
+			// Link fails atomically if anything else claimed the name after our check.
+			if err := menu.Link(f, to); err != nil {
+				return err
+			}
+		}
+		if err := menu.Remove(f); err != nil {
 			return err
 		}
 	}
-	if !exists(to) {
-		return nil // no entry to name: none was made, or the person removed it
+	if !ours(to) {
+		return nil // no verified shortcut to rename
 	}
 	return os.WriteFile(filepath.Join(dir, nameFile), []byte(name), 0o600)
 }
@@ -242,7 +273,7 @@ func renameMenuEntry(file, exe, name string) error {
 }
 
 func exists(p string) bool {
-	_, err := os.Stat(p) //nolint:gosec // only whether it is there: the callers' paths are the shell's own places
+	_, err := os.Stat(p)
 	return err == nil
 }
 

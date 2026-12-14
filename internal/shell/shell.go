@@ -14,6 +14,7 @@ package shell
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -45,6 +46,8 @@ var pageFiles embed.FS
 
 // shell is the shell's state beside the graph's.
 type shell struct {
+	exports  packageCache
+	launches launches
 	srv      *gates.Server
 	g        *graph.Graph
 	data     string
@@ -79,7 +82,6 @@ type shell struct {
 
 	catalogue string      // the catalogue shown first (catalogue.go)
 	agents    agentSetups // where the person's agents keep their MCP servers (connectors.go)
-	seals     seals       // locked apps' files, checked as they are served (seal.go)
 	offers    offers      // packages unpacked aside, waiting for the person's word
 }
 
@@ -94,6 +96,7 @@ type activity struct {
 
 // AppInfo is an installed app, as its app.json says.
 type AppInfo struct {
+	manifestSum [32]byte
 	ID          string      `json:"id"`
 	Name        string      `json:"name"`
 	Version     string      `json:"version,omitempty"`
@@ -152,12 +155,16 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 		}
 	}
 	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, states: map[string]*appState{}, namer: newNamer(data), catalogue: DefaultCatalogue, agents: defaultSetups()}
-	s.storage = newStorage(s)
 	tok, err := readToken(data)
 	if err != nil {
 		return nil, err
 	}
 	s.token = tok
+	s.storage = newStorage(s)
+	if err := initMCPTokens(data); err != nil {
+		return nil, err
+	}
+	srv.SetMCPAuth(s.mcpAuth)
 	s.rooms = rooms.New(qrImage)
 	context.AfterFunc(ctx, s.rooms.Close)
 	srv.SetCallers(s.caller)
@@ -165,14 +172,17 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 		slog.Warn("remote devices are off", "err", err) // the shell serves on without them
 		s.remote = nil
 	}
-	if s.registry, err = openRegistry(srv, filepath.Join(data, "registry.json")); err != nil { //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+	if s.registry, err = openRegistry(ctx, srv, filepath.Join(data, "registry.json"), s.activeApp); err != nil {
 		return nil, err
 	}
 	s.turns = newTurns(ctx, s)
-	s.addAppTools(srv) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+	s.addAppTools(srv)
 	srv.OnDecision(s.heard)
 	for _, app := range s.Apps() {
-		if err := s.placeApp(app); err != nil { //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		if s.changed(app.ID, "") {
+			continue
+		}
+		if err := s.placeApp(app); err != nil {
 			s.note(activity{Kind: "turn", App: app.ID, Text: "Its graph couldn't be added: " + err.Error()})
 		}
 	}
@@ -192,10 +202,6 @@ func readToken(data string) (string, error) {
 	t := randID() + randID()
 	return t, os.WriteFile(file, []byte(t+"\n"), 0o600)
 }
-
-// URL is the shell's address for the person's browser, its token in the
-// fragment, which no request carries.
-func (s *shell) URL() string { return "http://" + s.addr + "/#token=" + s.token }
 
 func (s *shell) note(a activity) {
 	if a.At.IsZero() {
@@ -247,7 +253,7 @@ func (s *shell) installed(id string) (AppInfo, bool) {
 func sandboxed(app AppInfo, p string) bool {
 	p = path.Clean("/" + p)
 	for _, f := range app.Sandboxed {
-		if strings.HasPrefix(p, app.URL+f+"/") {
+		if p == app.URL+f || strings.HasPrefix(p, app.URL+f+"/") {
 			return true
 		}
 	}
@@ -256,7 +262,8 @@ func sandboxed(app AppInfo, p string) bool {
 
 func readApp(dir string) (AppInfo, error) {
 	var app AppInfo
-	b, err := os.ReadFile(filepath.Join(dir, "app.json")) //nolint:gosec // an app's manifest, in the folder the person installs from or the shell's own
+	b, err := readAppFile(dir, "app.json")
+	app.manifestSum = sha256.Sum256(b)
 	if err != nil {
 		return app, err
 	}
@@ -277,6 +284,18 @@ func readApp(dir string) (AppInfo, error) {
 			return app, fmt.Errorf("app.json: sandboxed %q must be one of its folders, by its name", f)
 		}
 	}
+	if app.Graph != nil {
+		for _, c := range app.Graph.Clients {
+			if c == nil {
+				return app, errors.New("missing client in app.json")
+			}
+		}
+		for _, n := range app.Graph.Nodes {
+			if n == nil {
+				return app, errors.New("missing node in app.json")
+			}
+		}
+	}
 	app.URL = "/apps/" + app.ID + "/"
 	if app.Icon != "" {
 		app.Icon = app.URL + strings.TrimPrefix(path.Clean("/"+app.Icon), "/")
@@ -285,43 +304,53 @@ func readApp(dir string) (AppInfo, error) {
 }
 
 // placeApp adds what an app's graph declares: its clients (named
-// <app>.<name>) and nodes. They are what an app may connect at all: services
+// <app>.manifest.<name>) and nodes. They are what an app may connect at all: services
 // it reaches, never a program it starts here, and every call through the
 // gates (no zone of their own); what they discover waits in the outbox, as
 // the app asks for it, and in the inbox.
-func (s *shell) placeApp(app AppInfo) error {
-	if app.Graph == nil {
-		return nil
+func (s *shell) placeApp(app AppInfo) error         { return s.updateGraph(app, true) }
+func (s *shell) validateAppGraph(app AppInfo) error { return s.updateGraph(app, false) }
+
+func (s *shell) updateGraph(app AppInfo, live bool) error {
+	clients := map[string]*graph.Client{}
+	nodes := map[string]*graph.Node{}
+	if app.Graph != nil {
+		for name, original := range app.Graph.Clients {
+			if original == nil || name == "" || original.RunsHere() {
+				return fmt.Errorf("invalid app service %q", name)
+			}
+			c := *original
+			c.Name, c.Literal, c.Zone = app.ID+".manifest."+name, true, ""
+			c.CanSend = func() bool { return s.activeApp(app.ID) }
+			clients[c.Name] = &c
+		}
+		for name, original := range app.Graph.Nodes {
+			if original == nil {
+				return fmt.Errorf("missing app node %q", name)
+			}
+			n := *original
+			n.Zone = ""
+			if n.Behind != nil && n.Behind.Client != "" {
+				b := *n.Behind
+				b.Client = app.ID + ".manifest." + b.Client
+				n.Behind = &b
+			}
+			nodes[name] = &n
+		}
 	}
-	g := s.g
-	for name, c := range app.Graph.Clients {
-		if c.RunsHere() {
-			return fmt.Errorf("its client %s would start a program here: an app's clients are services it reaches", name)
-		}
-		c.Name, c.Literal, c.Zone = app.ID+"."+name, true, ""
-		if err := g.PutClient(c); err != nil {
-			return err
-		}
+	group := "app:" + app.ID
+	if !live {
+		return s.g.ValidateReplacement(group, clients, nodes)
 	}
-	names := make([]string, 0, len(app.Graph.Nodes))
-	for n := range app.Graph.Nodes {
-		names = append(names, n)
+	if err := s.g.Replace(group, clients, nodes); err != nil {
+		return err
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		n := app.Graph.Nodes[name]
-		n.Zone = ""
-		if n.Behind != nil && n.Behind.Client != "" {
-			n.Behind.Client = app.ID + "." + n.Behind.Client
+	for name, n := range nodes {
+		if n.Behind != nil && len(n.Behind.Discover) > 0 {
+			if placed := s.g.Node(name); placed != nil {
+				startDiscovery(s.srv, s.g, placed, app.ID, app.Name+" (its app.json)", "", false)
+			}
 		}
-		placed, err := g.PutNode(name, n, "app:"+app.ID)
-		if err != nil {
-			return err
-		}
-		if placed.Behind == nil || len(placed.Behind.Discover) == 0 {
-			continue
-		}
-		startDiscovery(s.srv, g, placed, app.ID, app.Name+" (its app.json)", "", false)
 	}
 	return nil
 }
@@ -329,7 +358,8 @@ func (s *shell) placeApp(app AppInfo) error {
 // Install copies an app's folder into the data folder, in place of the same
 // app installed before, and keeps it as a revision (revisions.go): what was
 // there before stays in its history. An app's own folder installs as it is.
-func Install(data, src string) (AppInfo, error) {
+func Install(data, src string) (AppInfo, error) { return installChecked(data, src, nil, nil) }
+func installChecked(data, src string, origin *source, check func(AppInfo) error) (AppInfo, error) {
 	app, err := readApp(src)
 	if err != nil {
 		return app, err
@@ -340,6 +370,34 @@ func Install(data, src string) (AppInfo, error) {
 	}
 	revMu.Lock()
 	defer revMu.Unlock()
+	if err := recoverUpdate(data, app.ID); err != nil {
+		return app, err
+	}
+	if err := replaceable(data, app.ID, origin); err != nil {
+		return app, err
+	}
+	if origin != nil && origin.ID != "" && origin.ID != app.ID {
+		return app, errors.New("package identity differs from the listing")
+	}
+	m := metaOf(data, app.ID)
+	if m.Maker {
+		previous := m.LockedVersion
+		if previous == "" {
+			have, e := readApp(dest)
+			if e != nil {
+				return app, e
+			}
+			previous = have.Version
+		}
+		if !newer(app.Version, previous) {
+			return app, errMakerLocked
+		}
+	}
+	if check != nil {
+		if err := check(app); err != nil {
+			return app, err
+		}
+	}
 	if same(src, dest) {
 		if _, err := commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version)); err != nil {
 			return app, err
@@ -351,19 +409,29 @@ func Install(data, src string) (AppInfo, error) {
 			return app, err
 		}
 	}
-	tmp := dest + ".installing"
-	_ = os.RemoveAll(tmp)
+	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".installing-")
+	if err != nil {
+		return app, err
+	}
 	if err := copyTree(src, tmp); err != nil {
 		_ = os.RemoveAll(tmp)
 		return app, err
 	}
-	if err := swapIn(tmp, dest); err != nil {
-		return app, err
+	defer func() { _ = os.RemoveAll(tmp) }()
+	stage, err := readApp(tmp)
+	if err != nil || stage.manifestSum != app.manifestSum {
+		return app, errors.New("the app changed while it was being installed")
 	}
-	if _, err = commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version)); err != nil {
-		return app, err
-	}
-	return app, sealAsMade(data, app)
+	err = replaceAll(data, app.ID, []string{tmp}, func() error {
+		if _, e := commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version)); e != nil {
+			return e
+		}
+		if e := sealAsMade(data, app); e != nil {
+			return e
+		}
+		return setMeta(data, app.ID, func(m *appMeta) { m.Source = origin })
+	})
+	return app, err
 }
 
 // same says whether two paths are one folder.
@@ -418,8 +486,8 @@ func installFrom(data, shipped string) ([]AppInfo, error) {
 		if !e.IsDir() || err != nil {
 			continue
 		}
-		if have, err := readApp(filepath.Join(data, "apps", app.ID)); err == nil && (have.Version == app.Version || metaOf(data, app.ID).Source != nil) {
-			continue // as shipped, or one from elsewhere, which only what comes after it there replaces
+		if have, err := readApp(filepath.Join(data, "apps", app.ID)); err == nil && (!newer(app.Version, have.Version) || metaOf(data, app.ID).Locked || metaOf(data, app.ID).Source != nil) {
+			continue // as shipped or newer, locked, or from elsewhere: only what comes after it there replaces it
 		}
 		if app, err = Install(data, src); err != nil {
 			return done, err
@@ -509,30 +577,34 @@ func (s *shell) folder(app, name string, make bool) (string, error) {
 	if !folderName.MatchString(name) || name == "." || name == ".." {
 		return "", errors.New("a folder is named by one plain name")
 	}
-	dir := filepath.Join(s.data, "folders", app, name)
-	if make {
-		return dir, os.MkdirAll(dir, 0o700)
-	}
-	if _, err := os.Stat(dir); err != nil {
-		return "", err
+	dir := s.data
+	for _, component := range []string{"folders", app, name} {
+		dir = filepath.Join(dir, component)
+		if make {
+			if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+				return "", err
+			}
+		}
+		st, err := os.Lstat(dir)
+		if err != nil {
+			return "", err
+		}
+		if !st.IsDir() {
+			return "", fs.ErrPermission
+		}
 	}
 	return dir, nil
 }
 
-// inside is a path below dir, never outside it.
-func inside(dir, rel string) (string, error) {
-	clean := path.Clean("/" + strings.ReplaceAll(rel, `\`, "/"))
-	p := filepath.Join(dir, filepath.FromSlash(clean))
-	if p != dir && !strings.HasPrefix(p, dir+string(filepath.Separator)) {
-		return "", errors.New("outside the folder")
+func folderPath(r *http.Request) string {
+	p := strings.ReplaceAll(r.URL.Query().Get("path"), "\\", "/")
+	if p == "" {
+		return "."
 	}
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		base, _ := filepath.EvalSymlinks(dir)
-		if real != base && !strings.HasPrefix(real, base+string(filepath.Separator)) {
-			return "", errors.New("outside the folder")
-		}
+	if !fs.ValidPath(p) || !filepath.IsLocal(filepath.FromSlash(p)) {
+		return ""
 	}
-	return p, nil
+	return filepath.FromSlash(p)
 }
 
 // ------------------------------------------------------------ routes ---
@@ -550,6 +622,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	files := http.FileServer(http.FS(page))
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 		files.ServeHTTP(w, r)
 	})
 	// The shell's page shares /shell/ with its API, which an app's origin is
@@ -560,6 +633,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 		http.StripPrefix("/shell", files).ServeHTTP(w, r)
 	})
 	mux.HandleFunc("GET /apps/{id}/", func(w http.ResponseWriter, r *http.Request) {
@@ -569,21 +643,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-cache")
-		if s.changed(id, servedPath(r.URL.Path, id)) {
-			refuseChanged(w, r)
-			return
-		}
-		if app, ok := s.installed(id); ok && sandboxed(app, r.URL.Path) {
-			h := w.Header()
-			fa := "'self'"
-			if home, _ := r.Context().Value(framerKey{}).(string); home != "" {
-				fa += " " + home // a device's home, which frames it as this computer's page does
-			}
-			h.Set("Content-Security-Policy", "sandbox allow-scripts allow-pointer-lock; frame-ancestors "+fa)
-			h.Set("Access-Control-Allow-Origin", "*") // its pages' origin is opaque: what they load is read across origins
-			h.Set("Cross-Origin-Resource-Policy", "cross-origin")
-		}
-		http.StripPrefix("/apps/"+id, http.FileServer(http.Dir(filepath.Join(s.data, "apps", id)))).ServeHTTP(w, r)
+		s.serveAppFile(w, r, id)
 	})
 	mux.HandleFunc("GET /apps/{id}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/apps/"+r.PathValue("id")+"/", http.StatusFound)
@@ -616,6 +676,9 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			}
 			origin := s.appOrigin(app.ID)
 			app.Graph = nil
+			for i := range app.HTTPS {
+				app.HTTPS[i].URL = displayAddress(app.HTTPS[i].URL)
+			}
 			if app.Icon != "" {
 				app.Icon = origin + app.Icon
 			}
@@ -623,7 +686,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			if who == "" {
 				app.URL += "#token=" + s.appToken(app.ID)
 			}
-			v := appView{AppInfo: app, appMeta: meta[app.ID], Changed: who == "" && meta[app.ID].Locked && s.changed(app.ID, "")}
+			v := appView{AppInfo: app, appMeta: meta[app.ID], Changed: who == "" && s.changed(app.ID, "")}
 			if st, ok := status[app.ID]; ok {
 				v.Status = &st
 			}
@@ -681,7 +744,9 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /shell/folders/{app}/{folder}", s.guard(forApp("app", s.writeFolder)))
 	mux.HandleFunc("DELETE /shell/folders/{app}/{folder}", s.guard(forApp("app", func(w http.ResponseWriter, r *http.Request) {
 		app, name := r.PathValue("app"), r.PathValue("folder")
-		if s.turns.busy(app, name) {
+		s.turns.mu.Lock()
+		defer s.turns.mu.Unlock()
+		if s.turns.busyLocked(app, name) {
 			writeJSON(w, 409, map[string]any{"error": "a turn still works there"})
 			return
 		}
@@ -694,6 +759,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
+		s.storage.changed(app)
 		w.WriteHeader(204)
 	})))
 	mux.HandleFunc("POST /shell/held/{id}/settle", s.guard(func(w http.ResponseWriter, r *http.Request) {
@@ -712,12 +778,15 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		writeJSON(w, 200, it)
 	}))
 	mux.HandleFunc("GET /shell/apps/{id}/https", s.guard(forApp("id", func(w http.ResponseWriter, r *http.Request) {
-		app, ok := s.installed(r.PathValue("id"))
+		app, ok := s.verifiedApp(r.PathValue("id"))
 		if !ok {
 			writeJSON(w, 404, map[string]any{"error": "no such app"})
 			return
 		}
 		grants := app.HTTPS
+		for i := range grants {
+			grants[i].URL = displayAddress(grants[i].URL)
+		}
 		if grants == nil {
 			grants = []Grant{}
 		}
@@ -725,6 +794,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	})))
 	mux.HandleFunc("GET /shell/apps/{id}/https/{name}", s.guard(forApp("id", s.reach)))
 	mux.HandleFunc("POST /shell/apps/{id}/https/{name}", s.guard(forApp("id", s.reach)))
+	mux.HandleFunc("POST /shell/launch", s.launch)
 	s.registryRoutes(mux)
 	s.turns.Routes(mux)
 }
@@ -741,7 +811,7 @@ func (s *shell) reach(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Webapps-Shell", "refused")
 		writeJSON(w, code, map[string]any{"error": why})
 	}
-	app, ok := s.installed(r.PathValue("id"))
+	app, ok := s.verifiedApp(r.PathValue("id"))
 	if !ok {
 		refuse(404, "no such app")
 		return
@@ -752,7 +822,7 @@ func (s *shell) reach(w http.ResponseWriter, r *http.Request) {
 			g = &app.HTTPS[i]
 		}
 	}
-	if g == nil || !strings.HasPrefix(g.URL, "https://") {
+	if g == nil || !strings.HasPrefix(g.URL, "https://") || graph.ValidateAddress(g.URL) != nil {
 		refuse(403, "the app has no such address")
 		return
 	}
@@ -785,7 +855,7 @@ func (s *shell) reach(w http.ResponseWriter, r *http.Request) {
 	c := http.Client{Transport: reachTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := c.Do(req)
 	if err != nil {
-		refuse(502, "couldn't reach it: "+err.Error())
+		refuse(502, "couldn't reach the service")
 		return
 	}
 	defer func() { _ = res.Body.Close() }()
@@ -795,8 +865,13 @@ func (s *shell) reach(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	raw, err := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
+	if err != nil || len(raw) > 8<<20 {
+		refuse(http.StatusBadGateway, "incomplete or oversized service response")
+		return
+	}
 	w.WriteHeader(res.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(res.Body, 8<<20))
+	_, _ = w.Write(raw)
 }
 
 func (s *shell) readFolder(w http.ResponseWriter, r *http.Request) {
@@ -805,14 +880,18 @@ func (s *shell) readFolder(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"error": "no such folder"})
 		return
 	}
-	p, err := inside(dir, r.URL.Query().Get("path"))
-	if err != nil {
-		writeJSON(w, 403, map[string]any{"error": err.Error()})
+	root, err := confinedRoot(dir)
+	if err == nil {
+		defer func() { _ = root.Close() }()
+	}
+	p := folderPath(r)
+	if err != nil || p == "" {
+		writeJSON(w, 403, map[string]any{"error": "outside the folder"})
 		return
 	}
 	switch r.URL.Query().Get("op") {
 	case "list":
-		entries, err := os.ReadDir(p)
+		entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(p))
 		if err != nil {
 			writeJSON(w, 404, map[string]any{"error": "not there"})
 			return
@@ -823,13 +902,19 @@ func (s *shell) readFolder(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, out)
 	case "read":
-		st, err := os.Stat(p)
-		if err != nil || st.IsDir() {
+		st, err := root.Stat(p)
+		if err != nil || !st.Mode().IsRegular() {
 			writeJSON(w, 404, map[string]any{"error": "not there"})
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		http.ServeFile(w, r, p)
+		file, err := root.Open(p)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer func() { _ = file.Close() }()
+		http.ServeContent(w, r, st.Name(), st.ModTime(), file)
 	default:
 		writeJSON(w, 400, map[string]any{"error": "op is list or read"})
 	}
@@ -841,24 +926,20 @@ func (s *shell) writeFolder(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
-	p, err := inside(dir, r.URL.Query().Get("path"))
-	if err != nil || p == dir {
+	root, err := confinedRoot(dir)
+	if err == nil {
+		defer func() { _ = root.Close() }()
+	}
+	p := folderPath(r)
+	if err != nil || p == "" || p == "." {
 		writeJSON(w, 403, map[string]any{"error": "outside the folder"})
 		return
 	}
 	switch r.URL.Query().Get("op") {
 	case "mkdir":
-		err = os.MkdirAll(p, 0o700)
+		err = root.MkdirAll(p, 0700)
 	case "write":
-		if err = os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
-			var f *os.File
-			if f, err = os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); err == nil { //nolint:gosec // p is inside the app's folder (inside)
-				_, err = io.Copy(f, http.MaxBytesReader(w, r.Body, 512<<20))
-				if cerr := f.Close(); err == nil {
-					err = cerr
-				}
-			}
-		}
+		err = atomicUpload(root, p, http.MaxBytesReader(w, r.Body, 512<<20))
 	default:
 		writeJSON(w, 400, map[string]any{"error": "op is write or mkdir"})
 		return

@@ -70,7 +70,7 @@ func TestMakerKeepsItAsItIs(t *testing.T) {
 	}
 	// What comes after it where it came from: run again as it now is.
 	v2 := map[string]string{"app.json": `{"id":"fixed","name":"Fixed","version":"1.1.0","editable":false}`, "index.html": "<p>fixed 2</p>", "app.js": "go()"}
-	if _, err := Install(e.data, appFolder(t, v2)); err != nil {
+	if _, err := installChecked(e.data, appFolder(t, v2), &src, nil); err != nil {
 		t.Fatal(err)
 	}
 	if st, b := e.page("fixed", ""); st != 200 || b != "<p>fixed 2</p>" {
@@ -97,7 +97,7 @@ func TestMakerKeepsItAsItIs(t *testing.T) {
 		t.Fatalf("one it never had: %d", st)
 	}
 	// Its maker no longer keeps it so: unlocked, and run as it is.
-	if _, err := Install(e.data, appFolder(t, map[string]string{"app.json": `{"id":"fixed","name":"Fixed","version":"2.0.0"}`, "index.html": "<p>open</p>"})); err != nil {
+	if _, err := installChecked(e.data, appFolder(t, map[string]string{"app.json": `{"id":"fixed","name":"Fixed","version":"2.0.0"}`, "index.html": "<p>open</p>"}), &src, nil); err != nil {
 		t.Fatal(err)
 	}
 	if m := metaOf(e.data, "fixed"); m.Locked || m.Maker {
@@ -113,7 +113,7 @@ func TestMakerKeepsItAsItIs(t *testing.T) {
 }
 
 // The person's lock seals the app as it is, and unlocking it lets it run as
-// it is then; one locked before seals were kept is sealed as it is.
+// it is then. A missing seal requires explicit recovery.
 func TestLockSeals(t *testing.T) {
 	e := newShell(t)
 	if res, _ := e.do("PUT", "/shell/apps/demo/lock", `{"locked":true}`, nil); res.StatusCode != 200 {
@@ -132,8 +132,8 @@ func TestLockSeals(t *testing.T) {
 	if err := setMeta(e.data, "demo", func(m *appMeta) { m.Locked = true }); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := e.page("demo", ""); st != 200 {
-		t.Fatalf("locked before seals: %d", st)
+	if st, _ := e.page("demo", ""); st != 409 {
+		t.Fatalf("missing seal trusted: %d", st)
 	}
 	e.touch("demo", "index.html", "<p>again</p>")
 	if st, _ := e.page("demo", ""); st != 409 {

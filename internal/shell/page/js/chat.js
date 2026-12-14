@@ -33,37 +33,18 @@ function withCode(sentence, code) {
     const [before = "", after = ""] = sentence.split("{code}");
     return [before, h("code", { text: code }), after];
 }
-/** A tool's name as the person reads it: an MCP server's tool without Claude Code's mcp__<server>__ before it. */
-function toolName(tool) {
-    if (!tool.startsWith("mcp__"))
-        return tool;
-    const rest = tool.slice(5);
-    const at = rest.indexOf("__");
-    return at < 0 ? rest : rest.slice(at + 2);
-}
-/** What a tool would do, as the person reads it: a command, a file, or its input. */
-function detailOf(input) {
-    if (isRecord(input)) {
-        for (const key of ["command", "file_path", "path", "url", "query"]) {
-            if (typeof input[key] === "string")
-                return input[key];
-        }
-    }
-    const all = JSON.stringify(input, null, 2) ?? "";
-    return all.length > 1200 ? all.slice(0, 1200) + "…" : all;
-}
 /** How a turn's done event says it ended. */
 function endOf(d) {
     return { ok: Boolean(d.ok), cancelled: Boolean(d.cancelled), text: text(d.text), error: text(d.error), session: text(d.session), revision: text(d.revision) };
 }
 /** A turn's stream from after its event `after`, to attach to it again. */
 function reattach(turn, after) {
-    return (signal, onEvent) => stream(`/shell/turns?turn=${encodeURIComponent(turn)}&after=${encodeURIComponent(after)}`, { signal, onEvent });
+    return (onEvent) => stream(`/shell/turns?turn=${encodeURIComponent(turn)}&after=${encodeURIComponent(after)}`, { onEvent });
 }
 // -------------------------------------------------------- conversation ---
 export class Conversation {
     state;
-    controller = null; // aborts the open stream
+    answering = new Set();
     busy = false;
     els;
     o;
@@ -122,10 +103,13 @@ export class Conversation {
         const r = this.state.running;
         if (r && r.turn) {
             void this.follow(reattach(r.turn, r.lastId || "0"));
+            for (const reply of r.replies ?? [])
+                void this.deliver(r, reply);
+            if (r.stopping)
+                void this.sendStop(r);
         }
         else if (r) {
-            this.state.running = null;
-            this.save();
+            this.finish({ ok: false, error: w("notStarted") });
         }
     }
     /** It came on screen: the agents looked at again when a while has passed, and the times aged. */
@@ -246,25 +230,76 @@ export class Conversation {
     }
     /** The agent's permission question, answered here: Allow or Deny. */
     askCard(a) {
-        const title = h("p", { class: "ask-title", text: w("wantsToUse", nameOf(a.runtime)).replace("{tool}", toolName(a.tool)) });
+        const title = h("p", { class: "ask-title", text: w("wantsToUse", nameOf(a.runtime)).replace("{tool}", () => a.tool) });
         title.id = `ask-${this.o.key}-${a.id}`;
-        const detail = detailOf(a.input);
-        return h("div", { class: "ask-card", role: "group", "aria-labelledby": title.id }, title, detail ? h("pre", { class: "ask-detail", text: detail }) : null, h("div", { class: "ask-actions" }, h("button", { type: "button", class: "button primary", text: w("allow"), onclick: () => void this.answerAsk(a, true) }), h("button", { type: "button", class: "button", text: w("deny"), onclick: () => void this.answerAsk(a, false) })));
+        // The server redacts secrets and retains the original. Review the entire remaining input.
+        const detail = JSON.stringify(a.input, null, 2);
+        const disabled = this.answering.has(a.id);
+        return h("div", { class: "ask-card", role: "group", "aria-labelledby": title.id }, title, detail ? h("pre", { class: "ask-detail", text: detail }) : null, h("div", { class: "ask-actions" }, h("button", { type: "button", disabled, class: "button primary", text: w("allow"), onclick: () => void this.answerAsk(a, true) }), h("button", { type: "button", disabled, class: "button", text: w("deny"), onclick: () => void this.answerAsk(a, false) })));
     }
     async answerAsk(a, allow) {
-        const result = allow ? { behavior: "allow", updatedInput: isRecord(a.input) ? a.input : {} } : { behavior: "deny", message: "The person said no." };
-        this.state.asks = this.state.asks.filter((x) => x.id !== a.id);
+        if (this.answering.has(a.id))
+            return;
+        this.answering.add(a.id);
+        this.renderMessages();
+        const result = allow ? { behavior: "allow" } : { behavior: "deny", message: "The person said no." };
         try {
             await api("/shell/turns/answer", { method: "POST", body: { id: a.id, result } });
-            this.add("note", w(allow ? "allowed" : "denied", toolName(a.tool)), { runtime: a.runtime });
+            this.state.asks = this.state.asks.filter((x) => x.id !== a.id);
+            this.add("note", w(allow ? "allowed" : "denied", a.tool), { runtime: a.runtime });
         }
         catch (err) {
-            // The run ended, or the question was answered already: nothing waits on it.
             if (errorStatus(err) !== 404)
                 this.add("error", errorMessage(err), { runtime: a.runtime });
             else
-                this.renderMessages();
+                this.state.asks = this.state.asks.filter((x) => x.id !== a.id);
         }
+        finally {
+            this.answering.delete(a.id);
+            this.renderMessages();
+            this.save();
+        }
+    }
+    /** Keep one answer per call across disconnects. Never repeat a handler's side effects. */
+    async answerPage(running, id, name, args) {
+        const replies = running.replies ??= [];
+        if (replies.some((r) => r.id === id))
+            return;
+        const reply = { id, error: "The page reloaded while handling this call." };
+        replies.push(reply);
+        this.save();
+        try {
+            const fn = this.o.functions?.find((f) => f.name === name);
+            if (!fn)
+                throw new Error("This window has no function " + name);
+            reply.result = await fn.run(args);
+            delete reply.error;
+        }
+        catch (err) {
+            reply.error = errorMessage(err);
+        }
+        this.save();
+        await this.deliver(running, reply);
+    }
+    async deliver(running, reply) {
+        let delay = 500;
+        while (this.state.running === running && !this.o.isStopped()) {
+            try {
+                await api("/shell/turns/answer", { method: "POST", body: reply });
+                break;
+            }
+            catch (err) {
+                if (errorStatus(err) === 404)
+                    break; // already answered or the call ended
+                if (errorStatus(err) > 0 && errorStatus(err) < 500 && errorStatus(err) !== 429) {
+                    this.add("error", errorMessage(err));
+                    return;
+                }
+                await new Promise((resolve) => setTimeout(resolve, delay));
+                delay = Math.min(delay * 2, 10000);
+            }
+        }
+        running.replies = (running.replies ?? []).filter((r) => r !== reply);
         this.save();
     }
     status(msg) {
@@ -277,6 +312,7 @@ export class Conversation {
         const blocked = Boolean(this.o.blocked?.()) || (runtimes.length > 0 && !ready(cur));
         send.hidden = this.busy;
         stop.hidden = !this.busy;
+        stop.disabled = Boolean(this.state.running?.stopping);
         send.disabled = blocked || !input.value.trim();
         input.disabled = Boolean(this.o.blocked?.());
         input.placeholder = runtimes.length > 0 && !ready(cur) ? w("pickReady") : w("askAgent", nameOf(this.state.runtime));
@@ -309,7 +345,7 @@ export class Conversation {
             body.functions = this.o.functions.map(({ name, description, input }) => ({ name, description, input }));
         this.state.running = { turn: "", lastId: "", runtime };
         this.save();
-        await this.follow((signal, onEvent) => stream("/shell/turns", { body, signal, onEvent }));
+        await this.follow((onEvent) => stream("/shell/turns", { body, onEvent }));
     }
     /** Reads one turn's stream until its done event, attaching again if it drops. */
     async follow(open) {
@@ -326,7 +362,10 @@ export class Conversation {
             switch (ev.event) {
                 case "turn":
                     running.turn = text(d.turn) || running.turn;
-                    this.status(w("working"));
+                    if (running.stopping)
+                        void this.sendStop(running);
+                    else
+                        this.status(w("working"));
                     break;
                 case "session": {
                     const session = text(d.session);
@@ -356,11 +395,7 @@ export class Conversation {
                         this.renderMessages();
                     }
                     else if (id) {
-                        const fn = this.o.functions?.find((f) => f.name === d.name);
-                        const answer = fn
-                            ? fn.run(args).then((result) => ({ id, result }), (err) => ({ id, error: errorMessage(err) }))
-                            : Promise.resolve({ id, error: "This window has no function " + text(d.name) });
-                        void answer.then((body) => api("/shell/turns/answer", { method: "POST", body })).catch(() => { });
+                        void this.answerPage(running, id, text(d.name), args);
                     }
                     break;
                 }
@@ -374,14 +409,10 @@ export class Conversation {
         let attempts = 0;
         let current = open;
         while (!finished) {
-            const ctl = new AbortController();
-            this.controller = ctl;
             try {
-                await current(ctl.signal, onEvent);
+                await current(onEvent);
             }
             catch (err) {
-                if (ctl.signal.aborted)
-                    break;
                 const known = Boolean(this.state.running?.turn);
                 const code = errorStatus(err);
                 // The shell refused the turn, or no longer keeps it: nothing to attach to.
@@ -397,7 +428,6 @@ export class Conversation {
             const turn = this.state.running?.turn;
             if (!turn || attempts >= 4) {
                 finished = true;
-                // With no turn yet, the shell never had it: nothing started, and the person sends it again.
                 this.finish({ ok: false, error: w(turn ? "lostConnection" : "notStarted") });
                 break;
             }
@@ -406,9 +436,8 @@ export class Conversation {
             await new Promise((resolve) => setTimeout(resolve, 600 * attempts));
             current = reattach(turn, this.state.running?.lastId || "0");
         }
-        this.controller = null;
         if (!finished && !this.o.isStopped()) {
-            this.finish({ ok: false, cancelled: true });
+            this.finish({ ok: false, error: w("lostConnection") });
         }
     }
     finish(d) {
@@ -428,30 +457,30 @@ export class Conversation {
         this.o.onDone?.(d);
     }
     async stop() {
-        if (!this.busy)
+        const running = this.state.running;
+        if (!this.busy || !running || running.stopping)
             return;
-        const turn = this.state.running?.turn;
-        const button = this.els.stop;
+        // Kept turns survive reader disconnect. Queue Stop until the stream gives us its ID.
+        running.stopping = true;
+        this.save();
         this.status(w("stopping"));
-        button.disabled = true;
+        this.updateComposer();
+        if (running.turn)
+            await this.sendStop(running);
+    }
+    async sendStop(running) {
         try {
-            if (turn)
-                await api("/shell/turns/stop", { method: "POST", body: { turn } });
-            else
-                this.controller?.abort();
+            await api("/shell/turns/stop", { method: "POST", body: { turn: running.turn } });
+            // Only the turn's done event confirms cancellation.
         }
         catch (err) {
+            if (this.state.running !== running)
+                return;
+            running.stopping = false;
+            this.save();
+            this.updateComposer();
             this.status(w("cantStop") + errorMessage(err));
         }
-        finally {
-            button.disabled = false;
-        }
-        // The turn's own done event ends it; if none comes, stop reading.
-        const pending = this.state.running;
-        setTimeout(() => {
-            if (this.busy && this.state.running === pending)
-                this.controller?.abort();
-        }, 8000);
     }
     autosize() {
         const input = this.els.input;

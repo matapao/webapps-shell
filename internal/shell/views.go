@@ -90,8 +90,8 @@ func (s *shell) viewRoutes(mux *http.ServeMux) {
 // still show (may).
 func (s *shell) listViews(w http.ResponseWriter, device string, may func(view string) bool) {
 	s.vmu.Lock()
-	defer s.vmu.Unlock()
 	vs, err := s.viewsLocked()
+	s.vmu.Unlock()
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
@@ -126,68 +126,92 @@ func (s *shell) saveView(w http.ResponseWriter, r *http.Request, device string, 
 		writeJSON(w, 404, map[string]any{"error": "no such app"})
 		return
 	}
-	s.vmu.Lock()
-	defer s.vmu.Unlock()
-	vs, err := s.viewsLocked()
-	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
-		return
-	}
 	v := savedView{ID: randID(), Name: name, View: body.View, Device: device}
-	found := false
-	for i := range vs {
-		if vs[i].Device == device && strings.EqualFold(vs[i].Name, name) {
-			v.ID = vs[i].ID
-			vs[i], found = v, true
+	if err := s.keepView(&v); err != nil {
+		if errors.Is(err, errNotFound) {
+			http.NotFound(w, r)
+			return
 		}
-	}
-	if !found {
-		vs = append(vs, v)
-	}
-	b, _ := json.Marshal(vs)
-	if err := writeAtomic(s.viewsFile(), b); err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
 	writeJSON(w, 200, v)
 }
 
-// removeView removes device's view id ("" this computer's).
-func (s *shell) removeView(w http.ResponseWriter, id, device string) {
-	s.vmu.Lock()
+// Acquire vmu while the device still exists. Forgetting it will then
+// remove this last save too. No connection writes run under either lock.
+func (s *shell) keepView(v *savedView) error {
+	if v.Device != "" {
+		rm := s.remote
+		rm.mu.Lock()
+		d := rm.devices[v.Device]
+		if d == nil || !d.Approved || gone(d) || !seesView(d, v.View) {
+			rm.mu.Unlock()
+			return errNotFound
+		}
+		s.vmu.Lock()
+		rm.mu.Unlock()
+	} else {
+		s.vmu.Lock()
+	}
 	defer s.vmu.Unlock()
 	vs, err := s.viewsLocked()
 	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
-		return
+		return err
 	}
-	kept := vs[:0]
-	for _, v := range vs {
-		if v.ID != id || v.Device != device {
-			kept = append(kept, v)
+	found := false
+	for i := range vs {
+		if vs[i].Device == v.Device && strings.EqualFold(vs[i].Name, v.Name) {
+			v.ID = vs[i].ID
+			vs[i], found = *v, true
 		}
 	}
-	if len(kept) == len(vs) {
+	if !found {
+		vs = append(vs, *v)
+	}
+	b, _ := json.Marshal(vs)
+	return writeAtomic(s.viewsFile(), b)
+}
+
+// removeView removes device's view id ("" this computer's).
+func (s *shell) removeView(w http.ResponseWriter, id, device string) {
+	if id == "" {
 		writeJSON(w, 404, map[string]any{"error": "no such view"})
 		return
 	}
-	b, _ := json.Marshal(kept)
-	if err := writeAtomic(s.viewsFile(), b); err != nil {
+	err := s.deleteViews(device, id)
+	switch {
+	case errors.Is(err, errNotFound):
+		writeJSON(w, 404, map[string]any{"error": "no such view"})
+	case err != nil:
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
-		return
+	default:
+		w.WriteHeader(204)
 	}
-	w.WriteHeader(204)
 }
 
-// dropViews removes a forgotten device's views.
+// A forgotten device leaves no views. Repeated cleanup is harmless.
 func (s *shell) dropViews(device string) error {
+	if device == "" {
+		return errNotFound
+	}
+	return s.deleteViews(device, "")
+}
+
+func (s *shell) deleteViews(device, id string) error {
 	s.vmu.Lock()
 	defer s.vmu.Unlock()
 	vs, err := s.viewsLocked()
 	if err != nil {
 		return err
 	}
-	kept := slices.DeleteFunc(vs, func(v savedView) bool { return v.Device == device })
+	kept := slices.DeleteFunc(vs, func(v savedView) bool { return v.Device == device && (id == "" || v.ID == id) })
+	if len(kept) == len(vs) {
+		if id == "" {
+			return nil
+		}
+		return errNotFound
+	}
 	b, _ := json.Marshal(kept)
 	return writeAtomic(s.viewsFile(), b)
 }

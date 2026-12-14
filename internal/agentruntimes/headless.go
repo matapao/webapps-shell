@@ -121,7 +121,14 @@ func (h Headless) args(files string) ([]string, error) {
 
 // Run runs the runtime to its end, telling what it does as it goes.
 func (h Headless) Run(ctx context.Context) Result {
-	rt, _ := ForTurn(h.Runtime)
+	return h.run(ctx, 64<<20)
+}
+
+func (h Headless) run(ctx context.Context, maxEvent int) Result {
+	rt, ok := ForTurn(h.Runtime)
+	if !ok {
+		return Result{Err: "unknown agent runtime"}
+	}
 	prog, err := rt.Locate()
 	if err != nil {
 		return Result{Err: err.Error()}
@@ -141,12 +148,17 @@ func (h Headless) Run(ctx context.Context) Result {
 	if err != nil {
 		return Result{Err: err.Error()}
 	}
-	cmd, err := Command(ctx, h.Dir, prog, argv...)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd, err := Command(runCtx, h.Dir, prog, argv...)
 	if err != nil {
 		return Result{Err: rt.Name + ": " + err.Error()}
 	}
 	cmd.Stdin = strings.NewReader(prompt)
 	cmd.Env = os.Environ()
+	if !h.Own {
+		cmd.Env = appEnvironment(cmd.Env, h.Runtime)
+	}
 	var stderr strings.Builder
 	cmd.Stderr = &limited{&stderr, 8000}
 	out, err := cmd.StdoutPipe()
@@ -159,13 +171,22 @@ func (h Headless) Run(ctx context.Context) Result {
 	var end Result
 	var last string
 	sc := bufio.NewScanner(out)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	sc.Buffer(make([]byte, min(1<<20, maxEvent)), maxEvent)
+	var malformed bool
 	for sc.Scan() {
 		var ev map[string]any
 		if json.Unmarshal(sc.Bytes(), &ev) != nil {
+			if strings.HasPrefix(strings.TrimSpace(sc.Text()), "{") {
+				malformed = true
+			}
 			continue
 		}
 		h.readEvent(ev, &end, &last)
+	}
+	scanErr := sc.Err()
+	if scanErr != nil {
+		cancel()
+		_ = out.Close()
 	}
 	werr := Ended(cmd, cmd.Wait())
 	switch {
@@ -173,7 +194,14 @@ func (h Headless) Run(ctx context.Context) Result {
 		return Result{Text: last, Err: "Stopped"}
 	case ctx.Err() != nil:
 		return Result{Text: last, Err: rt.Name + " didn't end in time"}
-	case end.OK || end.Err != "":
+	case scanErr != nil:
+		return Result{Text: last, Err: rt.Name + ": incomplete output: " + scanErr.Error()}
+	case malformed:
+		return Result{Text: last, Err: rt.Name + ": invalid output event"}
+	case end.Err != "" || end.OK && werr == nil:
+		if end.Err != "" {
+			end.OK = false
+		}
 		if end.Text == "" {
 			end.Text = last
 		}
@@ -181,7 +209,7 @@ func (h Headless) Run(ctx context.Context) Result {
 	case werr != nil:
 		return Result{Text: last, Err: fmt.Sprintf("%s: %v: %s", rt.Name, werr, clip(strings.TrimSpace(stderr.String()), 600))}
 	}
-	return Result{OK: true, Text: last}
+	return Result{Err: rt.Name + ": no completion event", Text: last}
 }
 
 // readEvent reads one line of a runtime's JSON events.
@@ -216,6 +244,9 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 		case "turn.failed":
 			e, _ := ev["error"].(map[string]any)
 			end.Err = str(e, "message")
+			if end.Err == "" {
+				end.Err = "turn failed"
+			}
 		case "error":
 			if end.Err == "" {
 				end.Err = str(ev, "message")
@@ -249,6 +280,9 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 			end.Err = text
 			if end.Err == "" {
 				end.Err = str(ev, "subtype")
+			}
+			if end.Err == "" {
+				end.Err = "turn failed"
 			}
 			return
 		}
@@ -286,4 +320,28 @@ func firstLine(s string) string {
 		return s[:i]
 	}
 	return s
+}
+
+// An app's runtime uses its login and operating system settings. Credentials
+// for unrelated services in the parent's environment do not go with it.
+func appEnvironment(env []string, runtime string) []string {
+	out := make([]string, 0, len(env))
+	for _, line := range env {
+		key, _, _ := strings.Cut(line, "=")
+		switch strings.ToUpper(key) {
+		case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR":
+		case "CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY":
+			if runtime != "codex" {
+				continue
+			}
+		case "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN":
+			if runtime != "claude-code" {
+				continue
+			}
+		default:
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
 }

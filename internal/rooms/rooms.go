@@ -36,8 +36,8 @@ const (
 // Protocol is the WebSocket subprotocol a page's socket asks for.
 const Protocol = "webapps.rooms.v1"
 
-// Times, and what keeps a room flowing: no caps on a message's size, a socket's
-// rate, rooms or places, as an app's own pages are trusted with their rooms.
+// Public pages share the same manager as local apps. Bound both individual
+// messages and retained data, including disconnected members and tickets.
 const (
 	defaultGrace = 90 * time.Second
 	leaderGrace  = 2500 * time.Millisecond // a leader away this long hands on
@@ -52,22 +52,39 @@ const (
 	writeWait    = 10 * time.Second // a reader that stopped reading goes
 	codeLetters  = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 	codeLen      = 5
+
+	maxFrame                     = 5 << 20
+	maxText                      = 128 << 10
+	maxState                     = 8 << 10
+	maxMeta                      = 4 << 10
+	maxTickets                   = 128 // per room
+	appClients, totalClients     = 128, 384
+	appMembers, totalMembers     = 512, 2048
+	appRoomLimit, totalRoomLimit = 64, 256
+	maxLifetime                  = 24 * time.Hour
 )
 
 // Manager holds every app's rooms, in memory alone.
 type Manager struct {
-	mu   sync.Mutex
-	apps map[string]*appRooms
-	qr   func(text string) (string, error) // a QR code of text, as a data URL
-	stop chan struct{}
-	once sync.Once
+	mu             sync.Mutex
+	apps           map[string]*appRooms
+	qr             func(text string) (string, error) // a QR code of text, as a data URL
+	stop           chan struct{}
+	once           sync.Once
+	clients        map[*client]struct{}
+	closed         bool
+	rooms, members int
+	flowMu         sync.Mutex // shared byte and rate counters, independent of room state
+	traffic        traffic
 }
 
 type appRooms struct {
-	rooms   map[string]*room
-	codes   map[string]*room
-	wrong   int
-	wrongAt time.Time
+	rooms            map[string]*room
+	codes            map[string]*room
+	wrong            int
+	wrongAt          time.Time
+	clients, members int
+	traffic          traffic
 }
 
 type room struct {
@@ -107,7 +124,7 @@ type ticket struct {
 
 // New is a manager of rooms; qr draws a link's QR code.
 func New(qr func(string) (string, error)) *Manager {
-	m := &Manager{apps: map[string]*appRooms{}, qr: qr, stop: make(chan struct{})}
+	m := &Manager{clients: map[*client]struct{}{}, apps: map[string]*appRooms{}, qr: qr, stop: make(chan struct{})}
 	go m.sweep()
 	return m
 }
@@ -117,11 +134,21 @@ func (m *Manager) Close() {
 	m.once.Do(func() {
 		close(m.stop)
 		m.mu.Lock()
-		defer m.mu.Unlock()
+		m.closed = true
 		for _, a := range m.apps {
 			for _, r := range a.rooms {
 				m.endLocked(r, "stopping")
 			}
+		}
+		var sockets []*websocket.Conn
+		for c := range m.clients {
+			if c.ws != nil {
+				sockets = append(sockets, c.ws)
+			}
+		}
+		m.mu.Unlock()
+		for _, ws := range sockets {
+			_ = ws.CloseNow()
 		}
 	})
 }
@@ -130,19 +157,43 @@ func (m *Manager) Close() {
 // browser has it. A page of another origin than the request's host is
 // refused: the caller has made a page it lets in look like one of the host's.
 func (m *Manager) Serve(w http.ResponseWriter, r *http.Request, app, origin string) {
+	m.mu.Lock()
+	a := m.app(app)
+	if m.closed || len(m.clients) >= totalClients || a.clients >= appClients {
+		m.mu.Unlock()
+		http.Error(w, "room sockets unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	c := &client{m: m, app: app, group: a, origin: origin, out: make(chan frame, queued), done: make(chan struct{}),
+		source: "/apps/" + app + "/rooms"}
+	m.clients[c] = struct{}{}
+	a.clients++
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.clients, c)
+		a.clients--
+		m.mu.Unlock()
+	}()
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{Protocol}})
 	if err != nil {
 		return
 	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = ws.CloseNow()
+		return
+	}
+	c.ws = ws
+	m.mu.Unlock()
 	if ws.Subprotocol() != Protocol {
 		_ = ws.Close(websocket.StatusProtocolError, "subprotocol "+Protocol+" only")
 		return
 	}
-	ws.SetReadLimit(-1) // a message of any size
+	ws.SetReadLimit(maxFrame)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	defer cancel()
-	c := &client{m: m, app: app, origin: origin, ws: ws, out: make(chan frame, queued), done: make(chan struct{}),
-		source: "/apps/" + app + "/rooms"}
 	go c.writer(ctx)
 	code, reason := c.reader(ctx)
 	c.left() // away at once: the close's own handshake may take a while
@@ -168,14 +219,17 @@ type frame struct {
 }
 
 type client struct {
-	m      *Manager
-	app    string
-	origin string
-	source string
-	ws     *websocket.Conn
-	out    chan frame
-	done   chan struct{}
-	gone   sync.Once
+	m        *Manager
+	app      string
+	origin   string
+	source   string
+	ws       *websocket.Conn
+	out      chan frame
+	done     chan struct{}
+	gone     sync.Once
+	group    *appRooms
+	traffic  traffic
+	stopping bool // guarded by flowMu
 
 	// The manager's lock guards these.
 	room  *room
@@ -183,14 +237,68 @@ type client struct {
 	wrong int
 }
 
+// traffic counts both directions, including each copy in a broadcast. A
+// separate limit on queued bytes prevents a slow reader retaining a burst.
+type traffic struct {
+	since                time.Time
+	count, bytes, queued int
+}
+
+func (t *traffic) fits(now time.Time, n, queued int, limit int) bool {
+	if now.Sub(t.since) >= time.Second {
+		t.since, t.count, t.bytes = now, 0, 0
+	}
+	return t.count < 2048*limit && t.bytes+n <= 16<<20*limit && t.queued+queued <= 8<<20*limit
+}
+
+func (c *client) charge(n, queued int) bool {
+	now := time.Now()
+	if !c.traffic.fits(now, n, queued, 1) || !c.group.traffic.fits(now, n, queued, 4) || !c.m.traffic.fits(now, n, queued, 16) {
+		return false
+	}
+	for _, t := range []*traffic{&c.traffic, &c.group.traffic, &c.m.traffic} {
+		t.count++
+		t.bytes += n
+		t.queued += queued
+	}
+	return true
+}
+
+func (c *client) accept(n int) bool {
+	c.m.flowMu.Lock()
+	defer c.m.flowMu.Unlock()
+	return !c.stopping && c.charge(n, 0)
+}
+
+func (c *client) release(n int) {
+	c.m.flowMu.Lock()
+	defer c.m.flowMu.Unlock()
+	c.releaseLocked(n)
+}
+
+func (c *client) releaseLocked(n int) {
+	n = min(n, c.traffic.queued) // end may already have released the whole queue
+	c.traffic.queued -= n
+	c.group.traffic.queued -= n
+	c.m.traffic.queued -= n
+}
+
 // send queues a frame: a reader too slow to take it goes.
 func (c *client) send(f frame) {
-	select {
-	case c.out <- f:
-	case <-c.done:
-	default:
-		go c.end(ClosePolicy, "too slow")
+	c.m.flowMu.Lock()
+	defer c.m.flowMu.Unlock()
+	if c.stopping {
+		return
 	}
+	if len(c.out) < cap(c.out) && c.charge(len(f.b), len(f.b)) {
+		c.out <- f
+		if f.close != 0 {
+			c.stopping = true
+		}
+		return
+	}
+	c.stopping = true
+	go c.end(ClosePolicy, "room traffic limit")
 }
 
 func (c *client) sendEvent(e event.Event) {
@@ -200,18 +308,17 @@ func (c *client) sendEvent(e event.Event) {
 
 // closeAfter closes the socket once what is queued before it is sent.
 func (c *client) closeAfter(code websocket.StatusCode, reason string) {
-	select {
-	case c.out <- frame{close: code, b: []byte(reason)}:
-	case <-c.done:
-	default:
-		go c.end(code, reason)
-	}
+	c.send(frame{close: code, b: []byte(reason)})
 }
 
 // end closes the socket, saying why.
 func (c *client) end(code websocket.StatusCode, reason string) {
 	c.gone.Do(func() {
+		c.m.flowMu.Lock()
+		c.stopping = true
+		c.releaseLocked(c.traffic.queued)
 		close(c.done)
+		c.m.flowMu.Unlock()
 		_ = c.ws.Close(code, reason)
 	})
 }
@@ -223,6 +330,7 @@ func (c *client) writer(ctx context.Context) {
 		var err error
 		select {
 		case f := <-c.out:
+			c.release(len(f.b))
 			if f.close != 0 {
 				c.end(f.close, string(f.b))
 				return
@@ -251,6 +359,12 @@ func (c *client) reader(ctx context.Context) (websocket.StatusCode, string) {
 		typ, msg, err := c.ws.Read(ctx)
 		if err != nil {
 			return CloseNormal, "" // what the peer did wrong, the library has answered
+		}
+		if typ == websocket.MessageText && len(msg) > maxText {
+			return CloseTooBig, "text message too large"
+		}
+		if !c.accept(len(msg)) {
+			return ClosePolicy, "room traffic limit"
 		}
 		if typ == websocket.MessageBinary {
 			if err := c.binary(msg); err != nil {
@@ -326,8 +440,28 @@ type joinData struct {
 
 func (c *client) handle(e event.Event) {
 	m := c.m
+	// Rendering a QR code does not need the manager lock.
+	if e.Type() == TypeQR {
+
+		var d struct{ Text string }
+		_ = json.Unmarshal(e.Data(), &d)
+		if !strings.HasPrefix(d.Text, c.origin+"/") || len(d.Text) > 1024 || m.qr == nil {
+			c.fail(e, "invalid", "a QR code of a link of this app's own")
+			return
+		}
+		png, err := m.qr(d.Text)
+		if err != nil {
+			c.fail(e, "invalid", err.Error())
+			return
+		}
+		c.sendEvent(c.answer(e, TypeQRCode, map[string]string{"text": d.Text, "qr": png}))
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
 	switch e.Type() {
 	case TypeOpen:
 		c.openLocked(e)
@@ -345,6 +479,10 @@ func (c *client) handle(e event.Event) {
 		state, err := jsonData(e)
 		if err != nil {
 			c.fail(e, "invalid", "a state is JSON")
+			return
+		}
+		if len(state) > maxState {
+			c.fail(e, "limit", "member state too large")
 			return
 		}
 		c.me.state = state
@@ -377,19 +515,6 @@ func (c *client) handle(e event.Event) {
 		c.sendEvent(c.answer(e, TypeOK, nil))
 	case TypeTime:
 		c.sendEvent(c.answer(e, TypeTime, map[string]int64{"time": time.Now().UnixMilli()}))
-	case TypeQR:
-		var d struct{ Text string }
-		_ = json.Unmarshal(e.Data(), &d)
-		if !strings.HasPrefix(d.Text, c.origin+"/") || len(d.Text) > 1024 || m.qr == nil {
-			c.fail(e, "invalid", "a QR code of a link of this app's own")
-			return
-		}
-		png, err := m.qr(d.Text)
-		if err != nil {
-			c.fail(e, "invalid", err.Error())
-			return
-		}
-		c.sendEvent(c.answer(e, TypeQRCode, map[string]string{"text": d.Text, "qr": png}))
 	default:
 		c.fail(e, "unknown-type", "no such type: "+e.Type())
 	}
@@ -406,6 +531,11 @@ func (c *client) openLocked(e event.Event) {
 		}
 	}
 	a := c.m.app(c.app)
+	if len(d.Meta) > maxMeta || len(a.rooms) >= appRoomLimit || c.m.rooms >= totalRoomLimit {
+		c.fail(e, "limit", "room or metadata limit reached")
+		return
+	}
+	c.m.rooms++
 	r := &room{id: newID(6), app: c.app, owner: newID(24), invite: newID(24), participants: 8, observers: 4,
 		listed: d.Listed, open: d.Open, meta: d.Meta, grace: defaultGrace, members: map[int]*member{},
 		tickets: map[string]ticket{}, created: time.Now(), empty: time.Now()}
@@ -416,7 +546,7 @@ func (c *client) openLocked(e event.Event) {
 		r.observers = max(0, *d.Observers)
 	}
 	if d.Grace > 0 {
-		r.grace = time.Duration(d.Grace) * time.Second
+		r.grace = time.Duration(min(d.Grace, int(maxLifetime/time.Second))) * time.Second
 	}
 	if d.Code {
 		for {
@@ -511,6 +641,8 @@ func (c *client) joinLocked(e event.Event) {
 				r.empty = time.Time{}
 				if r.leader == me.n {
 					r.leaderAway = time.Time{}
+				} else if r.leader == 0 && !me.observer {
+					r.leader = me.n
 				}
 				c.welcomeLocked(e)
 				c.m.membersLocked(r)
@@ -523,6 +655,10 @@ func (c *client) joinLocked(e event.Event) {
 	rl, ok := role(d.Role)
 	if !ok {
 		c.fail(e, "invalid", "a role is up to 24 of a-z, 0-9 and dashes")
+		return
+	}
+	if a.members >= appMembers || c.m.members >= totalMembers {
+		c.fail(e, "limit", "room membership limit reached")
 		return
 	}
 	name, observer := clean(d.Name, 24), d.Observer
@@ -563,6 +699,8 @@ func (c *client) joinLocked(e event.Event) {
 	}
 	me := &member{n: n, name: name, role: rl, observer: observer, resume: newID(24), c: c}
 	r.members[n] = me
+	a.members++
+	c.m.members++
 	r.empty = time.Time{}
 	c.room, c.me = r, me
 	if r.leader == 0 && !observer {
@@ -688,6 +826,7 @@ func (c *client) sendLocked(e event.Event) {
 	}
 	// As it came, but for its type, its source and who sent it.
 	out := e.Clone()
+	out.SetExtension(extReplyTo, nil)
 	out.SetType(TypeMessage)
 	out.SetSource(c.roomSource() + "/members/" + strconv.Itoa(c.me.n))
 	out.SetExtension(extFrom, c.me.n)
@@ -722,8 +861,7 @@ func (c *client) binary(msg []byte) error {
 	if err != nil {
 		return err
 	}
-	out := make([]byte, len(msg))
-	copy(out, msg)
+	out := msg            // Read gives this frame its own storage
 	out[1] = byte(c.me.n) //nolint:gosec // G115: a member's number is 1 to 253
 	droppable := msg[2]&1 != 0
 	for _, me := range targets {
@@ -764,9 +902,13 @@ func (c *client) linkLocked(e event.Event) {
 		c.fail(e, "invalid", "a role is up to 24 of a-z, 0-9 and dashes")
 		return
 	}
+	if len(r.tickets) >= maxTickets {
+		c.fail(e, "limit", "ticket limit reached")
+		return
+	}
 	life := ticketLife
 	if d.TTL > 0 {
-		life = time.Duration(d.TTL) * time.Second
+		life = time.Duration(min(d.TTL, int(maxLifetime/time.Second))) * time.Second
 	}
 	t := newID(18)
 	until := time.Now().Add(life)
@@ -790,6 +932,10 @@ func (c *client) metaLocked(e event.Event) {
 		}
 	} else if c.me == nil || r.leader != c.me.n {
 		c.fail(e, "forbidden", "the room's opener or leader sets its meta")
+		return
+	}
+	if len(d.Meta) > maxMeta {
+		c.fail(e, "limit", "room metadata too large")
 		return
 	}
 	r.meta = d.Meta
@@ -824,6 +970,8 @@ func (m *Manager) listLocked(app string) []listed {
 // removeLocked takes me out of r, and the lead with it.
 func (m *Manager) removeLocked(r *room, me *member) {
 	delete(r.members, me.n)
+	m.members--
+	m.app(r.app).members--
 	if r.leader == me.n {
 		r.leader, r.leaderAway = 0, time.Time{}
 		m.electLocked(r)
@@ -834,10 +982,10 @@ func (m *Manager) removeLocked(r *room, me *member) {
 	m.membersLocked(r)
 }
 
-// electLocked hands the lead to the lowest-numbered connected participant,
-// or, none connected, the lowest-numbered one.
+// electLocked hands the lead to the lowest-numbered connected participant.
+// With everyone away, the next participant to come online takes the lead.
 func (m *Manager) electLocked(r *room) {
-	best, away := 0, 0
+	best := 0
 	for n, me := range r.members {
 		if me.observer {
 			continue
@@ -845,12 +993,6 @@ func (m *Manager) electLocked(r *room) {
 		if me.c != nil && (best == 0 || n < best) {
 			best = n
 		}
-		if away == 0 || n < away {
-			away = n
-		}
-	}
-	if best == 0 {
-		best = away
 	}
 	if best != r.leader {
 		r.leader, r.leaderAway = best, time.Time{}
@@ -872,6 +1014,9 @@ func (m *Manager) endLocked(r *room, reason string) {
 		}
 	}
 	a := m.app(r.app)
+	m.rooms--
+	m.members -= len(r.members)
+	a.members -= len(r.members)
 	delete(a.rooms, r.id)
 	if r.code != "" && a.codes[r.code] == r {
 		delete(a.codes, r.code)
@@ -891,12 +1036,18 @@ func (m *Manager) sweep() {
 		}
 		m.mu.Lock()
 		now := time.Now()
-		for _, a := range m.apps {
+		for id, a := range m.apps {
+			if a.clients == 0 && len(a.rooms) == 0 && now.Sub(a.wrongAt) > time.Minute && now.Sub(a.traffic.since) > time.Second {
+				delete(m.apps, id)
+				continue
+			}
 			for _, r := range a.rooms {
 				changed := false
 				for _, me := range r.members {
 					if me.c == nil && now.Sub(me.away) > r.grace {
 						delete(r.members, me.n)
+						m.members--
+						m.app(r.app).members--
 						changed = true
 					}
 				}

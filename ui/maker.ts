@@ -40,6 +40,8 @@ interface FileChange {
 }
 
 export interface MakerOptions {
+  /** Devices may manage versions, but never start or resume an agent. */
+  agent: boolean;
   /** The app, as the shell said last. */
   app: () => MakerApp | undefined;
   /** An app's name by its id. */
@@ -84,7 +86,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   const app = (): MakerApp => o.app() ?? { id, name: id, url: "about:blank" };
   const locked = (): boolean => Boolean(app().locked);
   let loads = 0;
-  let tab: Tab = "chat";
+  let tab: Tab = o.agent ? "chat" : "history";
   let selected = ""; // the version whose changes show; "" the newest
   let versions: Revision[] = [];
 
@@ -159,17 +161,18 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   const tabButtons = new Map<Tab, HTMLButtonElement>();
   const panels = new Map<Tab, HTMLElement>();
   const tablist = h("div", { class: "maker-tabs", role: "tablist", "aria-labelledby": title.id });
-  for (const t of TABS) {
+  const tabs = TABS.filter((t) => o.agent || t.key !== "chat");
+  for (const t of tabs) {
     const b = h("button", { class: "maker-tab", type: "button", role: "tab", id: uid("tab-" + t.key), "aria-controls": uid("panel-" + t.key), text: w(t.word) });
     b.addEventListener("click", () => showTab(t.key));
     b.addEventListener("keydown", (e) => {
-      const i = TABS.findIndex((x) => x.key === t.key);
+      const i = tabs.findIndex((x) => x.key === t.key);
       let to = -1;
-      if (e.key === "ArrowRight") to = (i + 1) % TABS.length;
-      else if (e.key === "ArrowLeft") to = (i - 1 + TABS.length) % TABS.length;
+      if (e.key === "ArrowRight") to = (i + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") to = (i - 1 + tabs.length) % tabs.length;
       else if (e.key === "Home") to = 0;
-      else if (e.key === "End") to = TABS.length - 1;
-      const next = TABS[to];
+      else if (e.key === "End") to = tabs.length - 1;
+      const next = tabs[to];
       if (!next) return;
       e.preventDefault();
       showTab(next.key);
@@ -193,7 +196,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
 
   // The conversation: the person's agent, working in the app's own folder.
   const conv = conversationDom(uid("conv"));
-  const conversation = new Conversation(conv.els, {
+  const conversation: Conversation | null = o.agent ? new Conversation(conv.els, {
     key: "webapps-shell-make-" + id,
     body: { make: id },
     isStopped: o.isStopped,
@@ -206,13 +209,13 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
       // Whatever the turn did, the app as it is now.
       reload();
       if (!end.revision) return;
-      conversation.add("note", w("keptVersion"));
+      conversation?.add("note", w("keptVersion"));
       selected = "";
       void o.appsChanged();
       if (tab === "history") void loadVersions();
       if (tab === "changes") void loadChanges();
     },
-  });
+  }) : null;
   panels.get("chat")?.append(conv.root);
 
   // ----------------------------------------------------------- versions ---
@@ -404,19 +407,19 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   side.append(head, tablist, ...panels.values());
   const el = h("section", { class: "maker", "aria-labelledby": title.id }, view, side);
   renderHead();
-  showTab("chat");
+  showTab(tab);
   reload();
-  conversation.start();
+  conversation?.start();
 
   let shownLocked = locked();
   return {
     el,
     shown() {
       renderHead();
-      conversation.shown();
+      conversation?.shown();
       if (shownLocked !== locked()) {
         shownLocked = locked();
-        conversation.refresh();
+        conversation?.refresh();
         if (tab === "history") renderVersions(panels.get("history") ?? h("div"));
       }
       refreshTimes(side);

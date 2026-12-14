@@ -19,6 +19,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/matapao/webapps-shell/internal/tunnel"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
@@ -49,6 +50,9 @@ func ReadEnroll(file string) (*EnrollConf, error) {
 	}
 	if ec.Hub == "" || ec.Creds == "" {
 		return nil, fmt.Errorf("%s: needs hub and creds", file)
+	}
+	if err := tunnel.CheckHub(ec.Hub); err != nil {
+		return nil, err
 	}
 	return &ec, nil
 }
@@ -86,7 +90,7 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 		}
 		opts = append(opts, o)
 	}
-	nc, err := nats.Connect(ec.Hub, opts...)
+	nc, err := tunnel.ConnectHub(ec.Hub, opts...)
 	if err != nil {
 		return fmt.Errorf("the hub: %w", err)
 	}

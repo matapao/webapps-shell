@@ -6,7 +6,9 @@ package gates
 // approver token and a local connection.
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -106,10 +108,11 @@ func WriteJSON(w http.ResponseWriter, code int, v any) {
 }
 
 type decision struct {
-	By    string  `json:"by"`
-	Note  string  `json:"note"`
-	Text  *string `json:"text"`  // inbox: deliver this instead
-	Scope string  `json:"scope"` // always: identical | tool | tool-reads
+	Digest string  `json:"digest"`
+	By     string  `json:"by"`
+	Note   string  `json:"note"`
+	Text   *string `json:"text"`  // inbox: deliver this instead
+	Scope  string  `json:"scope"` // always: identical | tool | tool-reads
 	// Arguments: outbox, approve only: send the call with these instead.
 	Arguments map[string]any `json:"arguments"`
 }
@@ -141,16 +144,25 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 				return
 			}
 			var d decision
-			_ = json.NewDecoder(r.Body).Decode(&d)
+			if !decodeCommand(w, r, &d) || (d.Arguments != nil && (action != "approve" || cur.Box != "outbox")) || (d.Text != nil && action != "approve") {
+				WriteJSON(w, 400, map[string]any{"error": "invalid decision"})
+				return
+			}
+			if who != "" {
+				d.By = "app " + who
+			}
 			id := cur.ID
+			var rule *graph.Rule
+			if action != "reject" && (action == "always" || cur.Request.Discover) && !cur.Request.Current() {
+				WriteJSON(w, 409, map[string]any{"error": "the original permission or tool changed"})
+				return
+			}
 			if action == "always" {
-				// An app's standing yes is for its own tools alone.
-				if who != "" && s.g.AppOf(s.g.Node(cur.Node)) != who {
-					WriteJSON(w, 403, map[string]any{"error": "only the person decides always for a tool not the app's"})
+				if who != "" && cur.Request.Owner != who {
+					WriteJSON(w, 403, map[string]any{"error": "only the person can allow a borrowed tool"})
 					return
 				}
-				rule := graph.Rule{Box: cur.Box, Node: cur.Node, Decision: "allow", By: d.who(), Note: d.Note,
-					Service: cur.Request.Service, Summary: cur.Request.Summary}
+				rule = &graph.Rule{Box: cur.Box, Node: cur.Node, Client: cur.Request.Client, Caller: cur.Request.Caller, Target: cur.Request.Target, Decision: "allow", By: d.who(), Note: d.Note, Service: cur.Request.Service, Summary: cur.Request.Summary}
 				switch d.Scope {
 				case "identical":
 					rule.Digest = cur.Request.Digest
@@ -164,18 +176,17 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 					WriteJSON(w, 400, map[string]any{"error": "scope must be identical, tool or tool-reads"})
 					return
 				}
-				if _, err := s.boxes.AddRule(rule); err != nil {
-					WriteJSON(w, 400, map[string]any{"error": err.Error()})
-					return
-				}
 			}
-			if action == "approve" && d.Arguments != nil {
-				if err := s.editOutbox(id, d.Arguments); err != nil {
+			var replacement *graph.Request
+			var err error
+			if d.Arguments != nil {
+				replacement, err = s.editOutbox(cur, d.Arguments)
+				if err != nil {
 					WriteJSON(w, 409, map[string]any{"error": err.Error()})
 					return
 				}
 			}
-			it, err := s.boxes.Decide(id, action != "reject", d.who(), d.Note, d.Text)
+			it, err := s.boxes.resolve(id, action != "reject", d, replacement, rule)
 			if err != nil {
 				WriteJSON(w, 409, map[string]any{"error": err.Error()})
 				return
@@ -196,8 +207,8 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 			return
 		}
 		var rule graph.Rule
-		if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
-			WriteJSON(w, 400, map[string]any{"error": err.Error()})
+		if !decodeCommand(w, r, &rule) {
+			WriteJSON(w, 400, map[string]any{"error": "invalid rule"})
 			return
 		}
 		if n := s.g.Node(rule.Node); n != nil && rule.Service == "" {
@@ -210,6 +221,7 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 		} else if c := s.g.Client(rule.Client); c != nil && rule.Service == "" {
 			rule.Service = c.Service()
 		}
+		rule.Manual = true
 		got, err := s.boxes.AddRule(rule)
 		if err != nil {
 			WriteJSON(w, 400, map[string]any{"error": err.Error()})
@@ -237,9 +249,13 @@ func (s *Server) item(w http.ResponseWriter, r *http.Request) (BoxItem, string, 
 	if !ok {
 		return BoxItem{}, "", false
 	}
-	it, found := s.ItemOf(r.PathValue("id"), app)
-	if !found {
+	it, found := s.boxes.Get(r.PathValue("id"))
+	if !found || !Sees(app, it.App) {
 		WriteJSON(w, 404, map[string]any{"error": "no such item"})
+		return BoxItem{}, "", false
+	}
+	if app != "" && it.PersonOnly {
+		WriteJSON(w, 403, map[string]any{"error": "only the person decides this call"})
 		return BoxItem{}, "", false
 	}
 	return it, app, true
@@ -248,5 +264,35 @@ func (s *Server) item(w http.ResponseWriter, r *http.Request) (BoxItem, string, 
 // ItemOf is the box item id, when who ("" the person) may see it.
 func (s *Server) ItemOf(id, who string) (BoxItem, bool) {
 	it, ok := s.boxes.Get(id)
-	return it, ok && Sees(who, it.App)
+	return it, ok && Sees(who, it.App) && (who == "" || !it.PersonOnly)
+}
+
+// An incomplete edit must never turn into an approval of the original.
+// Require one object, unique keys and non-null command fields.
+func decodeCommand(w http.ResponseWriter, r *http.Request, dst any) bool {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	start, err := dec.Token()
+	if err != nil || start != json.Delim('{') {
+		return false
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		key, err := dec.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || seen[strings.ToLower(name)] {
+			return false
+		}
+		seen[strings.ToLower(name)] = true
+		var v json.RawMessage
+		if dec.Decode(&v) != nil || string(v) == "null" {
+			return false
+		}
+	}
+	dec = json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(dst) == nil && dec.Decode(new(any)) == io.EOF
 }

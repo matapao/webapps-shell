@@ -87,3 +87,14 @@ export function refreshTimes(root) {
             t.textContent = text;
     }
 }
+/** A grant is toggled against the last acknowledged list. The caller refreshes it after a save or conflict. */
+export function grantButtons(apps, granted, change, busy = false) {
+    return h("span", { class: "conn-chips" }, apps.map((app) => {
+        const allowed = granted.includes(app.id);
+        return h("button", {
+            type: "button", class: "conn-chip", disabled: busy, "aria-pressed": String(allowed),
+            text: app.name && app.name !== app.id ? `${app.name} (${app.id})` : app.id,
+            onclick: () => change(allowed ? granted.filter((id) => id !== app.id) : [...granted, app.id]),
+        });
+    }));
+}

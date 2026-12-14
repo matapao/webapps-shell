@@ -10,10 +10,7 @@ package shell
 // and the server refuses it all the same.
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -29,10 +26,8 @@ type framerKey struct{}
 // homeToken is the token the shell's page on a device asks its home's API
 // with: its page alone reads it (its origin's own), so a link from another
 // site, which the device's cookie goes with, has none.
-func (rm *remote) homeToken(id string) string {
-	m := hmac.New(sha256.New, []byte(rm.s.token))
-	m.Write([]byte("home:" + id))
-	return hex.EncodeToString(m.Sum(nil))
+func (rm *remote) homeToken(d *Device) string {
+	return rm.deviceToken(d.ID, deviceHome, d.Direct)
 }
 
 // seat serves the device d at its home, reached one way: the shell's page,
@@ -49,10 +44,10 @@ func (rm *remote) seat(w http.ResponseWriter, r *http.Request, d *Device, wy way
 		return
 	case get && p == "/shell/seat":
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-		writeJSON(w, 200, map[string]any{"seat": "device", "label": d.Label, "edit": d.Edit, "token": rm.homeToken(d.ID)})
+		writeJSON(w, 200, map[string]any{"seat": "device", "label": d.Label, "edit": d.Edit, "token": rm.homeToken(d)})
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+rm.homeToken(d.ID))) != 1 {
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+rm.homeToken(d))) != 1 {
 		http.Error(w, "only the page here asks this", http.StatusUnauthorized)
 		return
 	}
@@ -102,7 +97,9 @@ type seatApp struct {
 	Version string `json:"version,omitempty"`
 	Icon    string `json:"icon,omitempty"`
 	URL     string `json:"url"`
-	appMeta
+	Locked  bool   `json:"locked,omitempty"`
+	Maker   bool   `json:"maker,omitempty"`
+	CopyOf  string `json:"copyOf,omitempty"`
 }
 
 // seatApps answers the apps d reaches; with what the shell keeps of each
@@ -116,10 +113,13 @@ func (rm *remote) seatApps(w http.ResponseWriter, d *Device, wy way) {
 	}
 	apps := []seatApp{}
 	for _, a := range rm.s.Apps() {
-		if !d.reaches(a.ID) {
+		if !d.reaches(a.ID) || !rm.s.activeApp(a.ID) {
 			continue
 		}
-		sa := seatApp{ID: a.ID, Name: a.Name, Version: a.Version, URL: wy.origin + openPath + a.ID, appMeta: meta[a.ID]}
+		sa := seatApp{ID: a.ID, Name: a.Name, Version: a.Version, URL: wy.origin + openPath + a.ID, Locked: meta[a.ID].Locked, Maker: meta[a.ID].Maker}
+		if from := meta[a.ID].CopyOf; d.reaches(from) {
+			sa.CopyOf = from
+		}
 		if a.Icon != "" {
 			sa.Icon = wy.origin + iconPath + a.ID
 		}
@@ -141,7 +141,7 @@ func (rm *remote) seatEdit(w http.ResponseWriter, r *http.Request, d *Device, p 
 		m == http.MethodPost && rest == "restore" || m == http.MethodPut && rest == "lock"):
 		rm.asPerson(w, r, true)
 	case app != "" && d.reaches(app) && m == http.MethodPost && rest == "copy":
-		rm.made(w, r, d)
+		rm.made(w, r, d, app)
 	default:
 		http.NotFound(w, r)
 	}
@@ -149,7 +149,7 @@ func (rm *remote) seatEdit(w http.ResponseWriter, r *http.Request, d *Device, p 
 
 // made asks the shell for an app copied, as the person asks it; one that d
 // doesn't reach yet then joins the apps it reaches.
-func (rm *remote) made(w http.ResponseWriter, r *http.Request, d *Device) {
+func (rm *remote) made(w http.ResponseWriter, r *http.Request, d *Device, src string) {
 	rec := httptest.NewRecorder()
 	rm.asPerson(rec, r, true)
 	var got struct {
@@ -157,9 +157,10 @@ func (rm *remote) made(w http.ResponseWriter, r *http.Request, d *Device) {
 	}
 	if rec.Code == http.StatusOK && json.Unmarshal(rec.Body.Bytes(), &got) == nil && got.ID != "" {
 		rm.mu.Lock()
-		if kept := rm.devices[d.ID]; kept != nil && !kept.reaches(got.ID) {
+		if kept := rm.devices[d.ID]; kept != nil && kept.Edit && kept.reaches(src) && !kept.reaches(got.ID) {
 			kept.Apps = append(kept.Apps, got.ID)
 			if err := rm.saveLocked(); err != nil {
+				kept.Apps = kept.Apps[:len(kept.Apps)-1]
 				rm.mu.Unlock()
 				writeJSON(w, 500, map[string]any{"error": err.Error()})
 				return

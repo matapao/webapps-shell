@@ -41,8 +41,11 @@ import (
 const DefaultCatalogue = "https://webapps.sh" + wellKnown
 
 const (
-	wellKnown  = "/.well-known/webapps.json"
-	packagesAt = "/.well-known/webapps/" // <id>.webapp: a public app's package
+	maxAppEntries = 10000
+	maxPackage    = 128 << 20
+	maxExpanded   = 512 << 20
+	wellKnown     = "/.well-known/webapps.json"
+	packagesAt    = "/.well-known/webapps/" // <id>.webapp: a public app's package
 )
 
 // listing is one app a catalogue offers.
@@ -84,9 +87,11 @@ type offer struct {
 	Site    string   `json:"site,omitempty"` // the site it came from; none for a file
 	Reaches []string `json:"reaches"`        // the addresses and services it may reach
 	// Installed: the app this shell has with its id, which installing it replaces.
-	Installed *installedApp `json:"installed,omitempty"`
-	dir       string
-	src       *source
+	Installed   *installedApp `json:"installed,omitempty"`
+	fingerprint string
+	installedAt string
+	dir         string
+	src         *source
 }
 
 // installedApp is the app an offer would replace.
@@ -98,11 +103,23 @@ type installedApp struct {
 	Same bool `json:"same,omitempty"`
 }
 
-// offers are the offers waiting, by id, as long as the shell runs.
+// offers are the offers waiting, by id, for up to fifteen minutes.
 type offers struct {
-	mu sync.Mutex
-	m  map[string]*offer
+	mu     sync.Mutex
+	m      map[string]*offer
+	active int
 }
+
+func (o *offers) begin() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.active >= 2 || len(o.m)+o.active >= 8 {
+		return false
+	}
+	o.active++
+	return true
+}
+func (o *offers) end() { o.mu.Lock(); o.active--; o.mu.Unlock() }
 
 func (o *offers) put(of *offer) {
 	o.mu.Lock()
@@ -111,6 +128,12 @@ func (o *offers) put(of *offer) {
 		o.m = map[string]*offer{}
 	}
 	o.m[of.ID] = of
+	id := of.ID
+	time.AfterFunc(15*time.Minute, func() {
+		if expired := o.take(id); expired != nil {
+			_ = os.RemoveAll(expired.dir)
+		}
+	})
 }
 
 func (o *offers) take(id string) *offer {
@@ -163,6 +186,9 @@ func address(from, id string) (string, string, error) {
 
 // reachable says whether the shell fetches from u: https, or http on this computer.
 func reachable(u *url.URL) bool {
+	if u.User != nil || u.Hostname() == "" {
+		return false
+	}
 	switch u.Scheme {
 	case "https":
 		return true
@@ -174,13 +200,45 @@ func reachable(u *url.URL) bool {
 	return false
 }
 
+// Dial the address that was checked. A name in a catalogue or redirect
+// must not resolve to a private interface. Local development uses literal
+// loopback addresses or localhost on the same origin.
+func dialCatalogue(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	d := net.Dialer{}
+	if strings.EqualFold(host, "localhost") {
+		host = "127.0.0.1"
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range ips {
+		if !a.IP.IsGlobalUnicast() || a.IP.IsPrivate() {
+			continue
+		}
+		conn, err := d.DialContext(ctx, network, net.JoinHostPort(a.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+	}
+	return nil, errors.New("no reachable public catalogue address")
+}
+
 var fetcher = &http.Client{
-	Timeout: 5 * time.Minute,
+	Transport: &http.Transport{DialContext: dialCatalogue, IdleConnTimeout: 30 * time.Second, MaxIdleConns: 8},
+	Timeout:   5 * time.Minute,
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("redirected too many times")
 		}
-		if !reachable(req.URL) {
+		if !safeReference(via[0].URL, req.URL) {
 			return errors.New("redirected to an address that isn't https")
 		}
 		return nil
@@ -189,22 +247,59 @@ var fetcher = &http.Client{
 
 // fetch is what an address answers, as anyone asking it gets it: nothing of
 // the person or this computer goes with the request.
-func fetch(ctx context.Context, addr string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil) //nolint:gosec // G704: an address the person gave, https (http on this computer alone)
-	if err != nil {
-		return nil, err
+func readLimit(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(b)) > limit {
+		return nil, errors.New("file is too large")
+	}
+	return b, err
+}
+
+func safeReference(base, target *url.URL) bool {
+	if base == nil || target == nil || !reachable(target) || target.Fragment != "" {
+		return false
+	}
+	host := target.Hostname()
+	ip := net.ParseIP(host)
+	if target.Scheme == "http" || strings.EqualFold(host, "localhost") || ip != nil && (!ip.IsGlobalUnicast() || ip.IsPrivate()) {
+		return base.Scheme == target.Scheme && strings.EqualFold(base.Host, target.Host)
+	}
+	return true
+}
+
+func fetch(ctx context.Context, addr string) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", addr, nil) //nolint:gosec // the requested catalogue is checked below, including redirects and DNS at dial time
+	if err != nil || !reachable(req.URL) {
+		return nil, "", errors.New("unsafe catalogue address")
 	}
 	req.Header.Set("User-Agent", "WebApps")
 	req.Header.Set("Accept", "application/json, application/zip;q=0.9, */*;q=0.8")
-	res, err := fetcher.Do(req) //nolint:gosec // G704: as above
+	res, err := fetcher.Do(req) //nolint:gosec // validated public or explicitly local address, with restricted redirects and dialing
 	if err != nil {
-		return nil, err
+		return nil, "", errors.New("the catalogue could not be reached")
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s answered %s", addr, res.Status)
+		return nil, "", fmt.Errorf("%s answered %s", req.URL.Host, res.Status)
 	}
-	return io.ReadAll(res.Body)
+	b, err := readLimit(res.Body, maxPackage)
+	return b, res.Request.URL.String(), err
+}
+
+func (s *shell) installedFingerprint(id string) string {
+	if _, ok := s.installed(id); !ok {
+		if _, err := os.Lstat(appDir(s.data, id)); !errors.Is(err, fs.ErrNotExist) {
+			return "unavailable"
+		}
+		return ""
+	}
+	b, _ := json.Marshal(metaOf(s.data, id))
+	sum, err := packageSum(appDir(s.data, id))
+	if err != nil {
+		return "unavailable"
+	}
+	hash := sha256.Sum256(append(b, []byte(sum)...))
+	return hex.EncodeToString(hash[:])
 }
 
 func isPackage(b []byte) bool { return bytes.HasPrefix(b, []byte("PK\x03\x04")) }
@@ -218,28 +313,28 @@ func siteOf(addr string) string {
 
 // look reads what an address offers: a package, or a catalogue. With site,
 // any other page offers its site's catalogue, at /.well-known/webapps.json.
-func look(ctx context.Context, addr string, site bool) ([]byte, *catalogue, error) {
-	b, err := fetch(ctx, addr)
+func look(ctx context.Context, addr string, site bool) ([]byte, *catalogue, string, error) {
+	b, addr, err := fetch(ctx, addr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	if isPackage(b) {
-		return b, nil, nil
+		return b, nil, addr, nil
 	}
 	if c, ok := readCatalogue(b, addr); ok {
-		return nil, c, nil
+		return nil, c, c.From, nil
 	}
 	u, _ := url.Parse(addr)
 	if !site || u == nil || u.Path == wellKnown {
-		return nil, nil, fmt.Errorf("%s offers no app: it is neither a package nor a catalogue", addr)
+		return nil, nil, "", fmt.Errorf("%s offers no app: it is neither a package nor a catalogue", addr)
 	}
 	known := (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: wellKnown}).String()
-	if b, err := fetch(ctx, known); err == nil {
+	if b, known, err := fetch(ctx, known); err == nil {
 		if c, ok := readCatalogue(b, known); ok {
-			return nil, c, nil
+			return nil, c, c.From, nil
 		}
 	}
-	return nil, nil, fmt.Errorf("%s offers no app: no package, and no catalogue at %s", addr, known)
+	return nil, nil, "", fmt.Errorf("%s offers no app: no package, and no catalogue at %s", addr, known)
 }
 
 // readCatalogue is b as a catalogue read at addr, its packages' and icons'
@@ -258,7 +353,11 @@ func readCatalogue(b []byte, addr string) (*catalogue, bool) {
 		if err != nil {
 			return ""
 		}
-		return base.ResolveReference(u).String()
+		target := base.ResolveReference(u)
+		if !safeReference(base, target) {
+			return ""
+		}
+		return target.String()
 	}
 	apps := []listing{}
 	for _, l := range c.Apps {
@@ -296,12 +395,12 @@ func find(ctx context.Context, from, id string) (found, error) {
 	if err != nil {
 		return found{}, err
 	}
-	pkg, c, err := look(ctx, addr, true)
+	pkg, c, final, err := look(ctx, addr, true)
 	if err != nil {
 		return found{}, err
 	}
 	if pkg != nil {
-		return found{pkg: pkg, src: &source{From: addr}, site: siteOf(addr)}, nil
+		return found{pkg: pkg, src: &source{From: final, ID: id}, site: siteOf(final)}, nil
 	}
 	var pick *listing
 	for i := range c.Apps {
@@ -315,7 +414,12 @@ func find(ctx context.Context, from, id string) (found, error) {
 		}
 		return found{list: c, site: siteOf(c.From)}, nil
 	}
-	pkg, _, err = look(ctx, pick.Package, false)
+	base, _ := url.Parse(c.From)
+	target, err := url.Parse(pick.Package)
+	if err != nil || !safeReference(base, target) {
+		return found{}, errors.New("unsafe package address")
+	}
+	pkg, _, final, err = look(ctx, pick.Package, false)
 	if err == nil && pkg == nil {
 		err = fmt.Errorf("%s isn't a package", pick.Package)
 	}
@@ -328,7 +432,11 @@ func find(ctx context.Context, from, id string) (found, error) {
 			return found{}, fmt.Errorf("the package at %s isn't the one its catalogue lists (its SHA-256 differs)", pick.Package)
 		}
 	}
-	return found{pkg: pkg, src: &source{From: c.From, ID: pick.ID}, site: siteOf(c.From)}, nil
+	site := siteOf(c.From)
+	if end := siteOf(final); end != site {
+		site += " → " + end
+	}
+	return found{pkg: pkg, src: &source{From: c.From, ID: pick.ID}, site: site}, nil
 }
 
 // ------------------------------------------------------------ packages ---
@@ -340,42 +448,13 @@ var packDate = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 // pack writes an app's folder as a package: its files in name order, without
 // those whose name begins with a dot.
 func pack(w io.Writer, dir string) error {
-	zw := zip.NewWriter(w)
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if p == dir {
-			return nil
-		}
-		if strings.HasPrefix(d.Name(), ".") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil // folders come with their files; links stay behind
-		}
-		rel, _ := filepath.Rel(dir, p)
-		hdr := &zip.FileHeader{Name: filepath.ToSlash(rel), Method: zip.Deflate, Modified: packDate}
-		hdr.SetMode(0o644)
-		fw, err := zw.CreateHeader(hdr)
-		if err != nil {
-			return err
-		}
-		f, err := os.Open(p) //nolint:gosec // a file of an app's folder, which the walk found there
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(fw, f)
-		_ = f.Close()
-		return err
-	})
+	root, err := confinedRoot(dir)
 	if err != nil {
 		return err
 	}
-	return zw.Close()
+	defer func() { _ = root.Close() }()
+	_, err = scanPackage(root, w)
+	return err
 }
 
 // packageSum is the SHA-256 of an app's package, in hex.
@@ -437,13 +516,21 @@ func unpackApp(pkg []byte, dir string) (AppInfo, error) {
 		return AppInfo{}, err
 	}
 	defer func() { _ = root.Close() }()
+	if len(zr.File) > maxAppEntries {
+		return AppInfo{}, errors.New("too many package files")
+	}
+	remaining := uint64(maxExpanded)
 	for _, f := range zr.File {
+		if f.UncompressedSize64 > remaining {
+			return AppInfo{}, errors.New("package is too large")
+		}
+		remaining -= f.UncompressedSize64
 		name, ok := strings.CutPrefix(f.Name, prefix)
 		if !ok || name == "" || strings.HasPrefix(f.Name, "__MACOSX/") {
 			continue
 		}
 		clean := strings.TrimSuffix(name, "/")
-		if strings.Contains(name, `\`) || !fs.ValidPath(clean) {
+		if strings.ContainsAny(name, "\\:") || !fs.ValidPath(clean) {
 			return AppInfo{}, fmt.Errorf("the package's %q is outside its folder", f.Name)
 		}
 		if dotted(clean) {
@@ -480,16 +567,23 @@ func dotted(name string) bool {
 }
 
 func unzipFile(root *os.Root, name string, f *zip.File) error {
+	if f.UncompressedSize64 > maxExpanded {
+		return errors.New("package file is too large")
+	}
+	size := int64(f.UncompressedSize64)
 	rc, err := f.Open()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rc.Close() }()
-	out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, rc) //nolint:gosec // G110: a package is as large as it is; WebApps caps nothing
+	n, err := io.Copy(out, io.LimitReader(rc, size+1))
+	if err == nil && n != size {
+		err = errors.New("package size differs from its directory")
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
@@ -510,7 +604,7 @@ func versionIn(pkg []byte) (string, error) {
 	var m struct {
 		Version string `json:"version"`
 	}
-	err = json.NewDecoder(f).Decode(&m)
+	err = json.NewDecoder(io.LimitReader(f, 4<<20)).Decode(&m)
 	return m.Version, err
 }
 
@@ -531,8 +625,18 @@ func (s *shell) stage(f found) (*offer, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	of := &offer{ID: rand.Text(), App: app, Site: f.site, Reaches: reaches(dir), dir: dir, src: f.src}
+	if f.src != nil && f.src.ID != "" && f.src.ID != app.ID {
+		_ = os.RemoveAll(dir)
+		return nil, errors.New("the package is for a different app")
+	}
+	fingerprint, err := packageSum(dir)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
+	of := &offer{fingerprint: fingerprint, installedAt: s.installedFingerprint(app.ID), ID: rand.Text(), App: app, Site: f.site, Reaches: reaches(dir), dir: dir, src: f.src}
 	of.Icon = iconData(dir, app)
+	of.App.Graph, of.App.HTTPS = nil, nil
 	if have, ok := s.installed(app.ID); ok {
 		m := metaOf(s.data, app.ID)
 		of.Installed = &installedApp{Name: have.Name, Version: have.Version, Locked: replaceable(s.data, app.ID, f.src) != nil,
@@ -554,7 +658,7 @@ func reaches(dir string) []string {
 	}
 	out := servicesIn(dir)
 	for _, g := range m.HTTPS {
-		out = append(out, g.URL)
+		out = append(out, displayAddress(g.URL))
 	}
 	sort.Strings(out)
 	return out
@@ -584,6 +688,8 @@ func servicesIn(dir string) []string {
 		}
 		if where == "" {
 			where = name
+		} else {
+			where = displayAddress(where)
 		}
 		if c.Title != "" {
 			where = c.Title + " (" + where + ")"
@@ -610,7 +716,12 @@ func iconData(dir string, app AppInfo) string {
 		return ""
 	}
 	defer func() { _ = root.Close() }()
-	b, err := root.ReadFile(rel)
+	file, err := appFile(root, rel)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	b, err := readLimit(file, 2<<20)
 	if err != nil {
 		return ""
 	}
@@ -646,7 +757,7 @@ type update struct {
 
 // latest is the version where src is now.
 func latest(ctx context.Context, src source) (string, error) {
-	pkg, c, err := look(ctx, src.From, false)
+	pkg, c, _, err := look(ctx, src.From, false)
 	if err != nil {
 		return "", err
 	}
@@ -665,14 +776,26 @@ func latest(ctx context.Context, src source) (string, error) {
 // installed), and adds what its graph declares, as the shell does for its apps
 // as it starts.
 func (s *shell) addApp(folder, where string) (AppInfo, error) {
-	app, err := Install(s.data, filepath.Clean(folder))
+	s.turns.mu.Lock()
+	defer s.turns.mu.Unlock()
+	have, err := readApp(folder)
+	if err != nil {
+		return AppInfo{}, err
+	}
+	if s.turns.busyLocked("shell", "make:"+have.ID) && !same(folder, appDir(s.data, have.ID)) {
+		return AppInfo{}, errBusy
+	}
+	return s.installWithSource(folder, where, nil)
+}
+func (s *shell) installWithSource(folder, where string, src *source) (AppInfo, error) {
+	app, err := installChecked(s.data, filepath.Clean(folder), src, s.validateAppGraph)
 	if err != nil {
 		return app, err
 	}
 	s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("Installed %s %s from %s", app.Name, app.Version, where)})
 	s.storage.changed(app.ID)
 	if err := s.placeApp(app); err != nil {
-		s.note(activity{Kind: "turn", App: app.ID, Text: "Its graph couldn't be added: " + err.Error()})
+		return app, err
 	}
 	return app, nil
 }
@@ -690,7 +813,12 @@ func InstallFrom(ctx context.Context, data, what, id string) (AppInfo, error) {
 		return Install(data, what)
 	}
 	var f found
-	if b, err := os.ReadFile(what); err == nil { //nolint:gosec // the file the person named
+	if file, err := os.Open(what); err == nil { //nolint:gosec // the package selected on the command line
+		defer func() { _ = file.Close() }()
+		b, err := readLimit(file, maxPackage)
+		if err != nil {
+			return AppInfo{}, err
+		}
 		f = found{pkg: b}
 	} else if f, err = find(ctx, what, id); err != nil {
 		return AppInfo{}, err
@@ -720,10 +848,7 @@ func InstallFrom(ctx context.Context, data, what, id string) (AppInfo, error) {
 	if err := fromHere(data, app.ID, f.src); err != nil {
 		return app, err
 	}
-	if app, err = Install(data, dir); err != nil {
-		return app, err
-	}
-	return app, setMeta(data, app.ID, func(m *appMeta) { m.Source = f.src })
+	return installChecked(data, dir, f.src, nil)
 }
 
 // ------------------------------------------------------------- routes ---
@@ -741,7 +866,7 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
-		_, c, err := look(r.Context(), addr, true)
+		_, c, _, err := look(r.Context(), addr, true)
 		if err == nil && c == nil {
 			err = fmt.Errorf("%s is a package, not a catalogue", addr)
 		}
@@ -756,6 +881,11 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 	// link, "id": the app in a catalogue}. Answers {"offer"}, or {"catalogue"}
 	// for a catalogue of several apps that names none.
 	mux.HandleFunc("POST /shell/offers", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
+		if !s.offers.begin() {
+			http.Error(w, "too many open offers", http.StatusTooManyRequests)
+			return
+		}
+		defer s.offers.end()
 		var f found
 		if ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); ct == "application/json" {
 			var body struct {
@@ -772,7 +902,7 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 				return
 			}
 		} else {
-			b, err := io.ReadAll(r.Body)
+			b, err := readLimit(r.Body, maxPackage)
 			if err != nil {
 				writeJSON(w, 400, map[string]any{"error": err.Error()})
 				return
@@ -800,12 +930,19 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"offer": of})
 	})))
 	// The person's word: install it, in place of the app with its id, or with
-	// {"keep": true} beside it, under an id of its own.
+	// {"keep": true} beside it, under an id of its own. In place of one from
+	// elsewhere, confirmReplace says they know that one goes (reset.go).
 	mux.HandleFunc("POST /shell/offers/{id}", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Keep bool `json:"keep"`
+			Keep           *bool `json:"keep"`
+			ConfirmReplace bool  `json:"confirmReplace"`
 		}
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&body) != nil || body.Keep == nil || dec.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "invalid installation choice", 400)
+			return
+		}
 		// Taken first, so it installs once; what is installed under its id
 		// is looked at now, not as it was when the offer came.
 		of := s.offers.take(r.PathValue("id"))
@@ -814,9 +951,22 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 			return
 		}
 		defer func() { _ = os.RemoveAll(of.dir) }()
+		if !s.editableNow(w, of.App.ID) {
+			return
+		}
+		defer s.turns.mu.Unlock()
+		fingerprint, err := packageSum(of.dir)
+		if err != nil || fingerprint != of.fingerprint || of.installedAt == "unavailable" || of.installedAt != s.installedFingerprint(of.App.ID) {
+			http.Error(w, "the app changed, review it again", http.StatusConflict)
+			return
+		}
+		if of.Installed != nil && !*body.Keep && !of.Installed.Same && !body.ConfirmReplace {
+			http.Error(w, "confirm that the app it replaces is removed, with its data and permissions", http.StatusConflict)
+			return
+		}
 		src := of.src
 		_, installed := s.installed(of.App.ID)
-		if installed && body.Keep {
+		if installed && *body.Keep {
 			id := freeID(s.data, of.App.ID)
 			if err := rewriteManifest(of.dir, id, of.App.Name); err != nil {
 				writeJSON(w, 500, map[string]any{"error": err.Error()})
@@ -837,14 +987,12 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 		if of.Site != "" {
 			where = of.Site
 		}
-		app, err := s.addApp(of.dir, where) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
-		if err == nil {
-			err = setMeta(s.data, app.ID, func(m *appMeta) { m.Source = src })
-		}
+		app, err := s.installWithSource(of.dir, where, src)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
+		app.Graph, app.HTTPS = nil, nil
 		writeJSON(w, 200, app)
 	})))
 	mux.HandleFunc("DELETE /shell/offers/{id}", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
@@ -862,7 +1010,7 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 				continue
 			}
 			v, err := latest(r.Context(), *m.Source)
-			if err != nil || v == "" || v == app.Version {
+			if err != nil || !newer(v, app.Version) {
 				continue
 			}
 			out = append(out, update{ID: id, Name: app.Name, Have: app.Version, Version: v, From: m.Source.From, App: m.Source.ID})
@@ -872,28 +1020,39 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 	})))
 	// An app as a package, to share: its folder as it is now.
 	mux.HandleFunc("GET /shell/apps/{id}/package", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
-		app, ok := s.installed(r.PathValue("id"))
+		app, ok := s.verifiedApp(r.PathValue("id"))
 		if !ok {
 			writeJSON(w, 404, map[string]any{"error": "no such app"})
 			return
 		}
-		servePackage(w, app, appDir(s.data, app.ID))
+		s.servePackage(w, r, app)
 	})))
 }
 
 // servePackage sends an app's folder as its package, a file to keep.
-func servePackage(w http.ResponseWriter, app AppInfo, dir string) {
-	var b bytes.Buffer
-	if err := pack(&b, dir); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
+func (s *shell) servePackage(w http.ResponseWriter, r *http.Request, app AppInfo) {
 	name := app.ID
 	if app.Version != "" {
 		name += "-" + app.Version
 	}
-	h := w.Header()
-	h.Set("Content-Type", "application/octet-stream")
-	h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name + ".webapp"}))
-	_, _ = w.Write(b.Bytes())
+	filename := name + ".webapp"
+	headers := func() {
+		h := w.Header()
+		h.Set("Content-Type", "application/octet-stream")
+		h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+		h.Set("Cache-Control", "no-cache")
+	}
+	if r.Method == http.MethodHead {
+		headers()
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	err := s.exportPackage(app, func(reader io.ReadSeeker, sum string) {
+		headers()
+		w.Header().Set("ETag", `"`+sum+`"`)
+		http.ServeContent(w, r, filename, time.Time{}, reader)
+	})
+	if err != nil {
+		exportError(w, err)
+	}
 }

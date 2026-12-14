@@ -65,6 +65,10 @@ func RemoteJoin(data string, conf RemoteConf, credsFile, caFile string) (RemoteC
 
 // joinWith is RemoteJoin with the credentials and the CA as they are.
 func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error) {
+	if err := tunnel.CheckHub(conf.Hub); err != nil {
+		return conf, err
+	}
+	conf.Pinned = ca != nil
 	if ca != nil && !x509.NewCertPool().AppendCertsFromPEM(ca) {
 		return conf, errors.New("the hub's CA: no PEM certificate")
 	}
@@ -98,6 +102,30 @@ func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error
 	}
 	b, _ := json.MarshalIndent(conf, "", "  ")
 	return conf, writeAtomic(filepath.Join(dir, "remote.json"), b)
+}
+
+// Remember the CA of a pre-existing enrollment before the first connection.
+// From then on, losing the file cannot silently change the trust roots.
+func (rm *remote) checkHub() error {
+	if err := tunnel.CheckHub(rm.conf.Hub); err != nil {
+		return err
+	}
+	if rm.conf.Pinned {
+		return nil
+	}
+	_, err := os.Stat(filepath.Join(rm.dir, hubCA))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	rm.conf.Pinned = true
+	b, err := json.MarshalIndent(rm.conf, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(rm.dir, "remote.json"), b)
 }
 
 // ours says whether n is a name of this shell under its zone: one made before
@@ -139,7 +167,7 @@ func (rm *remote) keyFor(name string) string {
 	if key == "" || key == deviceHome {
 		return key
 	}
-	if _, ok := rm.s.installed(key); !ok {
+	if _, ok := rm.s.verifiedApp(key); !ok {
 		return ""
 	}
 	return key
@@ -156,7 +184,7 @@ func (rm *remote) publicFor(name string) (app string, home, ok bool) {
 	if app == "" {
 		return "", false, false
 	}
-	if _, installed := rm.s.installed(app); !installed {
+	if _, installed := rm.s.verifiedApp(app); !installed {
 		return "", false, false
 	}
 	return app, false, true
@@ -177,11 +205,18 @@ func (rm *remote) connect(ctx context.Context) error {
 		nats.MaxReconnects(-1), nats.Name("webapps-shell"), nats.RetryOnFailedConnect(true),
 		nats.ConnectHandler(status), nats.ReconnectHandler(status),
 		nats.DisconnectErrHandler(func(c *nats.Conn, _ error) { status(c) })}
-	if pin := filepath.Join(rm.dir, hubCA); exists(pin) {
-		opts = append(opts, nats.RootCAs(pin)) // the hub's own CA, and no other
-	}
 	conf, _ := rm.confNow()
-	nc, err := nats.Connect(conf.Hub, opts...)
+	ca, err := os.ReadFile(filepath.Join(rm.dir, hubCA))
+	if err == nil {
+		o, err := hubTLS(ca)
+		if err != nil {
+			return err
+		}
+		opts = append(opts, o)
+	} else if conf.Pinned || !errors.Is(err, os.ErrNotExist) {
+		return errors.New("cannot read the hub's CA")
+	}
+	nc, err := tunnel.ConnectHub(conf.Hub, opts...)
 	if err != nil {
 		return err
 	}
@@ -218,7 +253,7 @@ func (rm *remote) connect(ctx context.Context) error {
 		Protocols: protocols, ErrorLog: log.New(io.Discard, "", 0),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, connKey{}, c) },
 		ConnState: func(c net.Conn, st http.ConnState) {
-			if st == http.StateClosed || st == http.StateHijacked {
+			if st == http.StateClosed {
 				rm.detach(c)
 			}
 		}}
@@ -232,6 +267,15 @@ func (rm *remote) connect(ctx context.Context) error {
 		<-ctx.Done()
 		_ = hs.Close()
 		_ = ln.Close() // ends the accepting below
+		// WebSockets were handed off by HTTP. Send their EOF and flush it
+		// before closing NATS, otherwise the gateway can wait indefinitely.
+		rm.mu.Lock()
+		active := rm.deviceConnsLocked(func(d *Device) bool { return !d.Direct })
+		rm.mu.Unlock()
+		closeDeviceConns(active)
+		if nc.IsConnected() {
+			_ = nc.FlushTimeout(2 * time.Second)
+		}
 		nc.Close()
 		close(stopped)
 	}()

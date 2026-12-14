@@ -54,7 +54,7 @@ WizardStyle=modern
 SetupIconFile={#Stage}\icon.ico
 UninstallDisplayIcon={app}\icon.ico
 UninstallDisplayName={#Title}
-CloseApplications=force
+CloseApplications=yes
 ; A .webapp file and a webapps: link open with WebApps (the [Registry] entries, the user's own).
 ChangesAssociations=yes
 Compression=lzma2/max
@@ -62,20 +62,17 @@ SolidCompression=yes
 OutputDir=out
 OutputBaseFilename={#Stem}-{#FileVersion}-windows-{#Arch}-setup
 
-[InstallDelete]
-; What an installer carried before goes, so what this one carries is all there is; what WebApps added stays in it.
-Type: filesandordirs; Name: "{app}\apps"
-
 [Files]
 Source: "{#Stage}\webapps-shell.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 ; The app it carries, which the program installs when it opens.
+Source: "{#Stage}\carried-files"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#Stage}\apps\*"; DestDir: "{app}\apps"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
 ; The shortcut runs "webapps-shell.exe open": start WebApps if it isn't running, then open it in the browser. Its
 ; console window starts minimized, since it only waits for WebApps to answer.
-Name: "{autoprograms}\{#Title}"; Filename: "{app}\webapps-shell.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized
+Name: "{autoprograms}\{#Title}"; Filename: "{app}\webapps-shell.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized uninsneveruninstall; Check: NeedShortcut
 
 [Registry]
 ; A .webapp file (an app's package) and a webapps: link (an app to install, on a site) open with WebApps, which offers
@@ -93,20 +90,165 @@ Root: HKCU; Subkey: "Software\Classes\webapps\shell\open\command"; ValueType: st
 Filename: "{app}\webapps-shell.exe"; Parameters: "{#FirstArgs}"; Description: "Open {#FirstTitle}"; Flags: postinstall nowait skipifsilent runminimized
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}\apps"
 Type: files; Name: "{app}\start-menu-name"
-
-[UninstallRun]
-; Stop the shell if it is running, so its program can be removed. Your data in %LocalAppData%\webapps-shell is kept.
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM webapps-shell.exe"; Flags: runhidden; RunOnceId: "StopShell"
+Type: files; Name: "{app}\start-menu-sha256"
 
 [Code]
-// The person may have given WebApps a name of their own (its settings), which its Start menu entry took: the program
-// keeps that name in start-menu-name beside it, and the entry goes with the rest.
+function IsLink(const Path: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, Entry) then begin
+    Result := (Entry.Attributes and $400) <> 0;
+    FindClose(Entry);
+  end;
+end;
+
+// Only visit real directories. Every carried file must match our earlier receipt.
+// Inno's own file log removes the installed files (and only those files) on uninstall.
+function CheckCarried(const Dir, Prefix: String; Receipt: TStringList; Remove: Boolean): Boolean;
+var
+  Entry: TFindRec;
+  Path, Rel: String;
+begin
+  Result := False;
+  if IsLink(Dir) then Exit;
+  if FindFirst(Dir + '\*', Entry) then begin
+    try
+      repeat
+        if (Entry.Name <> '.') and (Entry.Name <> '..') then begin
+          if (Entry.Attributes and $400) <> 0 then Exit;
+          Path := Dir + '\' + Entry.Name;
+          Rel := Prefix + Entry.Name;
+          if (Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then begin
+            if not CheckCarried(Path, Rel + '/', Receipt, Remove) then Exit;
+          end else begin
+            if Receipt.IndexOf(Lowercase(GetSHA256OfFile(Path)) + '  ' + Rel) < 0 then Exit;
+            if Remove and not DeleteFile(Path) then Exit;
+          end;
+        end;
+      until not FindNext(Entry);
+    finally
+      FindClose(Entry);
+    end;
+  end;
+  Result := True;
+end;
+
+function OwnLink(const Path: String): Boolean;
+var
+  Wsh, Link: Variant;
+begin
+  Result := False;
+  if not FileExists(Path) or IsLink(Path) then Exit;
+  try
+    Wsh := CreateOleObject('WScript.Shell');
+    Link := Wsh.CreateShortcut(Path);
+    Result := (CompareText(Link.TargetPath, ExpandConstant('{app}\webapps-shell.exe')) = 0) and
+              (CompareText(Link.Arguments, 'open') = 0);
+  except
+    Result := False;
+  end;
+end;
+
+function MenuPath: String;
+begin
+  Result := ExpandConstant('{autoprograms}\WebApps.lnk');
+end;
+
+function RecordedPath: String;
+var
+  Data: AnsiString;
+  Name: String;
+  I: Integer;
+begin
+  Result := '';
+  if not LoadStringFromFile(ExpandConstant('{app}\start-menu-name'), Data) then Exit;
+  Name := Trim(UTF8Decode(Data));
+  if (Name = '') or (Length(Name) > 120) then Exit;
+  if (Name[1] = '.') or (Name[Length(Name)] = '.') then Exit;
+  for I := 1 to Length(Name) do
+    if (Ord(Name[I]) < 32) or (Pos(Name[I], '/\:*?"<>|') > 0) then Exit;
+  Result := ExpandConstant('{autoprograms}\') + Name + '.lnk';
+end;
+
+function NeedShortcut: Boolean;
+begin
+  Result := not OwnLink(RecordedPath);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Dir, List: String;
+  Receipt: TStringList;
+begin
+  Dir := ExpandConstant('{app}');
+  Result := 'Choose an empty directory or an existing WebApps installation.';
+  if IsLink(Dir) or IsLink(Dir + '\webapps-shell.exe') or IsLink(Dir + '\icon.ico') or
+     IsLink(Dir + '\start-menu-sha256') or IsLink(Dir + '\start-menu-name') then Exit;
+  if not (FileExists(Dir + '\unins000.exe') and FileExists(Dir + '\start-menu-sha256')) and
+     (FileExists(Dir + '\webapps-shell.exe') or FileExists(Dir + '\icon.ico') or
+      FileExists(Dir + '\start-menu-name') or FileExists(Dir + '\carried-files') or
+      FileExists(Dir + '\start-menu-sha256') or DirExists(Dir + '\apps')) then Exit;
+  Result := 'Another program already uses the WebApps shortcut.';
+  if NeedShortcut and (IsLink(MenuPath) or (FileExists(MenuPath) and not OwnLink(MenuPath))) then Exit;
+  Result := 'The apps directory contains unrecognized files. Move them before updating.';
+  List := Dir + '\carried-files';
+  if IsLink(List) or IsLink(Dir + '\apps') then Exit;
+  if DirExists(Dir + '\apps') then begin
+    if not FileExists(List) then Exit;
+    Receipt := TStringList.Create;
+    try
+      Receipt.LoadFromFile(List);
+      if not CheckCarried(Dir + '\apps', '', Receipt, False) then Exit;
+      if not CheckCarried(Dir + '\apps', '', Receipt, True) then Exit;
+    finally
+      Receipt.Free;
+    end;
+  end;
+  Result := '';
+end;
+
+// Never terminate a process by image name. Refuse to remove the running copy.
+function InitializeUninstall: Boolean;
+var
+  ProgramFile: String;
+  Handle: TFileStream;
+begin
+  Result := False;
+  ProgramFile := ExpandConstant('{app}\webapps-shell.exe');
+  if IsLink(ExpandConstant('{app}')) or IsLink(ExpandConstant('{app}\apps')) or IsLink(ProgramFile) then Exit;
+  if FileExists(ProgramFile) then begin
+    try
+      Handle := TFileStream.Create(ProgramFile, fmOpenReadWrite or fmShareExclusive);
+      Handle.Free;
+    except
+      SuppressibleMsgBox('Quit this copy of WebApps and try again.', mbError, MB_OK, IDOK);
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+// Pin the bytes of the verified shortcut for renames by the program.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Path: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  Path := RecordedPath;
+  if not OwnLink(Path) then Path := MenuPath;
+  if OwnLink(Path) then
+    SaveStringToFile(ExpandConstant('{app}\start-menu-sha256'), GetSHA256OfFile(Path), False);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Name: AnsiString;
+  Path: String;
 begin
-  if (CurUninstallStep = usUninstall) and LoadStringFromFile(ExpandConstant('{app}\start-menu-name'), Name) then
-    DeleteFile(ExpandConstant('{autoprograms}\') + Trim(UTF8Decode(Name)) + '.lnk');
+  if CurUninstallStep <> usUninstall then Exit;
+  Path := RecordedPath;
+  if OwnLink(Path) then DeleteFile(Path);
+  if OwnLink(MenuPath) then DeleteFile(MenuPath);
 end;

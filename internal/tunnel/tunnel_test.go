@@ -9,10 +9,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -267,5 +269,83 @@ func TestGateway(t *testing.T) {
 	hostsMu.Unlock()
 	if body, err := get("other.example.test"); err == nil {
 		t.Errorf("a name with no route was answered: %q", body)
+	}
+}
+
+func TestHubTransport(t *testing.T) {
+	for _, address := range []string{"tls://hub.test:4222", "nats://127.0.0.1:4222", "nats://[::1]:4222"} {
+		if err := CheckHub(address); err != nil {
+			t.Errorf("%q: %v", address, err)
+		}
+	}
+	for _, address := range []string{"hub.test", "nats://hub.test:4222", "tls://test:fake@hub.test", "tls://hub.test?token=fake", "tls://hub.test/#fake", "tls://hub.test,nats://hub.test", "tls://hub.test/path"} {
+		if err := CheckHub(address); err == nil || strings.Contains(err.Error(), "fake") {
+			t.Errorf("unsafe hub handling: %v", err)
+		}
+	}
+}
+
+func TestConcurrentReadDeadlines(t *testing.T) {
+	nc := hub(t)()
+	sub, err := nc.SubscribeSync("test.in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newConn(nc, "test.out", sub, nil)
+	read := func(errs chan<- error) { _, err := c.Read(make([]byte, 1)); errs <- err }
+	check := func(errs <-chan error, want error) {
+		t.Helper()
+		select {
+		case err := <-errs:
+			if !errors.Is(err, want) {
+				t.Fatalf("read: got %v want %v", err, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("stuck reader")
+		}
+	}
+	errs := make(chan error, 2)
+	go read(errs)
+	go read(errs)
+	if err := c.SetDeadline(time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	check(errs, os.ErrDeadlineExceeded)
+	check(errs, os.ErrDeadlineExceeded)
+	if _, err := c.Write([]byte("x")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("write: %v", err)
+	}
+	if err := c.SetDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	go read(errs)
+	go read(errs)
+	if err := nc.Publish("test.in", []byte("xy")); err != nil {
+		t.Fatal(err)
+	}
+	check(errs, nil)
+	check(errs, nil)
+	go read(errs)
+	go read(errs)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check(errs, net.ErrClosed)
+	check(errs, net.ErrClosed)
+	if _, err := c.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("write after close: %v", err)
+	}
+}
+
+func TestStreamLifetime(t *testing.T) {
+	dev, peer := net.Pipe()
+	host, gateway := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close(); _ = host.Close(); _ = dev.Close(); _ = gateway.Close() })
+	done := make(chan struct{})
+	go func() { bridge(t.Context(), dev, gateway, 0); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream with no EOF lived past its limit")
 	}
 }

@@ -146,7 +146,7 @@ func (rm *remote) syncDirect() {
 	}
 	rm.mu.Unlock()
 	for key := range want {
-		if _, ok := rm.s.installed(key); key != deviceHome && !ok {
+		if _, ok := rm.s.verifiedApp(key); key != deviceHome && !ok {
 			delete(want, key)
 		}
 	}
@@ -252,7 +252,7 @@ func (rm *remote) listenDirect(key string) (*directFront, error) {
 		ErrorLog:    log.New(io.Discard, "", 0),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, connKey{}, c) },
 		ConnState: func(c net.Conn, st http.ConnState) {
-			if st == http.StateClosed || st == http.StateHijacked {
+			if st == http.StateClosed {
 				rm.detach(c)
 			}
 		}}
@@ -276,7 +276,7 @@ func (rm *remote) directHandler(key string, port int) http.Handler {
 		on := rm.direct
 		rm.mu.Unlock()
 		wy := way{origin: "http://" + strings.ToLower(r.Host), direct: true}
-		switch _, installed := rm.s.installed(key); {
+		switch _, installed := rm.s.verifiedApp(key); {
 		case !on:
 			http.NotFound(w, r)
 		case key == deviceHome:

@@ -46,12 +46,14 @@ type conn struct {
 	in   *nats.Subscription
 	name string // the name a device asked the gateway for, when the gateway ended its TLS
 
-	mu       sync.Mutex
-	buf      []byte
-	eof      bool
-	deadline time.Time
-	wake     context.CancelFunc
-	closed   bool
+	readMu, writeMu sync.Mutex
+	mu              sync.Mutex
+	writeDeadline   time.Time
+	buf             []byte
+	eof             bool
+	deadline        time.Time
+	wake            context.CancelFunc
+	closed          bool
 }
 
 func newConn(nc *nats.Conn, out string, in *nats.Subscription, first []byte) *conn {
@@ -59,21 +61,29 @@ func newConn(nc *nats.Conn, out string, in *nats.Subscription, first []byte) *co
 }
 
 func (c *conn) Read(p []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for len(c.buf) == 0 {
+	for {
 		switch {
-		case c.eof:
-			return 0, io.EOF
 		case c.closed:
 			return 0, net.ErrClosed
+		case c.eof:
+			return 0, io.EOF
 		case !c.deadline.IsZero() && !time.Now().Before(c.deadline):
 			return 0, os.ErrDeadlineExceeded
 		}
+		if len(c.buf) > 0 || len(p) == 0 {
+			break
+		}
 		// A new deadline wakes the read (net/http ends a pending read so), which
 		// then looks at it again.
-		ctx, cancel := context.WithCancel(context.Background())
-		if !c.deadline.IsZero() {
+		var ctx context.Context
+		var cancel context.CancelFunc
+		if c.deadline.IsZero() {
+			ctx, cancel = context.WithCancel(context.Background())
+		} else {
 			ctx, cancel = context.WithDeadline(context.Background(), c.deadline)
 		}
 		c.wake = cancel
@@ -100,8 +110,22 @@ func (c *conn) Read(p []byte) (int, error) {
 }
 
 func (c *conn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	n := 0
-	for len(p) > 0 {
+	for {
+		c.mu.Lock()
+		closed, deadline := c.closed, c.writeDeadline
+		c.mu.Unlock()
+		if closed {
+			return n, net.ErrClosed
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return n, os.ErrDeadlineExceeded
+		}
+		if len(p) == 0 {
+			break
+		}
 		k := min(len(p), chunk)
 		if err := c.nc.Publish(c.out, p[:k]); err != nil {
 			return n, err
@@ -124,6 +148,8 @@ func (c *conn) Close() error {
 		c.wake()
 	}
 	c.mu.Unlock()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	_ = c.nc.Publish(c.out, nil)
 	return c.in.Unsubscribe()
 }
@@ -131,10 +157,19 @@ func (c *conn) Close() error {
 func (c *conn) LocalAddr() net.Addr  { return addr(c.out) }
 func (c *conn) RemoteAddr() net.Addr { return addr(c.in.Subject) }
 
-// SetDeadline sets the read deadline: a publish never waits on the reader.
-func (c *conn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
+// A publish queues one chunk; the next one checks the current deadline.
+func (c *conn) SetDeadline(t time.Time) error {
+	if err := c.SetWriteDeadline(t); err != nil {
+		return err
+	}
+	return c.SetReadDeadline(t)
+}
 func (c *conn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
 	c.deadline = t
 	if c.wake != nil {
 		c.wake()
@@ -142,7 +177,15 @@ func (c *conn) SetReadDeadline(t time.Time) error {
 	c.mu.Unlock()
 	return nil
 }
-func (c *conn) SetWriteDeadline(time.Time) error { return nil }
+func (c *conn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return net.ErrClosed
+	}
+	c.writeDeadline = t
+	return nil
+}
 
 // Dial opens a stream to host, its first bytes sent with the open: the host
 // reads them first. What else is written goes once the host has the stream.

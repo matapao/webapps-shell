@@ -4,14 +4,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // provider is a stand-in OAuth provider and the API behind it: its sign-in
@@ -210,7 +213,86 @@ func TestSignInWithoutTheBrowser(t *testing.T) {
 		t.Fatalf("login grant: %v %s", err, out)
 	}
 	last := p.auths[len(p.auths)-1]
-	if !strings.HasPrefix(last, "PUT ") || !strings.Contains(last, "consumerToken=C") || !strings.Contains(last, "expirationDate=") {
+	if !strings.HasPrefix(last, "PUT  {") || !strings.Contains(last, `"consumerToken":"C"`) || !strings.Contains(last, `"expirationDate":`) {
 		t.Fatalf("login sent: %s", last)
+	}
+}
+
+func TestBrowserSignInUsesOnlyPublicFields(t *testing.T) {
+	p := newProvider(t)
+	e := newShell(t)
+	const private = "private-canary-917"
+	for name, patch := range map[string]map[string]any{
+		"authorization URL":  {"authorizationUrl": p.URL + "/authorize/{key}"},
+		"parameter value":    {"authParams": map[string]string{"hint": "prefix-{key}"}},
+		"parameter name":     {"authParams": map[string]string{"{key}": "fixed"}},
+		"reserved query":     {"authorizationUrl": p.URL + "/authorize?state=other"},
+		"reserved parameter": {"authParams": map[string]string{"code_challenge": "fixed"}},
+		"private ID":         {"clientId": "{key}"},
+		"mixed ID":           {"clientId": "app-{client_id}"},
+		"secret alias":       {"clientId": "{client_id}", "clientSecret": "client_id"},
+		"token alias":        {"clientId": "{app_key}", "refreshToken": "app_key"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			auth := map[string]any{"authorizationUrl": p.URL + "/authorize", "tokenUrl": p.URL + "/token", "clientId": "public", "clientSecret": "key"}
+			maps.Copy(auth, patch)
+			e.connect(t, auth, p.URL)
+			raw := `{"inputs":{"client_id":"` + private + `","app_key":"` + private + `","key":"` + private + `"}}`
+			if res, _ := e.do("POST", "/shell/connections/demo/acct/inputs", raw, nil); res.StatusCode != 200 {
+				t.Fatalf("setting inputs: %d", res.StatusCode)
+			}
+			res, body := e.do("POST", "/shell/connections/demo/acct/signin", "", nil)
+			if res.StatusCode != 400 || strings.Contains(body, private) || e.view(t).SigningIn {
+				t.Fatalf("accepted a non-public field or echoed an input (%d)", res.StatusCode)
+			}
+		})
+	}
+	for _, id := range []string{"public", "{app_key}", "{client_id}"} {
+		if err := browserFields(&authSpec{AuthorizationURL: p.URL + "/authorize", ClientID: id, ClientSecret: "secret", AuthParams: map[string]string{"prompt": "consent"}}); err != nil {
+			t.Errorf("public id %s: %v", id, err)
+		}
+	}
+}
+
+func TestSignOutCancelsRefresh(t *testing.T) {
+	e := newShell(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		once.Do(func() { close(started) })
+		<-release
+		writeJSON(w, 200, map[string]string{"access_token": "late-token"})
+	}))
+	defer server.Close()
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	e.connect(t, map[string]any{"authorizationUrl": server.URL + "/auth", "tokenUrl": server.URL + "/token", "clientId": "public"}, server.URL)
+	r := e.s.registry
+	const key = "demo.acct"
+	r.mu.Lock()
+	c := r.conns[key]
+	c.Token = &token{Access: "expired", Refresh: "test-refresh", Expiry: time.Unix(1, 0)}
+	generation := c.Generation
+	r.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.authHeaders(t.Context(), key, generation)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the provider never received a refresh")
+	}
+	if _, err := r.Change("demo", "acct", "signout", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	resume()
+	if err := <-done; !errors.Is(err, errChanged) {
+		t.Fatalf("stale refresh accepted: %v", err)
+	}
+	if e.view(t).SignedIn {
+		t.Fatal("signed in again after sign-out")
 	}
 }

@@ -1,0 +1,170 @@
+package shell
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Keep all opens relative to the directory handle. A public file may not
+// name a hidden entry or a symlink, even one pointing inside the app.
+func confinedRoot(dir string) (*os.Root, error) {
+	st, err := os.Lstat(dir) //nolint:gosec // inspect the directory itself before opening a root and verifying its identity
+	if err != nil {
+		return nil, err
+	}
+	if !st.IsDir() {
+		return nil, fs.ErrPermission
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	now, err := root.Stat(".")
+	if err != nil || !os.SameFile(st, now) {
+		_ = root.Close()
+		return nil, fs.ErrPermission
+	}
+	return root, nil
+}
+
+func appFile(root *os.Root, rel string) (*os.File, error) {
+	if dotted(rel) {
+		return nil, fs.ErrPermission
+	}
+	return treeFile(root, rel)
+}
+
+func treeFile(root *os.Root, rel string) (*os.File, error) {
+	if !fs.ValidPath(rel) || strings.ContainsAny(rel, "\\:") {
+		return nil, fs.ErrPermission
+	}
+	var p string
+	var st fs.FileInfo
+	for part := range strings.SplitSeq(rel, "/") {
+		p = filepath.Join(p, part)
+		var err error
+		st, err = root.Lstat(p)
+		if err != nil {
+			return nil, err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return nil, fs.ErrPermission
+		}
+	}
+	if st == nil || !st.Mode().IsRegular() {
+		return nil, fs.ErrPermission
+	}
+	f, err := root.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	now, err := f.Stat()
+	if err != nil || !os.SameFile(st, now) {
+		_ = f.Close()
+		return nil, fs.ErrPermission
+	}
+	return f, nil
+}
+
+func readAppFile(dir, rel string) ([]byte, error) {
+	root, err := confinedRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	f, err := appFile(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
+}
+
+// Locked bytes are checked in memory. Never reopen a checked file by path.
+func (s *shell) serveAppFile(w http.ResponseWriter, r *http.Request, id string) {
+	rel := servedPath(r.URL.Path, id)
+	dir := appDir(s.data, id)
+	if rel == "" || strings.HasSuffix(rel, "/") {
+		rel += "index.html"
+	}
+	root, err := confinedRoot(dir)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer func() { _ = root.Close() }()
+	if !dotted(rel) && fs.ValidPath(rel) {
+		if st, err := root.Lstat(rel); err == nil && st.IsDir() {
+			w.Header().Set("Location", "./"+url.PathEscape(filepath.Base(rel))+"/")
+			w.WriteHeader(http.StatusMovedPermanently)
+			return
+		}
+	}
+	f, err := appFile(root, rel)
+	if err != nil {
+		if readSums(s.data, id)[rel] != "" {
+			refuseChanged(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+		return
+	}
+	defer func() { _ = f.Close() }()
+	app, ok := s.verifiedApp(id)
+	if !ok {
+		refuseChanged(w, r)
+		return
+	}
+	if sandboxed(app, "/apps/"+id+"/"+rel) {
+		h := w.Header()
+		fa := "'self'"
+		if home, _ := r.Context().Value(framerKey{}).(string); home != "" {
+			fa += " " + home
+		}
+		h.Set("Content-Security-Policy", "sandbox allow-scripts allow-pointer-lock; frame-ancestors "+fa)
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Cross-Origin-Resource-Policy", "cross-origin")
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	var content io.ReadSeeker = f
+	if metaOf(s.data, id).Locked {
+		b, err := io.ReadAll(f)
+		sum := sha256.Sum256(b)
+		if err != nil || hex.EncodeToString(sum[:]) != readSums(s.data, id)[rel] {
+			refuseChanged(w, r)
+			return
+		}
+		content = bytes.NewReader(b)
+	}
+	http.ServeContent(w, r, rel, time.Time{}, content)
+}
+
+func atomicUpload(root *os.Root, p string, r io.Reader) error {
+	if err := root.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(p), ".writing-"+randID())
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, r)
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = root.Rename(tmp, p)
+	}
+	if err != nil {
+		_ = root.Remove(tmp)
+	}
+	return err
+}

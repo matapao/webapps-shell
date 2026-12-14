@@ -11,13 +11,16 @@ package gates
 // by approvers are kept in the rules file.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -47,30 +50,34 @@ type Received struct {
 // BoxItem is a call waiting in the outbox, or its answer in the inbox, and
 // how it was decided.
 type BoxItem struct {
-	ID        string         `json:"id"`
-	Box       string         `json:"box"` // outbox | inbox
-	Call      string         `json:"call"`
-	Node      string         `json:"node"`
-	Status    string         `json:"status"` // pending | approved | rejected
-	DecidedBy string         `json:"decidedBy,omitempty"`
-	Note      string         `json:"note,omitempty"`
-	Edited    bool           `json:"edited,omitempty"`
-	Created   time.Time      `json:"created"`
-	Decided   time.Time      `json:"decided,omitzero"`
-	Request   *graph.Request `json:"request"`
-	Content   *Received      `json:"content,omitempty"`
-	Flags     []Flag         `json:"flags,omitempty"`
-	App       string         `json:"app,omitempty"`    // the app whose turn made the call
-	Folder    string         `json:"folder,omitempty"` // the folder that turn works in
-	Turn      string         `json:"turn,omitempty"`
-	Settled   *bool          `json:"settled,omitempty"` // the person's word on whether a call cut off as it went arrived
-	held      *mcp.CallToolResult
+	PersonOnly bool           `json:"personOnly,omitempty"`
+	ID         string         `json:"id"`
+	Box        string         `json:"box"` // outbox | inbox
+	Call       string         `json:"call"`
+	Node       string         `json:"node"`
+	Status     string         `json:"status"` // pending | approved | rejected
+	DecidedBy  string         `json:"decidedBy,omitempty"`
+	Note       string         `json:"note,omitempty"`
+	Edited     bool           `json:"edited,omitempty"`
+	Created    time.Time      `json:"created"`
+	Decided    time.Time      `json:"decided,omitzero"`
+	Request    *graph.Request `json:"request"`
+	Content    *Received      `json:"content,omitempty"`
+	Flags      []Flag         `json:"flags,omitempty"`
+	App        string         `json:"app,omitempty"`    // the app whose turn made the call
+	Folder     string         `json:"folder,omitempty"` // the folder that turn works in
+	Turn       string         `json:"turn,omitempty"`
+	Settled    *bool          `json:"settled,omitempty"` // the person's word on whether a call cut off as it went arrived
+	held       *mcp.CallToolResult
 }
 
 // matches reports whether the rule decides the item.
 func matches(r *graph.Rule, it *BoxItem) bool {
 	o := it.Request
-	return r.Box == it.Box && (r.Node == "" || r.Node == "*" || r.Node == it.Node) && (r.Client == "" || r.Client == o.Client) &&
+	if r.Decision == "allow" && it.PersonOnly && (r.Caller == "" || r.Target == "" || o.Origin.RequirePerson) {
+		return false
+	}
+	return (r.Caller == "" || r.Caller == o.Caller) && (r.Target == "" || r.Target == o.Target) && r.Box == it.Box && (r.Node == "" || r.Node == "*" || r.Node == it.Node) && (r.Client == "" || r.Client == o.Client) &&
 		(r.Digest == "" || r.Digest == o.Digest) && (r.Effect == "" || r.Effect == o.Effect) &&
 		(r.Answer == "" || (it.Content != nil && r.Answer == it.Content.Digest))
 }
@@ -89,6 +96,11 @@ func checkRule(r *graph.Rule) error {
 // Held is one call moving through the gates. Tasks, graph_result and
 // questions in the client are all views of it.
 type Held struct {
+	Owner   string
+	scope   string
+	ctx     context.Context
+	cancel  context.CancelFunc
+	timer   *time.Timer
 	ID      string
 	Node    string
 	Stage   string // in plain words
@@ -108,10 +120,10 @@ type boxStore struct {
 	fixed     []*graph.Rule // from the graph file
 	rules     []*graph.Rule // added by approvers
 	rulesFile string
-	log       string            // the decision log's file, when kept
-	instance  string            // which server run wrote a log line; item ids restart with each run
-	decided   func(BoxItem)     // told of each decision as it is made
-	onDeliver map[string]func() // inbox item -> what delivering it commits
+	log       string                  // the decision log's file, when kept
+	instance  string                  // which server run wrote a log line
+	decided   func(BoxItem)           // told of each decision as it is made
+	onDeliver map[string]func() error // inbox item -> what delivering it commits
 }
 
 // KeepLog appends every decision and rule change to file, one JSON object per
@@ -150,7 +162,7 @@ func appendLine(file string, v any) error {
 }
 
 func newBoxStore(fixed []graph.Rule) (*boxStore, error) {
-	b := &boxStore{seq: map[string]int{}, items: map[string]*BoxItem{}, helds: map[string]*Held{}, onDeliver: map[string]func(){}}
+	b := &boxStore{seq: map[string]int{}, items: map[string]*BoxItem{}, helds: map[string]*Held{}, onDeliver: map[string]func() error{}}
 	b.cond = sync.NewCond(&b.mu)
 	for i := range fixed {
 		r := fixed[i]
@@ -165,9 +177,12 @@ func newBoxStore(fixed []graph.Rule) (*boxStore, error) {
 
 // Hold puts an item in a box for a held call and moves the call on to wait
 // for it, in one step, so nobody sees one without the other.
-func (b *boxStore) Hold(h *Held, stage, box string, r *graph.Request, held *mcp.CallToolResult, onDeliver func()) *BoxItem {
+func (b *boxStore) Hold(h *Held, stage, box string, r *graph.Request, held *mcp.CallToolResult, onDeliver func() error) *BoxItem {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.helds[h.ID] != h || h.Done {
+		return nil
+	}
 	it := b.add(box, h.ID, r, held, onDeliver)
 	h.Stage, h.Waiting, h.Updated = stage, it.ID, time.Now()
 	return it
@@ -175,13 +190,14 @@ func (b *boxStore) Hold(h *Held, stage, box string, r *graph.Request, held *mcp.
 
 // add puts an item in a box; the caller holds the lock. A matching rule
 // decides it at once. onDeliver runs when an inbox item is delivered.
-func (b *boxStore) add(box string, call string, r *graph.Request, held *mcp.CallToolResult, onDeliver func()) *BoxItem {
+func (b *boxStore) add(box string, call string, r *graph.Request, held *mcp.CallToolResult, onDeliver func() error) *BoxItem {
 	prefix := map[string]string{"outbox": "ob", "inbox": "ib"}[box]
 	b.seq[prefix]++
-	it := &BoxItem{ID: fmt.Sprintf("%s-%d", prefix, b.seq[prefix]), Box: box, Call: call, Node: r.Node, Status: "pending",
+	it := &BoxItem{ID: fmt.Sprintf("%s-%d-%s", prefix, b.seq[prefix], randID()), Box: box, Call: call, Node: r.Node, Status: "pending",
 		Created: time.Now(), Request: r, held: held}
 	if o := r.Origin; o != nil {
 		it.App, it.Folder, it.Turn = o.App, o.Folder, o.Turn
+		it.PersonOnly = personOnly(r)
 	}
 	if box == "outbox" {
 		it.Flags = outboxFlags(r)
@@ -197,6 +213,11 @@ func (b *boxStore) add(box string, call string, r *graph.Request, held *mcp.Call
 	return it
 }
 
+func personOnly(r *graph.Request) bool {
+	o := r.Origin
+	return o != nil && (o.RequirePerson || (o.App != "" && o.App != "shell" && (o.App != r.Owner || r.Discover)))
+}
+
 func (b *boxStore) applyRules(it *BoxItem) {
 	warned := false
 	for _, f := range it.Flags {
@@ -210,7 +231,7 @@ func (b *boxStore) applyRules(it *BoxItem) {
 		if r.Decision == "deny" {
 			r.Uses++
 			b.decide(it, false, "rule "+r.ID, "", nil)
-			b.saveRules()
+			b.saveUses()
 			return
 		}
 		if allow == nil {
@@ -220,11 +241,11 @@ func (b *boxStore) applyRules(it *BoxItem) {
 	if allow != nil && (!warned || it.Box != "inbox") {
 		allow.Uses++
 		b.decide(it, true, "rule "+allow.ID, "", nil)
-		b.saveRules()
+		b.saveUses()
 		return
 	}
 	// An app's turn takes an answer without a warning as an allow rule would.
-	if it.Box == "inbox" && it.Request.AutoInbox && !warned && it.Status == "pending" {
+	if it.Box == "inbox" && !it.PersonOnly && it.Request.AutoInbox && !warned && it.Status == "pending" {
 		b.decide(it, true, "the app's rule", "", nil)
 	}
 }
@@ -243,19 +264,17 @@ func (b *boxStore) decide(it *BoxItem, approve bool, by, note string, edit *stri
 			it.Content, _ = receivedOf(it.held)
 		}
 		if fn := b.onDeliver[it.ID]; fn != nil {
-			fn()
+			if err := fn(); err != nil {
+				it.held = ErrorResult("No tools added: %v", err)
+				it.Content, it.Flags = receivedOf(it.held)
+			}
 		}
 	}
 	delete(b.onDeliver, it.ID)
 	r := it.Request
-	e := map[string]any{"item": it.ID, "box": it.Box, "call": it.Call, "node": it.Node, "status": it.Status, "by": by,
-		"client": r.Client, "kind": r.Kind, "line": r.Line, "request": r.Digest, "askedBy": r.AskedBy}
-	if note != "" {
-		e["note"] = note
-	}
-	if it.Box == "outbox" {
-		e["payload"] = r.Payload // what was (or was not) sent
-	} else {
+	e := map[string]any{"item": it.ID, "box": it.Box, "call": it.Call, "node": it.Node, "status": it.Status, "by": graph.Redact(by),
+		"client": r.Client, "kind": r.Kind, "request": r.Digest}
+	if it.Box == "inbox" {
 		e["answer"] = original
 		if it.Edited {
 			e["delivered"] = it.Content.Digest
@@ -267,36 +286,46 @@ func (b *boxStore) decide(it *BoxItem, approve bool, by, note string, edit *stri
 	}
 }
 
-// replace puts a request planned anew in place of a pending outbox item's.
-func (b *boxStore) replace(id string, r *graph.Request) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	it, ok := b.items[id]
-	if !ok || it.Status != "pending" {
-		return errors.New("that item was decided")
-	}
-	it.Request, it.Edited = r, true
-	b.record("edited", map[string]any{"item": id, "line": r.Line, "request": r.Digest})
-	return nil
+// Decide records an approver's decision.
+func (b *boxStore) Decide(id string, approve bool, by, note string, edit *string) (*BoxItem, error) {
+	return b.resolve(id, approve, decision{By: by, Note: note, Text: edit}, nil, nil)
 }
 
-// Decide records an approver's decision. For an inbox item, edit (when not
-// nil) replaces the content the caller receives.
-func (b *boxStore) Decide(id string, approve bool, by, note string, edit *string) (*BoxItem, error) {
+// resolve is the only transition out of pending. Validate everything before
+// persisting a rule or publishing an edit. IDs are never reused and an edit
+// always ends the decision, including for old clients with no digest.
+func (b *boxStore) resolve(id string, approve bool, d decision, replacement *graph.Request, rule *graph.Rule) (*BoxItem, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	it, ok := b.items[id]
-	if !ok {
+	it := b.items[id]
+	if it == nil {
 		return nil, fmt.Errorf("no item %s", id)
 	}
 	if it.Status != "pending" {
-		c := *it
-		return &c, fmt.Errorf("%s is already %s", id, it.Status)
+		return nil, fmt.Errorf("%s is already %s", id, it.Status)
 	}
-	if approve && edit != nil && b.onDeliver[id] != nil {
-		return nil, fmt.Errorf("%s lists tools to add; it can be delivered or withheld, not edited", id)
+	expected := it.Request.Digest
+	if it.Content != nil {
+		expected = it.Content.Digest
 	}
-	b.decide(it, approve, by, note, edit)
+	if d.Digest != "" && d.Digest != expected {
+		return nil, errors.New("item changed")
+	}
+	if d.Text != nil && (!approve || it.Box != "inbox" || b.onDeliver[id] != nil) {
+		return nil, errors.New("only an ordinary answer can be edited")
+	}
+	if replacement != nil && (!approve || it.Box != "outbox" || replacement.Target != it.Request.Target) {
+		return nil, errors.New("the request changed")
+	}
+	if rule != nil {
+		if _, err := b.addRule(*rule); err != nil {
+			return nil, err
+		}
+	}
+	if replacement != nil {
+		it.Request, it.Edited, it.Flags = replacement, true, outboxFlags(replacement)
+	}
+	b.decide(it, approve, d.who(), d.Note, d.Text)
 	b.cond.Broadcast()
 	c := *it
 	return &c, nil
@@ -307,10 +336,13 @@ func (b *boxStore) Decide(id string, approve bool, by, note string, edit *string
 func (b *boxStore) Wait(id string) (bool, *mcp.CallToolResult) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for b.items[id].Status == "pending" {
+	for b.items[id] != nil && b.items[id].Status == "pending" {
 		b.cond.Wait()
 	}
 	it := b.items[id]
+	if it == nil {
+		return false, nil
+	}
 	return it.Status == "approved", it.held
 }
 
@@ -330,7 +362,7 @@ func (b *boxStore) List(pendingOnly bool, who string) []*BoxItem {
 	defer b.mu.Unlock()
 	out := []*BoxItem{}
 	for _, it := range b.items {
-		if (!pendingOnly || it.Status == "pending") && Sees(who, it.App) {
+		if (!pendingOnly || it.Status == "pending") && Sees(who, it.App) && (who == "" || !it.PersonOnly) {
 			c := *it
 			out = append(out, &c)
 		}
@@ -355,24 +387,102 @@ func (b *boxStore) Settled(id string, arrived bool) (BoxItem, bool) {
 
 // ------------------------------------------------------------ held calls ---
 
-func (b *boxStore) newHeld(node string) *Held {
+const (
+	heldLifetime = time.Hour
+	maxPerCaller = 128
+	maxHeld      = 1024
+)
+
+func (b *boxStore) newHeld(node, owner, scope string) *Held {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.seq["call"]++
+	count := 0
+	var oldest, own *Held
+	for _, h := range b.helds {
+		if h.scope == scope {
+			count++
+		}
+		if !h.Done {
+			continue
+		}
+		if oldest == nil || h.Created.Before(oldest.Created) {
+			oldest = h
+		}
+		if h.scope == scope && (own == nil || h.Created.Before(own.Created)) {
+			own = h
+		}
+	}
+	if count >= maxPerCaller || len(b.helds) >= maxHeld {
+		if count >= maxPerCaller {
+			oldest = own
+		}
+		if oldest == nil {
+			return &Held{Done: true, Owner: owner, Final: ErrorResult("Too many pending calls, finish one before starting another.")}
+		}
+		b.expire(oldest)
+	}
 	now := time.Now()
-	h := &Held{ID: fmt.Sprintf("call-%d", b.seq["call"]), Node: node, Created: now, Updated: now}
+	h := &Held{ID: "call-" + randID(), Node: node, Owner: owner, scope: scope, Created: now, Updated: now}
+	h.ctx, h.cancel = context.WithCancel(context.Background())
 	b.helds[h.ID] = h
+	h.timer = time.AfterFunc(heldLifetime, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.expire(h)
+	})
 	return h
 }
 
+// expire drops both boxes, including callbacks and large answers, and wakes
+// any waiter. The caller holds the lock.
+func (b *boxStore) expire(h *Held) {
+	if b.helds[h.ID] != h {
+		return
+	}
+	h.timer.Stop()
+	h.cancel()
+	for id, it := range b.items {
+		if it.Call != h.ID {
+			continue
+		}
+		if it.Status == "pending" {
+			b.decide(it, false, "expired", "", nil)
+		}
+		delete(b.onDeliver, id)
+		delete(b.items, id)
+	}
+	delete(b.helds, h.ID)
+	b.cond.Broadcast()
+}
+
 // set moves a held call on, waiting on no item. final ends it.
-func (b *boxStore) set(h *Held, stage string, final *mcp.CallToolResult) {
+func (b *boxStore) set(h *Held, stage string, final *mcp.CallToolResult) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.helds[h.ID] != h || h.Done {
+		return false
+	}
 	h.Stage, h.Waiting, h.Updated = stage, "", time.Now()
 	if final != nil {
 		h.Done, h.Final = true, final
+		h.cancel()
 	}
+	b.cond.Broadcast()
+	return true
+}
+
+func (b *boxStore) cancelCall(id, owner string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.helds[id]
+	if h == nil || h.Done || h.Owner != owner {
+		return
+	}
+	if it := b.items[h.Waiting]; it != nil && it.Status == "pending" {
+		b.decide(it, false, "the caller (cancelled)", "", nil)
+	}
+	h.cancel()
+	h.Done, h.Final, h.Waiting, h.Stage, h.Updated = true, ErrorResult("The caller cancelled this call."), "", "cancelled", time.Now()
 	b.cond.Broadcast()
 }
 
@@ -391,27 +501,40 @@ func (b *boxStore) Held(id string) (Held, bool) {
 func (b *boxStore) Settle(id string) Held {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	h := b.helds[id]
-	for !h.Done && (h.Waiting == "" || b.items[h.Waiting].Status != "pending") {
+	for {
+		h := b.helds[id]
+		if h == nil {
+			return Held{Done: true, Final: ErrorResult("The call expired.")}
+		}
+		if h.Done || (h.Waiting != "" && b.items[h.Waiting].Status == "pending") {
+			return *h
+		}
 		b.cond.Wait()
 	}
-	return *h
 }
 
 // ----------------------------------------------------------------- rules ---
 
 func (b *boxStore) AddRule(r graph.Rule) (*graph.Rule, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.addRule(r)
+}
+
+func (b *boxStore) addRule(r graph.Rule) (*graph.Rule, error) {
 	if err := checkRule(&r); err != nil {
 		return nil, err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.seq["r"]++
-	r.ID, r.Created, r.Uses, r.Fixed = fmt.Sprintf("r-%d", b.seq["r"]), time.Now(), 0, false
-	b.rules = append(b.rules, &r)
-	b.record("rule added", map[string]any{"rule": r})
-	b.saveRules()
-	return &r, nil
+	seq := b.seq["r"] + 1
+	r.ID, r.Created, r.Uses, r.Fixed = fmt.Sprintf("r-%d", seq), time.Now(), 0, false
+	next := append(slices.Clone(b.rules), &r)
+	if err := b.saveRules(next, seq); err != nil {
+		return nil, err
+	}
+	b.seq["r"], b.rules = seq, next
+	b.record("rule added", map[string]any{"rule": r.ID, "by": graph.Redact(r.By)})
+	cp := r
+	return &cp, nil
 }
 
 func (b *boxStore) RemoveRule(id string) error {
@@ -419,9 +542,12 @@ func (b *boxStore) RemoveRule(id string) error {
 	defer b.mu.Unlock()
 	for i, r := range b.rules {
 		if r.ID == id {
-			b.record("rule removed", map[string]any{"rule": *r})
-			b.rules = append(b.rules[:i], b.rules[i+1:]...)
-			b.saveRules()
+			next := slices.Delete(slices.Clone(b.rules), i, i+1)
+			if err := b.saveRules(next, b.seq["r"]); err != nil {
+				return err
+			}
+			b.rules = next
+			b.record("rule removed", map[string]any{"rule": id})
 			return nil
 		}
 	}
@@ -462,20 +588,42 @@ func (b *boxStore) LoadRules(file string) error {
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		return fmt.Errorf("%s: %w", file, err)
 	}
-	b.rules, b.seq["r"] = saved.Rules, saved.Next-1
+	var loaded []*graph.Rule
+	for _, r := range saved.Rules {
+		if r == nil || checkRule(r) != nil {
+			return fmt.Errorf("invalid rule in %s", file)
+		}
+		if r.Decision == "allow" && !r.Manual && (r.Caller == "" || r.Target == "") {
+			continue // permissions created before identity binding require renewed consent
+		}
+		loaded = append(loaded, r)
+	}
+	b.rules = loaded
+	b.seq["r"] = max(0, saved.Next-1)
 	return nil
 }
 
-func (b *boxStore) saveRules() {
+func (b *boxStore) saveUses() {
+	// Losing a usage counter must not reverse a security decision.
+	if b.saveRules(b.rules, b.seq["r"]) != nil {
+		b.record("rule usage not saved", map[string]any{})
+	}
+}
+
+func (b *boxStore) saveRules(rules []*graph.Rule, seq int) error {
 	if b.rulesFile == "" {
-		return
+		return nil
 	}
-	// ids are never reused, so "decided by rule r-4" keeps meaning one rule
-	raw, _ := json.MarshalIndent(map[string]any{"next": b.seq["r"] + 1, "rules": b.rules}, "", "  ")
-	tmp := b.rulesFile + ".tmp"
-	if os.WriteFile(tmp, raw, 0o600) == nil {
-		_ = os.Rename(tmp, b.rulesFile)
+	f, err := os.CreateTemp(filepath.Dir(b.rulesFile), ".rules-*")
+	if err != nil {
+		return err
 	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	err = json.NewEncoder(f).Encode(map[string]any{"next": seq + 1, "rules": rules})
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), b.rulesFile)
 }
 
 // --------------------------------------------------- what the approver sees ---
@@ -488,8 +636,13 @@ func receivedOf(r *mcp.CallToolResult) (*Received, []Flag) {
 	rc := &Received{IsError: r.IsError}
 	all, _ := json.Marshal(r)
 	sum := sha256.Sum256(all)
-	rc.Digest = hex.EncodeToString(sum[:])[:16]
-	text := joinText(r)
+	rc.Digest = hex.EncodeToString(sum[:])
+	text := string(all)
+	if len(r.Content) == 1 && r.StructuredContent == nil && len(r.Meta) == 0 {
+		if t, ok := r.Content[0].(*mcp.TextContent); ok && len(t.Meta) == 0 && t.Annotations == nil {
+			text = t.Text
+		}
+	}
 	rc.Chars = len(text)
 	var v any
 	rc.JSON = json.Unmarshal([]byte(text), &v) == nil && strings.TrimSpace(text) != ""
@@ -531,8 +684,8 @@ func outboxFlags(o *graph.Request) []Flag {
 	var f []Flag
 	raw, _ := json.Marshal(o.Payload)
 	payload := string(raw)
-	if m := secretLike.FindString(payload); m != "" {
-		f = append(f, Flag{"warn", "This would send something that looks like a password, key or token to " + o.Service + ".", m})
+	if o.Secret || secretLike.MatchString(payload) {
+		f = append(f, Flag{"warn", "This would send something that looks like a password, key or token to " + o.Service + ".", ""})
 	}
 	if n := len(emailLike.FindAllString(payload, -1)); n > 0 {
 		f = append(f, Flag{"info", fmt.Sprintf("This shares %d email address(es) with %s.", n, o.Service), ""})
@@ -547,9 +700,9 @@ func outboxFlags(o *graph.Request) []Flag {
 // one from elsewhere): what waits for the person is refused, what it made is
 // the person's alone from now on, never the new app's, and the rules match
 // finds go. The decision log keeps what happened.
-func (b *boxStore) ForgetApp(app string, match func(graph.Rule) bool) {
+func (b *boxStore) ForgetApp(app string, match func(graph.Rule) bool) error {
 	if app == "" {
-		return
+		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -562,18 +715,24 @@ func (b *boxStore) ForgetApp(app string, match func(graph.Rule) bool) {
 		}
 		it.App = ""
 	}
-	kept := b.rules[:0]
+	b.cond.Broadcast()
+	var kept, gone []*graph.Rule
 	for _, r := range b.rules {
 		if match(*r) {
-			b.record("rule removed", map[string]any{"rule": *r})
-			continue
+			gone = append(gone, r)
+		} else {
+			kept = append(kept, r)
 		}
-		kept = append(kept, r)
 	}
-	if len(kept) < len(b.rules) {
-		clear(b.rules[len(kept):])
-		b.rules = kept
-		b.saveRules()
+	if len(gone) == 0 {
+		return nil
 	}
-	b.cond.Broadcast()
+	if err := b.saveRules(kept, b.seq["r"]); err != nil {
+		return err
+	}
+	b.rules = kept
+	for _, r := range gone {
+		b.record("rule removed", map[string]any{"rule": r.ID})
+	}
+	return nil
 }

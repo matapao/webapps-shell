@@ -7,10 +7,9 @@ package graph
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"sort"
@@ -26,8 +25,8 @@ type Outcome struct {
 	Data any    // structured result, when there is one
 }
 
-// Request is one planned request: what approvers see and approve, and the
-// only thing Send reads.
+// Request binds a display copy to an immutable wire payload. Settings and
+// credentials are private to the client and never part of the display.
 type Request struct {
 	Node     string         `json:"node"`
 	Title    string         `json:"title,omitempty"`
@@ -56,13 +55,26 @@ type Request struct {
 	Origin    *Origin `json:"-"`
 	AutoInbox bool    `json:"-"`
 
+	Owner   string `json:"owner,omitempty"` // the app providing this tool
+	Caller  string `json:"-"`               // authenticated rule and quota scope
+	Target  string `json:"-"`               // the precise tool, service and account
+	Secret  bool   `json:"-"`
+	graph   *Graph
+	node    *Node
+	client  *Client
+	account string
+	wire    map[string]any
 	conn    conn
 	timeout time.Duration
 	spec    json.RawMessage // discovery spec, for reading what was found
 }
 
 // Origin is where a call in the gates comes from: an app's turn.
-type Origin struct{ App, Folder, Turn string }
+type Origin struct {
+	App, Folder, Turn string
+	CanSend           func() bool
+	RequirePerson     bool
+}
 
 // A call chain travels with every request (as _meta for MCP, a header for
 // HTTP), so a call that comes back through a processor is recognised: a node
@@ -88,16 +100,27 @@ func expandEnv(s string) string { return os.Expand(s, os.Getenv) }
 // Plan builds the request a call would send, or nil when the call sends
 // nothing: opening configured nodes, or a discovery already in the graph.
 func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
+	g.mu.RLock()
+	if n == nil || g.nodes[n.Name] != n {
+		g.mu.RUnlock()
+		return nil, fmt.Errorf("tool changed or no longer available")
+	}
 	b := n.Behind
-	if b == nil || len(b.Opens) > 0 || (len(b.Discover) > 0 && g.Revealed(n.Name)) {
+	if b == nil || len(b.Opens) > 0 || (len(b.Discover) > 0 && g.revealed[n.Name]) {
+		g.mu.RUnlock()
 		return nil, nil //nolint:nilnil // no request is the call that sends nothing, and its callers check for it
 	}
-	c := g.Client(b.Client)
+	c := g.clients[b.Client]
+	g.mu.RUnlock()
 	if c == nil {
 		return nil, fmt.Errorf("%s: nothing reachable behind it", n.Name)
 	}
-	r := &Request{Node: n.Name, Title: n.Title, Client: c.Name, Kind: c.Kind, conn: c.conn, timeout: timeoutOf(c),
-		Service: c.Service(), Summary: n.Summary(), Fields: fieldsOf(n, args)}
+	account := accountOf(c)
+	r := &Request{graph: g, node: n, client: c, account: account, Owner: g.AppOf(n), Target: digest([]any{n.Name, n.importer, n, c.Name, account}), Node: n.Name, Title: n.Title, Client: c.Name, Kind: c.Kind, conn: c.conn, timeout: timeoutOf(c),
+		Service: c.Service(), Summary: n.Summary()}
+	r.Arguments, _ = Redact(args).(map[string]any)
+	r.Fields = fieldsOf(n, r.Arguments)
+	r.Secret = digest(args) != digest(r.Arguments)
 	for k := range c.Headers {
 		r.Headers = append(r.Headers, k)
 	}
@@ -116,7 +139,40 @@ func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.Payload, r.Line = p.Payload, p.Line
+	r.wire = p.Payload
+	if wireArgs, ok := r.wire["arguments"]; ok {
+		r.wire["arguments"] = copyValue(wireArgs, false)
+	}
+	r.Payload = maps.Clone(p.Payload)
+	r.Line = p.Line
+	if h, ok := c.conn.(*httpConn); ok {
+		u, _ := p.Payload["url"].(string)
+		display := h.display(u)
+		if r.Secret {
+			display = displayEndpoint(u)
+		}
+		r.Payload["url"] = display
+		r.Line = fmt.Sprint(p.Payload["method"]) + " " + display
+		if body, ok := p.Payload["body"].(string); ok {
+			var v any
+			if json.Unmarshal([]byte(body), &v) == nil && digest(v) != digest(Redact(v)) {
+				r.Secret = true
+			}
+		}
+	}
+	if _, ok := p.Payload["arguments"]; ok {
+		r.Payload["arguments"] = Redact(p.Payload["arguments"])
+	}
+	if prompt, ok := p.Payload["prompt"].(string); ok {
+		r.Payload["prompt"] = Redact(prompt)
+	}
+	if r.Secret {
+		for _, k := range []string{"body", "prompt", "arguments"} {
+			if _, ok := p.Payload[k]; ok {
+				r.Payload[k] = "[redacted]"
+			}
+		}
+	}
 	r.Effect = effectOf(n, p.ReadOnly || r.Discover)
 	switch {
 	case r.Discover:
@@ -126,33 +182,54 @@ func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 	default:
 		r.Action = map[string]string{"read": "Look up", "write": "Change", "destructive write": "Delete or overwrite"}[r.Effect]
 	}
-	raw, _ := json.Marshal([]any{r.Node, r.Client, r.Kind, r.Payload})
-	sum := sha256.Sum256(raw)
-	r.Digest = hex.EncodeToString(sum[:])[:16]
+	r.Digest = digest([]any{r.Target, r.wire})
 	return r, nil
 }
 
-// effectOf: annotations decide when the node has them; otherwise what the
-// kind says about the call; anything unknown counts as a write.
-func effectOf(n *Node, kindReadOnly bool) string {
-	if v, ok := n.Annotations["readOnlyHint"].(bool); ok {
-		if v {
-			return "read"
-		}
-	} else if kindReadOnly {
-		return "read"
+func accountOf(c *Client) string {
+	headers := make(map[string]string, len(c.Headers))
+	for k, v := range c.Headers {
+		headers[k] = c.expand(v)
 	}
+	return digest([]any{c.ConfigDigest(), headers})
+}
+
+// Hints may increase caution. Only a known read operation can authorize a read.
+func effectOf(n *Node, kindReadOnly bool) string {
 	if n.Annotations["destructiveHint"] == true {
 		return "destructive write"
+	}
+	if kindReadOnly && n.Annotations["readOnlyHint"] != false {
+		return "read"
 	}
 	return "write"
 }
 
-// Send transmits the request, exactly.
-func (r *Request) Send() (*Outcome, error) {
-	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), chainCtx{}, r.Chain), r.timeout)
+// Current checks the original grant and generation, even when a new definition
+// with the very same name now exists.
+func (r *Request) Current() bool {
+	if r.client == nil || r.account != accountOf(r.client) || r.client.CanSend != nil && !r.client.CanSend() {
+		return false
+	}
+	if r.Origin != nil && r.Origin.CanSend != nil && !r.Origin.CanSend() {
+		return false
+	}
+	g := r.graph
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.nodes[r.Node] == r.node && g.clients[r.Client] == r.client && (!r.Discover || !g.revealed[r.Node])
+}
+
+// Send transmits only the plan whose bytes and target were approved.
+func (r *Request) Send() (*Outcome, error) { return r.SendContext(context.Background()) }
+
+func (r *Request) SendContext(parent context.Context) (*Outcome, error) {
+	if !r.Current() || digest([]any{r.Target, r.wire}) != r.Digest {
+		return nil, fmt.Errorf("grant or tool changed, request cancelled")
+	}
+	ctx, cancel := context.WithTimeout(context.WithValue(parent, chainCtx{}, r.Chain), r.timeout)
 	defer cancel()
-	return r.conn.Send(ctx, r.Payload)
+	return r.conn.Send(ctx, r.wire)
 }
 
 // Text is the request for a person: plain words first, then the exact
@@ -173,44 +250,67 @@ func (r *Request) Text() string {
 // Found is the result of a discovery, read from what came back. It is
 // committed to the graph only when delivered.
 func (r *Request) Found(out *Outcome) ([]Discovered, error) {
-	return r.conn.Tools(r.spec, out)
+	found, err := r.conn.Tools(r.spec, out)
+	if err != nil {
+		return nil, err
+	}
+	// Freeze disambiguated names, default schemas and complete calls before
+	// review. Commit must use these names or refuse a later collision.
+	r.graph.mu.RLock()
+	defer r.graph.mu.RUnlock()
+	next := r.graph.copyIndexes()
+	return next.prepare(r.node, found)
 }
 
-// Commit makes discovered nodes part of the graph, under the names their
-// source gives them, replacing what an earlier discovery by n added. An edge
-// that would close a cycle is dropped.
-func (g *Graph) Commit(n *Node, found []Discovered) {
+// Commit installs the complete discovery only if the same parent is active.
+// Reject ambiguous results rather than silently replacing another tool.
+func (g *Graph) Commit(n *Node, found []Discovered) error {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	for name, m := range g.nodes {
-		if m.importer == n.Name {
-			delete(g.nodes, name)
-			delete(g.keys, m.key)
-			g.stale.Store(true)
-		}
+	next := g.copyIndexes()
+	_, err := next.prepare(n, found)
+	if err == nil {
+		g.publish(next)
 	}
-	delete(g.edges, n.Name)
+	changed := g.changed
+	g.mu.Unlock()
+	if err == nil && changed != nil {
+		changed("tools")
+	}
+	return err
+}
+
+func (g *Graph) prepare(n *Node, found []Discovered) ([]Discovered, error) {
+	if n == nil || n.Behind == nil || g.nodes[n.Name] != n || len(n.Behind.Discover) == 0 || g.revealed[n.Name] {
+		return nil, fmt.Errorf("discovery source changed")
+	}
+	prepared := make([]Discovered, 0, len(found))
 	for _, d := range found {
 		name := Canon(d.Name)
-		if name == "" {
-			continue
+		if name == "" || d.Node == nil || d.Node.Behind == nil {
+			return nil, fmt.Errorf("invalid discovered tool")
 		}
-		if other, taken := g.keys[setKey(Terms(name))]; taken && g.nodes[other].importer != n.Name {
-			name = name + "_" + n.Name // names are identities: disambiguate, never replace
+		if d.Node.Name == "" && (g.lookup(name) != nil || reservedTool(name)) {
+			name += "_" + n.Name
 		}
-		d.Node.Behind.Client = n.Behind.Client
-		if _, err := g.add(name, d.Node, n.Name); err != nil {
-			continue
+		raw, err := json.Marshal(d.Node)
+		if err != nil {
+			return nil, err
 		}
-		if err := g.addEdge(n.Name, d.Node.Name); err != nil {
-			delete(g.nodes, d.Node.Name)
-			delete(g.keys, d.Node.key)
+		var child Node
+		if err := json.Unmarshal(raw, &child); err != nil {
+			return nil, err
 		}
+		child.Behind.Client = n.Behind.Client
+		if _, err := g.add(name, &child, n.Name); err != nil {
+			return nil, err
+		}
+		if err := g.addEdge(n.Name, child.Name); err != nil {
+			return nil, err
+		}
+		prepared = append(prepared, Discovered{Name: child.Name, Node: &child})
 	}
 	g.revealed[n.Name] = true
-	if g.changed != nil {
-		go g.changed("tools") // after the lock is released
-	}
+	return prepared, nil
 }
 
 // Children are the nodes n reveals.

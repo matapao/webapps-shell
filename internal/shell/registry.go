@@ -20,12 +20,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -35,16 +39,17 @@ import (
 
 // connection is one connection an app registered.
 type connection struct {
-	App      string                 `json:"app"`
-	ID       string                 `json:"id"`
-	Kind     string                 `json:"kind"` // mcp | http
-	Title    string                 `json:"title,omitempty"`
-	URL      string                 `json:"url,omitempty"`      // mcp: the server's address
-	BaseURL  string                 `json:"base_url,omitempty"` // http: the API's base address
-	Headers  map[string]string      `json:"headers,omitempty"`  // secrets: never shown
-	Nodes    map[string]*graph.Node `json:"nodes,omitempty"`    // http: the calls it offers, by the app's names
-	Enabled  bool                   `json:"enabled"`
-	Revision int                    `json:"revision"`
+	App        string                 `json:"app"`
+	ID         string                 `json:"id"`
+	Kind       string                 `json:"kind"` // mcp | http
+	Title      string                 `json:"title,omitempty"`
+	URL        string                 `json:"url,omitempty"`      // mcp: the server's address
+	BaseURL    string                 `json:"base_url,omitempty"` // http: the API's base address
+	Headers    map[string]string      `json:"headers,omitempty"`  // secrets: never shown
+	Nodes      map[string]*graph.Node `json:"nodes,omitempty"`    // http: the calls it offers, by the app's names
+	Enabled    bool                   `json:"enabled"`
+	Generation string                 `json:"generation,omitempty"`
+	Revision   int                    `json:"revision"`
 	// Inputs: an API's values, each filled in where its headers and
 	// addresses say {name}; secrets, never shown.
 	Inputs map[string]string `json:"inputs,omitempty"`
@@ -86,7 +91,14 @@ var inputRef = regexp.MustCompile(`\{[A-Za-z_][A-Za-z0-9_]*\}`)
 func (c *connection) address() string {
 	at, _ := c.fill(c.URL)
 	base, _ := c.fill(c.BaseURL)
-	return at + " " + base
+	out := []string{at, base}
+	if a := c.Auth; a != nil {
+		for _, raw := range []string{a.AuthorizationURL, a.TokenURL, a.RevocationURL} {
+			endpoint, _ := c.fill(raw)
+			out = append(out, endpoint)
+		}
+	}
+	return strings.Join(out, " ")
 }
 
 // moved forgets what was given for the connection's old address, once its
@@ -101,7 +113,7 @@ func (c *connection) moved(given map[string]string) {
 	}
 	c.Inputs, c.Token = kept, nil
 	for k, v := range c.Headers {
-		if !inputRef.MatchString(v) { // a value given as it is: a secret for the old address
+		if inputRef.FindString(v) != v || v == "" { // retain only a single placeholder, never literal credentials
 			delete(c.Headers, k)
 		}
 	}
@@ -135,35 +147,55 @@ func (r *registry) named(c *connection) string {
 func startDiscovery(srv *gates.Server, g *graph.Graph, n *graph.Node, app, askedBy, by string, autoInbox bool) {
 	srv.ClaimDiscovery(n.Name)
 	if req, err := g.Plan(n, nil); err == nil && req != nil {
-		req.AskedBy, req.Origin, req.AutoInbox = askedBy, &graph.Origin{App: app}, autoInbox
+		req.AskedBy, req.Origin, req.AutoInbox = askedBy, &graph.Origin{App: app, RequirePerson: app != "" && by == ""}, autoInbox
 		srv.Start(n, req, by)
 	}
 }
 
 type registry struct {
-	mu      sync.Mutex
-	authMu  sync.Mutex // one token got at a time
-	signIns map[string]*signIn
-	file    string
-	conns   map[string]*connection // by client name
-	srv     *gates.Server
-	g       *graph.Graph
+	mu       sync.Mutex
+	active   func(string) bool
+	authMu   sync.Mutex // one token got at a time
+	signIns  map[string]*signIn
+	file     string
+	fallback string
+	ctx      context.Context
+	retrying bool
+	conns    map[string]*connection // by client name
+	srv      *gates.Server
+	g        *graph.Graph
 }
 
 // openRegistry reads the connections kept in file and places those that are
 // on in a's graph.
-func openRegistry(srv *gates.Server, file string) (*registry, error) {
-	r := &registry{file: file, conns: map[string]*connection{}, srv: srv, g: srv.Graph(), signIns: map[string]*signIn{}}
-	if b, err := os.ReadFile(file); err == nil { //nolint:gosec // the connections file the shell keeps in its data folder
+func openRegistry(ctx context.Context, srv *gates.Server, file string, active func(string) bool) (*registry, error) {
+	r := &registry{ctx: ctx, active: active, file: file, fallback: file + ".revoked", conns: map[string]*connection{}, srv: srv, g: srv.Graph(), signIns: map[string]*signIn{}}
+	b, err := os.ReadFile(r.fallback)
+	recovering := err == nil
+	if errors.Is(err, os.ErrNotExist) {
+		b, err = os.ReadFile(file) //nolint:gosec // the connections file the shell keeps in its data folder
+	}
+	if err == nil {
 		var list []*connection
 		if err := json.Unmarshal(b, &list); err != nil {
 			return nil, fmt.Errorf("%s: %w", file, err)
 		}
 		for _, c := range list {
+			if c == nil || !c.validID() {
+				return nil, errors.New("invalid connection entry")
+			}
+			if c.Generation == "" {
+				c.Generation = randID()
+			}
 			r.conns[c.client()] = c
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
+	}
+	if recovering {
+		if err := r.save(); err != nil {
+			r.retrySave()
+		}
 	}
 	for _, c := range r.sorted() {
 		if c.Enabled {
@@ -189,7 +221,13 @@ func (r *registry) save() error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(r.file, b)
+	if err := writeAtomic(r.file, b); err != nil {
+		return err
+	}
+	if err := os.Remove(r.fallback); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // writeAtomic writes a file whole or not at all: a crash midway leaves the one
@@ -212,13 +250,12 @@ func writeAtomic(file string, b []byte) error {
 	return err
 }
 
-// place puts a connection's client and nodes in the graph, and starts an MCP
-// server's discovery: sending it is the app's choice, made as it registered
-// the connection, so the outbox is approved up front; what it finds waits in
-// the inbox.
+// Build the whole generation before publishing any tools.
 func (r *registry) place(c *connection) error {
+	if err := c.checkEndpoint(); err != nil {
+		return err
+	}
 	g := r.g
-	g.RemoveClient(c.client())
 	// A header waiting on a value it hasn't been given yet isn't sent.
 	headers := map[string]string{}
 	for k, v := range c.Headers {
@@ -242,51 +279,59 @@ func (r *registry) place(c *connection) error {
 	if err := json.Unmarshal(raw, &cl); err != nil {
 		return err
 	}
-	cl.Name = c.client()
-	cl.Literal = true
+	cl.Name, cl.Literal, cl.Revision = c.client(), true, c.Generation
+	cl.CanSend = func() bool { return r.active(c.App) }
 	if c.Auth != nil && c.Kind == "http" {
-		key := c.client()
-		cl.SetAuth(func(ctx context.Context) (map[string]string, error) { return r.authHeaders(ctx, key) },
-			func() { r.authFailed(key) })
+		key, gen := c.client(), c.Generation
+		cl.SetAuth(func(ctx context.Context) (map[string]string, error) { return r.authHeaders(ctx, key, gen) },
+			func() { r.authFailed(key, gen) })
 	}
-	if err := g.PutClient(&cl); err != nil {
-		return err
-	}
+	nodes := map[string]*graph.Node{}
 	if c.Kind == "http" {
-		names := make([]string, 0, len(c.Nodes))
-		for name := range c.Nodes {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			n := *c.Nodes[name]
+		for name, original := range c.Nodes {
+			if original == nil {
+				return fmt.Errorf("missing connection tool %q", name)
+			}
+			n := *original
 			b := graph.Behind{}
 			if n.Behind != nil {
 				b = *n.Behind
 			}
 			b.Client, b.Discover, b.Opens = cl.Name, nil, nil
-			n.Behind, n.Zone = &b, "" // every call of an app's through the gates
-			if _, err := g.PutNode(c.prefix()+"_"+name, &n, cl.Name); err != nil {
-				g.RemoveClient(cl.Name)
-				return err
-			}
+			n.Behind, n.Zone = &b, ""
+			nodes[c.prefix()+"_"+name] = &n
 		}
-		return nil
+	} else {
+		nodes[c.prefix()] = &graph.Node{Title: c.Title, Description: "Everything " + c.Title + " offers.",
+			Behind: &graph.Behind{Client: cl.Name, Discover: json.RawMessage(`{}`)}}
 	}
-	n, err := g.PutNode(c.prefix(), &graph.Node{Title: c.Title, Description: "Everything " + c.Title + " offers.",
-		Behind: &graph.Behind{Client: cl.Name, Discover: json.RawMessage(`{}`)}}, cl.Name)
-	if err != nil {
-		g.RemoveClient(cl.Name)
+	if err := g.Replace(cl.Name, map[string]*graph.Client{cl.Name: &cl}, nodes); err != nil {
 		return err
 	}
-	// The person added it, in the app or in Settings: its tools come in with
-	// no one asked, unless the shell finds something in the list to ask about.
-	if c.App == yours {
-		startDiscovery(r.srv, g, n, "", "you (your connector "+c.ID+")", "you", true)
-		return nil
+	if c.Kind == "mcp" {
+		n := g.Node(c.prefix())
+		if c.App == yours {
+			startDiscovery(r.srv, g, n, "", "you (your connector "+c.ID+")", "you", true)
+		} else {
+			startDiscovery(r.srv, g, n, c.App, c.App+" (its connection "+c.ID+")", "", false)
+		}
 	}
-	startDiscovery(r.srv, g, n, c.App, c.App+" (its connection "+c.ID+")", c.App, true)
 	return nil
+}
+
+func displayAddress(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return "[redacted]"
+	}
+	out := u.Scheme + "://" + u.Host
+	if u.Path != "" && u.Path != "/" || u.RawQuery != "" {
+		out += "/…"
+	}
+	return out
 }
 
 // connTool is one of a connection's tools: as its server or the app names it,
@@ -324,7 +369,7 @@ type connView struct {
 }
 
 func (r *registry) view(c *connection) connView {
-	v := connView{App: c.App, ID: c.ID, Kind: c.Kind, Title: c.Title, URL: c.URL, BaseURL: c.BaseURL, Headers: []string{},
+	v := connView{App: c.App, ID: c.ID, Kind: c.Kind, Title: c.Title, URL: displayAddress(c.URL), BaseURL: displayAddress(c.BaseURL), Headers: []string{},
 		Enabled: c.Enabled, Revision: c.Revision, Tools: []connTool{}, Filled: []string{}, Meta: c.Meta, From: c.From}
 	for k := range c.Inputs {
 		v.Filled = append(v.Filled, k)
@@ -403,18 +448,66 @@ func (r *registry) Lets(client, app string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	c := r.conns[client]
-	return c != nil && app != "" && slices.Contains(c.Apps, app)
+	return c != nil && c.Enabled && app != "" && slices.Contains(c.Apps, app)
 }
 
-// SetApps is the other apps the person lets use owner's connection id.
-func (r *registry) SetApps(owner, id string, apps []string) (connView, error) {
+var errChanged = errors.New("the connection changed, reload its settings")
+
+func (c *connection) validID() bool {
+	return (c.App == yours || appID.MatchString(c.App)) && len(graph.Terms(c.ID)) > 0 && !strings.HasPrefix(c.ID, "manifest.") && !strings.ContainsAny(c.ID, "/\\")
+}
+
+// Only the saved generation can grant access. A failed graph replacement
+// leaves the old graph intact and restores the prior registry on disk.
+func (r *registry) commit(key string, next *connection, place bool) error {
+	old := r.conns[key]
+	set := func(c *connection) {
+		if c == nil {
+			delete(r.conns, key)
+		} else {
+			r.conns[key] = c
+		}
+	}
+	set(next)
+	if err := r.save(); err != nil {
+		set(old)
+		return r.restrictOnFailure(key, old, next, err)
+	}
+	if place {
+		var err error
+		if next == nil || !next.Enabled {
+			err = r.g.Replace(key, nil, nil)
+		} else {
+			err = r.place(next)
+		}
+		if err != nil {
+			set(old)
+			if restore := r.save(); restore != nil {
+				return r.saveFallback(errors.Join(err, restore))
+			}
+			return err
+		}
+		if s := r.signIns[key]; s != nil {
+			delete(r.signIns, key)
+			_ = s.srv.Close()
+		}
+	}
+	return nil
+}
+
+func (r *registry) SetApps(owner, id string, apps, expected []string, revision int) (connView, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	c := r.conns[owner+"."+id]
-	if c == nil {
+	old := r.conns[owner+"."+id]
+	if old == nil {
 		return connView{}, errNotFound
 	}
-	c.Apps = []string{}
+	visible := slices.DeleteFunc(slices.Clone(old.Apps), func(a string) bool { return !r.active(a) })
+	if old.Revision != revision || !slices.Equal(old.Apps, expected) && !slices.Equal(visible, expected) {
+		return connView{}, errChanged
+	}
+	c := *old
+	c.Apps = nil
 	for _, a := range apps {
 		if a != owner && !slices.Contains(c.Apps, a) {
 			c.Apps = append(c.Apps, a)
@@ -422,121 +515,144 @@ func (r *registry) SetApps(owner, id string, apps []string) (connView, error) {
 	}
 	sort.Strings(c.Apps)
 	c.Revision++
-	v := r.view(c)
-	v.Apps = append([]string{}, c.Apps...)
-	return v, r.save()
+	if err := r.commit(c.client(), &c, false); err != nil {
+		return connView{}, err
+	}
+	v := r.view(&c)
+	v.Apps = slices.Clone(c.Apps)
+	return v, nil
 }
 
-// Put adds a connection, or replaces the app's own of that id, its inputs
-// kept: off until the app turns it on, unless it says it is on.
+// Only the public host input may appear in a host. Other input values
+// are private and cannot be made visible by spelling them in the authority.
+func (c *connection) checkEndpoint() error {
+	raw := c.URL
+	if c.Kind == "http" {
+		raw = c.BaseURL
+	}
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok || scheme != "http" && scheme != "https" {
+		return errors.New("invalid connection address")
+	}
+	authority, _, _ := strings.Cut(rest, "/")
+	authority, _, _ = strings.Cut(authority, "?")
+	if inputRef.MatchString(authority) {
+		if authority != "{host}" {
+			return errors.New("only the public host field can name the service host")
+		}
+		if c.Auth != nil && (c.Auth.ClientSecret == "host" || c.Auth.RefreshToken == "host") {
+			return errors.New("a credential cannot be a service host")
+		}
+		if host := c.Inputs["host"]; strings.ContainsAny(host, "/?#@\\") {
+			return errors.New("invalid service host")
+		}
+	}
+	filled, complete := c.fill(raw)
+	if !complete && c.Enabled {
+		return errors.New("the service address needs its inputs")
+	}
+	if !complete {
+		filled = inputRef.ReplaceAllString(filled, "placeholder")
+	}
+	return graph.ValidateAddress(filled)
+}
+
+// Put preserves existing authorization only for the same service, recipe,
+// input values and headers. The API never accepts a token or sharing list.
 func (r *registry) Put(c *connection) (connView, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c.App == "" || len(graph.Terms(c.ID)) == 0 {
-		return connView{}, fmt.Errorf("a connection needs an app and an id")
+	if !c.validID() {
+		return connView{}, errors.New("invalid or reserved app or connection id")
 	}
+	if c.Kind != "http" && c.Kind != "mcp" {
+		return connView{}, errors.New("unknown connection kind")
+	}
+	for _, n := range c.Nodes {
+		if n == nil {
+			return connView{}, errors.New("missing connection tool")
+		}
+	}
+	c.Token, c.Apps, c.Generation = nil, nil, randID()
 	if old := r.conns[c.client()]; old != nil {
-		c.Revision, c.Names, c.Apps = old.Revision+1, old.Names, old.Apps
+		c.Revision, c.Names = old.Revision+1, old.Names
 		if c.From == "" {
 			c.From = old.From
 		}
-		// An API described anew at the same address keeps the values it was
-		// given, and its sign-in while it signs in alike: secrets go only
-		// where they were given for.
-		same := c.Kind == old.Kind && c.URL == old.URL && c.BaseURL == old.BaseURL
-		if c.Inputs == nil && same {
+		same := c.Kind == old.Kind && c.URL == old.URL && c.BaseURL == old.BaseURL && reflect.DeepEqual(c.Auth, old.Auth) && maps.Equal(c.Headers, old.Headers)
+		if same && c.Inputs == nil {
 			c.Inputs = old.Inputs
 		}
-		if c.Auth != nil && old.Auth != nil && same {
-			ja, _ := json.Marshal(c.Auth)   //nolint:gosec // compared only; clientSecret names the input that holds it, not the secret
-			jb, _ := json.Marshal(old.Auth) //nolint:gosec // compared only, as above
-			if string(ja) == string(jb) {
-				c.Token = old.Token
-			}
+		if same && maps.Equal(c.Inputs, old.Inputs) {
+			c.Token, c.Apps, c.Generation = old.Token, old.Apps, old.Generation
 		}
 	} else {
-		c.Revision, c.Names = 1, r.named(c)
+		// A removed connector can later be recreated under the same name.
+		rev, _ := strconv.ParseUint(c.Generation[:7], 16, 32)
+		c.Revision, c.Names = int(rev)+1, r.named(c)
 	}
-	if c.Enabled {
-		if err := r.place(c); err != nil {
-			return connView{}, err
-		}
-	} else {
-		r.g.RemoveClient(c.client())
+	if err := c.checkEndpoint(); err != nil {
+		return connView{}, err
 	}
-	r.conns[c.client()] = c
-	return r.view(c), r.save()
+	if err := r.commit(c.client(), c, true); err != nil {
+		return connView{}, err
+	}
+	return r.view(c), nil
 }
 
-// Change turns a connection on or off, finds an MCP server's tools again,
-// gives it new secrets or inputs (a value of "" takes one away), keeps the
-// app's notes on it (meta), or removes it.
-func (r *registry) Change(app, id, action string, headers map[string]string, meta json.RawMessage) (connView, error) {
+func (r *registry) Change(app, id, action string, values map[string]string, meta json.RawMessage) (connView, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	c := r.conns[app+"."+id]
-	if c == nil {
+	key := app + "." + id
+	old := r.conns[key]
+	if old == nil {
 		return connView{}, errNotFound
 	}
+	c := *old
+	c.Inputs, c.Headers = maps.Clone(old.Inputs), maps.Clone(old.Headers)
 	switch action {
 	case "enable", "rediscover":
 		c.Enabled = true
-		if err := r.place(c); err != nil {
-			c.Enabled = false
-			return r.view(c), err
-		}
 	case "disable":
 		c.Enabled = false
-		r.g.RemoveClient(c.client())
 	case "remove":
-		r.g.RemoveClient(c.client())
-		delete(r.conns, c.client())
-		return connView{App: app, ID: id}, r.save()
-	case "inputs":
-		if c.Inputs == nil {
-			c.Inputs = map[string]string{}
+		return connView{App: app, ID: id}, r.commit(key, nil, true)
+	case "inputs", "headers":
+		dest := &c.Inputs
+		if action == "headers" {
+			dest = &c.Headers
 		}
-		was := c.address()
-		for k, v := range headers {
+		if *dest == nil {
+			*dest = map[string]string{}
+		}
+		for k, v := range values {
 			if v == "" {
-				delete(c.Inputs, k)
+				delete(*dest, k)
 			} else {
-				c.Inputs[k] = v
+				(*dest)[k] = v
 			}
 		}
-		if c.address() != was {
-			c.moved(headers)
+		if c.address() != old.address() {
+			c.moved(values)
 		}
-		if c.Enabled {
-			if err := r.place(c); err != nil {
-				return r.view(c), err
-			}
+		if !maps.Equal(old.Inputs, c.Inputs) || !maps.Equal(old.Headers, c.Headers) {
+			c.Token, c.Apps, c.Generation, c.SignInError = nil, nil, randID(), ""
 		}
 	case "meta":
 		c.Meta = meta
 	case "signout":
-		r.SignOut(c)
-	case "headers":
-		if c.Headers == nil {
-			c.Headers = map[string]string{}
-		}
-		for k, v := range headers {
-			if v == "" {
-				delete(c.Headers, k)
-			} else {
-				c.Headers[k] = v
-			}
-		}
-		if c.Enabled {
-			if err := r.place(c); err != nil {
-				return r.view(c), err
-			}
-		}
+		c.Token, c.Apps, c.Generation, c.SignInError = nil, nil, randID(), ""
 	default:
 		return connView{}, fmt.Errorf("unknown change %q", action)
 	}
 	c.Revision++
-	return r.view(c), r.save()
+	if err := r.commit(key, &c, action != "meta"); err != nil {
+		return connView{}, err
+	}
+	if action == "signout" {
+		r.revoke(old)
+	}
+	return r.view(&c), nil
 }
 
 var errNotFound = fmt.Errorf("no such connection")
@@ -563,9 +679,9 @@ func (s *shell) registryRoutes(mux *http.ServeMux) {
 		if callerOf(req) != "" {
 			// Which other apps use it, and which of the person's agents it
 			// came from, are the person's to say, never an app's.
-			c.Apps, c.From = nil, ""
+			c.Apps, c.From, c.Names = nil, "", ""
 		}
-		v, err := r.Put(&c) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		v, err := r.Put(&c)
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return

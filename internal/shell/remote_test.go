@@ -353,7 +353,7 @@ func TestRemoteDevice(t *testing.T) {
 		t.Fatalf("an app approving a device: %d", res.StatusCode)
 	}
 	// Approving takes the code the device shows; no code, or another, approves nothing.
-	for _, wrong := range []string{`{}`, `{"code":""}`, `{"code":"000 000"}`, `{"code":"` + r.s.remote.confirmCode("other") + `"}`} {
+	for _, wrong := range []string{`{}`, `{"code":""}`, `{"code":"000 000 0"}`, `{"code":"` + r.s.remote.confirmCode("other") + `1"}`} {
 		if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", wrong, nil); res.StatusCode != 403 && res.StatusCode != 400 {
 			t.Fatalf("approving with %s: %d", wrong, res.StatusCode)
 		}
@@ -371,7 +371,7 @@ func TestRemoteDevice(t *testing.T) {
 	// Approved: its home is the shell's own page, which lists the app it may
 	// open, and no other.
 	if st, b, h := r.home("GET", "/", "", nil); st != 200 || !strings.Contains(b, `src="/shell/js/shell.js"`) ||
-		h.Get("Content-Security-Policy") != "frame-ancestors 'self'" {
+		h.Get("Content-Security-Policy") != "frame-ancestors 'none'" {
 		t.Fatalf("its home: %d %s %v", st, b, h)
 	}
 	if got := r.seatApps(); !slices.Equal(got, []string{"demo"}) {
@@ -423,7 +423,7 @@ func TestRemoteDevice(t *testing.T) {
 	}
 	// Another site's link or page, which the device's cookie goes with, has no
 	// token: the API answers it nothing.
-	for _, bad := range []string{"", "Bearer " + r.s.appToken("demo"), "Bearer " + r.s.token, "Bearer remote"} {
+	for _, bad := range []string{"", "Bearer " + r.s.appToken("demo"), "Bearer " + r.s.token, "Bearer remote", "Bearer " + r.s.remote.deviceToken(dev.ID, "other", false), "Bearer " + r.s.remote.deviceToken(dev.ID, "demo", true)} {
 		if st, _, _ := r.get("GET", "/shell/apps/demo/state", "", map[string]string{"Authorization": bad}); st != 401 {
 			t.Fatalf("its API asked with %q: %d", bad, st)
 		}
@@ -431,6 +431,13 @@ func TestRemoteDevice(t *testing.T) {
 	for _, path := range []string{"/apps/other/", "/shell/apps/other/state", "/shell/index.html", "/mcp", "/rules", "/shell/remote", "/boxes/../mcp"} {
 		if st, _, _ := r.get("GET", path, "", token); st != 404 && st != 301 {
 			t.Fatalf("%s from a device: %d", path, st)
+		}
+	}
+	for _, path := range []string{"/shell/turns", "/shell/turns?turn=missing", "/shell/turns/answer", "/shell/turns/stop"} {
+		for _, method := range []string{"GET", "POST"} {
+			if st, _, _ := r.get(method, path, `{"app":"demo","runtime":"not-installed"}`, token); st != 404 {
+				t.Fatalf("%s %s on a device: %d", method, path, st)
+			}
 		}
 	}
 	// At its home, the app's token is none; the home's own reaches its page's
@@ -841,5 +848,155 @@ func TestRemoteRandomName(t *testing.T) {
 	}
 	if reopened, err := openRemote(r.s); err != nil || reopened.names["other"] != "" {
 		t.Fatalf("another host's name kept: %v %+v", err, reopened.names)
+	}
+}
+
+func TestRemoteStateFailures(t *testing.T) {
+	r := newRemote(t)
+	rm := r.s.remote
+	if res, _ := r.do("PUT", "/shell/remote", `{"on":false}`, nil); res.StatusCode != 204 {
+		t.Fatalf("switch off: %d", res.StatusCode)
+	}
+	state := filepath.Join(rm.dir, "state.json")
+	for _, invalid := range []string{"null", `{"devices":[null]}`, `{"assistants":[null]}`} {
+		if err := os.WriteFile(state, []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openRemote(r.s); err == nil {
+			t.Fatalf("accepted %s", invalid)
+		}
+	}
+	if err := os.Rename(state, state+".invalid"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openRemote(r.s); err == nil {
+		t.Fatal("unreadable state treated as first run")
+	}
+}
+
+func TestRemoteMissingCA(t *testing.T) {
+	r := newRemote(t)
+	if res, _ := r.do("PUT", "/shell/remote", `{"on":false}`, nil); res.StatusCode != 204 {
+		t.Fatalf("switch off: %d", res.StatusCode)
+	}
+	pin := filepath.Join(r.s.remote.dir, hubCA)
+	if err := os.Rename(pin, pin+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := r.do("PUT", "/shell/remote", `{"on":true}`, nil); res.StatusCode != 500 {
+		t.Fatalf("missing CA: %d", res.StatusCode)
+	}
+	if view, _ := r.s.remoteView(); view["on"] != false {
+		t.Fatal("relay enabled without pinned CA")
+	}
+}
+
+func TestRemoteFailedWrite(t *testing.T) {
+	r := newRemote(t)
+	code, _ := r.code()
+	if r.pair(code) != 303 {
+		t.Fatal("pair")
+	}
+	id := r.approve()
+	chat, _ := r.addAssistant("test")
+	if res, _ := r.do("POST", "/shell/remote/assistants/"+chat+"/approve", `{"code":"`+r.s.remote.assistantCode(chat)+`","manage":["demo"]}`, nil); res.StatusCode != 204 {
+		t.Fatalf("approve: %d", res.StatusCode)
+	}
+	rm := r.s.remote
+	state := filepath.Join(rm.dir, "state.json")
+	if err := os.Rename(state, state+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := r.do("PUT", "/shell/remote/devices/"+id, `{"all":true,"edit":true}`, nil); res.StatusCode != 500 {
+		t.Fatalf("failed grant: %d", res.StatusCode)
+	}
+	rm.mu.Lock()
+	device := *rm.devices[id]
+	rm.mu.Unlock()
+	if device.All || device.Edit || device.reaches("other") {
+		t.Fatal("failed grant active")
+	}
+	if res, _ := r.do("POST", "/shell/remote/assistants/"+chat+"/apps", `{"version":1,"manage":["other"],"create":true}`, nil); res.StatusCode != 500 {
+		t.Fatalf("failed mixed change: %d", res.StatusCode)
+	}
+	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 500 {
+		t.Fatalf("failed revoke: %d", res.StatusCode)
+	}
+	again, err := openRemote(r.s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, actual := range []*remote{rm, again} {
+		actual.mu.Lock()
+		granted := actual.devices[id] != nil
+		actual.mu.Unlock()
+		if granted || actual.canManage(chat, "demo", false) || actual.canManage(chat, "other", false) || actual.canManage(chat, "", true) {
+			t.Fatal("grant remained active")
+		}
+	}
+	if err := os.Rename(state, state+".blocked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(state+".saved", state); err != nil {
+		t.Fatal(err)
+	}
+	rm.mu.Lock()
+	err = rm.saveLocked()
+	rm.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err = openRemote(r.s); err != nil || again.devices[id] != nil || again.persistFailed {
+		t.Fatal("retry failed")
+	}
+}
+
+func TestDeviceRevocationSurvivesViewCleanupFailure(t *testing.T) {
+	r := newRemote(t)
+	code, _ := r.code()
+	if r.pair(code) != 303 {
+		t.Fatal("pair")
+	}
+	id := r.approve()
+	if st, _, _ := r.home("POST", "/shell/views", `{"view":"app=demo","name":"Mine"}`, r.seat()); st != 200 {
+		t.Fatal("save view")
+	}
+	path := r.s.viewsFile()
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 204 {
+		t.Fatalf("forget: %d", res.StatusCode)
+	}
+	if st, _, _ := r.home("GET", "/", "", nil); st != 401 {
+		t.Fatalf("revoked device: %d", st)
+	}
+	if view, _ := r.s.remoteView(); view["saveFailed"] != true {
+		t.Fatal("cleanup failure was hidden")
+	}
+	if err := os.Rename(path, path+".blocked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	rm := r.s.remote
+	rm.mu.Lock()
+	err := rm.saveLocked()
+	rm.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs, err := r.s.viewsLocked(); err != nil || len(vs) != 0 {
+		t.Fatal("saved views not cleaned up")
 	}
 }

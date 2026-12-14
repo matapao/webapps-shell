@@ -126,14 +126,14 @@ func TestCatalogueInstall(t *testing.T) {
 	if _, ok := e.s.installed("notes"); ok {
 		t.Fatal("installed before the person's word")
 	}
-	res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON)
+	res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false}`, asJSON)
 	if res.StatusCode != 200 || !strings.Contains(b, `"id":"notes"`) {
 		t.Fatalf("install: %d %s", res.StatusCode, b)
 	}
 	if src := metaOf(e.data, "notes").Source; src == nil || *src != (source{From: s.URL + wellKnown, ID: "notes"}) {
 		t.Fatalf("where it came from: %+v", src)
 	}
-	if res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON); res.StatusCode != 404 {
+	if res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false}`, asJSON); res.StatusCode != 404 {
 		t.Fatal("an offer installed twice")
 	}
 	if left, _ := os.ReadDir(filepath.Join(e.data, "offers")); len(left) != 0 {
@@ -161,7 +161,7 @@ func TestCatalogueInstall(t *testing.T) {
 	if got.Offer == nil || got.Offer.Installed == nil || !got.Offer.Installed.Same || got.Offer.Installed.Version != "1.0.0" {
 		t.Fatalf("the update's offer: %+v", got)
 	}
-	if res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON); res.StatusCode != 200 {
+	if res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false}`, asJSON); res.StatusCode != 200 {
 		t.Fatalf("update: %d", res.StatusCode)
 	}
 	if a, _ := e.s.installed("notes"); a.Version != "1.1.0" {
@@ -205,6 +205,9 @@ func TestCataloguePackageFile(t *testing.T) {
 		t.Fatal("a file has no place to update from")
 	}
 
+	if err := seal(e.data, "demo"); err != nil {
+		t.Fatal(err)
+	}
 	if err := setMeta(e.data, "demo", func(m *appMeta) { m.Locked = true }); err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +215,7 @@ func TestCataloguePackageFile(t *testing.T) {
 	if got.Offer == nil || !got.Offer.Installed.Locked {
 		t.Fatalf("over a locked app: %+v", got)
 	}
-	if res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{}`, asJSON); res.StatusCode != 409 {
+	if res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false}`, asJSON); res.StatusCode != 409 {
 		t.Fatalf("replaced a locked app: %d", res.StatusCode)
 	}
 	if res, _ := e.do("DELETE", "/shell/offers/"+got.Offer.ID, "", nil); res.StatusCode != 204 {

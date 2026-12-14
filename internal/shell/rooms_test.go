@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -133,7 +134,7 @@ func TestRooms(t *testing.T) {
 	if st := r.pair(code); st != 303 {
 		t.Fatalf("pair: %d", st)
 	}
-	r.approve()
+	pairedID := r.approve()
 	if r.open("demo") != remoteName {
 		t.Fatal("opening demo")
 	}
@@ -154,6 +155,10 @@ func TestRooms(t *testing.T) {
 		t.Fatalf("its qr: %v", qr)
 	}
 
+	if res, _ := r.do("PUT", "/shell/remote/devices/"+pairedID, `{"apps":["other"]}`, nil); res.StatusCode != 204 {
+		t.Fatalf("scope: %d", res.StatusCode)
+	}
+	requireRoomClosed(t, pad)
 	// The public app: its page on its public name, and nothing else.
 	pubWS := "wss://" + pubName + roomsPath
 	for _, o := range []string{"https://evil.example", "", "https://" + homeName} {
@@ -207,5 +212,84 @@ func TestSandboxed(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(src, "app.json"), []byte(`{"id":"bad","sandboxed":["../x"]}`), 0o600)
 	if _, err := Install(e.data, src); err == nil {
 		t.Fatal("a sandboxed folder outside the app")
+	}
+}
+
+func requireRoomClosed(t *testing.T, ws *websocket.Conn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for {
+		if _, _, err := ws.Read(ctx); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("socket still connected")
+			}
+			return
+		}
+	}
+}
+
+func TestExpiredDeviceLeavesRoomsAndViews(t *testing.T) {
+	r := newRemote(t)
+	code, _ := r.code()
+	if r.pair(code) != 303 {
+		t.Fatal("pair")
+	}
+	id := r.approve()
+	if r.open("demo") != remoteName {
+		t.Fatal("open")
+	}
+	if st, _, _ := r.home("POST", "/shell/views", `{"view":"app=demo","name":"Mine"}`, r.seat()); st != 200 {
+		t.Fatal("save view")
+	}
+	device := *r.device
+	device.Timeout = 0
+	ws, st := roomsAt(t, &device, "wss://"+remoteName+roomsPath, "https://"+remoteName)
+	if st != 101 {
+		t.Fatalf("open socket: %d", st)
+	}
+	say(t, ws, rooms.TypeTime, nil, rooms.TypeTime)
+	rm := r.s.remote
+	rm.mu.Lock()
+	rm.devices[id].Added = time.Now().Add(-2 * deviceLife)
+	err := rm.saveLocked()
+	rm.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireRoomClosed(t, ws)
+	if views, err := r.s.viewsLocked(); err != nil || len(views) != 0 {
+		t.Fatal("kept expired views")
+	}
+}
+
+func TestDeviceSocketShutdown(t *testing.T) {
+	for _, action := range []string{"forget", "disconnect"} {
+		t.Run(action, func(t *testing.T) {
+			r := newRemote(t)
+			code, _ := r.code()
+			if r.pair(code) != 303 {
+				t.Fatal("pair")
+			}
+			id := r.approve()
+			if r.open("demo") != remoteName {
+				t.Fatal("open")
+			}
+			device := *r.device
+			device.Timeout = 0
+			ws, st := roomsAt(t, &device, "wss://"+remoteName+roomsPath, "https://"+remoteName)
+			if st != 101 {
+				t.Fatalf("open socket: %d", st)
+			}
+			say(t, ws, rooms.TypeTime, nil, rooms.TypeTime)
+			method, path, body := "DELETE", "/shell/remote/devices/"+id, ""
+			if action == "disconnect" {
+				method, path, body = "PUT", "/shell/remote", `{"on":false}`
+			}
+			if res, _ := r.do(method, path, body, nil); res.StatusCode != 204 {
+				t.Fatalf("revoke: %d", res.StatusCode)
+			}
+			requireRoomClosed(t, ws)
+		})
 	}
 }

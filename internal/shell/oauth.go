@@ -34,6 +34,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matapao/webapps-shell/internal/graph"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 )
@@ -86,32 +87,43 @@ func (t *token) fresh() bool {
 type signIn struct {
 	state, verifier, redirect string
 	srv                       *http.Server
+	used                      bool
 }
 
 var errSignInFirst = errors.New("sign in to it first")
 
 // authHeaders are the headers a connection's calls carry now: its token, got
 // or refreshed first where it has to be.
-func (r *registry) authHeaders(ctx context.Context, key string) (map[string]string, error) {
+func (r *registry) authHeaders(ctx context.Context, key, gen string) (map[string]string, error) {
 	r.authMu.Lock()
 	defer r.authMu.Unlock()
 	r.mu.Lock()
 	c := r.conns[key]
-	if c == nil || c.Auth == nil {
+	if c == nil || c.Auth == nil || c.Generation != gen || !c.Enabled {
 		r.mu.Unlock()
 		return nil, errNotFound
 	}
-	tok := c.Token
+	snap := *c
+	tok := snap.Token
 	r.mu.Unlock()
 	if !tok.fresh() {
-		got, err := r.fetchToken(ctx, c, tok)
+		got, err := r.fetchToken(ctx, &snap, tok)
 		if err != nil {
 			return nil, err
 		}
 		r.mu.Lock()
-		c.Token = got
-		_ = r.save()
+		cur := r.conns[key]
+		if cur == nil || cur.Generation != gen || !cur.Enabled || cur.Token != tok {
+			r.mu.Unlock()
+			return nil, errChanged
+		}
+		next := *cur
+		next.Token = got
+		err = r.commit(key, &next, false)
 		r.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		tok = got
 	}
 	a := c.Auth
@@ -132,11 +144,13 @@ func (r *registry) authHeaders(ctx context.Context, key string) (map[string]stri
 }
 
 // authFailed: the service refused the token; the next call gets one anew.
-func (r *registry) authFailed(key string) {
+func (r *registry) authFailed(key, gen string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c := r.conns[key]; c != nil && c.Token != nil {
-		c.Token.Expiry = time.Unix(1, 0)
+	if c := r.conns[key]; c != nil && c.Generation == gen && c.Token != nil {
+		tok := *c.Token
+		tok.Expiry = time.Unix(1, 0)
+		c.Token = &tok
 	}
 }
 
@@ -181,7 +195,7 @@ func (r *registry) fetchToken(ctx context.Context, c *connection, old *token) (*
 func filled(c *connection, v string) (string, error) {
 	out, ok := c.fill(v)
 	if !ok {
-		return "", fmt.Errorf("give it its values first (%s)", v)
+		return "", errors.New("give it its values first")
 	}
 	return out, nil
 }
@@ -194,14 +208,8 @@ func signInAddress(c *connection, v string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	u, err := url.Parse(out)
-	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("not a web address: %s", v)
-	}
-	host := u.Hostname()
-	loopback := host == "localhost" || net.ParseIP(host) != nil && net.ParseIP(host).IsLoopback()
-	if u.Scheme != "https" && (u.Scheme != "http" || !loopback) {
-		return "", fmt.Errorf("a sign-in address must be https: %s", v)
+	if err := graph.ValidateAddress(out); err != nil {
+		return "", err
 	}
 	return out, nil
 }
@@ -253,7 +261,7 @@ func oauthOf(ctx context.Context, c *connection) (*oauth2.Config, url.Values, co
 	}
 	client := authClient
 	if len(headers) > 0 {
-		client = &http.Client{Timeout: authClient.Timeout, Transport: withHeaders{headers, authClient.Transport}}
+		client = &http.Client{Timeout: authClient.Timeout, CheckRedirect: stopRedirect, Transport: withHeaders{headers, authClient.Transport}}
 	}
 	return conf, params, context.WithValue(ctx, oauth2.HTTPClient, client), nil
 }
@@ -284,18 +292,7 @@ func refreshed(ctx context.Context, conf *oauth2.Config, refresh string, ttl int
 // own where the provider gives none; or why the provider refused it.
 func tokenOf(t *oauth2.Token, err error, ttl int) (*token, error) {
 	if err != nil {
-		var re *oauth2.RetrieveError
-		if !errors.As(err, &re) || re.Response == nil {
-			return nil, err
-		}
-		why := re.ErrorDescription
-		if why == "" {
-			why = re.ErrorCode
-		}
-		if why == "" {
-			why = clip(string(re.Body), 300)
-		}
-		return nil, fmt.Errorf("the sign-in was refused (HTTP %d): %s", re.Response.StatusCode, why)
+		return nil, errors.New("the sign-in service refused the token request")
 	}
 	out := &token{Access: t.AccessToken, Refresh: t.RefreshToken, Expiry: t.Expiry}
 	if out.Expiry.IsZero() && ttl > 0 {
@@ -305,7 +302,7 @@ func tokenOf(t *oauth2.Token, err error, ttl int) (*token, error) {
 }
 
 // login sends the person's values to the token address and takes the token
-// from its answer: the values in its JSON body, and in its query too.
+// from its answer: the values in its JSON body.
 func (r *registry) login(ctx context.Context, c *connection) (*token, error) {
 	a := c.Auth
 	tokenURL, err := signInAddress(c, a.TokenURL)
@@ -325,17 +322,8 @@ func (r *registry) login(ctx context.Context, c *connection) (*token, error) {
 	if a.TokenUntil != "" {
 		values[a.TokenUntil] = time.Now().Add(time.Duration(ttl)*time.Second + 48*time.Hour).Format("2006-01-02")
 	}
-	u, err := url.Parse(tokenURL)
-	if err != nil {
-		return nil, err
-	}
-	q := u.Query()
-	for k, v := range values {
-		q.Set(k, v)
-	}
-	u.RawQuery = q.Encode()
 	b, _ := json.Marshal(values)
-	req, err := http.NewRequestWithContext(ctx, "PUT", u.String(), strings.NewReader(string(b)))
+	req, err := http.NewRequestWithContext(ctx, "PUT", tokenURL, strings.NewReader(string(b)))
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +334,7 @@ func (r *registry) login(ctx context.Context, c *connection) (*token, error) {
 		return nil, err
 	}
 	if status >= 400 {
-		return nil, fmt.Errorf("the login was refused (HTTP %d): %s", status, clip(string(raw), 300))
+		return nil, fmt.Errorf("the login was refused (HTTP %d)", status)
 	}
 	var answer any
 	if json.Unmarshal(raw, &answer) != nil {
@@ -367,16 +355,65 @@ func (r *registry) login(ctx context.Context, c *connection) (*token, error) {
 }
 
 // authClient is how the shell reaches token addresses (a test's own TLS).
-var authClient = &http.Client{Timeout: 30 * time.Second}
+func stopRedirect(*http.Request, []*http.Request) error {
+	return errors.New("the sign-in address redirected")
+}
+
+var authClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: stopRedirect}
 
 func send(req *http.Request) ([]byte, int, error) {
 	res, err := authClient.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, errors.New("the sign-in service was unreachable")
 	}
 	defer func() { _ = res.Body.Close() }()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
+	if err != nil || len(raw) > 1<<20 {
+		return nil, 0, errors.New("incomplete or oversized sign-in response")
+	}
 	return raw, res.StatusCode, nil
+}
+
+// This part of a recipe is returned to the page. Only the public client
+// identifier may come from inputs, never a credential or a token.
+func browserFields(a *authSpec) error {
+	if inputRef.MatchString(a.AuthorizationURL) {
+		return errors.New("the browser sign-in address must be fixed")
+	}
+	if inputRef.MatchString(a.ClientID) {
+		switch a.ClientID {
+		case "{client_id}", "{app_key}":
+			name := a.ClientID[1 : len(a.ClientID)-1]
+			if name == a.ClientSecret || name == a.RefreshToken {
+				return errors.New("the public client ID must be separate from credentials")
+			}
+		default:
+			return errors.New("use a public client ID for browser sign-in")
+		}
+	}
+	u, err := url.Parse(a.AuthorizationURL)
+	if err != nil {
+		return errors.New("invalid sign-in address")
+	}
+	for key := range u.Query() {
+		if reservedAuthParam(key) {
+			return errors.New("reserved sign-in parameter")
+		}
+	}
+	for k, v := range a.AuthParams {
+		if reservedAuthParam(k) || inputRef.MatchString(k) || inputRef.MatchString(v) {
+			return errors.New("browser sign-in parameters must be fixed and public")
+		}
+	}
+	return nil
+}
+
+func reservedAuthParam(k string) bool {
+	switch strings.ToLower(k) {
+	case "state", "redirect_uri", "code_challenge", "code_challenge_method", "code_verifier", "response_type", "client_id", "client_secret", "client_assertion", "access_token", "refresh_token", "password":
+		return true
+	}
+	return false
 }
 
 // SignIn begins a sign-in in the browser: the provider's page to open, and a
@@ -393,17 +430,19 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 		r.mu.Unlock()
 		return "", errors.New("it signs in without the browser: give it its values")
 	}
+	snap := *c
 	a := *c.Auth
+	if err := browserFields(&a); err != nil {
+		r.mu.Unlock()
+		return "", err
+	}
 	conf, _, _, err := oauthOf(ctx, c)
 	var opts []oauth2.AuthCodeOption
 	for k, v := range a.AuthParams {
-		if err == nil {
-			var f string
-			f, err = filled(c, v)
-			opts = append(opts, oauth2.SetAuthURLParam(k, f))
-		}
+		opts = append(opts, oauth2.SetAuthURLParam(k, v))
 	}
 	if old := r.signIns[c.client()]; old != nil {
+		delete(r.signIns, c.client())
 		_ = old.srv.Close()
 	}
 	r.mu.Unlock()
@@ -413,6 +452,9 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 	host := a.RedirectHost
 	if host == "" {
 		host = "127.0.0.1"
+	}
+	if host != "127.0.0.1" && host != "localhost" {
+		return "", errors.New("a sign-in must return to this computer")
 	}
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(a.RedirectPort)))
 	if err != nil {
@@ -436,56 +478,66 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 			http.Error(w, "This sign-in isn't the one under way.", http.StatusBadRequest)
 			return
 		}
-		why := q.Get("error_description")
-		if why == "" {
-			why = q.Get("error")
-		}
-		var tok *token
-		if why == "" {
-			r.mu.Lock()
-			cur := r.conns[key]
+		r.mu.Lock()
+		cur := r.conns[key]
+		if s.used || r.signIns[key] != s || cur == nil || cur.Generation != snap.Generation {
 			r.mu.Unlock()
-			if cur == nil {
-				why = "the connection is gone"
-			} else {
-				ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
-				defer cancel()
-				var err error
-				tok, err = r.exchange(ctx, cur, s, q.Get("code"))
-				if err != nil {
-					why = err.Error()
-				}
+			http.Error(w, "The sign-in changed.", http.StatusConflict)
+			return
+		}
+		s.used = true
+		r.mu.Unlock()
+		why := "the sign-in was refused"
+		var tok *token
+		if q.Get("error") == "" && q.Get("code") != "" {
+			ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
+			defer cancel()
+			if got, err := r.exchange(ctx, &snap, s, q.Get("code")); err == nil {
+				tok = got
+				why = ""
 			}
 		}
 		r.mu.Lock()
-		if cur := r.conns[key]; cur != nil {
-			cur.SignInError = why
+		cur = r.conns[key]
+		if r.signIns[key] != s || cur == nil || cur.Generation != snap.Generation {
+			why = "the connection changed"
+		} else {
+			delete(r.signIns, key)
 			if tok != nil {
-				cur.Token = tok
-				_ = r.save()
+				next := *cur
+				next.Token, next.Apps, next.Generation, next.SignInError = tok, nil, randID(), ""
+				next.Revision++
+				if err := r.commit(key, &next, true); err != nil {
+					why = "the sign-in could not be saved"
+				}
+			}
+			if why != "" {
+				cur.SignInError = why
 			}
 		}
-		if r.signIns[key] == s {
-			delete(r.signIns, key)
-		}
 		r.mu.Unlock()
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if why != "" {
 			_, _ = fmt.Fprintf(w, "<!doctype html><title>Not signed in</title><p>The sign-in didn't end with a token: %s</p><p>Close this tab and try again.</p>", html.EscapeString(why))
 		} else {
 			_, _ = fmt.Fprint(w, "<!doctype html><title>Signed in</title><p>Signed in. You can close this tab.</p><script>window.close()</script>")
 		}
-		go func() { time.Sleep(time.Second); _ = s.srv.Close() }()
+		go func(ctx context.Context) { _ = s.srv.Shutdown(context.WithoutCancel(ctx)) }(req.Context())
 	})
 	r.mu.Lock()
+	if r.conns[key] != c || r.signIns[key] != nil {
+		r.mu.Unlock()
+		_ = ln.Close()
+		return "", errChanged
+	}
 	r.signIns[key] = s
 	if cur := r.conns[key]; cur != nil {
 		cur.SignInError = ""
 	}
 	r.mu.Unlock()
-	go func() { _ = s.srv.Serve(ln) }()
-	go func() {
-		time.Sleep(10 * time.Minute)
+	timer := time.AfterFunc(10*time.Minute, func() {
 		r.mu.Lock()
 		if r.signIns[key] == s {
 			delete(r.signIns, key)
@@ -495,7 +547,8 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 		}
 		r.mu.Unlock()
 		_ = s.srv.Close()
-	}()
+	})
+	go func() { _ = s.srv.Serve(ln); timer.Stop() }()
 	return page, nil
 }
 
@@ -515,15 +568,15 @@ func (r *registry) exchange(ctx context.Context, c *connection, s *signIn, code 
 	return tokenOf(t, err, c.Auth.TokenTTL)
 }
 
-// SignOut forgets a connection's token, and tells the provider to end it
+// revoke tells the provider to end the previously saved session
 // where the recipe names where.
-func (r *registry) SignOut(c *connection) {
+func (r *registry) revoke(c *connection) {
 	tok, a := c.Token, c.Auth
-	c.Token, c.SignInError = nil, ""
 	if tok == nil || a == nil || a.RevocationURL == "" {
 		return
 	}
 	cp := *c
+	cp.Inputs = maps.Clone(c.Inputs)
 	go func() {
 		which := tok.Refresh
 		if which == "" {
@@ -532,11 +585,14 @@ func (r *registry) SignOut(c *connection) {
 		form := url.Values{"token": {which}}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if u, err := filled(&cp, a.RevocationURL); err == nil {
+		if u, err := signInAddress(&cp, a.RevocationURL); err == nil {
 			if id, err := filled(&cp, a.ClientID); err == nil && a.TokenAuth != "basic" {
 				form.Set("client_id", id)
 			}
-			req, _ := http.NewRequestWithContext(ctx, "POST", u, strings.NewReader(form.Encode()))
+			req, err := http.NewRequestWithContext(ctx, "POST", u, strings.NewReader(form.Encode()))
+			if err != nil {
+				return
+			}
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			_, _, _ = send(req)
 		}

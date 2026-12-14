@@ -31,6 +31,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Version is the program's version, as its MCP clients and servers give it.
@@ -41,7 +43,10 @@ const Version = "3.0.0"
 // are common to every kind, and the rest of the client's JSON belongs to the
 // kind (base_url for http, url for mcp, ...).
 type Client struct {
-	Name        string            `json:"-"`
+	Name        string `json:"-"`
+	Revision    string `json:"-"` // credential/configuration generation
+	group       string
+	CanSend     func() bool       `json:"-"` // current service owner is still allowed to use this definition
 	Kind        string            `json:"kind"`
 	Title       string            `json:"title,omitempty"`       // how people name this service, e.g. "Customer database"
 	Description string            `json:"description,omitempty"` // shown to approvers
@@ -232,6 +237,9 @@ type AttachedUI struct {
 // carries a warning.
 type Rule struct {
 	ID       string    `json:"id"`
+	Caller   string    `json:"caller,omitempty"`
+	Manual   bool      `json:"manual,omitempty"` // permission explicitly supplied by the person through /rules
+	Target   string    `json:"target,omitempty"`
 	Box      string    `json:"box"`              // outbox | inbox
 	Node     string    `json:"node,omitempty"`   // a node name, or "*" / empty for any
 	Client   string    `json:"client,omitempty"` // only requests to this client
@@ -315,6 +323,9 @@ func Load(path string, raw []byte) (*Graph, error) {
 	g := &Graph{name: f.Name, extra: f.Instructions, clients: map[string]*Client{}, nodes: map[string]*Node{},
 		keys: map[string]string{}, edges: map[string]map[string]bool{}, revealed: map[string]bool{}, rules: f.Rules}
 	for name, c := range f.Clients {
+		if c == nil {
+			return nil, fmt.Errorf("missing client %q", name)
+		}
 		if strings.Contains(name, ".") {
 			return nil, fmt.Errorf("client %s: a dot names an app's client (<app>.<name>)", name)
 		}
@@ -350,6 +361,12 @@ func Load(path string, raw []byte) (*Graph, error) {
 
 // add registers a node under the canonical spelling of its name.
 func (g *Graph) add(raw string, n *Node, importer string) (*Node, error) {
+	if n == nil {
+		return nil, fmt.Errorf("missing node %q", raw)
+	}
+	if err := validateAttachments(n.Attach, importer == ""); err != nil {
+		return nil, err
+	}
 	terms := Terms(raw)
 	if len(terms) == 0 {
 		return nil, fmt.Errorf("node %q: name has no terms", raw)
@@ -359,7 +376,10 @@ func (g *Graph) add(raw string, n *Node, importer string) (*Node, error) {
 		return nil, fmt.Errorf("node %q: name longer than 56 characters (keep %s_<name> under the 64-character tool-name limit)", raw, "mcp__server__")
 	}
 	key := setKey(terms)
-	if other, dup := g.keys[key]; dup && other != name {
+	if importer != "" && reservedTool(name) {
+		return nil, fmt.Errorf("reserved tool name %q", name)
+	}
+	if other, dup := g.keys[key]; dup {
 		return nil, fmt.Errorf("node %q: same term set as %q", raw, other)
 	}
 	n.Name, n.terms, n.key, n.importer = name, terms, key, importer
@@ -389,6 +409,9 @@ func (g *Graph) add(raw string, n *Node, importer string) (*Node, error) {
 	}
 	if n.Title == "" {
 		n.Title = strings.Join(terms, " ")
+	}
+	if err := ValidateTool(&mcp.Tool{Name: name, InputSchema: n.InputSchema, OutputSchema: n.OutputSchema}); err != nil {
+		return nil, err
 	}
 	g.nodes[name] = n
 	g.keys[key] = name
@@ -622,6 +645,9 @@ func (g *Graph) ClientNodes(client string) []*Node {
 // PutClient opens a client and puts it in the graph, in place of one of the
 // same name.
 func (g *Graph) PutClient(c *Client) error {
+	if c == nil {
+		return fmt.Errorf("missing client")
+	}
 	k := kinds[c.Kind]
 	if k == nil {
 		return fmt.Errorf("client %s: unknown kind %q", c.Name, c.Kind)
@@ -649,30 +675,20 @@ func (g *Graph) PutNode(raw string, n *Node, importer string) (*Node, error) {
 		g.mu.Unlock()
 		return nil, fmt.Errorf("node %q is another's: give it another name", raw)
 	}
-	m, err := g.add(raw, n, importer)
+	next := g.copyIndexes()
+	m, err := next.add(raw, n, importer)
 	if err == nil {
-		if err = g.check(m); err != nil {
-			delete(g.nodes, m.Name)
-			delete(g.keys, m.key)
-		}
+		err = next.check(m)
 	}
+	if err == nil {
+		g.publish(next)
+	}
+	changed := g.changed
 	g.mu.Unlock()
-	if err == nil && g.changed != nil {
-		go g.changed("tools")
+	if err == nil && changed != nil {
+		changed("tools")
 	}
 	return m, err
-}
-
-// ClientNames is every client's name, sorted.
-func (g *Graph) ClientNames() []string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	out := make([]string, 0, len(g.clients))
-	for name := range g.clients {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // RemoveClient takes a client out of the graph with every node behind it.
@@ -680,31 +696,16 @@ func (g *Graph) RemoveClient(name string) {
 	g.mu.Lock()
 	_, had := g.clients[name]
 	delete(g.clients, name)
-	removed := false
-	for nn, n := range g.nodes {
+	for key, n := range g.nodes {
 		if (n.Behind != nil && n.Behind.Client == name) || n.importer == name {
-			delete(g.nodes, nn)
-			delete(g.keys, n.key)
-			delete(g.edges, nn)
-			delete(g.revealed, nn)
-			removed = true
+			g.dropNode(key)
+			g.stale.Store(true)
+			had = true
 		}
 	}
-	if removed {
-		for from, to := range g.edges {
-			for m := range to {
-				if g.nodes[m] == nil {
-					delete(to, m)
-				}
-			}
-			if len(to) == 0 {
-				delete(g.edges, from)
-			}
-		}
-		g.stale.Store(true)
-	}
+	changed := g.changed
 	g.mu.Unlock()
-	if (had || removed) && g.changed != nil {
-		go g.changed("tools")
+	if had && changed != nil {
+		changed("tools")
 	}
 }

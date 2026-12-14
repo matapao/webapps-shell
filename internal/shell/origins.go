@@ -85,6 +85,9 @@ func (s *shell) caller(r *http.Request) (string, bool) {
 	if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, "http://"+r.Host) {
 		return "", false
 	}
+	if app != "" && !s.activeApp(app) {
+		return "", false
+	}
 	return app, true
 }
 

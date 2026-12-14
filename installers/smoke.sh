@@ -8,6 +8,16 @@ set -euo pipefail
 bin="$1"
 addr="${2:-127.0.0.1:4799}"
 work="$(mktemp -d)"
+pid=""
+cleanup() {
+	if [ -n "$pid" ]; then
+		kill "$pid" 2>/dev/null || true
+		wait "$pid" 2>/dev/null || true
+	fi
+	rm -rf "$work"
+}
+trap cleanup EXIT
+request() { curl --max-time 10 --noproxy '*' "$@"; }
 data="${DATA:-$work/data}" # DATA: a data folder to start it on again
 app="${SHIPPED:-demo}" page='demo page'
 if [ -z "${SHIPPED:-}" ]; then
@@ -21,26 +31,43 @@ else
 fi
 "$bin" serve -data "$data" -addr "$addr" >"$work/serve.log" 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true' EXIT
+ready=0
 for _ in $(seq 100); do
-	if [ -s "$data/token" ] && curl -fsS -o /dev/null "http://$addr/"; then break; fi
+	kill -0 "$pid" || break
+	if [ -s "$data/token" ] && request -fsS -o /dev/null "http://$addr/"; then ready=1; break; fi
 	sleep 0.2
 done
+[ "$ready" = 1 ] || { echo "The smoke-test shell didn't start." >&2; exit 1; }
 token="$(cat "$data/token")"
-curl -fsS -H "Authorization: Bearer $token" "http://$addr/shell/apps" | grep -q "\"$app\""
+request -fsS -H "Authorization: Bearer $token" "http://$addr/shell/apps" | grep -q "\"$app\""
 # Each app on an origin of its own, and none on the shell's.
-curl -fsS -H "Host: $app.localhost:${addr##*:}" "http://$addr/apps/$app/" | grep -q -i "$page"
-if curl -fs -o /dev/null "http://$addr/apps/$app/"; then
+request -fsS -H "Host: $app.localhost:${addr##*:}" "http://$addr/apps/$app/" | grep -q -i "$page"
+if request -fs -o /dev/null "http://$addr/apps/$app/"; then
 	echo "an app's page on the shell's origin" >&2
 	exit 1
 fi
-curl -fsS -H "Authorization: Bearer $token" "http://$addr/shell/runtimes" | grep -q 'claude-code'
-if curl -fs -o /dev/null "http://$addr/shell/apps"; then
+request -fsS -H "Authorization: Bearer $token" "http://$addr/shell/runtimes" | grep -q 'claude-code'
+if request -fs -o /dev/null "http://$addr/shell/apps"; then
 	echo "the API answered without the token" >&2
 	exit 1
 fi
 if [ -n "${NAME:-}" ]; then
-	curl -fsS -X PUT -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+	request -fsS -X PUT -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
 		--data "{\"name\":\"$NAME\"}" "http://$addr/shell/name" | grep -q "\"$NAME\""
+fi
+if [ "$(uname -s)" = Linux ]; then
+	# Check both desktop launches without actually opening a browser or contacting a catalogue.
+	cat >"$work/xdg-open" <<'EOF'
+#!/bin/sh
+case "$1" in
+	"http://$SMOKE_ADDR/#launch="*"&add=webapps%3Aexample") test "$SMOKE_LINK" = yes ;;
+	"http://$SMOKE_ADDR/#launch="*) test "$SMOKE_LINK" = no ;;
+	*) exit 1 ;;
+esac
+EOF
+	chmod 700 "$work/xdg-open"
+	export PATH="$work:$PATH" SMOKE_ADDR="$addr"
+	SMOKE_LINK=no "$bin" open -data "$data" -addr "$addr"
+	SMOKE_LINK=yes "$bin" open -data "$data" -addr "$addr" webapps:example
 fi
 echo "webapps-shell works, with $app: $bin"

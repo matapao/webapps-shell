@@ -8,6 +8,7 @@ package shell
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"path"
 	"sort"
@@ -16,6 +17,7 @@ import (
 
 // publicApp is an app on the public home: its icon and where it opens.
 type publicApp struct {
+	app         AppInfo
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Version     string `json:"version,omitempty"`
@@ -29,11 +31,11 @@ func (rm *remote) publicApps() []publicApp {
 	out := []publicApp{}
 	conf, _ := rm.confNow()
 	for name, id := range conf.Public {
-		a, ok := rm.s.installed(id)
+		a, ok := rm.s.verifiedApp(id)
 		if !ok {
 			continue
 		}
-		p := publicApp{ID: a.ID, Name: a.Name, Version: a.Version, Description: a.Description,
+		p := publicApp{app: a, ID: a.ID, Name: a.Name, Version: a.Version, Description: a.Description,
 			URL: "https://" + name + "/apps/" + a.ID + "/"}
 		if a.Icon != "" {
 			p.Icon = "https://" + name + a.Icon
@@ -83,17 +85,22 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		// The apps it offers to install, as a catalogue any WebApps reads (catalogue.go), and any page may.
 		h.Set("Cache-Control", "no-cache")
 		h.Set("Access-Control-Allow-Origin", "*")
+		if r.Method == http.MethodHead {
+			h.Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		writeJSON(w, 200, rm.catalogue(name, app, home))
 		return
 	case strings.HasPrefix(p, packagesAt) && strings.HasSuffix(p, ".webapp"):
 		id := strings.TrimSuffix(strings.TrimPrefix(p, packagesAt), ".webapp")
-		a, ok := rm.s.installed(id)
+		a, ok := rm.s.verifiedApp(id)
 		if !ok || !rm.offered(id, app, home) {
 			http.NotFound(w, r)
 			return
 		}
 		h.Set("Access-Control-Allow-Origin", "*")
-		servePackage(w, a, appDir(rm.s.data, id))
+		rm.s.servePackage(w, r, a)
 		return
 	case home && homeFile(p):
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
@@ -150,7 +157,8 @@ func (rm *remote) catalogue(name, app string, home bool) catalogue {
 		if !rm.offered(p.ID, app, home) {
 			continue
 		}
-		sum, err := packageSum(appDir(rm.s.data, p.ID))
+		var sum string
+		err := rm.s.exportPackage(p.app, func(_ io.ReadSeeker, hash string) { sum = hash })
 		if err != nil {
 			continue
 		}

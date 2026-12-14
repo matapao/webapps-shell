@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/matapao/webapps-shell/internal/graph"
@@ -44,7 +45,6 @@ const (
 	extTasks  = "io.modelcontextprotocol/tasks"
 	extSkills = "io.modelcontextprotocol/skills"
 	extUI     = "io.modelcontextprotocol/ui"
-	listTTLMs = 60000
 )
 
 // Server is the graph served over MCP, each call that leaves held in the
@@ -57,7 +57,7 @@ type Server struct {
 	results    resultStore
 	key        []byte // signs requestState
 	mu         sync.Mutex
-	registered map[string]bool
+	registered map[string]*graph.Node
 	// ownDiscovery names the nodes whose discovery a connection of an app
 	// runs itself as it is placed: the graph file's startup pass leaves them.
 	ownDiscovery sync.Map
@@ -67,6 +67,7 @@ type Server struct {
 	// callers, when set, says who an approvals request is from instead: ""
 	// for the person, or the one app whose page it is, which sees and decides
 	// only its own calls; ok is false for anyone else.
+	mcpAuth  func(*http.Request) (string, bool)
 	callers  func(*http.Request) (app string, ok bool)
 	instance string // names this server in call chains
 }
@@ -80,6 +81,9 @@ type Options struct {
 
 // NewServer serves the graph g.
 func NewServer(g *graph.Graph, o Options) (*Server, error) {
+	if g == nil {
+		return nil, fmt.Errorf("missing graph")
+	}
 	boxes, err := newBoxStore(g.Rules())
 	if err != nil {
 		return nil, err
@@ -90,16 +94,19 @@ func NewServer(g *graph.Graph, o Options) (*Server, error) {
 	if askIn == "" {
 		askIn = "none"
 	}
-	s := &Server{g: g, maxChars: o.MaxChars, graphTools: o.GraphTools, key: k, registered: map[string]bool{}, boxes: boxes, askIn: askIn, instance: randID()[:8]}
+	if o.MaxChars <= 0 {
+		o.MaxChars = 20000
+	}
+	if askIn != "none" && askIn != "both" && askIn != "outbox" {
+		return nil, fmt.Errorf("invalid elicitation mode")
+	}
+	s := &Server{g: g, maxChars: o.MaxChars, graphTools: o.GraphTools, key: k, registered: map[string]*graph.Node{}, boxes: boxes, askIn: askIn, instance: randID()[:8]}
 	s.boxes.instance = s.instance
 	s.server = mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version}, &mcp.ServerOptions{
 		Instructions: s.instructions(),
 		Capabilities: s.capabilities(),
-		SetCacheable: func(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
-			if c.TTLMs == 0 {
-				c.TTLMs = listTTLMs
-			}
-		},
+		// Dynamic tools and attachments must not outlive their registration
+		// in an SDK client's cache. Keep the default zero TTL.
 	})
 	s.server.AddReceivingMiddleware(s.extensionMiddleware)
 	s.registerStatic()
@@ -117,13 +124,31 @@ func NewServer(g *graph.Graph, o Options) (*Server, error) {
 func (s *Server) Routes(mux *http.ServeMux) {
 	getServer := func(*http.Request) *mcp.Server { return s.server }
 	stateless := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true})
-	sessions := mcp.NewStreamableHTTPHandler(getServer, nil)
-	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+	sessions := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{SessionTimeout: heldLifetime})
+	check := auth.RequireBearerToken(func(_ context.Context, _ string, r *http.Request) (*auth.TokenInfo, error) {
+		if s.mcpAuth != nil {
+			if id, ok := s.mcpAuth(r); ok && id != "" {
+				return &auth.TokenInfo{UserID: id}, nil
+			}
+		}
+		return nil, auth.ErrInvalidToken
+	}, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})
+	serve := check(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Mcp-Protocol-Version") >= "2026-07-28" || r.Header.Get("Mcp-Method") != "" {
 			stateless.ServeHTTP(w, r)
 			return
 		}
 		sessions.ServeHTTP(w, r)
+	}))
+	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		if !LocalOnly(w, r) {
+			return
+		}
+		if r.Header.Get("Origin") != "" {
+			http.Error(w, "not a page endpoint", http.StatusForbidden)
+			return
+		}
+		serve.ServeHTTP(w, r)
 	})
 	s.approvalRoutes(mux)
 }
@@ -147,11 +172,19 @@ func (s *Server) LoadRules(file string) error { return s.boxes.LoadRules(file) }
 
 // ForgetApp refuses what app's calls wait on, gives what they made to the
 // person alone, and removes the rules match finds (boxStore.ForgetApp).
-func (s *Server) ForgetApp(app string, match func(graph.Rule) bool) { s.boxes.ForgetApp(app, match) }
+func (s *Server) ForgetApp(app string, match func(graph.Rule) bool) error {
+	return s.boxes.ForgetApp(app, match)
+}
 
 // KeepLog appends every decision and rule change to file, one JSON object per
 // line.
 func (s *Server) KeepLog(file string) error { return s.boxes.KeepLog(file) }
+
+// SetMCPAuth authenticates a local MCP credential before the SDK sees it.
+func (s *Server) SetMCPAuth(f func(*http.Request) (string, bool)) { s.mcpAuth = f }
+
+// ValidateTool checks tool schemas against the SDK before starting a turn.
+func ValidateTool(t *mcp.Tool) error { return graph.ValidateTool(t) }
 
 // SetCallers says who each approvals request is from (callers, above).
 func (s *Server) SetCallers(f func(*http.Request) (app string, ok bool)) { s.callers = f }
@@ -190,8 +223,8 @@ func (s *Server) ClaimDiscovery(name string) { s.ownDiscovery.Store(name, true) 
 // ------------------------------------------------------ what's offered ---
 
 func (s *Server) attachments() (skills, ui, prompts bool) {
-	for _, name := range s.g.Names() {
-		if at := s.g.Node(name).Attach; at != nil {
+	for _, n := range s.g.Snapshot() {
+		if at := n.Attach; at != nil {
 			skills = skills || at.Skill != nil
 			ui = ui || at.UI != nil
 			prompts = prompts || at.Prompt != nil
@@ -295,28 +328,54 @@ var graphToolKeys = map[string]bool{"find_graph": true, "describe_graph": true, 
 func (s *Server) syncTools() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	present := map[string]bool{}
-	for _, name := range s.g.Names() {
-		n := s.g.Node(name)
+	present := map[string]*graph.Node{}
+	for _, n := range s.g.Snapshot() {
 		if s.graphTools && graphToolKeys[n.Key()] {
 			continue
 		}
-		present[name] = true
-		if !s.registered[name] {
-			s.server.AddTool(s.Tool(n), s.nodeHandler(name))
-			s.registered[name] = true
-			s.registerAttachments(n)
+		present[n.Name] = n
+	}
+	for name, n := range s.registered {
+		if present[name] == n {
+			continue
+		}
+		s.server.RemoveTools(name)
+		s.server.RemoveResources("webapps://node/" + name)
+		s.removeAttachments(n)
+	}
+	for name, n := range present {
+		if s.registered[name] == n {
+			continue
+		}
+		s.server.AddTool(s.Tool(n), s.nodeHandler(name))
+		s.server.AddResource(&mcp.Resource{URI: "webapps://node/" + name, Name: name, Title: n.Title, Description: "Contract of " + name, MIMEType: "text/markdown"}, s.readContract)
+		s.registerAttachments(n)
+	}
+	s.registered = present
+}
+
+func (s *Server) removeAttachments(n *graph.Node) {
+	a := n.Attach
+	if a == nil {
+		return
+	}
+	for _, r := range a.Resources {
+		s.server.RemoveResources(s.resourceURI(n, r))
+	}
+	if a.UI != nil {
+		s.server.RemoveResources(uiURI(n))
+	}
+	if a.Skill != nil {
+		for uri := range skillFiles(a.Skill) {
+			s.server.RemoveResources(uri)
 		}
 	}
-	var gone []string
-	for name := range s.registered {
-		if !present[name] && !strings.HasPrefix(name, "graph_") {
-			gone = append(gone, name)
-			delete(s.registered, name)
+	if a.Prompt != nil {
+		name := a.Prompt.Name
+		if name == "" {
+			name = n.Name
 		}
-	}
-	if len(gone) > 0 {
-		s.server.RemoveTools(gone...)
+		s.server.RemovePrompts(name)
 	}
 }
 
@@ -351,15 +410,11 @@ func (s *Server) registerStatic() {
 		}
 		for _, t := range defs {
 			s.server.AddTool(t, s.graphHandler(t.Name))
-			s.registered[t.Name] = true
+
 		}
 	}
 	s.server.AddResourceTemplate(&mcp.ResourceTemplate{URITemplate: "webapps://node/{name}", Name: "tool-contract", Title: "Tool contract",
 		Description: "The MCP contract of any tool, by name", MIMEType: "text/markdown"}, s.readContract)
-	for _, r := range s.g.Roots() {
-		n := s.g.Node(r)
-		s.server.AddResource(&mcp.Resource{URI: "webapps://node/" + r, Name: r, Title: n.Title, Description: "Contract of " + r, MIMEType: "text/markdown"}, s.readContract)
-	}
 	if s.hasSkills() {
 		if err := mcp.AddReceivingCustomMethod(s.server, "skills/list", s.skillsList); err != nil {
 			panic(err)
@@ -372,7 +427,8 @@ func (s *Server) registerStatic() {
 		for _, m := range []string{"tasks/get", "tasks/cancel"} {
 			method := m
 			if err := mcp.AddReceivingCustomMethod(s.server, method, func(ctx context.Context, ss *mcp.ServerSession, p *taskParams) (*taskResult, error) {
-				return s.taskMethod(method, p)
+				owner, _ := ctx.Value(taskPrincipal{}).(string)
+				return s.taskMethod(method, p, owner)
 			}); err != nil {
 				panic(err)
 			}
@@ -462,7 +518,7 @@ func (s *Server) nodeHandler(name string) mcp.ToolHandler {
 		if n == nil {
 			return ErrorResult("%s is no longer in the graph.", name), nil
 		}
-		return s.Deliver(s.run(req, n, argsOf(req.Params.Arguments))), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		return s.deliver(s.run(req, n, argsOf(req.Params.Arguments)), principal(req)), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 	}
 }
 
@@ -480,13 +536,13 @@ func (s *Server) graphHandler(tool string) mcp.ToolHandler {
 		case "graph_result":
 			id, _ := args["id"].(string)
 			off, _ := args["offset"].(float64)
-			if h, ok := s.boxes.Held(id); ok {
+			if h, ok := s.boxes.Held(id); ok && h.Owner == principal(req) {
 				if !h.Done {
 					return TextResult(fmt.Sprintf("%s is still held: %s. Nothing reaches you until an approver decides.", id, h.Stage)), nil
 				}
-				return s.Deliver(h.Final), nil
+				return s.deliver(h.Final, h.Owner), nil
 			}
-			return s.page(id, int(off)), nil
+			return s.page(id, int(off), principal(req)), nil
 		}
 		name, _ := args["name"].(string)
 		n := s.g.Node(name)
@@ -500,7 +556,7 @@ func (s *Server) graphHandler(tool string) mcp.ToolHandler {
 		if inner == nil {
 			inner = map[string]any{}
 		}
-		return s.Deliver(s.run(req, n, inner)), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		return s.deliver(s.run(req, n, inner), principal(req)), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 	}
 }
 
@@ -548,9 +604,38 @@ func (s *Server) readContract(_ context.Context, req *mcp.ReadResourceRequest) (
 
 // extensionMiddleware keeps extension-only content away from clients that
 // did not declare the extension, and runs Tasks for clients that did.
+type taskPrincipal struct{}
+
+func principal(req mcp.Request) string {
+	if x := req.GetExtra(); x != nil && x.TokenInfo != nil && x.TokenInfo.UserID != "" {
+		return "mcp:" + x.TokenInfo.UserID
+	}
+	return "stdio"
+}
+
+// Bind held HTTP calls to the original credential. Checking only transport
+// authentication misses revocation while the person reviews the outbox.
+func (s *Server) bindPrincipal(req *mcp.CallToolRequest, r *graph.Request) {
+	r.Caller = principal(req)
+	if req.Extra == nil || req.Extra.TokenInfo == nil {
+		return
+	}
+	id := req.Extra.TokenInfo.UserID
+	credential := req.Extra.Header.Get("Authorization")
+	r.Origin = &graph.Origin{CanSend: func() bool {
+		if s.mcpAuth == nil {
+			return false
+		}
+		now, ok := s.mcpAuth(&http.Request{Header: http.Header{"Authorization": {credential}}})
+		return ok && id != "" && now == id
+	}}
+}
+
 func (s *Server) extensionMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		switch method {
+		case "tasks/get", "tasks/cancel":
+			ctx = context.WithValue(ctx, taskPrincipal{}, principal(req))
 		case "tools/call":
 			if r, ok := req.(*mcp.CallToolRequest); ok && hasExt(r.ClientCapabilities(), extTasks) && r.Params.RequestState == "" {
 				if n := s.g.Node(r.Params.Name); n != nil {
@@ -561,7 +646,7 @@ func (s *Server) extensionMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 							if refused := s.enter(r, n, planned); refused != nil {
 								return refused, nil
 							}
-							return s.startTask(r, n, planned), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+							return s.startTask(r, n, planned)
 						}
 					}
 				}
@@ -629,47 +714,51 @@ type taskResult struct {
 	Result         *mcp.CallToolResult `json:"result,omitempty"`
 }
 
-func (s *Server) taskView(id, resultType string) (*taskResult, error) {
+func (s *Server) taskView(id, resultType, owner string) (*taskResult, error) {
 	h, ok := s.boxes.Held(id)
-	if !ok {
+	if !ok || h.Owner != owner {
 		return nil, fmt.Errorf("unknown task %q", id)
 	}
 	t := &taskResult{ResultType: resultType, TaskID: h.ID, Status: "working", StatusMessage: h.Node + ": " + h.Stage,
-		CreatedAt: h.Created.UTC().Format(time.RFC3339), LastUpdatedAt: h.Updated.UTC().Format(time.RFC3339), TTLMs: 3600000, PollIntervalMs: 1000}
+		CreatedAt: h.Created.UTC().Format(time.RFC3339), LastUpdatedAt: h.Updated.UTC().Format(time.RFC3339), TTLMs: int(heldLifetime.Milliseconds()), PollIntervalMs: 1000}
 	if h.Done {
-		t.Status, t.Result = "completed", s.Deliver(h.Final)
+		t.Status, t.Result = "completed", s.deliver(h.Final, h.Owner)
 	}
 	return t, nil
 }
 
 // startTask holds a call as a task: a gated call the client cannot be asked
 // about, or an internal call on a node that asks to run as a task.
-func (s *Server) startTask(req *mcp.CallToolRequest, n *graph.Node, r *graph.Request) *taskResult {
+func (s *Server) startTask(req *mcp.CallToolRequest, n *graph.Node, r *graph.Request) (*taskResult, error) {
+	s.bindPrincipal(req, r)
 	var h *Held
 	if s.g.External(n) {
 		r.AskedBy = askedBy(req)
 		h = s.Start(n, r, "")
 	} else {
-		h = s.boxes.newHeld(n.Name)
-		s.boxes.set(h, "running", nil)
-		go func() { s.boxes.set(h, "done", s.direct(n, r)) }()
+		h = s.boxes.newHeld(n.Name, r.Caller, r.Caller)
+		if s.boxes.set(h, "running", nil) {
+			go func() { s.boxes.set(h, "done", s.direct(h.ctx, n, r)) }()
+		}
 	}
-	t, _ := s.taskView(h.ID, "task")
-	return t
+	if h.ID == "" {
+		return nil, fmt.Errorf("too many pending calls")
+	}
+	return s.taskView(h.ID, "task", r.Caller)
 }
 
 // taskMethod serves tasks/get and tasks/cancel. Cancelling
 // declines whatever the call waits on: a caller can always stop its own call,
 // never approve it.
-func (s *Server) taskMethod(method string, p *taskParams) (*taskResult, error) {
+func (s *Server) taskMethod(method string, p *taskParams, owner string) (*taskResult, error) {
 	h, ok := s.boxes.Held(p.TaskID)
-	if !ok {
+	if !ok || h.Owner != owner {
 		return nil, fmt.Errorf("unknown task %q", p.TaskID)
 	}
-	if method == "tasks/cancel" && h.Waiting != "" {
-		_, _ = s.boxes.Decide(h.Waiting, false, "the caller (cancelled)", "", nil)
+	if method == "tasks/cancel" {
+		s.boxes.cancelCall(h.ID, owner)
 	}
-	return s.taskView(h.ID, "complete")
+	return s.taskView(h.ID, "complete", owner)
 }
 
 // ------------------------------------------------------------- skills ---
@@ -708,8 +797,7 @@ type skillGetResult struct {
 
 func (s *Server) skillEntries() []skillEntry {
 	var out []skillEntry
-	for _, name := range s.g.Names() {
-		n := s.g.Node(name)
+	for _, n := range s.g.Snapshot() {
 		if n.Attach == nil || n.Attach.Skill == nil {
 			continue
 		}
@@ -759,13 +847,6 @@ func joinText(r *mcp.CallToolResult) string {
 		}
 	}
 	return sb.String()
-}
-
-func clip(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }
 
 func randID() string {

@@ -433,12 +433,12 @@ func TestRemoteDevice(t *testing.T) {
 			t.Fatalf("%s from a device: %d", path, st)
 		}
 	}
-	for _, path := range []string{"/shell/turns", "/shell/turns?turn=missing", "/shell/turns/answer", "/shell/turns/stop"} {
-		for _, method := range []string{"GET", "POST"} {
-			if st, _, _ := r.get(method, path, `{"app":"demo","runtime":"not-installed"}`, token); st != 404 {
-				t.Fatalf("%s %s on a device: %d", method, path, st)
-			}
-		}
+	// Its page's tasks, as on this computer: the turn routes answer it as the app.
+	if st, _, _ := r.get("POST", "/shell/turns", `{"app":"demo","runtime":"not-installed","prompt":"x"}`, token); st != 400 {
+		t.Fatalf("its task on a device: %d", st)
+	}
+	if st, _, _ := r.get("GET", "/shell/turns", "", token); st != 200 {
+		t.Fatalf("its tasks on a device: %d", st)
 	}
 	// At its home, the app's token is none; the home's own reaches its page's
 	// API alone.

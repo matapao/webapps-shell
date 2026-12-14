@@ -759,10 +759,8 @@ func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Han
 		http.Error(w, "only the app's page asks this", http.StatusUnauthorized)
 		return
 	}
-	if p == "/shell/turns" || strings.HasPrefix(p, "/shell/turns/") {
-		http.NotFound(w, r)
-		return
-	}
+	// Its tasks too: what an app's page does on a device is its maker's to
+	// choose, as on this computer. The device's own home starts none (seat).
 	o := r.Header.Get("Origin")
 	if (o != "" || p == roomsPath) && !strings.EqualFold(o, wy.origin) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)

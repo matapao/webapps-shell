@@ -244,12 +244,13 @@ func TestDirectDevice(t *testing.T) {
 		t.Fatalf("another app's page: %v %v", res, err)
 	}
 
-	for _, path := range []string{"/shell/turns", "/shell/turns?turn=missing", "/shell/turns/answer", "/shell/turns/stop"} {
-		for _, method := range []string{"GET", "POST"} {
-			if res, err := d.get(method, base, path, `{"app":"demo","runtime":"not-installed"}`, map[string]string{"Authorization": token}); err != nil || res.StatusCode != 404 {
-				t.Fatalf("%s %s on a device: %v %v", method, path, res, err)
-			}
-		}
+	// The app's page on the device runs its tasks as on this computer: the
+	// turn routes answer it as the app (here: no such runtime, its own list).
+	if res, err := d.get("POST", base, "/shell/turns", `{"app":"demo","runtime":"not-installed","prompt":"x"}`, map[string]string{"Authorization": token}); err != nil || res.StatusCode != 400 {
+		t.Fatalf("its task on a device: %v %v", res, err)
+	}
+	if res, err := d.get("GET", base, "/shell/turns", "", map[string]string{"Authorization": token}); err != nil || res.StatusCode != 200 {
+		t.Fatalf("its tasks on a device: %v %v", res, err)
 	}
 	// The device is one directly alone: its cookie, sent through the relay, is
 	// no device there.

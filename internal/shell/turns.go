@@ -756,7 +756,9 @@ func strProp(desc string) map[string]any {
 func (ts *turns) Routes(mux *http.ServeMux) {
 	s := ts.s
 	mux.HandleFunc("POST /shell/turns", s.guard(func(w http.ResponseWriter, r *http.Request) {
-		if r.Context().Value(deviceKey{}) != nil {
+		// A device's own home starts no turn; an app's page there does
+		// what its maker made it do, as on this computer.
+		if r.Context().Value(deviceKey{}) != nil && callerOf(r) == "" {
 			http.NotFound(w, r)
 			return
 		}

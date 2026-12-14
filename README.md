@@ -18,7 +18,7 @@ Code or Codex, as you have set it up: it makes and changes apps, and arranges th
   finished since you last opened it, a red mark when it went wrong.
 - **Making apps** with your own agent: it changes an app as you ask, every change a version you can go back to; copy an
   app, lock it, or keep it in a folder of your choosing too.
-- **Adding apps** from webapps.sh, from any site that offers them, or from a `.webapp` file someone shared.
+- **Adding apps** from any site that offers them, or from a `.webapp` file someone shared.
 - **Connectors**: the services your apps and your agent use as tools, in one list, with the apps that may use each on
   your behalf; add one by its address, describe one to the Assistant, or add one your Claude Code or Codex reaches.
 - **Your OK** on what leaves: every call to a service waits in the **outbox** until you let it go, and what comes back
@@ -28,7 +28,7 @@ Code or Codex, as you have set it up: it makes and changes apps, and arranges th
 - **AI chats**: Claude's or ChatGPT's chat in a browser makes and changes the apps you let it, through the hub. It never
   uses an app or reads its data.
 - **Other devices**: any browser reaches the apps you choose, directly on this network or through the hub.
-- **Public names**: apps anyone may open, and install in their own WebApps.
+- **Public names**: apps anyone may open in a browser.
 
 **For an app to build on:** its document, its folders, tasks run by your agent with the app's tools, the services
 it connects (whose keys and sign-in WebApps keeps), its calls waiting for you to show on its own cards, and rooms where
@@ -117,8 +117,8 @@ again as it changes. With `-ca`, the hub's own CA is the only one trusted for it
 runs the gateway on a Linux machine beside its hub.
 
 A shell can also serve the public, as a web server does: `-home NAME` is a page of its public apps' icons, and
-`-public NAME=APP` an app anyone may open (its own files and its rooms, nothing of the person's), and anyone with
-WebApps may install (its catalogue, at both names). These names are fixed:
+`-public NAME=APP` an app anyone may open (its own files and its rooms, nothing of the person's). Neither offers
+anything to install or download. These names are fixed:
 the gateway routes each with `-route NAME=HOST` and passes its TLS unread, to end at the shell with a certificate of its
 own.
 
@@ -156,7 +156,7 @@ into the folder, and the app works offline.
 
 ## Add an app
 
-In **Edit**, **Add an app** shows the apps webapps.sh offers, and takes a site's address, a link to an app, or a
+In **Edit**, **Add an app** shows the apps of the shell's own catalogue, when it has one (`serve -catalogue`), and takes a site's address, a link to an app, or a
 `.webapp` file, picked or dropped on the home. Nothing is installed before you say so: it shows the app, where it came
 from and what its page reaches without asking, and you install it, or keep it beside an app of yours with the same id.
 WebApps remembers where each app came from, and **Add an app** says when there is a newer version there; the version you
@@ -177,7 +177,7 @@ A download is limited to 128 MiB, and a pending offer expires after 15 minutes.
   `{"name", "apps": [{"id", "name", "version", "description", "icon", "package", "sha256"}]}`, each `package` the address
   of its `.webapp` (or one relative to the catalogue's), `icon` a picture's the same way (SVG, PNG, JPEG, GIF, WebP or
   AVIF, at most 1 MiB), and `sha256` the package's SHA-256, which WebApps checks. Any page
-  of the site leads to it. A shell serving public apps offers them so, as webapps.sh does.
+  of the site leads to it.
 - A site's install button is a link: `webapps://install?from=<the catalogue's or the package's address>&id=<the app>`.
   The installers make WebApps open such links, and `.webapp` files opened from your downloads, on that app.
 - `webapps-shell install` takes the same, with nothing to confirm: a folder, a `.webapp` file or an address (`-id` names

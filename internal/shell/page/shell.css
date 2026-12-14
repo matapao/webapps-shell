@@ -2933,13 +2933,6 @@ body.resizing .maker-frame {
   align-self: flex-start;
 }
 
-.install-link {
-  display: block;
-  margin-top: 2px;
-  color: var(--accent);
-  text-align: center;
-}
-
 /* ------------------------------------------------------- connectors --- */
 
 /* Settings' connectors: each a card with its switch, the apps that may use it, and its key or sign-in. */

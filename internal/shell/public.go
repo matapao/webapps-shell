@@ -8,7 +8,6 @@ package shell
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"path"
 	"sort"
@@ -17,7 +16,6 @@ import (
 
 // publicApp is an app on the public home: its icon and where it opens.
 type publicApp struct {
-	app         AppInfo
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Version     string `json:"version,omitempty"`
@@ -35,7 +33,7 @@ func (rm *remote) publicApps() []publicApp {
 		if !ok {
 			continue
 		}
-		p := publicApp{app: a, ID: a.ID, Name: a.Name, Version: a.Version, Description: a.Description,
+		p := publicApp{ID: a.ID, Name: a.Name, Version: a.Version, Description: a.Description,
 			URL: "https://" + name + "/apps/" + a.ID + "/"}
 		if a.Icon != "" {
 			p.Icon = "https://" + name + a.Icon
@@ -81,27 +79,6 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		h.Set("Cache-Control", "no-cache")
 		writeJSON(w, 200, map[string]any{"name": rm.s.namer.Name(), "apps": rm.publicApps()})
 		return
-	case p == wellKnown:
-		// The apps it offers to install, as a catalogue any WebApps reads (catalogue.go), and any page may.
-		h.Set("Cache-Control", "no-cache")
-		h.Set("Access-Control-Allow-Origin", "*")
-		if r.Method == http.MethodHead {
-			h.Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		writeJSON(w, 200, rm.catalogue(name, app, home))
-		return
-	case strings.HasPrefix(p, packagesAt) && strings.HasSuffix(p, ".webapp"):
-		id := strings.TrimSuffix(strings.TrimPrefix(p, packagesAt), ".webapp")
-		a, ok := rm.s.verifiedApp(id)
-		if !ok || !rm.offered(id, app, home) {
-			http.NotFound(w, r)
-			return
-		}
-		h.Set("Access-Control-Allow-Origin", "*")
-		rm.s.servePackage(w, r, a)
-		return
 	case home && homeFile(p):
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		local = rm.s.addr
@@ -132,38 +109,4 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		q.Header.Set("Origin", "http://"+local)
 	}
 	next.ServeHTTP(w, q)
-}
-
-// offered says whether a public name offers the app id: the home its public
-// apps, an app's name that app.
-func (rm *remote) offered(id, app string, home bool) bool {
-	if !home {
-		return id == app
-	}
-	conf, _ := rm.confNow()
-	for _, a := range conf.Public {
-		if a == id {
-			return true
-		}
-	}
-	return false
-}
-
-// catalogue is what a public name offers to install: the home its public
-// apps, an app's name that app, each package at the name asked.
-func (rm *remote) catalogue(name, app string, home bool) catalogue {
-	c := catalogue{Name: rm.s.namer.Name(), Apps: []listing{}}
-	for _, p := range rm.publicApps() {
-		if !rm.offered(p.ID, app, home) {
-			continue
-		}
-		var sum string
-		err := rm.s.exportPackage(p.app, func(_ io.ReadSeeker, hash string) { sum = hash })
-		if err != nil {
-			continue
-		}
-		c.Apps = append(c.Apps, listing{ID: p.ID, Name: p.Name, Version: p.Version, Description: p.Description, Icon: p.Icon,
-			Package: "https://" + name + packagesAt + p.ID + ".webapp", SHA256: sum})
-	}
-	return c
 }

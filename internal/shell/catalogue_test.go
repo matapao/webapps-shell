@@ -282,34 +282,25 @@ func TestInstallFrom(t *testing.T) {
 	}
 }
 
-// A public shell offers its public apps to install: its catalogue, at the
-// home and at an app's name, and their packages, as they are; never an app
-// that isn't public.
-func TestPublicCatalogue(t *testing.T) {
+// A public shell offers nothing to install: no catalogue and no package, at
+// the home or at an app's name.
+func TestPublicOffersNoInstall(t *testing.T) {
 	r := newRemote(t)
-	st, b, h := r.fetch("GET", homeName, wellKnown)
-	var c catalogue
-	_ = json.Unmarshal([]byte(b), &c)
-	if st != 200 || h.Get("Access-Control-Allow-Origin") != "*" || len(c.Apps) != 1 || c.Apps[0].ID != "other" ||
-		c.Apps[0].Package != "https://"+homeName+packagesAt+"other.webapp" || c.Apps[0].SHA256 == "" {
-		t.Fatalf("the home's catalogue: %d %s", st, b)
-	}
-	st, pkg, _ := r.fetch("GET", homeName, packagesAt+"other.webapp")
-	sum := sha256.Sum256([]byte(pkg))
-	if st != 200 || hex.EncodeToString(sum[:]) != c.Apps[0].SHA256 {
-		t.Fatalf("its package: %d, as listed: %v", st, hex.EncodeToString(sum[:]) == c.Apps[0].SHA256)
-	}
-	dir := t.TempDir()
-	if app, err := unpackApp([]byte(pkg), dir); err != nil || app.ID != "other" {
-		t.Fatalf("it unpacks: %+v %v", app, err)
-	}
-	if st, b, _ := r.fetch("GET", pubName, wellKnown); st != 200 || !strings.Contains(b, `"id":"other"`) {
-		t.Fatalf("the app's name: %d %s", st, b)
-	}
 	for _, n := range []string{homeName, pubName} {
-		if st, _, _ := r.fetch("GET", n, packagesAt+"demo.webapp"); st != 404 {
-			t.Fatalf("%s gave an app that isn't public: %d", n, st)
+		for _, p := range []string{wellKnown, "/.well-known/webapps/other.webapp"} {
+			if st, _, _ := r.fetch("GET", n, p); st != 404 {
+				t.Fatalf("%s%s: %d", n, p, st)
+			}
 		}
+	}
+}
+
+// Without a catalogue of its own, the shell lists none: Add an app takes an
+// address or a file.
+func TestNoDefaultCatalogue(t *testing.T) {
+	e := newShell(t)
+	if res, b := e.do("GET", "/shell/catalogue", "", nil); res.StatusCode != 200 || strings.TrimSpace(b) != "null" {
+		t.Fatalf("catalogue: %d %s", res.StatusCode, b)
 	}
 }
 

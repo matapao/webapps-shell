@@ -19,7 +19,7 @@ import { makeMaker, type Maker } from "./maker.js";
 import { setupTour, type Tour } from "./tour.js";
 import { assistantFunctions, type SavedView } from "./assistant.js";
 import { openStorage } from "./storage.js";
-import { openAdd, sharePackage, installLink, type AddStart } from "./catalogue.js";
+import { openAdd, sharePackage, type AddStart } from "./catalogue.js";
 import { showConnectors } from "./connectors.js";
 
 /** An installed app (shell.AppInfo). */
@@ -513,11 +513,7 @@ function renderApps(): void {
         grid.querySelector<HTMLElement>(`a[href="#app=${CSS.escape(encodeURIComponent(app.id))}"]`)?.focus();
       });
     }
-    // A public home offers its apps to whoever has WebApps (catalogue.go): a link that opens it on the app, to install.
-    const install = publicMode
-      ? h("a", { class: "install-link small", href: installLink(location.origin + "/.well-known/webapps.json", app.id), text: w("installInWebApps") })
-      : null;
-    grid.append(h("li", {}, link, install));
+    grid.append(h("li", {}, link));
   }
   // Apps saved together, as long as each is installed: opened as they were arranged, or in Edit, removed.
   if (mode !== "split") {

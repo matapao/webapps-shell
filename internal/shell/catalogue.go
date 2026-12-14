@@ -7,9 +7,7 @@ package shell
 // or any page of a site that offers its catalogue at /.well-known/webapps.json.
 // The shell unpacks it aside, as an offer, says what it is, where it came from
 // and what it may reach, and installs it only at the person's word. It keeps
-// where the app came from, to offer what comes after it there. A shell's
-// public names are a catalogue of its public apps (public.go), so any site
-// that serves WebApps offers its apps as webapps.sh does.
+// where the app came from, to offer what comes after it there.
 
 import (
 	"archive/zip"
@@ -37,8 +35,8 @@ import (
 	"time"
 )
 
-// DefaultCatalogue is the catalogue the shell shows first: webapps.sh's.
-const DefaultCatalogue = "https://webapps.sh" + wellKnown
+// DefaultCatalogue is the catalogue the shell shows first: none, until one is given (serve -catalogue).
+const DefaultCatalogue = ""
 
 const (
 	maxAppEntries = 10000
@@ -46,7 +44,6 @@ const (
 	maxIcon       = 1 << 20 // a listed app's icon
 	maxExpanded   = 512 << 20
 	wellKnown     = "/.well-known/webapps.json"
-	packagesAt    = "/.well-known/webapps/" // <id>.webapp: a public app's package
 )
 
 // listing is one app a catalogue offers.
@@ -901,11 +898,15 @@ func InstallFrom(ctx context.Context, data, what, id string) (AppInfo, error) {
 
 func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 	_ = os.RemoveAll(filepath.Join(s.data, "offers")) // offers last as long as the shell runs
-	// A catalogue, as the person sees it: webapps.sh's, or the one at ?from=.
+	// A catalogue, as the person sees it: the shell's own, if it was given one, or the one at ?from=.
 	mux.HandleFunc("GET /shell/catalogue", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
 		from := r.URL.Query().Get("from")
 		if from == "" {
 			from = s.catalogue
+		}
+		if from == "" {
+			writeJSON(w, 200, nil)
+			return
 		}
 		addr, _, err := address(from, "")
 		if err != nil {

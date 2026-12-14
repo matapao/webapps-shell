@@ -1,4 +1,4 @@
-// Adding apps from elsewhere (catalogue.go): the apps a catalogue offers (webapps.sh's first, or any site's), any
+// Adding apps from elsewhere (catalogue.go): the apps a catalogue offers (the shell's own, if it has one, or any site's), any
 // address that leads to one or to a package, a package file picked or dropped, and what came after an installed app
 // where it came from. Whatever brought it, the app is shown with where it came from and what it may reach, and
 // installed only when the person says so. And an app shared: its package, as a file to send.
@@ -139,7 +139,7 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
     }));
   }
 
-  /** The start: updates, a catalogue (webapps.sh's, or the one an address led to), an address, and a file. */
+  /** The start: updates, a catalogue (the shell's own, if it has one, or the one an address led to), an address, and a file. */
   async function showStart(c?: Catalogue): Promise<void> {
     shown = null;
     close.hidden = false;
@@ -186,7 +186,10 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
         return;
       }
     }
-    if (!cat) return;
+    if (!cat) {
+      listed.remove();
+      return;
+    }
     clear(listed);
     listed.append(h("h3", { text: c ? w("addFrom", siteOf(cat.from)) : w("addCatalogue") }), listOf(cat));
     if (c) listed.append(h("button", { type: "button", class: "button add-back", text: w("addBack"), onclick: () => void showStart() }));
@@ -281,9 +284,4 @@ export async function sharePackage(id: string): Promise<void> {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
-
-/** A webapps: link to install the app id from the catalogue at from: what a site puts on its own install button. */
-export function installLink(from: string, id: string): string {
-  return "webapps://install?from=" + encodeURIComponent(from) + "&id=" + encodeURIComponent(id);
 }

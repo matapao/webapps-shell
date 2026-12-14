@@ -418,8 +418,8 @@ func installFrom(data, shipped string) ([]AppInfo, error) {
 		if !e.IsDir() || err != nil {
 			continue
 		}
-		if have, err := readApp(filepath.Join(data, "apps", app.ID)); err == nil && have.Version == app.Version {
-			continue
+		if have, err := readApp(filepath.Join(data, "apps", app.ID)); err == nil && (have.Version == app.Version || metaOf(data, app.ID).Source != nil) {
+			continue // as shipped, or one from elsewhere, which only what comes after it there replaces
 		}
 		if app, err = Install(data, src); err != nil {
 			return done, err

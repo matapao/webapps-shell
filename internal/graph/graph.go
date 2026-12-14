@@ -663,6 +663,18 @@ func (g *Graph) PutNode(raw string, n *Node, importer string) (*Node, error) {
 	return m, err
 }
 
+// ClientNames is every client's name, sorted.
+func (g *Graph) ClientNames() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]string, 0, len(g.clients))
+	for name := range g.clients {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // RemoveClient takes a client out of the graph with every node behind it.
 func (g *Graph) RemoveClient(name string) {
 	g.mu.Lock()

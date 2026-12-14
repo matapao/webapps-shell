@@ -42,7 +42,7 @@ Stop it afterwards.
   devices (`direct.go` on this computer's networks, `relay.go` through the hub, the one part that knows of it;
   `seat.go` what a device may ask at its home), saved views, public names, apps from elsewhere (`catalogue.go`:
   `.webapp` packages, catalogues, offers the person installs), sealed apps (`seal.go`: a locked app runs only as it
-  was locked), connectors (`connectors.go`: the person's own, the apps
+  was locked), an app replaced by one from elsewhere starting over (`reset.go`), connectors (`connectors.go`: the person's own, the apps
   that may use each, what their agents reach), AI chats (`assistants.go`: they make and change apps, and never use
   one), and enrolling at a hub (`enroll.go`, and the hub's enrollment service).
 - `internal/tunnel`: a byte stream over NATS subjects, and the gateway that ends a device's TLS for a random name (or
@@ -73,6 +73,8 @@ Stop it afterwards.
 - A locked app is served only while its files are as they were locked; nothing of the shell's or an agent's changes
   one, and one its maker locked ("editable": false) is unlocked, copied or replaced by nothing but what comes after it
   where it came from. No signatures or keys of the shell's own.
+- An app replaced by one from elsewhere (another catalogue listing, or a file) keeps nothing of the one before: no
+  data, versions, connections, permissions, rules or devices.
 - No assistant uses an app (the Assistant, an AI chat, a device): an app that wants one has its own. Its tools are its
   own turns', and another app's only where the person lets it in Settings.
 - Enrolling at a hub sends a key's public half alone, and the service keeps and logs nothing of an ask.

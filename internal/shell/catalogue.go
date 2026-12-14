@@ -682,6 +682,11 @@ func (s *shell) addApp(folder, where string) (AppInfo, error) {
 // folder is Install's. In a catalogue of several apps, id names one.
 func InstallFrom(ctx context.Context, data, what, id string) (AppInfo, error) {
 	if st, err := os.Stat(what); err == nil && st.IsDir() {
+		if app, err := readApp(what); err == nil {
+			if err := fromHere(data, app.ID, nil); err != nil {
+				return app, err
+			}
+		}
 		return Install(data, what)
 	}
 	var f found
@@ -710,6 +715,9 @@ func InstallFrom(ctx context.Context, data, what, id string) (AppInfo, error) {
 		return app, err
 	}
 	if err := replaceable(data, app.ID, f.src); err != nil {
+		return app, err
+	}
+	if err := fromHere(data, app.ID, f.src); err != nil {
 		return app, err
 	}
 	if app, err = Install(data, dir); err != nil {
@@ -818,6 +826,12 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 		} else if err := replaceable(s.data, of.App.ID, of.src); err != nil {
 			writeJSON(w, 409, map[string]any{"error": err.Error()})
 			return
+		} else if installed && !sameSource(metaOf(s.data, of.App.ID).Source, of.src) {
+			// From elsewhere: the app it replaces starts over (reset.go).
+			if err := s.resetApp(of.App.ID); err != nil {
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
 		}
 		where := "a file"
 		if of.Site != "" {

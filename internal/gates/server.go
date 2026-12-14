@@ -145,6 +145,10 @@ func (s *Server) Graph() *graph.Graph { return s.g }
 // saving them there.
 func (s *Server) LoadRules(file string) error { return s.boxes.LoadRules(file) }
 
+// ForgetApp refuses what app's calls wait on, gives what they made to the
+// person alone, and removes the rules match finds (boxStore.ForgetApp).
+func (s *Server) ForgetApp(app string, match func(graph.Rule) bool) { s.boxes.ForgetApp(app, match) }
+
 // KeepLog appends every decision and rule change to file, one JSON object per
 // line.
 func (s *Server) KeepLog(file string) error { return s.boxes.KeepLog(file) }

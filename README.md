@@ -146,6 +146,12 @@ from and what its page reaches without asking, and you install it, or keep it be
 WebApps remembers where each app came from, and **Add an app** says when there is a newer version there; the version you
 had stays among its versions.
 
+An app put in place of one from elsewhere (another site, or a file) starts over: the one it replaces is removed with its
+data, folders, versions and lock, its connectors and their keys, the apps you let it use or let use it, its rules in the
+outbox and inbox, and the devices you gave it to. What it left waiting for your OK is refused, and stays yours alone.
+Your agent installing a folder of yours in place of one from elsewhere does the same. A copy kept in a folder of your
+choosing is yours, and stays.
+
 - A `.webapp` file is the zip of an app's folder, its `app.json` at the root. An app's **Share**, in **Edit**, saves one
   to send to someone who has WebApps.
 - A site offers apps with a catalogue at `/.well-known/webapps.json`:
@@ -155,7 +161,8 @@ had stays among its versions.
 - A site's install button is a link: `webapps://install?from=<the catalogue's or the package's address>&id=<the app>`.
   The installers make WebApps open such links, and `.webapp` files opened from your downloads, on that app.
 - `webapps-shell install` takes the same, with nothing to confirm: a folder, a `.webapp` file or an address (`-id` names
-  one app of a catalogue).
+  one app of a catalogue). It replaces an app from elsewhere only with what comes after it there; anything else is for
+  **Add an app**. An app shipped with WebApps doesn't replace one from elsewhere either.
 
 ## Connectors
 

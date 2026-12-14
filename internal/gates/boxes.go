@@ -542,3 +542,38 @@ func outboxFlags(o *graph.Request) []Flag {
 	}
 	return f
 }
+
+// ForgetApp is what the boxes keep of an app that starts over (replaced by
+// one from elsewhere): what waits for the person is refused, what it made is
+// the person's alone from now on, never the new app's, and the rules match
+// finds go. The decision log keeps what happened.
+func (b *boxStore) ForgetApp(app string, match func(graph.Rule) bool) {
+	if app == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, it := range b.items {
+		if it.App != app {
+			continue
+		}
+		if it.Status == "pending" {
+			b.decide(it, false, "WebApps", "its app was replaced by one from elsewhere", nil)
+		}
+		it.App = ""
+	}
+	kept := b.rules[:0]
+	for _, r := range b.rules {
+		if match(*r) {
+			b.record("rule removed", map[string]any{"rule": *r})
+			continue
+		}
+		kept = append(kept, r)
+	}
+	if len(kept) < len(b.rules) {
+		clear(b.rules[len(kept):])
+		b.rules = kept
+		b.saveRules()
+	}
+	b.cond.Broadcast()
+}

@@ -109,16 +109,21 @@ func client(t *testing.T, c *http.Client, url string) {
 	}
 }
 
+func localRoomClient(t *testing.T, e *shellEnv) *http.Client {
+	t.Helper()
+	local := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(e.base, "http://"))
+	}}}
+	t.Cleanup(local.CloseIdleConnections)
+	return local
+}
+
 // An app's pages meet in its rooms however they reach the shell: here on
 // its own origin, on an approved device, on its public name; and no other
 // origin's page, or another app's, gets in.
 func TestRooms(t *testing.T) {
 	r := newRemote(t)
-	_, port, _ := net.SplitHostPort(strings.TrimPrefix(r.base, "http://"))
-	local := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:"+port)
-	}}}
-	t.Cleanup(local.CloseIdleConnections)
+	local := localRoomClient(t, r.shellEnv)
 	demo := r.s.appOrigin("demo")
 	socket := "ws://" + strings.TrimPrefix(demo, "http://") + roomsPath
 
@@ -126,7 +131,7 @@ func TestRooms(t *testing.T) {
 	if _, st := roomsAt(t, local, socket, r.s.appOrigin("other")); st != 403 {
 		t.Fatalf("another app's page: %d", st)
 	}
-	if _, st := roomsAt(t, local, "ws://127.0.0.1:"+port+"/.webapps/rooms", "http://127.0.0.1:"+port); st != 404 {
+	if _, st := roomsAt(t, local, "ws"+strings.TrimPrefix(r.base, "http")+roomsPath, r.base); st != 404 {
 		t.Fatalf("the shell's own page: %d", st)
 	}
 	client(t, local, demo+roomsModule)
@@ -202,14 +207,50 @@ func TestRooms(t *testing.T) {
 	}
 }
 
+func TestRoomAdmissionDuringReplacement(t *testing.T) {
+	e := newShell(t)
+	local := localRoomClient(t, e)
+	open := func() (*websocket.Conn, int) {
+		t.Helper()
+		origin := e.s.appOrigin("demo")
+		return roomsAt(t, local, "ws"+strings.TrimPrefix(origin, "http")+roomsPath, origin)
+	}
+	before, status := open()
+	if status != http.StatusSwitchingProtocols {
+		t.Fatalf("opening rooms: %d", status)
+	}
+	say(t, before, rooms.TypeOpen, map[string]bool{"listed": true}, rooms.TypeOpened)
+
+	// Pause a replacement after publishing the host and before retiring rooms.
+	lease := e.s.appAccess("demo")
+	if !lease.TryLock() {
+		t.Fatal("an open socket blocked replacement")
+	}
+	id := randID()
+	if err := writeAtomic(installationFile(e.data, "demo"), []byte(id)); err != nil {
+		t.Fatal(err)
+	}
+	if err := setMeta(e.data, "demo", func(m *appMeta) { m.Installation = id }); err != nil {
+		t.Fatal(err)
+	}
+	_, status = open()
+	e.s.rooms.Forget("demo")
+	lease.Unlock()
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("rooms during replacement: %d", status)
+	}
+	requireRoomClosed(t, before)
+	after, status := open()
+	if status != http.StatusSwitchingProtocols || len(say(t, after, rooms.TypeList, nil, rooms.TypeRooms).Rooms) != 0 {
+		t.Fatalf("replacement did not start with empty rooms: %d", status)
+	}
+}
+
 func TestRoomCapabilities(t *testing.T) {
 	r := newRemote(t)
 	device := *r.device
 	device.Timeout = 0
-	local := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(r.base, "http://"))
-	}}}
-	t.Cleanup(local.CloseIdleConnections)
+	local := localRoomClient(t, r.shellEnv)
 	origin := r.s.appOrigin("demo")
 	socket := "ws" + strings.TrimPrefix(origin, "http") + roomsPath
 	const remote = "wss://" + remoteName + roomsPath

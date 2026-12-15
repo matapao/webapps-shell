@@ -48,6 +48,13 @@ func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.rooms.ServeCurrent(w, r, app, page, func() bool {
+		// A reset publishes the new host before retiring the previous rooms.
+		// Never wait while holding the rooms lock or keep a lease for the socket.
+		lease := s.appAccess(app)
+		if !lease.TryRLock() {
+			return false
+		}
+		defer lease.RUnlock()
 		a, ok := s.hostApp(r.Host)
 		return ok && a == app
 	})

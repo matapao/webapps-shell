@@ -231,6 +231,25 @@ func TestGrantedHTTPSInstances(t *testing.T) {
 		}
 		return text
 	}
+	// Saturate one installation without relying on socket or timer scheduling.
+	scope := e.s.resourceScope("demo")
+	for range resources.MaxPerApp - 1 {
+		finish := e.s.resources.BeginUse(scope)
+		if finish == nil {
+			t.Fatal("request capacity exhausted early")
+		}
+		t.Cleanup(finish)
+	}
+	last := e.s.resources.BeginUse(scope)
+	if last == nil {
+		t.Fatal("last request slot refused")
+	}
+	get("demo", a, 429)
+	if res, _ := e.do("GET", "/shell/apps/demo/https/read", "", e.as("demo", nil)); res.StatusCode != 429 || res.Header.Get("X-Webapps-Shell") != "refused" {
+		t.Fatal("one-shot request bypassed the budget", res.StatusCode)
+	}
+	get("other", b, 200)
+	last()
 	one, two := get("demo", a, 200), get("other", b, 200)
 	if one == two || one == get("demo", c, 200) || one != get("demo", a, 200) {
 		t.Fatal("wrong pool for page grant")

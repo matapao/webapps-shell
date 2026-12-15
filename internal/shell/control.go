@@ -1,6 +1,6 @@
 package shell
 
-// The control channel, the shell's end (tunnel/control.go has the hub's and
+// The control channel, the shell's end (indre/transport/control.go has the hub's and
 // the gateway's): with RemoteConf.Control, AI chats' connector is served on
 // control streams alone, in TLS this shell ends with a key of the connector's
 // own, which its name is made from (transport.PinnedName). A new connector, as

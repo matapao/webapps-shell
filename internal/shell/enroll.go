@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/matapao/indre/transport"
+	"github.com/matapao/webapps-shell/internal/hubconfig"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
@@ -98,7 +99,8 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 		return errors.New("missing enrollment key")
 	}
 	defer clear(pubSeed)
-	opts := []nats.Option{nats.UserJWTAndSeed(tok, string(pubSeed)), nats.Name("webapps-shell"), nats.Timeout(15 * time.Second)}
+	opts := []nats.Option{nats.UserJWTAndSeed(tok, string(pubSeed)), nats.Name("webapps-shell"),
+		nats.CustomInboxPrefix(hubconfig.EnrollInbox), nats.Timeout(15 * time.Second)}
 	if ec.CA != "" {
 		o, err := hubTLS([]byte(ec.CA))
 		if err != nil {

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -437,7 +438,17 @@ func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	for k, v := range t.headers {
 		r.Header.Set(k, v)
 	}
-	return t.base.RoundTrip(r)
+	res, err := t.base.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	// The SDK reads complete JSON and error bodies. An event stream can
+	// outlive many calls, so it has no cumulative HTTP body limit.
+	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if media != "text/event-stream" || res.StatusCode >= 300 {
+		res.Body = http.MaxBytesReader(nil, res.Body, maxServiceResponse)
+	}
+	return res, nil
 }
 
 func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, error) {
@@ -508,22 +519,13 @@ func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) 
 	}
 	switch p["method"] {
 	case "tools/list":
-		var tools []*mcp.Tool
-		for t, err := range s.Tools(ctx, nil) {
-			if err != nil {
-				if ctx.Err() == nil {
-					m.reset(s)
-				}
-				return nil, fmt.Errorf("MCP discovery failed")
-			}
-			tools = append(tools, t)
+		out, err := discoverMCP(func(cursor string) (*mcp.ListToolsResult, error) {
+			return s.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
+		})
+		if err != nil && ctx.Err() == nil {
+			m.reset(s) // discard the rejected pages in this session's tools cache
 		}
-		data := map[string]any{"tools": tools}
-		raw, err := json.Marshal(data)
-		if err != nil {
-			return nil, fmt.Errorf("invalid MCP discovery")
-		}
-		return &Outcome{Text: string(raw), Data: data, TextIsData: true}, nil
+		return out, err
 	case "tools/call":
 		tool, _ := p["tool"].(string)
 		params := &mcp.CallToolParams{Name: tool, Arguments: p["arguments"]}
@@ -545,6 +547,42 @@ func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) 
 		return &Outcome{Text: text, Data: r.StructuredContent}, nil
 	}
 	return nil, fmt.Errorf("mcp: unknown method %v", p["method"])
+}
+
+// Bound the whole listing, even when a server returns empty pages or
+// repeats a cursor. Never install a partial list as the new set of tools.
+func discoverMCP(list func(string) (*mcp.ListToolsResult, error)) (*Outcome, error) {
+	const maxPages = 1024
+	seen := make(map[string]bool)
+	var tools []*mcp.Tool
+	remaining := maxServiceResponse
+	for cursor := ""; ; {
+		if seen[cursor] || len(seen) >= maxPages {
+			return nil, fmt.Errorf("MCP tool listing did not end")
+		}
+		seen[cursor] = true
+		page, err := list(cursor)
+		if err != nil || page == nil {
+			return nil, fmt.Errorf("MCP discovery failed")
+		}
+		// The SDK retains the complete page, including metadata and its cursor.
+		raw, err := json.Marshal(page)
+		if err != nil || len(raw) > remaining {
+			return nil, fmt.Errorf("MCP tool listing too large or invalid")
+		}
+		remaining -= len(raw)
+		tools = append(tools, page.Tools...)
+		cursor = page.NextCursor
+		if cursor == "" {
+			break
+		}
+	}
+	data := map[string]any{"tools": tools}
+	raw, err := json.Marshal(data)
+	if err != nil || len(raw) > maxServiceResponse {
+		return nil, fmt.Errorf("MCP tool listing too large or invalid")
+	}
+	return &Outcome{Text: string(raw), Data: data, TextIsData: true}, nil
 }
 
 func (m *mcpConn) Tools(_ json.RawMessage, out *Outcome) ([]Discovered, error) {

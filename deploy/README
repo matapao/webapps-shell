@@ -8,6 +8,13 @@ the module cache prepared. Keep the output outside the checkout.
 
     GOPROXY=off go run ./deploy -domain infra.example -private-ip 10.25.0.7 -out /secure/new-hub
 
+For a new hub at the base domain, add -apex. In this example the installer
+will use tls://infra.example:4222 and the hub certificate will name infra.example.
+Use the base domain in place of hub.infra.example in dns.zone. Pairing, control
+and device names stay the same. Keep existing DNS records and certificate names
+until every client using them has migrated. This tool creates a new identity.
+Do not use it to renew a working hub's certificate.
+
 Use a fresh destination. The command creates a new trust hierarchy and refuses
 to overwrite an existing directory. If it fails, discard any incomplete output.
 Keep the complete archive offline. A fresh run creates a different identity.
@@ -44,6 +51,8 @@ credential, trust anchor, pairing address and connector settings. Keep the
 account seed offline. The enrollment service gets a delegated signing key.
 Rotate it yearly. Renew the hub certificate before it expires, keeping the
 same CA and SANs for the hub name, private IPv4 address and 127.0.0.1.
+New public enrollment credentials require a shell that requests replies under
+_INBOX.enroll-public. Update clients before replacing older credentials.
 
 Validate the installed config with nats-server --config /etc/webapps/nats/nats.conf -t.
 The hub listens on 4222, monitoring stays on loopback and each edge serves 443.

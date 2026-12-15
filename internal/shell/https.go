@@ -68,11 +68,11 @@ func (c *pageChannel) Close() {
 
 // Select the address and its channel together after the request body
 // arrives. The publication lock is released before network I/O.
-func (s *shell) grantedChannel(r *http.Request) (*pageChannel, func(), int) {
+func (s *shell) grantedChannel(r *http.Request, scope resources.Scope) (*pageChannel, func(), int) {
 	revMu.RLock()
 	defer revMu.RUnlock()
-	app, ok := s.verifiedApp(r.PathValue("id"))
-	if !ok || !s.deviceCurrent(r, app.ID) {
+	app, ok := s.verifiedApp(scope.App)
+	if !ok || s.resourceScope(app.ID) != scope || !s.deviceCurrent(r, app.ID) {
 		return nil, nil, 404
 	}
 	grant, status := httpsGrant(app, r.PathValue("name"), r.Method)
@@ -85,10 +85,10 @@ func (s *shell) grantedChannel(r *http.Request) (*pageChannel, func(), int) {
 		if err != nil {
 			return nil, nil, 503
 		}
-		return c, s.resources.Track(s.resourceScope(app.ID), c), 0
+		return c, s.resources.Track(scope, c), 0
 	}
 	if len(ids) == 1 && ids[0] != "" && callerOf(r) == app.ID {
-		id := s.resourceScope(app.ID).Identity(ids[0])
+		id := scope.Identity(ids[0])
 		if c, ok := s.resources.Lookup(id).(*pageChannel); ok && c.grant == grant {
 			return c, nil, 0
 		}
@@ -120,12 +120,30 @@ func (s *shell) reach(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Webapps-Shell", "refused")
 		writeJSON(w, code, map[string]any{"error": why})
 	}
+	// Charge both named and one-shot requests before buffering the body.
+	id := r.PathValue("id")
+	if !appID.MatchString(id) {
+		refuse(404, "no such app")
+		return
+	}
+	scope := s.resourceScope(id)
+	finish := s.resources.BeginUse(scope)
+	if finish == nil {
+		refuse(http.StatusTooManyRequests, "too many requests from this app")
+		return
+	}
+	defer finish()
+	// Bound time spent holding a slot on both sides of the service call.
+	const timeout = 30 * time.Second
+	client := http.NewResponseController(w)
+	_ = client.SetReadDeadline(time.Now().Add(timeout))
+	_ = client.SetWriteDeadline(time.Now().Add(3 * timeout))
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
 		refuse(413, "at most 1 MiB")
 		return
 	}
-	ch, release, status := s.grantedChannel(r)
+	ch, release, status := s.grantedChannel(r, scope)
 	if status != 0 {
 		refuse(status, "the app has no such address, method or instance")
 		return
@@ -134,7 +152,7 @@ func (s *shell) reach(w http.ResponseWriter, r *http.Request) {
 		defer release()
 	}
 	g := ch.grant
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	stop := ch.onRelease(cancel)
 	defer stop()

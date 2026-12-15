@@ -136,16 +136,23 @@ func (s *Server) Close() {
 	b.workers.Wait()
 }
 
+// StreamableMCP serves a caller's view after the caller has been authenticated.
+// Clients declaring the stateless revision need no session. Older clients
+// retain server-to-client requests such as elicitation for up to an hour idle.
+func StreamableMCP(view func(*http.Request) *mcp.Server) http.Handler {
+	stateless := mcp.NewStreamableHTTPHandler(view, &mcp.StreamableHTTPOptions{Stateless: true})
+	sessions := mcp.NewStreamableHTTPHandler(view, &mcp.StreamableHTTPOptions{SessionTimeout: heldLifetime})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Mcp-Protocol-Version") >= "2026-07-28" || r.Header.Get("Mcp-Method") != "" {
+			stateless.ServeHTTP(w, r)
+			return
+		}
+		sessions.ServeHTTP(w, r)
+	})
+}
+
 // Routes serves MCP at /mcp and the approvals API.
-//
-// One server, two HTTP handlers: requests that declare protocol 2026-07-28
-// go to the stateless handler that revision requires; all others get
-// sessions, so older clients keep server-to-client requests such as
-// elicitation. The client's own declaration decides, nothing else.
 func (s *Server) Routes(mux *http.ServeMux) {
-	getServer := func(*http.Request) *mcp.Server { return s.server }
-	stateless := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true})
-	sessions := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{SessionTimeout: heldLifetime})
 	check := auth.RequireBearerToken(func(_ context.Context, _ string, r *http.Request) (*auth.TokenInfo, error) {
 		if s.mcpAuth != nil {
 			if id, ok := s.mcpAuth(r); ok && id != "" {
@@ -154,13 +161,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		}
 		return nil, auth.ErrInvalidToken
 	}, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})
-	serve := check(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Mcp-Protocol-Version") >= "2026-07-28" || r.Header.Get("Mcp-Method") != "" {
-			stateless.ServeHTTP(w, r)
-			return
-		}
-		sessions.ServeHTTP(w, r)
-	}))
+	serve := check(StreamableMCP(func(*http.Request) *mcp.Server { return s.server }))
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		if !LocalMCP(w, r) {
 			return

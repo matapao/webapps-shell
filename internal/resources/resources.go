@@ -65,6 +65,7 @@ type Registry struct {
 	closed   bool
 	entries  map[Scope]map[string]entry
 	inflight map[*transient]struct{}
+	uses     map[Scope]int
 }
 
 const MaxPerApp = 64
@@ -181,6 +182,28 @@ func (r *Registry) Release(id Identity) bool {
 	live := item.handle.Active()
 	item.handle.Close()
 	return live
+}
+
+// BeginUse reserves a request slot independently of named instance capacity.
+// A nil result means the request was refused. Otherwise defer the result once.
+func (r *Registry) BeginUse(s Scope) func() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || s.App == "" || r.uses[s] >= MaxPerApp {
+		return nil
+	}
+	if r.uses == nil {
+		r.uses = make(map[Scope]int)
+	}
+	r.uses[s]++
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.uses[s]--
+		if r.uses[s] == 0 {
+			delete(r.uses, s)
+		}
+	}
 }
 
 // Track makes a single use subject to the same retirement as a named

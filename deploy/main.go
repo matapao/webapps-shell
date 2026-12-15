@@ -30,6 +30,7 @@ import (
 func main() {
 	out := flag.String("out", "", "new directory for the offline archive and separate service directories")
 	domain := flag.String("domain", "", "base domain for hub, d, c and pair")
+	apex := flag.Bool("apex", false, "use the base domain itself for the hub instead of its hub subdomain")
 	private := flag.String("private-ip", "", "hub's private IPv4 address for the control edge")
 	lab := flag.Bool("lab", false, "use loopback and local paths for an isolated test")
 	flag.Parse()
@@ -37,7 +38,7 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := issue(*out, strings.ToLower(*domain), *private, *lab); err != nil {
+	if err := issue(*out, strings.ToLower(*domain), *private, *lab, *apex); err != nil {
 		fmt.Fprintln(os.Stderr, "deploy:", err)
 		os.Exit(1)
 	}
@@ -86,7 +87,7 @@ resolver_preload: {
 
 type files map[string][]byte
 
-func issue(out, domain, private string, lab bool) error {
+func issue(out, domain, private string, lab, apex bool) error {
 	if !validDomain(domain) {
 		return errors.New("give a base domain in ASCII")
 	}
@@ -94,7 +95,10 @@ func issue(out, domain, private string, lab bool) error {
 	if err != nil {
 		return err
 	}
-	host := "hub." + domain
+	host := domain
+	if !apex {
+		host = "hub." + domain
+	}
 	endpoint := host
 	conf := config{Listen: "0.0.0.0", Store: "/var/lib/webapps-nats/jwt"}
 	base := "/etc/webapps/nats"

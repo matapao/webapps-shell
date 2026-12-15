@@ -33,6 +33,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/matapao/webapps-shell/internal/gates"
 	"github.com/matapao/webapps-shell/internal/graph"
 	"github.com/matapao/webapps-shell/internal/textutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -154,23 +155,11 @@ func (rm *remote) dispatchChat(w http.ResponseWriter, r *http.Request, id string
 	return true
 }
 
-// assistantsMCP serves each chat its own MCP server: the stateless revision
-// to a client that declares 2026-07-28, sessions to the others, as /mcp does.
+// assistantsMCP serves each approved chat its own view of the shell.
 func (rm *remote) assistantsMCP() http.Handler {
-	getServer := func(r *http.Request) *mcp.Server {
+	return gates.StreamableMCP(func(r *http.Request) *mcp.Server {
 		id, _ := r.Context().Value(assistantKey{}).(string)
 		return rm.assistantServer(id)
-	}
-	stateless := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true})
-	// A session no request came for in an hour goes, so none is kept for
-	// ever; its chat starts a new one, as MCP says it does.
-	sessions := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{SessionTimeout: time.Hour})
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Mcp-Protocol-Version") >= "2026-07-28" || r.Header.Get("Mcp-Method") != "" {
-			stateless.ServeHTTP(w, r)
-			return
-		}
-		sessions.ServeHTTP(w, r)
 	})
 }
 

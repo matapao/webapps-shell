@@ -34,12 +34,12 @@ func TestOfflineFiles(t *testing.T) {
 	for _, tt := range []struct{ domain, ip string }{
 		{"bad.example\nEXTRA_ROUTES=bad", ip}, {"*.example", ip}, {"infra.example", "192.0.2.1"},
 	} {
-		if err := issue(out, tt.domain, tt.ip, false); err == nil {
+		if err := issue(out, tt.domain, tt.ip, false, false); err == nil {
 			t.Fatalf("accepted %q or %q", tt.domain, tt.ip)
 		}
 	}
-	check(t, issue(out, "infra.example", ip, false))
-	if err := issue(out, "infra.example", ip, false); !errors.Is(err, os.ErrExist) {
+	check(t, issue(out, "infra.example", ip, false, false))
+	if err := issue(out, "infra.example", ip, false, false); !errors.Is(err, os.ErrExist) {
 		t.Fatal("issuer must refuse an existing destination", err)
 	}
 	root, err := os.OpenRoot(out)
@@ -86,12 +86,31 @@ func TestOfflineFiles(t *testing.T) {
 	}
 }
 
+func TestApexHub(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "apex")
+	check(t, issue(out, "infra.example", "10.25.0.7", false, true))
+	ec, err := shell.ReadEnroll(filepath.Join(out, "installer", "enroll.json"))
+	check(t, err)
+	if ec.Hub != "tls://infra.example:4222" || ec.Zone != "d.infra.example" ||
+		ec.Pair != "pair.infra.example" || ec.ConnZone != "c.infra.example" {
+		t.Fatal("apex mode must change only the hub address")
+	}
+	cert, err := transport.CertFiles(filepath.Join(out, "nats", "hub.pem"), filepath.Join(out, "nats", "hub-key.pem"))(nil)
+	check(t, err)
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	check(t, err)
+	check(t, leaf.VerifyHostname("infra.example"))
+	if leaf.VerifyHostname("hub.infra.example") == nil {
+		t.Fatal("unexpected extra name on hub certificate")
+	}
+}
+
 // Run the generated NATS configuration with the real enrollment service. The
 // public enrollment credential can get a host signed by the delegated key,
 // and that host can take both edges' streams.
 func TestLabHub(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "lab")
-	check(t, issue(out, "infra.example", "", true))
+	check(t, issue(out, "infra.example", "", true, false))
 	opts, err := server.ProcessConfigFile(filepath.Join(out, "nats", "nats.conf"))
 	check(t, err)
 	if opts.Host != "127.0.0.1" || opts.HTTPHost != "127.0.0.1" || opts.TLSConfig == nil || len(opts.TrustedOperators) != 1 {
@@ -140,7 +159,7 @@ func TestLabHub(t *testing.T) {
 
 	pubFile := filepath.Join(t.TempDir(), "public.creds")
 	check(t, os.WriteFile(pubFile, []byte(ec.Creds), 0o600))
-	public := connect(nats.UserCredentials(pubFile), "public")
+	public := connect(nats.UserCredentials(pubFile), "enroll-public")
 	key, err := nkeys.CreateUser()
 	check(t, err)
 	defer key.Wipe()

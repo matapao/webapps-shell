@@ -169,9 +169,10 @@ func TestHubPermissions(t *testing.T) {
 				{"control.other.open", "control-gateway", ""},
 				{"control.other.s.up", "control-gateway", ""},
 				{"control.other.s.down", "", "control-gateway"},
-				{"_INBOX.gateway.test", "", "gateway enroll-public"},
-				{"_INBOX.control.test", "", "control-gateway enroll-public"},
-				{"_INBOX.other.test", "", "enroll-public"},
+				{"_INBOX.gateway.test", "", "gateway"},
+				{"_INBOX.control.test", "", "control-gateway"},
+				{"_INBOX.other.test", "", ""},
+				{"_INBOX.enroll-public.test", "", "enroll-public"},
 				{"unrelated", "", ""},
 			} {
 				// Each operation gets a fresh connection so a stale denial

@@ -300,7 +300,8 @@ const nextID = (): string => `${Date.now().toString(36)}-${(++seq).toString(36)}
 export class Rooms {
   #url: string;
   #WS: WebSocketClass;
-  #source = "/apps/" + location.pathname.split("/")[2] + "/rooms";
+  // A public home has its own server namespace, separate from every app it frames.
+  #source = "/apps/" + (location.pathname === "/" ? "home:" + location.host : location.pathname.split("/")[2]) + "/rooms";
   #ws: WebSocket | null = null;
   #pending = new Map<string, Pending>();
   #handlers = new Map<keyof Events, Set<(e: never) => void>>();

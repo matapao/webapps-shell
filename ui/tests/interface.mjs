@@ -31,6 +31,7 @@ test("device access, approvals, connectors, offers and installation changes in t
   const files = new Map([
     ["/", ["text/html", html.replace('src="/shell/js/shell.js"', 'src="/fixture.js"')]],
     ["/fixture.js", ["text/javascript", await readFile(new URL("fixture.js", import.meta.url))]],
+    ["/steer-fixture.js", ["text/javascript", await readFile(new URL("steer-fixture.js", import.meta.url))]],
     ["/shell/icon.svg", ["image/svg+xml", await readFile(new URL("icon.svg", page))]],
     ["/frame", ["text/html", "<!doctype html><title>fixture</title>"]],
   ]);
@@ -40,15 +41,20 @@ test("device access, approvals, connectors, offers and installation changes in t
   const server = createServer((req, res) => {
     const [type, body] = files.get(req.url.split("?")[0]) ?? [];
     if (!type) return res.writeHead(404).end();
+    // The controller URL belongs to another origin. Check the requested frame without loading it.
+    const steering = req.url === "/?en&display" || req.url === "/?en&steer";
     res.writeHead(200, {
       "Content-Type": type + ";charset=utf-8",
-      "Content-Security-Policy": "default-src 'self'; connect-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+      "Content-Security-Policy": "default-src 'self'; connect-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'" +
+        (steering ? "; frame-src 'none'" : ""),
     });
     res.end(body);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
-  for (const lang of ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa"]) {
+  const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa"];
+  if (process.env.CI) cases.push("en&display", "en&steer");
+  for (const lang of cases) {
     await t.test(lang, async () => {
       // Headless Chrome has no cutout. Give the installed phone profile a 48px status area.
       const pwa = lang === "en&pwa";
@@ -59,7 +65,8 @@ test("device access, approvals, connectors, offers and installation changes in t
           "--headless", "--disable-background-networking", "--disable-extensions", "--disable-component-update",
           "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-default-apps", "--no-proxy-server",
           "--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1", "--user-data-dir=" + profile,
-          ...(pwa ? ["--window-size=393,852"] : []),
+          ...(lang === "en&display" ? ["--window-size=1280,900"] : []),
+          ...(pwa || lang === "en&steer" ? ["--window-size=393,852"] : []),
           "--dump-dom", "--virtual-time-budget=3000", "http://127.0.0.1:" + server.address().port + "/?" + lang,
         ], { timeout: 30000 });
         assert.equal(stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1], "passed");

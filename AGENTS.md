@@ -64,7 +64,7 @@ Stop it afterwards.
   (`github.com/go-git/go-git/v5`, on this computer only); for other devices `rsc.io/qr`, and for the relay
   NATS's Go client (with its jwt and nkeys) and `golang.org/x/crypto` (ACME) (nats-server in tests only); for rooms
   `github.com/coder/websocket` and CloudEvents' Go SDK (`github.com/cloudevents/sdk-go/v2`).
-  Where a maintained, standard library does a job, use it rather than a hand-written one. Keep the page free of runtime dependencies except the bundled cryptography used by the legacy rooms client.
+  Where a maintained, standard library does a job, use it rather than a hand-written one. The page's only runtime dependencies are the bundled cryptography used by the legacy rooms client and the pinned `uqr` encoder for local QR images.
 - An app's turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. The chat is
   the person's own Claude Code or Codex as they set it up, with the shell's MCP server added. No sandbox,
   permission mode or wrapper of a harness.

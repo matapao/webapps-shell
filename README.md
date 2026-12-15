@@ -262,6 +262,21 @@ renames the computer, shows the code to add a device that opens apps, and shows 
 itself offers. It never approves or forgets a device, lets one change apps, switches how devices reach the computer, or
 touches sign-ins and keys: those are the person's alone. On a device it renames nothing and adds no device either.
 
+## Steer a public screen
+
+Scan the code on the public home. On a small screen, tap the QR icon to show it. Each scan pairs one
+phone with this screen. The code changes after a scan and expires after two minutes. Pick an app on
+the phone or the screen. The phone follows the app and shows its controls where available. With apps
+side by side, choose which one to control on the phone. **Home** brings the screen back to WebApps.
+Use the QR icon and **Disconnect phones** to end the session. Anyone who sees the code can pair.
+
+A public app can offer a controller from its own directory. Read the exact HTTPS origin from the
+`WebApps-Home` header on a response for one of the app's files. Use it as the target origin for
+`parent.postMessage({type: "webapps.controller", url}, home)`. Put the invitation in the fragment of
+an absolute controller URL and omit the query. Send an empty URL to withdraw the controller.
+WebApps checks the active frame and its origin. It passes the link through a separate sealed room.
+The phone loads the controller on the app's origin. The app handles its controls and their lifetime.
+
 ## An app
 
 An app is a folder of static files with an `app.json` (`id`, `name`, `version`, `icon`; optionally `graph`, its tools,

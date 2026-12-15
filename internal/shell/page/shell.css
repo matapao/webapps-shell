@@ -3220,17 +3220,89 @@ body.public {
 .steer-qr {
   display: grid;
   place-items: center;
-  width: 184px;
-  height: 184px;
+  width: min(100%, 244px, 44dvh);
+  aspect-ratio: 1;
   margin: 2px auto 14px;
   border-radius: 14px;
   background: #fff;
 }
 
 .steer-qr img {
-  width: 168px;
-  height: 168px;
+  width: 94%;
+  height: auto;
   image-rendering: pixelated;
+}
+
+#steer-pop {
+  max-height: calc(100dvh - 80px - env(safe-area-inset-top));
+  overflow: auto;
+}
+
+#steer-stop {
+  margin-top: 12px;
+}
+
+#steer-preview {
+  position: fixed;
+  right: var(--gutter);
+  bottom: calc(18px + env(safe-area-inset-bottom));
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  width: 166px;
+  padding: 10px;
+  color: var(--wall-ink);
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-line);
+  border-radius: 18px;
+  box-shadow: var(--glass-shadow);
+  font: 550 13px/1.4 var(--font);
+  cursor: pointer;
+}
+
+#steer-preview img {
+  border-radius: 9px;
+  image-rendering: pixelated;
+}
+
+.public .home:has(#steer-preview:not([hidden])) .home-main {
+  padding-bottom: 250px;
+}
+
+#steer-controller {
+  position: fixed;
+  inset: 0 0 calc(52px + env(safe-area-inset-bottom));
+  width: 100%;
+  height: calc(100% - 52px - env(safe-area-inset-bottom));
+  z-index: 5;
+  border: 0;
+  background: var(--bg);
+}
+
+.steering .dock {
+  inset: auto 0 0;
+  transform: none;
+  max-width: none;
+  padding: 4px max(8px, env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  justify-content: center;
+  overflow: auto;
+  border: 0;
+  border-radius: 0;
+}
+
+.steering .dock-item {
+  min-height: 44px;
+  flex: none;
+  white-space: nowrap;
+}
+
+#steer-choose {
+  display: flex;
+  overflow: auto;
+}
+
+#steer-choose [aria-pressed="true"] {
+  background: var(--glass-strong);
 }
 
 .bar-pop .steer-state {

@@ -1,9 +1,9 @@
 package shell
 
 // Public names: the home and the apps this shell serves to anyone through the
-// gateway, as a web server does. A visitor gets the home's page and its apps'
-// icons, a public app's own files and its rooms. The person's API, an app's
-// API, installation packages and device pairing stay private.
+// gateway, as a web server does. Each public name gets its own files and
+// rooms. The person's API, an app's API, installation packages and device
+// pairing stay private.
 
 import (
 	"context"
@@ -69,8 +69,7 @@ func appPageFile(app, p string) bool {
 	return p == "/apps/"+app || strings.HasPrefix(p, "/apps/"+app+"/") || p == roomsModule || p == roomsLegacy
 }
 
-// public serves a public name: the home (home), or app's files and its
-// rooms' socket, which its page alone opens.
+// public serves the public home or an app on its own public name.
 func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handler, name, app string, home bool) {
 	h := w.Header()
 	h.Set("Strict-Transport-Security", "max-age=31536000")
@@ -97,10 +96,11 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		}
 	}
 	switch {
-	case !home && p == roomsPath:
+	case !home && p == roomsPath, home && r.Method == http.MethodGet && p == "/shell/steer":
 		page = "https://" + name
-		if !originMatchesOrAbsent(r, page) {
-			http.Error(w, "the app's own page alone", http.StatusForbidden)
+		// Only app rooms accept a client without an Origin, for invite-only joins.
+		if !originMatchesOrAbsent(r, page) || home && r.Header.Get("Origin") != page {
+			http.Error(w, "origin not allowed", http.StatusForbidden)
 			return
 		}
 		// After the upgrade HTTP will no longer close this connection.
@@ -119,6 +119,18 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 				delete(rm.publicRooms, c)
 				rm.mu.Unlock()
 			}()
+		} else if home {
+			http.Error(w, "missing relay connection", http.StatusServiceUnavailable)
+			return
+		}
+		if home {
+			// A colon can never occur in an app ID. Each public home has a
+			// separate set of rooms even if the configured name changes.
+			rm.s.rooms.ServeCurrent(w, r, "home:"+name, page, func() bool {
+				conf, joined := rm.confNow()
+				return joined && conf.Home == name && r.Context().Err() == nil
+			})
+			return
 		}
 	case home && p == "/shell/public":
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
@@ -135,7 +147,9 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		// Opened from the home, in its frame, or on its own.
 		fa := "'self'"
 		if conf, _ := rm.confNow(); conf.Home != "" {
-			fa += " https://" + conf.Home
+			origin := "https://" + conf.Home
+			h.Set("WebApps-Home", origin)
+			fa += " " + origin
 		}
 		h.Set("Content-Security-Policy", "frame-ancestors "+fa)
 	default:

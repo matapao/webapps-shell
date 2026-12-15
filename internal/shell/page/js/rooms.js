@@ -133,7 +133,8 @@ export class Rooms {
         _Rooms_instances.add(this);
         _Rooms_url.set(this, void 0);
         _Rooms_WS.set(this, void 0);
-        _Rooms_source.set(this, "/apps/" + location.pathname.split("/")[2] + "/rooms");
+        // A public home has its own server namespace, separate from every app it frames.
+        _Rooms_source.set(this, "/apps/" + (location.pathname === "/" ? "home:" + location.host : location.pathname.split("/")[2]) + "/rooms");
         _Rooms_ws.set(this, null);
         _Rooms_pending.set(this, new Map());
         _Rooms_handlers.set(this, new Map());

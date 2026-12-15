@@ -15,6 +15,7 @@ import { setupActivity } from "./activity.js";
 import { savedArt, statusOf, tileFor, type App } from "./home.js";
 import { setupBoxes } from "./cards.js";
 import { LAYOUTS, MAX_PANES, hashOf, makeKey, makeOf, sizesFor, viewOf, type Layout, type View } from "./layout.js";
+import { screen, phone } from "./steer.js";
 import { setupStage, standalone, type Stage } from "./stage.js";
 import { makeMaker, makerKey, type Maker } from "./maker.js";
 import { setupTour, type Tour } from "./tour.js";
@@ -868,11 +869,6 @@ function systemHere(): string {
 function renderDock(installers: readonly Installer[]): void {
   const dock = $("dock");
   dock.replaceChildren();
-  if (steering()) {
-    dock.append(h("button", { class: "dock-item", type: "button" }, icon(icons.grid), h("span", { text: w("steerHome") })));
-    dock.hidden = false;
-    return;
-  }
   const here = systemHere();
   if (here === "ios" || here === "android") {
     if (!standalone) {
@@ -970,15 +966,13 @@ function renderTopLine(): void {
   split.prepend(icon(icons.split));
   split.addEventListener("click", () => setMode(mode === "split" ? "none" : "split"));
   if (steering()) return;
-  const phone = ["ios", "android"].includes(systemHere());
   const nav = $("home-nav");
-  if (!phone) {
-    nav.append(barSign("steer", icons.qr, w("steer"),
-      h("figure", { class: "steer-qr" }, h("img", { id: "steer-qr", alt: "", width: 168, height: 168 })),
-      h("h2", { text: w("steer") }),
-      h("p", { text: w("steerHow") }),
-      h("p", { class: "steer-state", id: "steer-state" }, h("span", { class: "steer-dot", "aria-hidden": "true" }), w("steerNone"))));
-  }
+  nav.append(barSign("steer", icons.qr, w("steer"),
+    h("figure", { class: "steer-qr", hidden: true }, h("img", { id: "steer-qr", alt: "", width: 228, height: 228 })),
+    h("h2", { text: w("steer") }),
+    h("p", { text: w("steerHow") }),
+    h("p", { class: "steer-state", id: "steer-state", role: "status" }),
+    h("button", { class: "button", id: "steer-stop", type: "button", hidden: true, text: w("steerStop") })));
   nav.append(barSign("assistant", icons.assistant, w("chat"), h("h2", { text: w("chat") }), h("p", { text: w("chatHow") })));
   nav.append(h("a", { class: "pill bar-sign", id: "to-code", href: CODE, target: "_blank", rel: "noopener noreferrer", title: w("code"), "aria-label": w("code") },
     icon(icons.github)));
@@ -1009,7 +1003,14 @@ async function startPublic(): Promise<boolean> {
   byID = indexApps(apps);
   appsLoaded = true;
   renderApps();
+  if (steering()) {
+    $("home").hidden = false;
+    void phone(appOf);
+    return true;
+  }
   renderDock(listIn<Installer>(got, "installers"));
+  viewListeners.push(screen(appOf, () => view.kind === "panes" ? view.panes : [], id =>
+    go(id ? { kind: "panes", layout: "cols", panes: [id], sizes: [100] } : { kind: "home" })));
   window.addEventListener("hashchange", route);
   route();
   return true;

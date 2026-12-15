@@ -12,7 +12,8 @@ go vet ./... && GOOS=windows go vet ./...
 golangci-lint run                             # v2
 go test -race -shuffle=on -count=1 ./...
 go mod tidy -diff
-npm ci --ignore-scripts && npm run build && git diff --exit-code -- internal/shell/page/js
+npm ci --ignore-scripts && npm run check && npm run build && npm test
+git diff --exit-code -- internal/shell/page/js
 actionlint && zizmor --persona=auditor .github/workflows   # when a workflow changes
 ```
 
@@ -45,8 +46,10 @@ Stop it afterwards.
   was locked), an app replaced by one from elsewhere starting over (`reset.go`), connectors (`connectors.go`: the person's own, the apps
   that may use each, what their agents reach), AI chats (`assistants.go`: they make and change apps, and never use
   one), and enrolling at a hub (`enroll.go`, and the hub's enrollment service).
-- `internal/tunnel`: a byte stream over NATS subjects, and the gateway that ends a device's TLS for a random name (or
-  passes a fixed name's unread) and passes what it sent to its host.
+- `internal/resources` scopes grants and connector instances to an installation. The shell verifies the page's
+  origin and token before opening its wires. Service and graph calls still pass through turns and both gates.
+- `github.com/matapao/indre/capsule` provides NATS streams and gateway routing. The shell chooses which names
+  use device TLS, public TLS or the pinned control channel. Indre's optional local broker is separate.
 - `internal/rooms`: an app's pages' rooms, live messaging as CloudEvents; it knows no app.
 - `ui/`: the page's TypeScript, built into `internal/shell/page/js/` (committed).
 - `installers/`: every installer installs WebApps, or updates the one there; an app's carries the app. Each makes
@@ -57,11 +60,11 @@ Stop it afterwards.
 
 ## Rules
 
-- Only the standard library, the MCP Go SDK and `golang.org/x/oauth2` (sign-in); for apps' versions go-git
+- Only the standard library, the pinned Indre module, the MCP Go SDK and `golang.org/x/oauth2` (sign-in); for apps' versions go-git
   (`github.com/go-git/go-git/v5`, on this computer only); for other devices `rsc.io/qr`, and for the relay
   NATS's Go client (with its jwt and nkeys) and `golang.org/x/crypto` (ACME) (nats-server in tests only); for rooms
   `github.com/coder/websocket` and CloudEvents' Go SDK (`github.com/cloudevents/sdk-go/v2`).
-  Where a maintained, standard library does a job, use it rather than a hand-written one. The page uses no library.
+  Where a maintained, standard library does a job, use it rather than a hand-written one. Keep the page free of runtime dependencies except the bundled cryptography used by the legacy rooms client.
 - An app's turn gets the shell's MCP server and none of the person's own servers, connectors or plugins. The chat is
   the person's own Claude Code or Codex as they set it up, with the shell's MCP server added. No sandbox,
   permission mode or wrapper of a harness.

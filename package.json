@@ -6,11 +6,17 @@
     "node": ">=26"
   },
   "scripts": {
-    "build": "tsc -p ui && tsc -p ui/tsconfig.rooms.json",
-    "check": "tsc -p ui --noEmit && tsc -p ui/tsconfig.rooms.json --noEmit",
+    "build": "tsc -p ui && tsc -p ui/tsconfig.rooms.json && npm run build:legacy",
+    "check": "tsc -p ui --noEmit && tsc -p ui/tsconfig.rooms.json --noEmit && tsc -p ui/tsconfig.legacy.json",
+    "build:legacy": "tsc -p ui/tsconfig.legacy.json && node ui/build-legacy.mjs",
     "test": "node --test ui/tests/*.mjs"
   },
   "devDependencies": {
+    "@babel/core": "^7.29.19",
+    "@babel/preset-env": "^7.29.17",
+    "@noble/ciphers": "^2.5.0",
+    "acorn": "^8.19.2",
+    "esbuild": "^0.28.2",
     "typescript": "7.0.2"
   }
 }

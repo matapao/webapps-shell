@@ -20,12 +20,16 @@ import (
 
 // roomsAt opens a page's rooms socket at url, its Origin origin, through
 // client; status is the answer when it isn't one.
-func roomsAt(t *testing.T, client *http.Client, url, origin string) (*websocket.Conn, int) {
+func roomsAt(t *testing.T, client *http.Client, url string, origins ...string) (*websocket.Conn, int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	h := http.Header{}
+	for _, origin := range origins {
+		h.Add("Origin", origin)
+	}
 	ws, res, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: client, Subprotocols: []string{rooms.Protocol},
-		HTTPHeader: http.Header{"Origin": {origin}}})
+		HTTPHeader: h})
 	if res != nil && res.Body != nil {
 		_ = res.Body.Close()
 	}
@@ -41,8 +45,8 @@ func roomsAt(t *testing.T, client *http.Client, url, origin string) (*websocket.
 
 // heard is what the tests read of the rooms' answers.
 type heard struct {
-	Room, Owner, Code, QR string
-	Rooms                 []struct{ Room string }
+	Room, Owner, Code, QR, Invite, Ticket, Resume string
+	Rooms                                         []struct{ Room string }
 }
 
 // say sends an event, as a page does, and reads to the first answer of typ.
@@ -65,14 +69,18 @@ func hear(t *testing.T, ws *websocket.Conn, want string) heard {
 			t.Fatalf("waiting for %s: %v", want, err)
 		}
 		var e struct {
-			Type string
-			Data json.RawMessage
+			Type      string
+			InReplyTo string
+			Data      json.RawMessage
 		}
 		_ = json.Unmarshal(b, &e)
 		if e.Type == want {
 			var d heard
 			_ = json.Unmarshal(e.Data, &d)
 			return d
+		}
+		if want == rooms.TypeError && e.InReplyTo != "" {
+			t.Fatalf("expected refusal, got %s", e.Type)
 		}
 		if e.Type == rooms.TypeError {
 			t.Fatalf("waiting for %s: %s", want, e.Data)
@@ -90,7 +98,12 @@ func client(t *testing.T, c *http.Client, url string) {
 	}
 	defer func() { _ = res.Body.Close() }()
 	b, _ := io.ReadAll(res.Body)
-	if res.StatusCode != 200 || !strings.Contains(string(b), "export async function connect") ||
+	// The module, or the classic script for older browsers, which sets webappsRooms.
+	want := "export async function connect"
+	if strings.HasSuffix(url, roomsLegacy) {
+		want = "webappsRooms"
+	}
+	if res.StatusCode != 200 || !strings.Contains(string(b), want) ||
 		!strings.HasPrefix(res.Header.Get("Content-Type"), "text/javascript") {
 		t.Fatalf("%s: %d %s", url, res.StatusCode, res.Header.Get("Content-Type"))
 	}
@@ -117,6 +130,7 @@ func TestRooms(t *testing.T) {
 		t.Fatalf("the shell's own page: %d", st)
 	}
 	client(t, local, demo+roomsModule)
+	client(t, local, demo+roomsLegacy)
 	screen, _ := roomsAt(t, local, socket, demo)
 	opened := say(t, screen, rooms.TypeOpen, map[string]any{"code": true}, rooms.TypeOpened)
 	say(t, screen, rooms.TypeJoin, map[string]any{"room": opened.Room, "owner": opened.Owner, "observer": true}, rooms.TypeWelcome)
@@ -145,6 +159,7 @@ func TestRooms(t *testing.T) {
 		}
 	}
 	client(t, &device, "https://"+remoteName+roomsModule)
+	client(t, &device, "https://"+remoteName+roomsLegacy)
 	pad, _ := roomsAt(t, &device, wss, "https://"+remoteName)
 	say(t, pad, rooms.TypeJoin, map[string]any{"code": opened.Code, "role": "pad"}, rooms.TypeWelcome)
 	hear(t, screen, rooms.TypeMembers)
@@ -171,8 +186,11 @@ func TestRooms(t *testing.T) {
 		t.Fatalf("the home's socket: %d", st)
 	}
 	client(t, &device, "https://"+pubName+roomsModule)
-	if st, _, _ := r.fetch("GET", homeName, roomsModule); st != 404 {
-		t.Fatalf("the home's client: %d", st)
+	client(t, &device, "https://"+pubName+roomsLegacy)
+	for _, p := range []string{roomsModule, roomsLegacy} {
+		if st, _, _ := r.fetch("GET", homeName, p); st != 404 {
+			t.Fatalf("the home's client %s: %d", p, st)
+		}
 	}
 	visitor, _ := roomsAt(t, &device, pubWS, "https://"+pubName)
 	o := say(t, visitor, rooms.TypeOpen, map[string]any{"listed": true}, rooms.TypeOpened)
@@ -184,6 +202,86 @@ func TestRooms(t *testing.T) {
 	}
 }
 
+func TestRoomCapabilities(t *testing.T) {
+	r := newRemote(t)
+	device := *r.device
+	device.Timeout = 0
+	local := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", strings.TrimPrefix(r.base, "http://"))
+	}}}
+	t.Cleanup(local.CloseIdleConnections)
+	origin := r.s.appOrigin("demo")
+	socket := "ws" + strings.TrimPrefix(origin, "http") + roomsPath
+	const remote = "wss://" + remoteName + roomsPath
+	const public = "wss://" + pubName + roomsPath
+	if _, status := roomsAt(t, &device, remote); status != http.StatusUnauthorized {
+		t.Fatalf("private address without a device: %d", status)
+	}
+	code, _ := r.code()
+	if r.pair(code) != http.StatusSeeOther {
+		t.Fatal("pair")
+	}
+	r.approve()
+	if r.open("demo") != remoteName {
+		t.Fatal("open")
+	}
+	for _, tc := range []struct {
+		client      *http.Client
+		url, origin string
+	}{{local, socket, origin}, {&device, remote, "https://" + remoteName}, {&device, public, "https://" + pubName}} {
+		for _, headers := range [][]string{{""}, {"null"}, {"https://other.example"}, {tc.origin, "https://other.example"}, {tc.origin, tc.origin}} {
+			if _, status := roomsAt(t, tc.client, tc.url, headers...); status != http.StatusForbidden {
+				t.Errorf("%s with Origin %q: %d", tc.url, headers, status)
+			}
+		}
+	}
+	connect := func(client *http.Client, url string, origins ...string) *websocket.Conn {
+		t.Helper()
+		c, status := roomsAt(t, client, url, origins...)
+		if status != http.StatusSwitchingProtocols {
+			t.Fatalf("rooms socket at %s: %d", url, status)
+		}
+		return c
+	}
+	page := connect(local, socket, origin)
+	room := say(t, page, rooms.TypeOpen, map[string]bool{"open": true, "code": true, "listed": true}, rooms.TypeOpened)
+	owner := map[string]string{"room": room.Room, "owner": room.Owner}
+	link := say(t, page, rooms.TypeLink, owner, rooms.TypeLinked)
+	ticket := map[string]string{"room": room.Room, "ticket": link.Ticket}
+	other := connect(&device, public)
+	say(t, other, rooms.TypeJoin, ticket, rooms.TypeError)
+	say(t, other, rooms.TypeOpen, nil, rooms.TypeError)
+
+	guest := connect(local, socket)
+	for _, d := range []map[string]string{{"room": room.Room}, owner, {"room": room.Room, "invite": "bad"}} {
+		say(t, guest, rooms.TypeJoin, d, rooms.TypeError)
+	}
+	say(t, guest, rooms.TypeTime, nil, rooms.TypeError)
+	joined := say(t, guest, rooms.TypeJoin, ticket, rooms.TypeWelcome)
+	if joined.Room != room.Room || joined.Resume == "" {
+		t.Fatal("the ticket did not admit this room's member")
+	}
+	// Even the first participant (the leader) has no page authority.
+	for typ, data := range map[string]any{
+		rooms.TypeOpen: nil, rooms.TypeList: nil, rooms.TypeClose: owner, rooms.TypeLink: nil,
+		rooms.TypeMeta: map[string]string{"meta": "updated"}, rooms.TypeQR: map[string]string{"text": "/"},
+	} {
+		say(t, guest, typ, data, rooms.TypeError)
+	}
+	say(t, guest, rooms.TypeState, map[string]string{"name": "guest"}, rooms.TypeState)
+	reconnected := connect(&device, remote)
+	say(t, reconnected, rooms.TypeJoin, ticket, rooms.TypeError)
+	say(t, reconnected, rooms.TypeJoin, map[string]string{"room": room.Room, "resume": joined.Resume}, rooms.TypeWelcome)
+	say(t, reconnected, rooms.TypeOpen, nil, rooms.TypeError)
+	say(t, reconnected, rooms.TypeLeave, nil, rooms.TypeOK)
+	say(t, reconnected, rooms.TypeTime, nil, rooms.TypeError)
+	say(t, reconnected, rooms.TypeJoin, map[string]string{"code": room.Code}, rooms.TypeWelcome)
+	say(t, reconnected, rooms.TypeLeave, nil, rooms.TypeOK)
+	say(t, reconnected, rooms.TypeJoin, map[string]string{"room": room.Room, "invite": room.Invite}, rooms.TypeWelcome)
+	// An ordinary same-origin page can still join an open room by ID.
+	say(t, page, rooms.TypeJoin, map[string]string{"room": room.Room}, rooms.TypeWelcome)
+}
+
 func TestRoomsRejectChangedApp(t *testing.T) {
 	e := newShell(t)
 	if res, _ := e.do("PUT", "/shell/apps/demo/lock", `{"locked":true}`, nil); res.StatusCode != 200 {
@@ -191,9 +289,12 @@ func TestRoomsRejectChangedApp(t *testing.T) {
 	}
 	e.touch("demo", "index.html", "changed")
 	origin := e.s.appOrigin("demo")
-	headers := map[string]string{"Host": strings.TrimPrefix(origin, "http://"), "Origin": origin}
-	if res, _ := e.do("GET", roomsPath, "", headers); res.StatusCode != http.StatusConflict {
-		t.Fatalf("changed app reached the socket handshake: %d", res.StatusCode)
+	headers := map[string]string{"Host": strings.TrimPrefix(origin, "http://")}
+	for range 2 {
+		if res, _ := e.do("GET", roomsPath, "", headers); res.StatusCode != http.StatusConflict {
+			t.Fatalf("changed app reached the socket handshake: %d", res.StatusCode)
+		}
+		headers["Origin"] = origin
 	}
 }
 

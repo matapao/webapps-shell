@@ -51,7 +51,7 @@ func (rm *remote) seat(w http.ResponseWriter, r *http.Request, d *Device, wy way
 		http.Error(w, "only the page here asks this", http.StatusUnauthorized)
 		return
 	}
-	if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, wy.origin) {
+	if !originMatchesOrAbsent(r, wy.origin) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}

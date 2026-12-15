@@ -10,7 +10,6 @@
     "newLine": "lf",
 
     "strict": true,
-    "noEmitOnError": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noImplicitReturns": true,
@@ -24,5 +23,5 @@
     "forceConsistentCasingInFileNames": true
   },
   "include": ["*.ts"],
-  "exclude": ["rooms.ts"]
+  "exclude": ["rooms.ts", "rooms-legacy.ts", "legacy-standins.ts"]
 }

@@ -17,21 +17,67 @@ let made = null;
 let creating = false;
 const drafts = new Map();
 const saving = new Set();
-async function addAssistant(label) {
+const assistantPath = "/shell/remote/assistants";
+const connectPath = assistantPath + "/connect";
+async function addAssistant(label, byAddress = false) {
     if (creating || made)
         return;
     creating = true;
     try {
-        const got = objectOf(await api("/shell/remote/assistants", { method: "POST", body: { label } }));
-        if (got)
-            made = { id: got.id, url: got.url };
+        const result = await api(byAddress ? assistantPath : connectPath, { method: "POST", body: { label } });
+        // Sign-in state comes on the device stream. A legacy address is shown once.
+        if (byAddress) {
+            const got = objectOf(result);
+            if (got?.id && got.url)
+                made = { id: got.id, url: got.url };
+        }
         showError();
     }
     catch (err) {
         showError(errorMessage(err));
     }
-    creating = false;
-    render(last);
+    finally {
+        creating = false;
+        render(last);
+    }
+}
+function copyAddress(url) {
+    const button = h("button", { type: "button", class: "button primary", text: w("aiCopy"),
+        onclick: async () => {
+            try {
+                await navigator.clipboard.writeText(url);
+                button.textContent = w("aiCopied");
+            }
+            catch {
+                button.textContent = w("aiCopyByHand");
+            }
+        } });
+    return button;
+}
+// Update only the countdown so selecting the address or typing in another
+// control is uninterrupted. Clear the code locally even if the stream stops.
+let ticking = 0;
+function connectionBox(c, left) {
+    if (c.signed)
+        return h("div", { class: "remote-code ai-address" }, h("strong", { text: w("aiConnectSigned") }));
+    if (!left)
+        return h("div", { class: "remote-code ai-address" }, h("span", { class: "muted small", text: w("aiConnectClosed") }));
+    const time = (s) => w("aiConnectOpen") + " " + Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+    const clock = h("span", { class: "muted small", text: time(left) });
+    ticking = window.setInterval(() => {
+        const seconds = remaining(c);
+        if (seconds)
+            clock.textContent = time(seconds);
+        else
+            render(last);
+    }, 1000);
+    return h("div", { class: "remote-code ai-address", dataset: { connecting: "1" } }, h("span", { class: "muted small", text: w("aiConnectHelp") }), h("code", { class: "ai-url", text: c.url }), h("strong", { class: "ai-code", text: c.code }), clock, h("span", { class: "remote-device-actions" }, copyAddress(c.url), h("button", { type: "button", class: "button", text: w("aiConnectCancel"),
+        onclick: () => void act(connectPath, "DELETE") })));
+}
+function remaining(c) {
+    if (!c?.code || c.signed)
+        return 0;
+    return Math.max(0, Math.ceil((Date.parse(c.until) - Date.now()) / 1000)) || 0;
 }
 /** Both a device and an AI chat show a code. Keep the input tied to the exact request on screen. */
 function confirmation(label, dataset, approve, decline) {
@@ -63,7 +109,7 @@ function chatApps(a, apps) {
         }
         saving.add(a.id);
         render(last);
-        await act("/shell/remote/assistants/" + encodeURIComponent(a.id) + "/apps", "POST", { version: a.version, ...next });
+        await act(assistantPath + "/" + encodeURIComponent(a.id) + "/apps", "POST", { version: a.version, ...next });
         saving.delete(a.id);
         render(last);
     };
@@ -71,7 +117,7 @@ function chatApps(a, apps) {
         text: w("aiCreate"), onclick: () => void change({ create: !create }) }));
 }
 function assistantRow(a, apps) {
-    const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
+    const path = assistantPath + "/" + encodeURIComponent(a.id);
     let status;
     if (a.approved)
         status = a.seen ? [w("aiLastUsed"), " ", timeEl(a.seen)] : [w("aiApproved")];
@@ -85,6 +131,8 @@ function assistantRow(a, apps) {
 }
 /** The AI chats: the address of one just added (once), each one, and adding one. */
 function renderAssistants(r) {
+    window.clearInterval(ticking);
+    const left = remaining(r.connecting);
     const box = $("remote-ai");
     box.hidden = !(r.joined && r.on && r.ai);
     if (box.hidden) {
@@ -108,19 +156,7 @@ function renderAssistants(r) {
             add();
     });
     const shownAddress = made
-        ? h("div", { class: "remote-code ai-address" }, h("span", null, h("strong", { text: w("aiPasteTitle") }), h("code", { class: "ai-url", text: made.url }), h("span", { class: "muted small", text: w("aiPaste") }), h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button primary", text: w("aiCopy"),
-            onclick: async (e) => {
-                if (!made)
-                    return;
-                const button = e.currentTarget;
-                try {
-                    await navigator.clipboard.writeText(made.url);
-                    button.textContent = w("aiCopied");
-                }
-                catch {
-                    button.textContent = w("aiCopyByHand");
-                }
-            } }), h("button", { type: "button", class: "button", text: w("aiDone"), onclick: () => {
+        ? h("div", { class: "remote-code ai-address" }, h("span", null, h("strong", { text: w("aiPasteTitle") }), h("code", { class: "ai-url", text: made.url }), h("span", { class: "muted small", text: w("aiPaste") }), h("span", { class: "remote-device-actions" }, copyAddress(made.url), h("button", { type: "button", class: "button", text: w("aiDone"), onclick: () => {
                 made = null;
                 render(last);
             } }))))
@@ -128,11 +164,15 @@ function renderAssistants(r) {
     box.replaceChildren(...[
         h("h3", { text: w("aiTitle") }),
         h("p", { class: "muted small", text: w("aiHelp") }),
+        r.connecting ? connectionBox(r.connecting, left) : null,
         shownAddress,
         list.length ? h("ul", { class: "remote-devices" }, list.map((a) => assistantRow(a, r.apps ?? []))) : h("p", { class: "muted small", text: w("aiNone") }),
-        made
+        made || left
             ? null
-            : h("div", { class: "remote-device-actions ai-add" }, label, h("button", { type: "button", class: "button", text: w("aiAdd"), onclick: add })),
+            : h("div", { class: "remote-device-actions ai-add" }, label, h("button", { type: "button", class: "button primary", text: w("aiConnect"), onclick: add })),
+        made || left
+            ? null
+            : h("details", { class: "ai-by-address" }, h("summary", { class: "muted small", text: w("aiByAddress") }), h("button", { type: "button", class: "button", text: w("aiAdd"), onclick: () => void addAssistant(label.value, true) })),
     ].filter((p) => p !== null));
 }
 /** What went wrong last, shown in the settings and the menu until the next change goes through. */
@@ -153,7 +193,7 @@ function showError(message = "", source = "change") {
 async function act(path, method, body) {
     try {
         await api(path, { method, body });
-        if (method === "DELETE" && made && path === "/shell/remote/assistants/" + encodeURIComponent(made.id)) {
+        if (method === "DELETE" && made && path === assistantPath + "/" + encodeURIComponent(made.id)) {
             made = null;
             render(last);
         }
@@ -216,6 +256,7 @@ function showStep(next, changed = false) {
             h("div", { class: "remote-code" }, c.links.map((l) => h("figure", { class: "remote-qr" }, h("img", { src: l.qr, alt: l.link, width: 200, height: 200 }), c.links.length > 1 ? h("figcaption", { class: "muted small", text: w(l.way === "direct" ? "codeDirect" : "codeRelay") }) : null))),
             h("code", { class: "remote-letters", text: c.code }),
             h("p", { class: "muted small" }, w("remoteScan"), " ", timeEl(c.until), "."),
+            ...(c.root ? [h("p", { class: "small" }, w("codeRoot"), " ", h("code", { text: c.root.toUpperCase().replace(/.{4}/g, "$& ").trimEnd() }))] : []),
             h("div", { class: "dialog-actions" }, h("button", { type: "button", class: "button primary", text: w("done"), onclick: () => showStep(null) })),
         ];
     }

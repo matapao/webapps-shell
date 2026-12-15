@@ -9,6 +9,9 @@ import (
 
 	"github.com/cloudevents/sdk-go/v2/event"
 	"github.com/coder/websocket"
+
+	"github.com/matapao/indre/group"
+	"github.com/matapao/indre/port"
 )
 
 // frame is a message to send: text, binary, or the socket's close.
@@ -24,7 +27,7 @@ type client struct {
 	origin   string
 	source   string
 	ws       *websocket.Conn
-	out      chan frame
+	out      port.Queue[frame]
 	done     chan struct{}
 	gone     sync.Once
 	group    *appRooms
@@ -45,15 +48,15 @@ type traffic struct {
 	count, bytes, queued int
 }
 
-func (t *traffic) fits(now time.Time, count, n, queued, limit int) bool {
+func (t *traffic) fits(now time.Time, count, n, queued int, limit group.Limit) bool {
 	if now.Sub(t.since) >= time.Second {
 		t.since, t.count, t.bytes = now, 0, 0
 	}
-	return t.count+count <= 2048*limit && t.bytes+n <= 16<<20*limit && t.queued+queued <= 8<<20*limit
+	return limit.Allows(t.count+count, t.bytes+n, t.queued+queued)
 }
 
 func (c *client) sharedFits(now time.Time, count, n, queued int) bool {
-	return c.group.traffic.fits(now, count, n, queued, 4) && c.m.traffic.fits(now, count, n, queued, 16)
+	return c.group.traffic.fits(now, count, n, queued, group.Application) && c.m.traffic.fits(now, count, n, queued, group.Host)
 }
 
 func (c *client) account(n, queued int) {
@@ -66,7 +69,7 @@ func (c *client) account(n, queued int) {
 
 func (c *client) charge(n, queued int) bool {
 	now := time.Now()
-	if !c.traffic.fits(now, 1, n, queued, 1) || !c.sharedFits(now, 1, n, queued) {
+	if !c.traffic.fits(now, 1, n, queued, group.Connection) || !c.sharedFits(now, 1, n, queued) {
 		return false
 	}
 	c.account(n, queued)
@@ -110,7 +113,7 @@ func (m *Manager) enqueue(targets []*client, f frame, droppable bool) (int, bool
 		if c.stopping || droppable && len(c.out) > behind {
 			continue
 		}
-		if len(c.out) == cap(c.out) || !c.traffic.fits(now, 1, n, n, 1) {
+		if len(c.out) == cap(c.out) || !c.traffic.fits(now, 1, n, n, group.Connection) {
 			if !droppable {
 				c.stopping = true
 				go c.end(ClosePolicy, "room traffic limit")
@@ -123,9 +126,13 @@ func (m *Manager) enqueue(targets []*client, f frame, droppable bool) (int, bool
 	if len(ready) > 0 && !ready[0].sharedFits(now, len(ready), total, total) {
 		return 0, false
 	}
-	for _, c := range ready {
+	// Each reader appears once. flowMu excludes other writers, so after
+	// preflight only a reader freeing space can change a queue.
+	for i, c := range ready {
+		if err := c.out.Offer(f, 0); err != nil {
+			return i, false
+		}
 		c.account(n, n)
-		c.out <- f
 		if f.close != 0 {
 			c.stopping = true
 		}

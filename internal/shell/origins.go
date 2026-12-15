@@ -120,6 +120,23 @@ func (s *shell) appOrigin(id string) string {
 	return origin
 }
 
+// A serialized origin uses ASCII. EqualFold alone also accepts Unicode
+// equivalents of some ASCII letters, such as the long s.
+func sameOrigin(got, expected string) bool {
+	for i := range len(got) {
+		if got[i] >= 0x80 {
+			return false
+		}
+	}
+	return strings.EqualFold(got, expected)
+}
+
+// Check the entire header before any proxy rewrites the origin.
+func originMatchesOrAbsent(r *http.Request, expected string) bool {
+	values, sent := r.Header["Origin"]
+	return !sent || len(values) == 1 && sameOrigin(values[0], expected)
+}
+
 // caller is who a request of the API is from: "" for the person, on the
 // shell's own origin with its token, or the app on its own origin with its
 // own token; ok is false for anyone else, and for a page of another origin.
@@ -135,7 +152,7 @@ func (s *shell) caller(r *http.Request) (string, bool) {
 	if subtle.ConstantTimeCompare([]byte(gates.Bearer(r)), []byte(want)) != 1 {
 		return "", false
 	}
-	if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, "http://"+r.Host) {
+	if !originMatchesOrAbsent(r, "http://"+r.Host) {
 		return "", false
 	}
 	if app != "" && (!s.deviceCurrent(r, app) || !s.activeApp(app)) {
@@ -200,7 +217,7 @@ func forApp(value string, h http.HandlerFunc) http.HandlerFunc {
 func (s *shell) hosts(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		app, known := s.hostApp(r.Host)
-		if app != "" && known && r.URL.Path != roomsPath {
+		if app != "" && known && r.URL.Path != roomsPath && r.URL.Path != wiresPath {
 			// A replacement never waits on a streaming request while holding the turn lock.
 			lease := s.appAccess(app)
 			lease.RLock()
@@ -215,7 +232,8 @@ func (s *shell) hosts(next http.Handler) http.Handler {
 			http.Error(w, "this is the shell at 127.0.0.1", http.StatusMisdirectedRequest)
 		case app == "" && under("/apps"):
 			http.NotFound(w, r)
-		case app != "" && !under("/apps/"+app) && !under("/shell") && !under("/boxes") && p != roomsPath && p != roomsModule:
+		case app != "" && !under("/apps/"+app) && !under("/shell") && !under("/boxes") &&
+			p != roomsPath && p != roomsModule && p != roomsLegacy && p != wiresPath && p != wiresModule && p != resourcesModule:
 			http.NotFound(w, r)
 		default:
 			next.ServeHTTP(w, r)

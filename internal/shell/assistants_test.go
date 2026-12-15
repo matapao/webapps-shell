@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/matapao/webapps-shell/internal/tunnel"
+	tunnel "github.com/matapao/indre/capsule"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -78,7 +78,9 @@ func TestAssistant(t *testing.T) {
 
 	id, address := r.addAssistant("Claude")
 	// No key, a wrong one, or another name in Host: nothing.
-	for _, p := range []string{"/", "/mcp", assistantPath + id + ".00", assistantPath + id + "." + strings.Repeat("0", 64)} {
+	// /mcp itself is the MCP server for chats signed in by OAuth: without a
+	// token, it says where to sign in (authserver_test.go).
+	for _, p := range []string{"/", "/mcp/", assistantPath + id + ".00", assistantPath + id + "." + strings.Repeat("0", 64)} {
 		if st := at("POST", "https://"+aiName+p, aiName); st != 404 {
 			t.Errorf("%s: %d, want 404", p, st)
 		}
@@ -234,6 +236,53 @@ func TestAssistantConnectorName(t *testing.T) {
 	}
 	if reopened, err := openRemote(r.s); err != nil || reopened.conn != u.Host {
 		t.Fatalf("read again: %v %q", err, reopened.conn)
+	}
+}
+
+// With sealed names (Own), the connector is still named where the gateway's
+// public wildcard covers it: one label under the zone's parent, or under the
+// zone the settings give, never under the sealed zone, which no public CA may
+// issue for. A chat in a browser reaches it from its provider's servers,
+// which trust public roots alone; one named under the sealed zone before (as
+// this variant once named it) is replaced with the next chat, and kept after.
+func TestAssistantConnectorOwnRoot(t *testing.T) {
+	for _, c := range []struct{ zone, connZone, want string }{
+		{"d." + zone, "", zone},
+		{"d." + zone, "c.example.test", "c.example.test"},
+		{zone, "", zone}, // not sealed: the zone, as before
+	} {
+		r := newRemote(t)
+		rm := r.s.remote
+		rm.mu.Lock()
+		rm.confMu.Lock()
+		rm.conf.Own, rm.conf.Zone, rm.conf.ConnZone = c.zone != zone, c.zone, c.connZone
+		saved, _ := json.MarshalIndent(rm.conf, "", "  ") // as joined with these settings
+		rm.confMu.Unlock()
+		if err := os.WriteFile(filepath.Join(rm.dir, "remote.json"), saved, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rm.conn = tunnel.NewName("h1testhost", "d."+zone) // under the sealed zone: no public certificate names it
+		rm.mu.Unlock()
+		res, b := r.do("POST", "/shell/remote/assistants", `{}`, nil)
+		var got struct{ URL string }
+		if res.StatusCode != 200 || json.Unmarshal([]byte(b), &got) != nil {
+			t.Fatalf("%+v: an AI chat: %d %s", c, res.StatusCode, b)
+		}
+		u, err := url.Parse(got.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, ok := tunnel.HostOf(u.Host, c.want)
+		label := strings.TrimSuffix(u.Host, "."+c.want)
+		if !ok || host != "h1testhost" || strings.Contains(label, ".") {
+			t.Fatalf("%+v: the connector %q isn't one label under %s, which a public wildcard covers", c, u.Host, c.want)
+		}
+		if _, sealed := tunnel.SealedHostOf(u.Host, c.zone); sealed || c.zone != zone && strings.HasSuffix(u.Host, "."+c.zone) {
+			t.Fatalf("%+v: the connector %q is under the sealed zone", c, u.Host)
+		}
+		if reopened, err := openRemote(r.s); err != nil || reopened.conn != u.Host {
+			t.Fatalf("%+v: read again: %v %q", c, err, reopened.conn)
+		}
 	}
 }
 

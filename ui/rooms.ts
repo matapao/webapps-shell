@@ -9,6 +9,9 @@ const PROTOCOL = "webapps.rooms.v1";
 const PATH = "/.webapps/rooms";
 /** Bytes waiting to go, past which a droppable message isn't sent. */
 const BEHIND = 16 << 10;
+// Hold at most one connection's burst while waiting for encryption (indre/group).
+const MAX_WRITES = 2048;
+const MAX_QUEUED = 16 << 20;
 
 /** Who a message is for: everyone else, the leader, or a member's number. */
 export type To = "all" | "leader" | number;
@@ -41,6 +44,16 @@ export interface OpenOptions {
   observers?: number;
   /** A short code people can type to join. */
   code?: boolean;
+  /**
+   * Seal the room: its messages, states and bytes are encrypted with a key of
+   * its own, which travels only in its links' fragments, so neither the
+   * gateway, the hub nor the shell reads them. Off unless asked for: every
+   * member needs the key, so an app that makes links of its own carries it
+   * in their fragment (Opened.key, Rooms.key) and joins with it
+   * (JoinOptions.key). Needs a page that can seal (canSeal()); a typed code
+   * can't carry a key.
+   */
+  sealed?: boolean;
   /** Shown in list(). */
   listed?: boolean;
   /** Anyone with the room's id joins. */
@@ -56,6 +69,8 @@ export interface Opened {
   owner: string;
   invite: string;
   code: string;
+  /** A sealed room's key (base64url), for the fragment of a link of the app's own: never a query, never a server. */
+  key?: string;
 }
 
 export interface JoinOptions {
@@ -68,6 +83,8 @@ export interface JoinOptions {
   name?: string;
   role?: string;
   observer?: boolean;
+  /** A sealed room's key, from its link's fragment: kept on this page, never sent. */
+  key?: string;
 }
 
 export interface Welcome {
@@ -178,6 +195,104 @@ type Events = {
   connection: { connected: boolean; code?: number; reason?: string };
 };
 
+// Sealed rooms. The key is AES-256-GCM: 32 random bytes, in a link's fragment
+// as base64url. Each message is {sealed: base64url(iv || ciphertext)}, bytes
+// iv || ciphertext, both bound to the room's id.
+interface Seal {
+  room: string;
+  text: string;
+  key: CryptoKey;
+}
+interface Write {
+  plain: Uint8Array<ArrayBuffer>;
+  size: number;
+  send: (data: Uint8Array<ArrayBuffer>) => void;
+}
+
+// Pages can read several links before their sockets open. The one-use ticket
+// and its room select a key even if the page copies only those two fields.
+const carried = new Map<string, string>();
+const linkID = (room: string, ticket: string): string => JSON.stringify([room, ticket]);
+
+/**
+ * What a browser too old for this module lacks, given by the client's build
+ * for those browsers (rooms.legacy.js): AES-GCM where there is no Web Crypto,
+ * and UTF-8 where there is no TextEncoder. Each is used only where the page's
+ * own is missing; this module never sets them.
+ */
+export interface StandIns {
+  subtle?: Pick<SubtleCrypto, "importKey" | "encrypt" | "decrypt">;
+  encode?: (text: string) => Uint8Array<ArrayBuffer>;
+  decode?: (bytes: Uint8Array) => string;
+}
+let standIns: StandIns = {};
+export function useStandIns(s: StandIns): void {
+  standIns = s;
+}
+const subtle = (): StandIns["subtle"] | undefined =>
+  (typeof crypto !== "undefined" ? crypto.subtle : undefined) ?? standIns.subtle;
+const encode = (text: string): Uint8Array<ArrayBuffer> =>
+  typeof TextEncoder !== "undefined" ? new TextEncoder().encode(text) : standIns.encode!(text);
+const decode = (bytes: Uint8Array): string =>
+  typeof TextDecoder !== "undefined" ? new TextDecoder().decode(bytes) : standIns.decode!(bytes);
+const sealable = (): boolean =>
+  typeof crypto !== "undefined" &&
+  typeof crypto.getRandomValues === "function" &&
+  !!subtle() &&
+  (typeof TextEncoder !== "undefined" || !!standIns.encode) &&
+  (typeof TextDecoder !== "undefined" || !!standIns.decode) &&
+  typeof location !== "undefined" &&
+  location.protocol === "https:";
+const toB64 = (b: Uint8Array): string => {
+  let t = "";
+  for (let i = 0; i < b.length; i++) t += String.fromCharCode(b[i] ?? 0);
+  return btoa(t).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const fromB64 = (t: string): Uint8Array<ArrayBuffer> => {
+  const s = atob(t.replace(/-/g, "+").replace(/_/g, "/"));
+  const b = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+  return b;
+};
+const isSealed = (v: unknown): v is { sealed: string } =>
+  typeof v === "object" && v !== null && typeof (v as { sealed?: unknown }).sealed === "string";
+
+async function roomSeal(room: string, text: string): Promise<Seal> {
+  if (!sealable()) throw new RoomsError("unsupported", "This page can't seal a room.");
+  if (!room || !/^[A-Za-z0-9_-]{43}$/.test(text)) throw new RoomsError("invalid", "Invalid sealed room link.");
+  // The algorithm as an object: Chrome before 41 takes no bare name.
+  const key = await subtle()!.importKey("raw", fromB64(text), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  return { room, text, key };
+}
+
+async function decrypt(seal: Seal, bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await subtle()!.decrypt(
+    { name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData: encode(seal.room) },
+    seal.key,
+    bytes.subarray(12),
+  ));
+}
+
+// Undefined cannot be a JSON payload. Drop unauthenticated data, including a
+// member's saved state, without losing the room's other members or its leader.
+async function unseal(seal: Seal, value: unknown): Promise<unknown> {
+  if (!isSealed(value)) return;
+  try {
+    return JSON.parse(decode(await decrypt(seal, fromB64(value.sealed)))) as unknown;
+  } catch {
+    return;
+  }
+}
+
+async function readStates(seal: Seal, members: Member[]): Promise<void> {
+  for (const m of members) {
+    if (m.state === undefined) continue;
+    const state = await unseal(seal, m.state);
+    if (state === undefined) delete m.state;
+    else m.state = state;
+  }
+}
+
 let seq = 0;
 const nextID = (): string => `${Date.now().toString(36)}-${(++seq).toString(36)}`;
 
@@ -193,6 +308,12 @@ export class Rooms {
   #ended = false;
   #reconnect = 0;
   #tries = 0;
+  #opened = new Map<string, Seal>(); // the opener can issue tickets before joining
+  #active: Seal | null = null;
+  #joining = false;
+  #out: Write[] = [];
+  #queued = 0;
+  #in: Promise<unknown> = Promise.resolve(); // what is heard while sealed, in order
 
   /** This page's place, once joined. */
   you: Member | null = null;
@@ -256,17 +377,69 @@ export class Rooms {
     });
   }
 
+  // Leaving a room or losing a socket releases even writes behind a stalled
+  // encryption. A reconnect keeps the key, never the writes.
+  #resetWrites(seal = this.#active): void {
+    this.#active = seal;
+    this.#out.length = 0;
+    this.#queued = 0;
+  }
+
+  #encrypt(seal: Seal, plain: Uint8Array, send: Write["send"], binary = false): boolean {
+    const ws = this.#ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) throw new RoomsError("disconnected", "not connected");
+    const sealed = plain.length + 12 + 16; // IV and authentication tag
+    const size = binary ? 3 + sealed : Math.ceil(sealed * 4 / 3);
+    if (this.#out.length >= MAX_WRITES || this.#queued + size > MAX_QUEUED) return false;
+    this.#queued += size;
+    this.#out.push({ size, plain: new Uint8Array(plain), send });
+    if (this.#out.length === 1) void this.#flush(ws, seal);
+    return true;
+  }
+
+  async #flush(ws: WebSocket, seal: Seal): Promise<void> {
+    while (this.#out.length) {
+      const write = this.#out[0]!;
+      try {
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = new Uint8Array(await subtle()!.encrypt(
+          { name: "AES-GCM", iv, additionalData: encode(seal.room) }, seal.key, write.plain,
+        ));
+        if (write !== this.#out[0]) return;
+        const out = new Uint8Array(12 + ct.length);
+        out.set(iv);
+        out.set(ct, 12);
+        if (ws.readyState === WebSocket.OPEN) write.send(out);
+      } catch {
+        // Skip this write. Never send the plaintext or stall later writes.
+      }
+      if (write !== this.#out[0]) return;
+      this.#out.shift();
+      this.#queued -= write.size;
+    }
+  }
+
+  /** Whether this room's messages are sealed on this page. */
+  get sealed(): boolean {
+    return this.#active !== null;
+  }
+
   #heard(raw: unknown): void {
     if (this.#ended) return;
+    const seal = this.#active;
     if (raw instanceof ArrayBuffer) {
-      const b = new Uint8Array(raw);
-      if (b.length >= 3)
-        this.#emit("bytes", {
-          channel: b[0] ?? 0,
-          from: b[1] ?? 0,
-          droppable: ((b[2] ?? 0) & 1) === 1,
-          bytes: b.subarray(3),
-        });
+      if (this.#joining && !this.room) return;
+      const b: Uint8Array<ArrayBuffer> = new Uint8Array(raw);
+      if (b.length < 3) return;
+      const head = { channel: b[0] ?? 0, from: b[1] ?? 0, droppable: ((b[2] ?? 0) & 1) === 1 };
+      if (!seal) {
+        this.#emit("bytes", { ...head, bytes: b.subarray(3) });
+        return;
+      }
+      this.#in = this.#in.then(async () => {
+        const bytes = await decrypt(seal, b.subarray(3));
+        if (seal === this.#active) this.#emit("bytes", { ...head, bytes });
+      }).catch(() => undefined);
       return;
     }
     let e: Envelope;
@@ -286,6 +459,26 @@ export class Rooms {
         waiting.resolve(e.data);
       }
       return;
+    }
+    if (this.#joining && !this.room) return;
+    if (seal) {
+      this.#in = this.#in.then(() => this.#dispatch(e, seal)).catch(() => undefined);
+      return;
+    }
+    void this.#dispatch(e, null);
+  }
+
+  async #dispatch(e: Envelope, seal: Seal | null): Promise<void> {
+    if (seal) {
+      if (e.type === "webapps.room.message" || e.type === "webapps.room.state") {
+        const data = await unseal(seal, e.data);
+        if (data === undefined) return;
+        e.data = data;
+      } else if (e.type === "webapps.room.members") {
+        const d = (e.data ?? {}) as { members?: Member[] };
+        await readStates(seal, d.members ?? []);
+      }
+      if (seal !== this.#active) return;
     }
     const d = (e.data ?? {}) as Record<string, unknown>;
     switch (e.type) {
@@ -332,6 +525,7 @@ export class Rooms {
   // page left, it connects again and takes its place back.
   #lost(code: number, reason: string): void {
     this.#ws = null;
+    this.#resetWrites();
     for (const p of this.#pending.values()) p.reject(new RoomsError("disconnected", reason || "the connection went"));
     this.#pending.clear();
     if (code === 4001 || code === 4002 || code === 1008) this.#clearRoom();
@@ -373,21 +567,75 @@ export class Rooms {
   }
 
   /** Opens a room; join it (with its owner) to be in it. */
-  open(o: OpenOptions = {}): Promise<Opened> {
-    return this.#ask("webapps.room.open", o);
+  async open(o: OpenOptions = {}): Promise<Opened> {
+    const { sealed, ...rest } = o;
+    if (sealed && (o.code || !sealable()))
+      throw new RoomsError("unsupported", o.code ? "A room with a typed code can't be sealed." : "This page can't seal a room.");
+    const opened = await this.#ask<Opened>("webapps.room.open", rest);
+    const seal = sealed ? await roomSeal(opened.room, toB64(crypto.getRandomValues(new Uint8Array(32)))) : null;
+    if (this.#ended) throw new RoomsError("closed", "the room closed");
+    if (seal) this.#opened.set(opened.room, seal);
+    else this.#opened.delete(opened.room);
+    if (!this.room && !this.#joining) this.#resetWrites(seal);
+    return seal ? { ...opened, key: seal.text } : opened;
+  }
+
+  /** This room's key while it is sealed on this page ("" if not): for a link of the app's own, in its fragment. */
+  get key(): string {
+    return this.#active?.text ?? "";
+  }
+
+  #sealFor(room: string): Seal | null {
+    return this.#active?.room === room ? this.#active : this.#opened.get(room) ?? null;
   }
 
   /** Joins a room: one a socket. */
   async join(o: JoinOptions): Promise<Welcome> {
-    const w = await this.#ask<Welcome>("webapps.room.join", o);
-    if (this.#ended) throw new RoomsError("closed", "the room closed");
-    this.you = w.you;
-    this.room = w.room;
-    this.leader = w.leader;
-    this.members = w.members;
-    // Coming back is as this member, whatever it first joined with.
-    this.#rejoin = { room: w.room, resume: w.resume };
-    return w;
+    if (this.#joining) throw new RoomsError("unavailable", "a join is in progress");
+    const { key, ...ask } = o; // the key stays here
+    const link = o.room && o.ticket ? linkID(o.room, o.ticket) : "";
+    const text = key ?? carried.get(link);
+    const ws = this.#ws;
+    this.#joining = true;
+    try {
+      const room = o.room ?? "";
+      const seal = text === undefined ? this.#sealFor(room) : await roomSeal(room, text);
+      if (seal && o.code) throw new RoomsError("unsupported", "A room with a typed code can't be sealed.");
+      if (this.#ended || ws !== this.#ws) throw new RoomsError("closed", "the room closed");
+      const w = await this.#ask<Welcome>("webapps.room.join", ask);
+      if (this.#ended || ws !== this.#ws) throw new RoomsError("closed", "the room closed");
+      if (seal && w.room !== seal.room) {
+        this.end();
+        throw new RoomsError("invalid", "the sealed room does not match the link");
+      }
+      carried.delete(link);
+      this.#resetWrites(seal);
+      this.#opened.delete(w.room);
+      this.room = w.room;
+      // Coming back is as this member, whatever it first joined with.
+      this.#rejoin = { room: w.room, resume: w.resume };
+      if (seal) {
+        this.#in = readStates(seal, [w.you, ...w.members]);
+        await this.#in;
+        if (seal !== this.#active || ws !== this.#ws) throw new RoomsError("closed", "the room closed");
+      }
+      this.you = w.you;
+      this.leader = w.leader;
+      this.members = w.members;
+      return w;
+    } finally {
+      this.#joining = false;
+    }
+  }
+
+  #publish(type: string, data: unknown, ext: Partial<Envelope> = {}): void {
+    if (this.#joining) throw new RoomsError("unavailable", "a join is in progress");
+    if (!this.#active) {
+      this.#send(type, data, ext);
+      return;
+    }
+    if (!this.#encrypt(this.#active, encode(JSON.stringify(data)), bytes => this.#send(type, { sealed: toB64(bytes) }, ext)))
+      throw new RoomsError("unavailable", "too many messages waiting for encryption");
   }
 
   /** A message to everyone else, the leader or one member, as JSON. */
@@ -396,7 +644,7 @@ export class Rooms {
     const ext: Partial<Envelope> = {};
     if (to !== "all") ext.to = String(to);
     if (channel) ext.channel = channel;
-    this.#send("webapps.room.send", data, ext);
+    this.#publish("webapps.room.send", data, ext);
   }
 
   /**
@@ -407,38 +655,58 @@ export class Rooms {
   sendBytes(bytes: Uint8Array, o: Address & { droppable?: boolean } = {}): boolean {
     const { to, channel } = address(o);
     const ws = this.#ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-    if (o.droppable && ws.bufferedAmount > BEHIND) return false;
-    const frame = new Uint8Array(bytes.length + 3);
-    frame[0] = channel;
-    frame[1] = to === "leader" ? 255 : to === "all" ? 0 : to;
-    frame[2] = o.droppable ? 1 : 0;
-    frame.set(bytes, 3);
-    ws.send(frame);
+    if (this.#joining || !ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (o.droppable && this.buffered > BEHIND) return false;
+    const head = [channel, to === "leader" ? 255 : to === "all" ? 0 : to, o.droppable ? 1 : 0];
+    const frameOf = (body: Uint8Array): Uint8Array<ArrayBuffer> => {
+      const frame = new Uint8Array(body.length + 3);
+      frame.set(head);
+      frame.set(body, 3);
+      return frame;
+    };
+    if (this.#active) return this.#encrypt(this.#active, bytes, data => ws.send(frameOf(data)), true);
+    ws.send(frameOf(bytes));
     return true;
   }
 
-  /** The bytes this socket has yet to send. */
+  /** Bytes waiting on the socket, including payloads still being encrypted. */
   get buffered(): number {
-    return this.#ws?.bufferedAmount ?? 0;
+    return (this.#ws?.bufferedAmount ?? 0) + this.#queued;
   }
 
   /** This member's state: everyone hears it, and members() shows it. */
   state(data: unknown): void {
-    this.#send("webapps.room.state", data);
+    this.#publish("webapps.room.state", data);
   }
 
   /** A link that joins the room once, as the role given: the opener's or the leader's to make. */
   async link(o: LinkOptions = {}): Promise<Link> {
     const { page, ...rest } = o;
-    const l = await this.#ask<{ room: string; ticket: string; until: string }>("webapps.room.link", rest);
+    const room = o.owner ? o.room ?? "" : this.room;
+    const seal = this.#sealFor(room);
     const base = new URL(page ?? location.pathname + location.search, location.href);
-    base.hash = `webapps.room=${encodeURIComponent(l.room)}&webapps.ticket=${encodeURIComponent(l.ticket)}`;
+    if (seal && base.origin !== location.origin)
+      throw new RoomsError("invalid", "A sealed link must open this app's own page.");
+    const l = await this.#ask<{ room: string; ticket: string; until: string }>("webapps.room.link", rest);
+    if (l.room !== room || seal !== this.#sealFor(room))
+      throw new RoomsError("invalid", "the room changed while making this link");
+    base.hash =
+      `webapps.room=${encodeURIComponent(l.room)}&webapps.ticket=${encodeURIComponent(l.ticket)}` +
+      (seal ? `&webapps.key=${seal.text}` : "");
     return { ...l, url: base.href };
   }
 
   /** A QR code of a link of this app's own, as a PNG data URL. */
   async qr(text: string): Promise<string> {
+    // QR rendering is a server call. A sealed link must be drawn on the page.
+    const url = new URL(text, location.href);
+    const keyed = [url.hash, url.search].some(part => {
+      const fields = new URLSearchParams(part.slice(1));
+      return fields.has("webapps.key") || fields.has("join.key") || /^[A-Za-z0-9_-]{43}$/.test(fields.get("key") ?? "");
+    });
+    const includesKey = (key: string): boolean => key !== "" && text.indexOf(key) !== -1;
+    if (keyed || includesKey(this.key) || Array.from(this.#opened.values()).some(s => includesKey(s.text)))
+      throw new RoomsError("unsupported", "Draw a sealed link's QR code on the page.");
     const d = await this.#ask<{ qr: string }>("webapps.qr", { text });
     return d.qr;
   }
@@ -465,7 +733,8 @@ export class Rooms {
   /** Ends a room: its opener's. */
   async close(room: string, owner: string): Promise<void> {
     await this.#ask("webapps.room.close", { room, owner });
-    if (this.room === room) this.#clearRoom();
+    this.#opened.delete(room);
+    if (this.room === room || this.#active?.room === room) this.#clearRoom();
   }
 
   /** Leaves the room this page is in. */
@@ -475,6 +744,7 @@ export class Rooms {
   }
 
   #clearRoom(): void {
+    this.#resetWrites(null);
     this.#rejoin = null;
     this.you = null;
     this.room = "";
@@ -487,15 +757,23 @@ export class Rooms {
     if (this.#ended) return;
     this.#ended = true;
     clearTimeout(this.#reconnect);
+    this.#opened.clear();
     this.#clearRoom();
     this.#ws?.close(1000);
   }
 }
 
-/** Connects this page to its app's rooms: by the page's WebSocket, or WS. */
+/** Whether this page can seal a room: a secure page (https) with Web Crypto, or the old phones' stand-ins. */
+export function canSeal(): boolean {
+  return sealable();
+}
+
+/** Connect to this app's rooms with the same transport security as the page. */
 export async function connect(o: { WebSocket?: WebSocketClass } = {}): Promise<Rooms> {
-  const url = new URL(PATH, location.href);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  if (location.protocol !== "http:" && location.protocol !== "https:")
+    throw new RoomsError("unsupported", "rooms need an HTTP or HTTPS page");
+  const url = new URL(PATH, location.origin);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const r = new Rooms(url.href, o.WebSocket);
   await r.start();
   return r;
@@ -507,8 +785,11 @@ export function joinFromLocation(): { room: string; ticket: string } | null {
   const room = h.get("webapps.room");
   const ticket = h.get("webapps.ticket");
   if (!room || !ticket) return null;
+  const key = h.get("webapps.key");
+  if (key !== null) carried.set(linkID(room, ticket), key);
   h.delete("webapps.room");
   h.delete("webapps.ticket");
+  h.delete("webapps.key");
   const rest = h.toString();
   history.replaceState(history.state, "", location.pathname + location.search + (rest ? `#${rest}` : ""));
   return { room, ticket };

@@ -336,6 +336,19 @@ func next(t *testing.T, ch <-chan sse, name string) sse {
 func TestShellTurn(t *testing.T) {
 	out := standIn(t)
 	e := newShell(t)
+	// This tool targets a service. A page may ask for a turn, but
+	// cannot bind the tool directly or grant itself a standing rule.
+	checkPageToolRefused(t, e)
+	decisions := make(chan gates.BoxItem, 4)
+	e.s.srv.OnDecision(func(it gates.BoxItem) {
+		e.s.heard(it)
+		if it.Node == "demo_send" {
+			select {
+			case decisions <- it:
+			default:
+			}
+		}
+	})
 	spec := `{"app":"demo","runtime":"claude-code","prompt":"Do it","instructions":["Be brief."],"folder":"goal-1",
 		"tools":[{"name":"demo_send","mode":"ask","wait":30}],
 		"functions":[{"name":"label","description":"Label the task.","input":{"type":"object","properties":{"text":{"type":"string"}}}}]}`
@@ -449,6 +462,16 @@ func TestShellTurn(t *testing.T) {
 	}
 	if r := <-got; !strings.Contains(textOf(r), "/send") || !strings.Contains(textOf(r), "edited") || strings.Contains(textOf(r), `\"hi\"`) {
 		t.Fatalf("tool result: %q", textOf(r))
+	}
+	for _, box := range []string{"outbox", "inbox"} {
+		select {
+		case decided := <-decisions:
+			if decided.App != "demo" || decided.Turn != turnID || decided.Box != box {
+				t.Fatalf("wrong %s decision: %+v", box, decided)
+			}
+		default:
+			t.Fatalf("turn bypassed %s", box)
+		}
 	}
 	if tool := next(t, ch, "tool"); tool.data["name"] != "demo_send" {
 		t.Fatalf("tool event: %v", tool.data)

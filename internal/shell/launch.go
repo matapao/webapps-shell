@@ -55,7 +55,7 @@ func (s *shell) launch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	app, ok := s.origin(r)
-	if !ok || app != "" || !strings.EqualFold(r.Host, s.addr) || (r.Header.Get("Origin") != "" && !strings.EqualFold(r.Header.Get("Origin"), "http://"+r.Host)) {
+	if !ok || app != "" || !strings.EqualFold(r.Host, s.addr) || !originMatchesOrAbsent(r, "http://"+r.Host) {
 		http.NotFound(w, r)
 		return
 	}
@@ -231,7 +231,7 @@ func launchTicket(ctx context.Context, c *http.Client, addr, token, data string,
 // takes effect on the next request without restarting the shell.
 func (s *shell) mcpAuth(r *http.Request) (string, bool) {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || len(token) < 32 || r.Header.Get("Origin") != "" {
+	if !ok || len(token) < 32 || len(r.Header.Values("Origin")) != 0 {
 		return "", false
 	}
 	b, err := readProfileFile(filepath.Join(s.data, "mcp-tokens"))

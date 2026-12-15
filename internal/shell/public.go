@@ -66,7 +66,7 @@ func pagePath(r *http.Request) string {
 }
 
 func appPageFile(app, p string) bool {
-	return p == "/apps/"+app || strings.HasPrefix(p, "/apps/"+app+"/") || p == roomsModule
+	return p == "/apps/"+app || strings.HasPrefix(p, "/apps/"+app+"/") || p == roomsModule || p == roomsLegacy
 }
 
 // public serves a public name: the home (home), or app's files and its
@@ -99,7 +99,7 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 	switch {
 	case !home && p == roomsPath:
 		page = "https://" + name
-		if r.Header.Get("Origin") != page {
+		if !originMatchesOrAbsent(r, page) {
 			http.Error(w, "the app's own page alone", http.StatusForbidden)
 			return
 		}
@@ -150,7 +150,7 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 	q.Header.Del("Cookie")
 	q.Header.Del("Authorization")
 	q.Header.Del("Origin")
-	if page != "" { // as the app's page here opens it
+	if page != "" && r.Header.Get("Origin") != "" { // only a verified page
 		q.Header.Set("Origin", "http://"+local)
 	}
 	next.ServeHTTP(w, q)

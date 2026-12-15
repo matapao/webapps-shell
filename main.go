@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -22,9 +23,9 @@ import (
 	"strings"
 	"syscall"
 
+	tunnel "github.com/matapao/indre/capsule"
 	"github.com/matapao/webapps-shell/internal/agentruntimes"
 	"github.com/matapao/webapps-shell/internal/shell"
-	"github.com/matapao/webapps-shell/internal/tunnel"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 )
@@ -150,7 +151,9 @@ func reorder(args []string) []string {
 		}
 		if args[i] != "-" && strings.HasPrefix(args[i], "-") {
 			flags = append(flags, args[i])
-			if !strings.Contains(args[i], "=") && i+1 < len(args) {
+			// Its value follows it, unless it is given with "=" or is a switch
+			// (a bool, as -control) followed by the next flag.
+			if !strings.Contains(args[i], "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				flags = append(flags, args[i+1])
 				i++
 			}
@@ -189,22 +192,43 @@ func gateway(args []string) error {
 	ca := fs.String("ca", "", "the hub's own CA (PEM): trusted alone for the hub's TLS")
 	conf := tunnel.GatewayConf{Routes: map[string]string{}}
 	pairs(fs, "route", "NAME=HOST: a fixed name and the host it routes to, its TLS unread (again for more)", conf.Routes)
+	conf.Edge = map[string]string{}
+	pairs(fs, "edge", "NAME=HOST: a fixed name whose TLS ends here, with -cert, for pages anyone opens (again for more)", conf.Edge)
+	fs.StringVar(&conf.Pair, "pair", "", "a name this gateway serves the pairing page on, with -cert")
 	fs.StringVar(&conf.Zone, "zone", "", "the domain random names are under, whose TLS ends here")
+	fs.StringVar(&conf.ConnZone, "connector-zone", "", "the domain AI chats' connectors are named under, whose TLS ends here with -cert: a public certificate, as chats in browsers reach them from their providers' servers (with a sealed -zone, its parent)")
+	fs.BoolVar(&conf.Control, "control", false, "the control edge: AI chats' connectors alone (-connector-zone, -cert), each sent on over the hub's control channel in TLS pinned to its name; no device's name")
 	cert := fs.String("cert", "", "the zone's certificate (PEM), for *.ZONE: read again as it is renewed")
 	key := fs.String("key", "", "its private key (PEM)")
 	_ = fs.Parse(reorder(args))
-	conf.Zone = strings.ToLower(conf.Zone)
-	if fs.NArg() != 0 || *hub == "" || *creds == "" || len(conf.Routes) == 0 && conf.Zone == "" || (conf.Zone == "") != (*cert == "") || (conf.Zone == "") != (*key == "") {
-		return fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE [-route NAME=HOST] [-zone DOMAIN -cert FILE -key FILE] [-ca FILE] [-listen :443]")
+	conf.Zone, conf.ConnZone = strings.ToLower(conf.Zone), strings.ToLower(conf.ConnZone)
+	usage := fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE [-route NAME=HOST] [-edge NAME=HOST] [-pair NAME] [-zone DOMAIN] [-connector-zone DOMAIN] [-cert FILE -key FILE] [-ca FILE] [-listen :443]\n" +
+		"       webapps-shell gateway -control -hub URL -creds FILE -connector-zone DOMAIN -cert FILE -key FILE [-ca FILE] [-listen :443]")
+	terminatesTLS := conf.Zone != "" || len(conf.Edge) > 0 || conf.Pair != "" || conf.ConnZone != ""
+	if fs.NArg() != 0 || *hub == "" || *creds == "" || terminatesTLS != (*cert != "") || terminatesTLS != (*key != "") {
+		return usage
 	}
-	if conf.Zone != "" {
+	if conf.Control {
+		if conf.ConnZone == "" ||
+			len(conf.Routes) > 0 || len(conf.Edge) > 0 || conf.Zone != "" || conf.Pair != "" {
+			return usage
+		}
+	} else if len(conf.Routes) == 0 && len(conf.Edge) == 0 && conf.Zone == "" && conf.Pair == "" {
+		return usage
+	}
+	conf.Pair = strings.ToLower(conf.Pair)
+	if *cert != "" {
 		conf.Cert = tunnel.CertFiles(*cert, *key)
 		if _, err := conf.Cert(nil); err != nil {
 			return fmt.Errorf("the zone's certificate: %w", err)
 		}
 	}
-	opts := []nats.Option{nats.UserCredentials(*creds), nats.CustomInboxPrefix("_INBOX.gateway"),
-		nats.MaxReconnects(-1), nats.Name("gateway"), nats.RetryOnFailedConnect(true)}
+	inbox, name := "_INBOX.gateway", "gateway"
+	if conf.Control {
+		inbox, name = "_INBOX.control", "control-gateway" // its NATS user is allowed these alone
+	}
+	opts := []nats.Option{nats.UserCredentials(*creds), nats.CustomInboxPrefix(inbox),
+		nats.MaxReconnects(-1), nats.Name(name), nats.RetryOnFailedConnect(true)}
 	if *ca != "" {
 		opts = append(opts, nats.RootCAs(*ca))
 	}
@@ -270,8 +294,15 @@ func remoteJoin(args []string) error {
 	conf.Public = map[string]string{}
 	pairs(fs, "public", "NAME=APP: the name an app is reached by from anywhere, as its files alone (again for more)", conf.Public)
 	fs.StringVar(&conf.Home, "home", "", "the name the public home is reached by: the public apps' icons")
+	fs.BoolVar(&conf.Own, "own", false, "sealed names under the zone: their TLS ends here, with a root of this shell's own")
+	fs.StringVar(&conf.Pair, "pair", "", "the gateway's pairing page, which a pairing code opens first (with -own)")
+	fs.StringVar(&conf.ConnZone, "connector-zone", "", "the domain the AI chats' connector is named under, whose TLS the gateway ends with a public certificate (default: the zone, or with -own its parent)")
+	fs.BoolVar(&conf.Control, "control", false, "the AI chats' connector on the hub's control channel alone, from the control edge serving -connector-zone, in TLS pinned to its name")
 	_ = fs.Parse(reorder(args))
-	conf.Home, conf.Zone = strings.ToLower(conf.Home), strings.ToLower(conf.Zone)
+	if conf.Control && conf.ConnZone == "" {
+		return errors.New("-control needs -connector-zone: the control edge's domain")
+	}
+	conf.Home, conf.Zone, conf.ConnZone = strings.ToLower(conf.Home), strings.ToLower(conf.Zone), strings.ToLower(conf.ConnZone)
 	if fs.NArg() != 0 || conf.Hub == "" || *creds == "" || len(conf.Public) == 0 && conf.Home == "" && conf.Zone == "" {
 		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE [-zone DOMAIN] [-public NAME=APP] [-home NAME] [-ca FILE] [-data D]")
 	}

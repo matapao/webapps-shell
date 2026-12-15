@@ -96,10 +96,9 @@ ways, each with its own switch:
 - **Through the hub**, from anywhere. Turning it on joins the hub by itself the first time, when the shell knows one
   (`serve -enroll FILE`, which an installer can set): the computer makes a key of its own and gets a random name at the
   hub, which may take only what is sent to that name; only the key's public half is sent. The home and each app get a
-  random name under the gateway's zone, which says nothing of the app, the computer or the person. The gateway ends
-  the device's TLS with the zone's one certificate and passes what it sent over a NATS hub to this computer, encrypted
-  between each of them, so the gateway and the hub have it as it is: they are for running oneself, or using trusted
-  ones. They read none of it, add nothing and log nothing, and nothing is kept on the way.
+  random name under the gateway's zone. By default the gateway ends the device's TLS and forwards the traffic
+  through a NATS hub to this computer. Each hop is encrypted, but both the gateway and the hub can read the
+  traffic. Only use trusted operators. With `-own`, the device's TLS reaches this computer through both of them.
 
 Both ways are off until turned on. A device paired one way reaches the computer that way alone. The icon in the top
 bar shows whether devices can reach the computer now.
@@ -120,11 +119,22 @@ The zone's certificate is one for `*.ZONE`, renewed by an ACME client of the gat
 again as it changes. With `-ca`, the hub's own CA is the only one trusted for its TLS. `gateway/webapps-gateway.service`
 runs the gateway on a Linux machine beside its hub.
 
-A shell can also serve the public, as a web server does: `-home NAME` is a page of its public apps' icons, and
-`-public NAME=APP` an app anyone may open (its own files and its rooms, nothing of the person's). Neither offers
-anything to install or download. These names are fixed: the gateway routes each with `-route NAME=HOST` and passes its
-TLS unread, to end at the shell with a certificate of its own. A public name belongs to the installation selected
-when joining. An unrelated app put in its place is published only after another `remote join`.
+For the shell's own certificates, add `-own -pair PAIR_NAME` to `remote join` and `-pair PAIR_NAME` to the
+gateway. The gateway's public certificate must cover the pairing page. The device opens that page first, so
+use a gateway you trust for pairing. Check the certificate fingerprint on the device against the one beside
+the QR code on this computer before installing the root. Each shell makes its own root for names under
+`HOST.ZONE`. Switching to this mode requires pairing devices that use the hub again. Direct pairings stay in place.
+
+AI chats need a connector with a publicly trusted certificate. To run their gateway separately, use
+`-control -connector-zone DOMAIN` on both that gateway and `remote join`. Give it separate hub credentials
+for the control channel. This gateway ends the public TLS and can read the requests. It then opens a second
+TLS connection through the hub, checking the shell's key against the connector name. The enrollment file
+also accepts `own`, `pair`, `control` and `connZone`.
+
+A shell can also serve the public. `-home NAME` shows its public apps' icons and `-public NAME=APP` shares an
+app's own files and rooms. The gateway can pass TLS through to the shell with `-route NAME=HOST` or end TLS
+itself with `-edge NAME=HOST`. A public name belongs to the installation selected when joining. An unrelated app
+put in its place is published only after another `remote join`.
 
 ## Make an app
 
@@ -204,6 +214,11 @@ app uses** shows, for every app, the connectors it uses, the services its graph 
 reaches without asking. **AI chats** sets, for each chat, the apps it may change (their files and versions, never their
 data) and whether it may make new ones.
 
+Under **AI chats**, choose **Connect a chat** and add the address as a connector in the chat's settings.
+Enter the one-time code on the WebApps sign-in page opened by the chat. Keep the code out of the conversation.
+It expires after five minutes. Once signed in, choose what the chat may change. A chat that cannot sign in
+can still connect by address and ask for approval in WebApps.
+
 - **Add a connector** takes an MCP server's address, and its key if it asks for one.
 - **In the agents** shows the MCP servers Claude Code and Codex reach, read from their settings without starting any.
   One at an address is added with a click: WebApps copies its address and key itself. One an agent starts as a
@@ -257,6 +272,14 @@ sandboxed for its own pages to frame). Its page gets an origin and a token of it
   for a droppable one, which a reader already behind doesn't get. Its client:
   `import { connect } from "/.webapps/rooms.js"`.
 
+On HTTPS, `await rooms.open({ sealed: true })` encrypts messages, member state and binary data with
+AES-256-GCM. Membership and routing information remain visible. The key travels in the link's fragment.
+Draw a sealed link's QR code on the page. A typed code cannot carry the key. Sealing fails if unavailable.
+`rooms.buffered` includes data waiting for encryption. At most 2,048 messages or 16 MiB can wait there.
+When full, `sendBytes` returns false and `send` and `state` throw a room error with code `unavailable`.
+Other rooms keep their existing behavior. Older browsers can load `/.webapps/rooms.legacy.js` as a classic
+script and call `window.webappsRooms.connect()`.
+
 An app uses what it needs of these, and none is required. One thing an app can't leave out: whatever reaches a
 service, through its `graph` or its connections, by its page or by an agent's turn, passes the outbox and, as its answer
 comes back, the inbox, and waits there for an OK unless a rule lets it through. `/boxes` is how an app shows those calls
@@ -308,14 +331,55 @@ service data. For live messaging, create separate rooms for different groups of 
 byte in a binary message only labels traffic within a room. Use separate folders for independent agent
 work and sessions. The app's document is shared across its pages and uses revisions to coordinate saves.
 
+### Named resources on this computer
+
+A page on an installed app's local origin can import `/.webapps/resources.js`.
+The app gives its resources local names. The shell takes the installation
+identity from the origin and checks its token.
+
+```js
+import { resources } from "/.webapps/resources.js";
+
+const table = resources(token, {
+  saved: { kind: "document" },
+  files: { kind: "folder", folder: "saves" },
+  live: { kind: "room" },
+  input: { kind: "subject", name: "game.3.p2.input" },
+  lookup: { kind: "service", tool: "lookup" },
+});
+const saved = await table.open("saved");
+const response = await saved.read();
+if (!response.ok) throw new Error("Could not open the document");
+const current = await response.json();
+// Save changes with saved.write(next, response.headers.get("ETag")) before closing.
+table.close();
+```
+
+Names are local to the table. Two names for the document still reach the same document. Check for HTTP
+412 on a write if another page saved first. Closing the table aborts pending requests and closes its sockets.
+
+Subject bindings share a socket using `indre.wires.v1`. Wildcards listen inside one installation. A cross-app
+subscription needs an explicit export and the person's approval for that exact resource and both installations.
+There is no approval screen yet. Wildcards and imports are read-only.
+
+Graph and service mounts offer `turn(runtime, prompt)`. Add `instance: work.id` to a mount to select a live
+connector instance as above. Without it the turn uses the default channel. Tool calls still pass through the
+outbox and inbox. Page code cannot invoke a tool directly. Room mounts use `webapps.rooms.v1`.
+
 ## Build
 
+Use the Go version in `go.mod` and Node.js 26 or later. Build the browser clients first so Go embeds the
+current files. The browser tests use temporary local profiles.
+
 ```sh
+npm ci --ignore-scripts && npm run build && npm test
 go build .
 go test ./...
-npm ci --ignore-scripts && npm run build && npm test  # the page
 installers/build.sh                 # the installers (APP=./some-app: an app's own)
 ```
+
+`go.mod` pins the Indre dependency. To develop both projects side by side, run `go work init . ../indre`
+in this directory and keep the workspace local. Run `GOWORK=off go test ./...` to check the pinned version.
 
 ## Security
 

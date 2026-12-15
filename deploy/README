@@ -1,0 +1,82 @@
+Offline setup for a new hub
+
+The examples use reserved domains and documentation addresses. Replace them
+before use. These files do not choose a DNS provider or publish any records.
+
+Run from the repository root on a disconnected operator machine with Go and
+the module cache prepared. Keep the output outside the checkout.
+
+    GOPROXY=off go run ./deploy -domain infra.example -private-ip 10.25.0.7 -out /secure/new-hub
+
+Use a fresh destination. The command creates a new trust hierarchy and refuses
+to overwrite an existing directory. If it fails, discard any incomplete output.
+Keep the complete archive offline. A fresh run creates a different identity.
+
+Local checks
+
+    go test ./deploy
+    dir=$(mktemp -d)
+    GOPROXY=off go run ./deploy -lab -domain infra.example -out "$dir/lab"
+    nats-server --config "$dir/lab/nats/nats.conf" -t
+
+TestLabHub runs that template with an ephemeral loopback port, enrolls a new
+host through the signing service and opens streams from both edges. The lab
+configuration uses absolute paths in the new directory. Keep its files there.
+
+Service files
+
+Keep offline/ on the operator machine. Each server receives only its own
+directories. Use the system users and groups in the units, root-owned service
+directories with mode 0750, and root-owned files with mode 0640. Assign each
+directory and its files to the matching service group. Install the executables
+under /usr/local/bin and the appropriate units under /etc/systemd/system.
+
+    Data server
+    /etc/webapps/nats             webapps-nats     nats-server.service
+    /etc/webapps/enroll-service   webapps-enroll   webapps-enroll-service.service
+    /etc/webapps/gateway          webapps-gw       webapps-gateway.service
+
+    Control server
+    /etc/webapps/control-gateway  webapps-control  webapps-control-gateway.service
+
+Only installer/enroll.json goes to installers. It contains the public enrollment
+credential, trust anchor, pairing address and connector settings. Keep the
+account seed offline. The enrollment service gets a delegated signing key.
+Rotate it yearly. Renew the hub certificate before it expires, keeping the
+same CA and SANs for the hub name, private IPv4 address and 127.0.0.1.
+
+Validate the installed config with nats-server --config /etc/webapps/nats/nats.conf -t.
+The hub listens on 4222, monitoring stays on loopback and each edge serves 443.
+The two edges need separate servers. The data edge can serve additional names
+through EXTRA_ROUTES in gateway/settings. For example, during migration use
+
+    EXTRA_ROUTES="-connector-zone apps.example -edge apps.example=HOST_ID -route old.apps.example=OTHER_HOST_ID"
+
+Replace the host IDs with enrolled host names. Remove the legacy connector
+zone and fixed routes when their clients have migrated. Keep sealed names
+under d.infra.example and the control edge under c.infra.example.
+
+Certificates and monitoring
+
+Substitute the domain names, account URLs and contacts in caa.zone and split
+the records by zone. Require a DNS provider decision before any DNS change.
+Verify the two CAA prohibitions on d.infra.example before using a sealed name.
+Use separate DNS-01 validation zones and ACME accounts for the two servers.
+
+Use these Certbot lineage names and certificate names on their respective servers.
+
+    webapps-data     apps.example, *.apps.example, pair.infra.example
+    webapps-control  *.c.infra.example
+
+Install renew-edge.sh as an executable Certbot deploy hook on each edge.
+For initial provisioning run it as root with RENEWED_LINEAGE set to the matching
+/etc/letsencrypt/live/webapps-data or /etc/letsencrypt/live/webapps-control path.
+It checks the pair and atomically replaces edge-bundle.pem. That file contains
+a private key. The gateway checks for a new certificate on handshakes at most
+once per minute and keeps established connections open.
+
+On the control server, replace both watchlist suffixes and use the resulting
+file as Cert Spotter's watchlist. Send alerts for every matching certificate.
+Escalate any issuance under d.infra.example immediately. Compare other
+issuance against both local ACME order inventories. A public certificate
+alone cannot identify the ACME account that ordered it.

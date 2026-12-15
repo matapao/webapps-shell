@@ -18,6 +18,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -30,6 +31,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -78,6 +80,38 @@ type RemoteConf struct {
 	Installations map[string]string `json:"installations,omitempty"`
 	// Alternate selects the second pair of credential and CA files.
 	Alternate bool `json:"alternate,omitempty"`
+	// Own: the zone's names are sealed (<random>.<host>.<zone>): the gateway
+	// passes their TLS unread, and it ends here, with a certificate of a root
+	// of this shell's own, limited to <host>.<zone>, which each device installs
+	// once as it pairs. Pair: the gateway's page a pairing code opens first.
+	Own  bool   `json:"own,omitempty"`
+	Pair string `json:"pair,omitempty"`
+	// ConnZone: the domain the AI chats' connector is named under, when not
+	// the one connectorZone gives.
+	ConnZone string `json:"connZone,omitempty"`
+	// Control: the connector is served on the hub's control channel alone, in
+	// TLS from the control edge pinned to its name (control.go); ConnZone is
+	// then the control edge's zone.
+	Control bool `json:"control,omitempty"`
+}
+
+// connectorZone is the domain the AI chats' connector is named under, one
+// label below it. A chat in a browser, such as Claude's or ChatGPT's, reaches
+// the connector from its provider's servers, which trust public roots alone,
+// so its TLS ends at the gateway, with the gateway's public wildcard: under
+// the zone, or, where the zone's names are sealed, under the zone's parent.
+// A sealed zone is one no public CA may issue for (CAA), wildcards included,
+// so that no one but this shell's own root holds a certificate for its names.
+func (c RemoteConf) connectorZone() string {
+	if c.ConnZone != "" {
+		return strings.ToLower(c.ConnZone)
+	}
+	if c.Own {
+		if _, parent, ok := strings.Cut(c.Zone, "."); ok && strings.Contains(parent, ".") {
+			return parent
+		}
+	}
+	return c.Zone
 }
 
 // Device is a device that used a one-time code.
@@ -123,8 +157,10 @@ type remoteState struct {
 	Connector string            `json:"connector,omitempty"`
 	Devices   []*Device         `json:"devices"`
 	Cleanup   []string          `json:"cleanup,omitempty"`
-	// Assistants: the AI chats the person added (assistants.go).
-	Assistants []*Assistant `json:"assistants,omitempty"`
+	// Assistants: the AI chats the person added (assistants.go); Clients:
+	// those chats' OAuth clients, registered (authserver.go).
+	Assistants []*Assistant   `json:"assistants,omitempty"`
+	Clients    []*oauthClient `json:"clients,omitempty"`
 }
 
 // pairCode is the one live one-time code, and what a device that uses it
@@ -150,6 +186,7 @@ type remote struct {
 	conf        RemoteConf   // as joined; changed only as the hub switch enrolls
 	joined      bool         // `remote join` ran: the relay may be on
 	tls         *tls.Config  // nil: certificates from Let's Encrypt
+	own         *ownRoot     // the shell's own root, for sealed names: nil without
 	directIP    string       // the address apps' direct listeners listen on: "" for all of this computer's
 	directFirst int          // the first port apps' direct listeners are given: 0 for directFirstPort
 
@@ -167,6 +204,7 @@ type remote struct {
 	retired   []int
 	names     map[string]string // app or deviceHome -> its random name
 	conn      string            // the connector's random name, "" until the first AI chat
+	connPin   *connectorKey     // on the control channel, the key conn is made from
 	devices   map[string]*Device
 	code      pairCode            // the live one-time code, if any
 	passes    map[string]pass     // passes given and not used yet
@@ -182,6 +220,8 @@ type remote struct {
 	assistants    map[string]*Assistant   // the AI chats the person added, by id
 	aiServers     map[string]*mcp.Server  // each one's MCP server, made as it first asks
 	aiMCP         map[string]http.Handler // their MCP, served at the connector's name
+	clients       map[string]*oauthClient // chats' OAuth clients, registered
+	oauth         oauthState              // the connector's authorization server's, in memory alone
 }
 
 // gone says whether a device is no longer one: past its life, or not approved
@@ -298,6 +338,9 @@ func openRemote(s *shell) (*remote, error) {
 		ports: map[string]int{}, fronts: map[string]*directFront{}, conns: map[net.Conn]string{}, live: map[string]int{}, ring: make(chan struct{}),
 		assistants: map[string]*Assistant{}, aiServers: map[string]*mcp.Server{}}
 	rm.aiMCP = make(map[string]http.Handler)
+	rm.clients = map[string]*oauthClient{}
+	rm.oauth = oauthState{requests: map[string]*authRequest{}, codes: map[string]*authCode{}, access: map[string]accessToken{},
+		documents: map[string]documentEntry{}, fetch: documentFetcher()}
 	b, err := readStored(filepath.Join(dir, "remote.json"), -1)
 	switch {
 	case err == nil:
@@ -340,12 +383,19 @@ func openRemote(s *shell) (*remote, error) {
 			rm.names[app] = strings.ToLower(n)
 		}
 	}
-	if rm.ours(st.Connector) {
-		rm.conn = strings.ToLower(st.Connector)
+	if name := strings.ToLower(st.Connector); rm.connectorOurs(name) {
+		rm.conn = name
 	}
+	// Device cookies issued at a gateway-ended address must never authorize
+	// a newly sealed home. Direct pairings have their own origin and trust.
+	rePair := rm.conf.Own && rm.names[deviceHome] == ""
 	for _, d := range st.Devices {
 		if d == nil || d.ID == "" || d.Added.IsZero() || rm.devices[d.ID] != nil {
 			return nil, errors.New("invalid device in remote state")
+		}
+		if rePair && !d.Direct {
+			rm.cleanup = append(rm.cleanup, d.ID)
+			continue
 		}
 		if d.App != "" && d.Keys == nil { // of one app: it reaches that one, at its address
 			d.Apps, d.Keys = []string{d.App}, map[string]string{d.App: d.Hash}
@@ -358,8 +408,13 @@ func openRemote(s *shell) (*remote, error) {
 		rm.devices[d.ID] = d
 	}
 	for _, a := range st.Assistants {
-		if a == nil || a.ID == "" || a.Hash == "" || rm.assistants[a.ID] != nil {
+		if a == nil || a.ID == "" || (a.Hash == "") == (a.ClientID == "") || rm.assistants[a.ID] != nil {
 			return nil, errors.New("invalid AI chat in remote state")
+		}
+		// A refresh grant belongs to its issuer. Losing the pinned key or
+		// changing zones requires a new sign-in at the new address.
+		if a.ClientID != "" && rm.conn == "" {
+			continue
 		}
 		if a.Version == 0 {
 			a.Version = 1
@@ -369,6 +424,15 @@ func openRemote(s *shell) (*remote, error) {
 		}
 		a.savedSeen = a.Seen
 		rm.assistants[a.ID] = a
+	}
+	if rm.conn == "" {
+		return rm, nil
+	}
+	for _, c := range st.Clients {
+		if c == nil || c.ID == "" || len(c.Redirects) == 0 || rm.clients[c.ID] != nil {
+			return nil, errors.New("invalid OAuth client in remote state")
+		}
+		rm.clients[c.ID] = c
 	}
 	return rm, nil
 }
@@ -463,6 +527,10 @@ func (rm *remote) writeStateLocked(file string) error {
 		st.Assistants = append(st.Assistants, a)
 	}
 	sort.Slice(st.Assistants, func(i, j int) bool { return st.Assistants[i].Added.Before(st.Assistants[j].Added) })
+	for _, c := range rm.clients {
+		st.Clients = append(st.Clients, c)
+	}
+	sort.Slice(st.Clients, func(i, j int) bool { return st.Clients[i].Added.Before(st.Clients[j].Added) })
 	b, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -482,6 +550,16 @@ func (rm *remote) forgetApp(id string) error {
 	rm.mu.Lock()
 	if !rm.code.All && slices.Contains(rm.code.Apps, id) {
 		rm.code = pairCode{}
+	}
+	// Pending OAuth grants have no chat yet. Used codes stay until expiry
+	// so replay detection can still revoke the original chat.
+	if c := rm.oauth.connect; c != nil && slices.Contains(c.manage, id) {
+		rm.oauth.connect = nil
+	}
+	for h, c := range rm.oauth.codes {
+		if c.chat == "" && slices.Contains(c.manage, id) {
+			delete(rm.oauth.codes, h)
+		}
 	}
 	for k, p := range rm.passes {
 		if p.app == id {
@@ -966,8 +1044,7 @@ func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Han
 	}
 	// Its tasks too: what an app's page does on a device is its maker's to
 	// choose, as on this computer. The device's own home starts none (seat).
-	o := r.Header.Get("Origin")
-	if (o != "" || p == roomsPath) && !strings.EqualFold(o, wy.origin) {
+	if !originMatchesOrAbsent(r, wy.origin) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
@@ -990,7 +1067,7 @@ func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Han
 	} else {
 		q.Header.Set("Authorization", "Bearer "+appToken)
 	}
-	if o != "" {
+	if r.Header.Get("Origin") != "" {
 		q.Header.Set("Origin", local)
 	}
 	next.ServeHTTP(noStore{w}, q)
@@ -1141,7 +1218,7 @@ func (rm *remote) pair(w http.ResponseWriter, r *http.Request, wy way) {
 		}
 		devicePage(w, 200, text, pairForm(words, code, ""), false)
 	case http.MethodPost:
-		if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, wy.origin) {
+		if !originMatchesOrAbsent(r, wy.origin) {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
 			return
 		}
@@ -1300,6 +1377,9 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 	sort.Slice(devices, func(i, j int) bool { return devices[i].Added.Before(devices[j].Added) })
 	v := map[string]any{"joined": rm.joined, "on": rm.joined && !rm.off, "canJoin": !rm.joined && s.enroll != nil, "connected": rm.atHubLocked(), "direct": rm.direct,
 		"apps": apps, "devices": devices, "ai": rm.joined && rm.conf.Zone != "", "assistants": rm.assistantsViewLocked()}
+	if c := rm.connectViewLocked(); c != nil {
+		v["connecting"] = c
+	}
 	if rm.persistFailed || len(rm.cleanup) > 0 {
 		v["saveFailed"] = true
 	}
@@ -1531,10 +1611,22 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			QR   string `json:"qr"`
 		}
 		links := []link{}
+		conf, _ := rm.confNow()
+		rm.mu.Lock()
+		own := rm.own
+		rm.mu.Unlock()
+		root := ""
 		for _, base := range bases {
 			l := link{Way: "direct", Link: base + pairPath + "?code=" + pc.code}
 			if strings.HasPrefix(base, "https://") {
 				l.Way = "relay"
+				// Sealed: the device trusts this shell's own root first. The
+				// gateway's page has the root and the link in its fragment.
+				if conf.Own && conf.Pair != "" && own != nil {
+					root = own.Fingerprint()
+					l.Link = "https://" + conf.Pair + "/#r=" + base64.RawURLEncoding.EncodeToString(own.DER()) +
+						"&n=" + url.QueryEscape(l.Link)
+				}
 			}
 			img, err := qrImage(l.Link)
 			if err != nil {
@@ -1544,7 +1636,11 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			l.QR = img
 			links = append(links, l)
 		}
-		writeJSON(w, 200, map[string]any{"code": pc.code, "until": pc.until, "links": links, "scope": pc.scope})
+		out := map[string]any{"code": pc.code, "until": pc.until, "links": links, "scope": pc.scope}
+		if root != "" {
+			out["root"] = root // the person compares it with the one the device shows
+		}
+		writeJSON(w, 200, out)
 	}))
 	// What a device reaches, changed: its connections close, to open again where
 	// it still may.
@@ -1594,6 +1690,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		})
 	}))
 	s.assistantRoutes(mux, joined)
+	s.connectRoutes(mux, joined)
 }
 
 func (rm *remote) change(w http.ResponseWriter, id string, revision uint64, f func(*remote, *Device)) {

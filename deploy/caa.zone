@@ -1,0 +1,13 @@
+; Substitute both domain suffixes, ACME account URLs and security addresses.
+; Put each domain's records into its own zone. Publish the two d records first.
+d.infra.example.  IN CAA 0 issue ";"
+d.infra.example.  IN CAA 0 issuewild ";"
+c.infra.example.  IN CAA 0 issue ";"
+c.infra.example.  IN CAA 0 issuewild "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/CONTROL_ID; validationmethods=dns-01"
+infra.example.    IN CAA 0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/DATA_ID; validationmethods=dns-01"
+infra.example.    IN CAA 0 issuewild ";"
+infra.example.    IN CAA 0 iodef "mailto:security@infra.example"
+
+apps.example.     IN CAA 0 issue "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/DATA_ID; validationmethods=dns-01"
+apps.example.     IN CAA 0 issuewild "letsencrypt.org; accounturi=https://acme-v02.api.letsencrypt.org/acme/acct/DATA_ID; validationmethods=dns-01"
+apps.example.     IN CAA 0 iodef "mailto:security@apps.example"

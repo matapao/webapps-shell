@@ -27,15 +27,24 @@ func LocalOnly(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "approvals are local only", http.StatusForbidden)
 		return false
 	}
-	if o := r.Header.Get("Origin"); o != "" && !localOrigin(o) {
+	if origins := r.Header.Values("Origin"); len(origins) > 1 || len(origins) == 1 && !localOrigin(origins[0]) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return false
 	}
 	return true
 }
 
-// localOrigin: a page of this computer's, http://127.0.0.1, localhost or a
-// name under it on any port, and nothing that only begins like one.
+// LocalMCP accepts local native clients. Pages, including ones that
+// present a blank or repeated Origin, never get a turn's tool endpoint.
+func LocalMCP(w http.ResponseWriter, r *http.Request) bool {
+	if len(r.Header.Values("Origin")) != 0 {
+		http.Error(w, "not a page endpoint", http.StatusForbidden)
+		return false
+	}
+	return LocalOnly(w, r)
+}
+
+// localOrigin accepts HTTP loopback pages and app names under localhost.
 func localOrigin(o string) bool {
 	u, err := url.Parse(o)
 	if err != nil || u.Scheme != "http" {

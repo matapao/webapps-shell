@@ -102,8 +102,12 @@ window.fetch = async (path, { method, body, headers } = {}) => {
     case "/shell/remote/events": return new Response(events);
     case "/shell/remote/devices/d": return savingDevice?.promise ?? json({});
     case "/shell/remote/devices/d/approve": return json({ error: "refused" }, 409);
-    case "/shell/remote/code": return json({ scope: JSON.parse(body),
-      code: "demo", links: [{ way: "relay", link: "fixture", qr: "/shell/icon.svg" }] });
+    case "/shell/remote/code": {
+      const scope = JSON.parse(body);
+      return json({ scope, root: scope.all ? "ab1290ef".repeat(8) : undefined,
+        code: "demo", links: [{ way: "relay", link: "fixture", qr: "/shell/icon.svg" }] });
+    }
+    case "/shell/remote/assistants": return json({ id: "fallback", url: "https://example.invalid/legacy" });
     case "/shell/connectors": return json({ apps: apps.map((a) => ({ ...a, own: [], uses: [], services: [], reaches: [] })), connectors: [
       { app: "_you", id: "demo", enabled: true, kind: "mcp", revision: 4, tools: [], headers: [], grant: "code", ...discovery },
     ] });
@@ -163,10 +167,12 @@ async function device() {
   const pairing = body("/shell/remote/code");
   check(pairing.installations.a === "first" && !pairing.installations.b && !pairing.edit, "stale pairing target");
   check(query("#device-dialog").textContent.includes("A (a)"), "selected apps absent at pairing");
+  check(!query("#device-dialog").textContent.includes(w("codeRoot")), "no certificate to install");
   query("#device-dialog .primary").click();
   await showDeviceCode({ all: true, apps: [] });
   const code = query("#device-dialog").textContent;
   check([w("scopeAll"), w("deviceRelay"), w("deviceNoEdit")].every((s) => code.includes(s)), "incomplete QR scope");
+  check(code.includes(w("codeRoot")) && code.includes("AB12 90EF ".repeat(8).trim()), "missing certificate fingerprint");
   query("#device-dialog .primary").click();
   push(state(["b"], 3, false));
   await until(() => query("#remote-menu .asking"), "no quick approval");
@@ -182,6 +188,28 @@ async function device() {
   push(state(["b"], 4, false));
   await until(() => query("#remote-menu .asking input").dataset.device === "d:4", "no device refresh");
   check(query("#remote-error").textContent.includes("refused"), "device refresh cleared the failed decision");
+}
+
+async function chatSignIn() {
+  const path = "/shell/remote/assistants/connect";
+  const label = query("#remote-ai .ai-add input");
+  label.value = "Chat";
+  label.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true }));
+  check(!body(path), "unfinished label opened sign-in");
+  label.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+  check(body(path)?.label === "Chat" && !body("/shell/remote/assistants"), "Enter opened a legacy address");
+  const state = { direct: true, joined: true, on: true, ai: true };
+  const connecting = { url: "https://example.invalid/mcp", code: "123 456", until: new Date(Date.now() + 300000).toISOString() };
+  push({ ...state, connecting });
+  await until(() => query("#remote-ai .ai-code"), "missing sign-in code");
+  check(query("#remote-ai .ai-url").textContent === connecting.url && !query("#remote-ai .ai-add"), "unexpected sign-in address");
+  query("#remote-ai [data-connecting] button:last-child").click();
+  check(requests.some(r => r.path === path && r.method === "DELETE"), "did not close sign-in");
+  push({ ...state, connecting: { ...connecting, until: new Date(0).toISOString() } });
+  await until(() => query("#remote-ai .ai-add") && !query("#remote-ai .ai-code"), "expired sign-in still open");
+  query("#remote-ai .ai-by-address button").click();
+  check(body("/shell/remote/assistants"), "legacy address unavailable");
+  await until(() => query("#remote-ai .ai-url")?.textContent === "https://example.invalid/legacy", "legacy address missing");
 }
 
 async function connector() {
@@ -526,6 +554,7 @@ async function exercise() {
     check(query("#messages").textContent.includes("current") && !requests.some((r) => r.path.startsWith("/shell/turns")),
       "restored another profile's conversation");
     await device();
+    await chatSignIn();
     await connector();
     await catalogue();
     await approvals();

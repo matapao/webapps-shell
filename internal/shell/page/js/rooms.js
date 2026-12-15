@@ -26,11 +26,14 @@ var __rest = (this && this.__rest) || function (s, e) {
         }
     return t;
 };
-var _Rooms_instances, _Rooms_url, _Rooms_WS, _Rooms_source, _Rooms_ws, _Rooms_pending, _Rooms_handlers, _Rooms_rejoin, _Rooms_ended, _Rooms_reconnect, _Rooms_tries, _Rooms_emit, _Rooms_heard, _Rooms_closed, _Rooms_lost, _Rooms_send, _Rooms_ask, _Rooms_clearRoom;
+var _Rooms_instances, _Rooms_url, _Rooms_WS, _Rooms_source, _Rooms_ws, _Rooms_pending, _Rooms_handlers, _Rooms_rejoin, _Rooms_ended, _Rooms_reconnect, _Rooms_tries, _Rooms_opened, _Rooms_active, _Rooms_joining, _Rooms_out, _Rooms_queued, _Rooms_in, _Rooms_emit, _Rooms_resetWrites, _Rooms_encrypt, _Rooms_flush, _Rooms_heard, _Rooms_dispatch, _Rooms_closed, _Rooms_lost, _Rooms_send, _Rooms_ask, _Rooms_sealFor, _Rooms_publish, _Rooms_clearRoom;
 const PROTOCOL = "webapps.rooms.v1";
 const PATH = "/.webapps/rooms";
 /** Bytes waiting to go, past which a droppable message isn't sent. */
 const BEHIND = 16 << 10;
+// Hold at most one connection's burst while waiting for encryption (indre/group).
+const MAX_WRITES = 2048;
+const MAX_QUEUED = 16 << 20;
 // Validate before narrowing to a byte. Zero broadcasts and 255 selects the leader.
 function address({ to = "all", channel = 0 }) {
     if (to !== "all" && to !== "leader" && (!Number.isInteger(to) || to < 1 || to > 253))
@@ -54,6 +57,74 @@ const replies = {
     "webapps.time": "webapps.time",
     "webapps.qr": "webapps.qrcode",
 };
+// Pages can read several links before their sockets open. The one-use ticket
+// and its room select a key even if the page copies only those two fields.
+const carried = new Map();
+const linkID = (room, ticket) => JSON.stringify([room, ticket]);
+let standIns = {};
+export function useStandIns(s) {
+    standIns = s;
+}
+const subtle = () => { var _a; return (_a = (typeof crypto !== "undefined" ? crypto.subtle : undefined)) !== null && _a !== void 0 ? _a : standIns.subtle; };
+const encode = (text) => typeof TextEncoder !== "undefined" ? new TextEncoder().encode(text) : standIns.encode(text);
+const decode = (bytes) => typeof TextDecoder !== "undefined" ? new TextDecoder().decode(bytes) : standIns.decode(bytes);
+const sealable = () => typeof crypto !== "undefined" &&
+    typeof crypto.getRandomValues === "function" &&
+    !!subtle() &&
+    (typeof TextEncoder !== "undefined" || !!standIns.encode) &&
+    (typeof TextDecoder !== "undefined" || !!standIns.decode) &&
+    typeof location !== "undefined" &&
+    location.protocol === "https:";
+const toB64 = (b) => {
+    var _a;
+    let t = "";
+    for (let i = 0; i < b.length; i++)
+        t += String.fromCharCode((_a = b[i]) !== null && _a !== void 0 ? _a : 0);
+    return btoa(t).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+const fromB64 = (t) => {
+    const s = atob(t.replace(/-/g, "+").replace(/_/g, "/"));
+    const b = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++)
+        b[i] = s.charCodeAt(i);
+    return b;
+};
+const isSealed = (v) => typeof v === "object" && v !== null && typeof v.sealed === "string";
+async function roomSeal(room, text) {
+    if (!sealable())
+        throw new RoomsError("unsupported", "This page can't seal a room.");
+    if (!room || !/^[A-Za-z0-9_-]{43}$/.test(text))
+        throw new RoomsError("invalid", "Invalid sealed room link.");
+    // The algorithm as an object: Chrome before 41 takes no bare name.
+    const key = await subtle().importKey("raw", fromB64(text), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    return { room, text, key };
+}
+async function decrypt(seal, bytes) {
+    return new Uint8Array(await subtle().decrypt({ name: "AES-GCM", iv: bytes.subarray(0, 12), additionalData: encode(seal.room) }, seal.key, bytes.subarray(12)));
+}
+// Undefined cannot be a JSON payload. Drop unauthenticated data, including a
+// member's saved state, without losing the room's other members or its leader.
+async function unseal(seal, value) {
+    if (!isSealed(value))
+        return;
+    try {
+        return JSON.parse(decode(await decrypt(seal, fromB64(value.sealed))));
+    }
+    catch (_a) {
+        return;
+    }
+}
+async function readStates(seal, members) {
+    for (const m of members) {
+        if (m.state === undefined)
+            continue;
+        const state = await unseal(seal, m.state);
+        if (state === undefined)
+            delete m.state;
+        else
+            m.state = state;
+    }
+}
 let seq = 0;
 const nextID = () => `${Date.now().toString(36)}-${(++seq).toString(36)}`;
 /** The rooms of this page's app, on one socket. */
@@ -70,6 +141,12 @@ export class Rooms {
         _Rooms_ended.set(this, false);
         _Rooms_reconnect.set(this, 0);
         _Rooms_tries.set(this, 0);
+        _Rooms_opened.set(this, new Map()); // the opener can issue tickets before joining
+        _Rooms_active.set(this, null);
+        _Rooms_joining.set(this, false);
+        _Rooms_out.set(this, []);
+        _Rooms_queued.set(this, 0);
+        _Rooms_in.set(this, Promise.resolve()); // what is heard while sealed, in order
         /** This page's place, once joined. */
         this.you = null;
         this.room = "";
@@ -118,22 +195,77 @@ export class Rooms {
             };
         });
     }
+    /** Whether this room's messages are sealed on this page. */
+    get sealed() {
+        return __classPrivateFieldGet(this, _Rooms_active, "f") !== null;
+    }
     /** Opens a room; join it (with its owner) to be in it. */
-    open(o = {}) {
-        return __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.open", o);
+    async open(o = {}) {
+        const { sealed } = o, rest = __rest(o, ["sealed"]);
+        if (sealed && (o.code || !sealable()))
+            throw new RoomsError("unsupported", o.code ? "A room with a typed code can't be sealed." : "This page can't seal a room.");
+        const opened = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.open", rest);
+        const seal = sealed ? await roomSeal(opened.room, toB64(crypto.getRandomValues(new Uint8Array(32)))) : null;
+        if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
+            throw new RoomsError("closed", "the room closed");
+        if (seal)
+            __classPrivateFieldGet(this, _Rooms_opened, "f").set(opened.room, seal);
+        else
+            __classPrivateFieldGet(this, _Rooms_opened, "f").delete(opened.room);
+        if (!this.room && !__classPrivateFieldGet(this, _Rooms_joining, "f"))
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_resetWrites).call(this, seal);
+        return seal ? Object.assign(Object.assign({}, opened), { key: seal.text }) : opened;
+    }
+    /** This room's key while it is sealed on this page ("" if not): for a link of the app's own, in its fragment. */
+    get key() {
+        var _a;
+        var _b;
+        return (_b = (_a = __classPrivateFieldGet(this, _Rooms_active, "f")) === null || _a === void 0 ? void 0 : _a.text) !== null && _b !== void 0 ? _b : "";
     }
     /** Joins a room: one a socket. */
     async join(o) {
-        const w = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.join", o);
-        if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
-            throw new RoomsError("closed", "the room closed");
-        this.you = w.you;
-        this.room = w.room;
-        this.leader = w.leader;
-        this.members = w.members;
-        // Coming back is as this member, whatever it first joined with.
-        __classPrivateFieldSet(this, _Rooms_rejoin, { room: w.room, resume: w.resume }, "f");
-        return w;
+        var _a;
+        if (__classPrivateFieldGet(this, _Rooms_joining, "f"))
+            throw new RoomsError("unavailable", "a join is in progress");
+        const { key } = o, ask = __rest(o, ["key"]); // the key stays here
+        const link = o.room && o.ticket ? linkID(o.room, o.ticket) : "";
+        const text = key !== null && key !== void 0 ? key : carried.get(link);
+        const ws = __classPrivateFieldGet(this, _Rooms_ws, "f");
+        __classPrivateFieldSet(this, _Rooms_joining, true, "f");
+        try {
+            const room = (_a = o.room) !== null && _a !== void 0 ? _a : "";
+            const seal = text === undefined ? __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_sealFor).call(this, room) : await roomSeal(room, text);
+            if (seal && o.code)
+                throw new RoomsError("unsupported", "A room with a typed code can't be sealed.");
+            if (__classPrivateFieldGet(this, _Rooms_ended, "f") || ws !== __classPrivateFieldGet(this, _Rooms_ws, "f"))
+                throw new RoomsError("closed", "the room closed");
+            const w = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.join", ask);
+            if (__classPrivateFieldGet(this, _Rooms_ended, "f") || ws !== __classPrivateFieldGet(this, _Rooms_ws, "f"))
+                throw new RoomsError("closed", "the room closed");
+            if (seal && w.room !== seal.room) {
+                this.end();
+                throw new RoomsError("invalid", "the sealed room does not match the link");
+            }
+            carried.delete(link);
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_resetWrites).call(this, seal);
+            __classPrivateFieldGet(this, _Rooms_opened, "f").delete(w.room);
+            this.room = w.room;
+            // Coming back is as this member, whatever it first joined with.
+            __classPrivateFieldSet(this, _Rooms_rejoin, { room: w.room, resume: w.resume }, "f");
+            if (seal) {
+                __classPrivateFieldSet(this, _Rooms_in, readStates(seal, [w.you, ...w.members]), "f");
+                await __classPrivateFieldGet(this, _Rooms_in, "f");
+                if (seal !== __classPrivateFieldGet(this, _Rooms_active, "f") || ws !== __classPrivateFieldGet(this, _Rooms_ws, "f"))
+                    throw new RoomsError("closed", "the room closed");
+            }
+            this.you = w.you;
+            this.leader = w.leader;
+            this.members = w.members;
+            return w;
+        }
+        finally {
+            __classPrivateFieldSet(this, _Rooms_joining, false, "f");
+        }
     }
     /** A message to everyone else, the leader or one member, as JSON. */
     send(data, o = {}) {
@@ -143,7 +275,7 @@ export class Rooms {
             ext.to = String(to);
         if (channel)
             ext.channel = channel;
-        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_send).call(this, "webapps.room.send", data, ext);
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_publish).call(this, "webapps.room.send", data, ext);
     }
     /**
      * Bytes to everyone else, the leader or one member, as they are. Droppable
@@ -153,38 +285,61 @@ export class Rooms {
     sendBytes(bytes, o = {}) {
         const { to, channel } = address(o);
         const ws = __classPrivateFieldGet(this, _Rooms_ws, "f");
-        if (!ws || ws.readyState !== WebSocket.OPEN)
+        if (__classPrivateFieldGet(this, _Rooms_joining, "f") || !ws || ws.readyState !== WebSocket.OPEN)
             return false;
-        if (o.droppable && ws.bufferedAmount > BEHIND)
+        if (o.droppable && this.buffered > BEHIND)
             return false;
-        const frame = new Uint8Array(bytes.length + 3);
-        frame[0] = channel;
-        frame[1] = to === "leader" ? 255 : to === "all" ? 0 : to;
-        frame[2] = o.droppable ? 1 : 0;
-        frame.set(bytes, 3);
-        ws.send(frame);
+        const head = [channel, to === "leader" ? 255 : to === "all" ? 0 : to, o.droppable ? 1 : 0];
+        const frameOf = (body) => {
+            const frame = new Uint8Array(body.length + 3);
+            frame.set(head);
+            frame.set(body, 3);
+            return frame;
+        };
+        if (__classPrivateFieldGet(this, _Rooms_active, "f"))
+            return __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_encrypt).call(this, __classPrivateFieldGet(this, _Rooms_active, "f"), bytes, data => ws.send(frameOf(data)), true);
+        ws.send(frameOf(bytes));
         return true;
     }
-    /** The bytes this socket has yet to send. */
+    /** Bytes waiting on the socket, including payloads still being encrypted. */
     get buffered() {
         var _a;
         var _b;
-        return (_b = (_a = __classPrivateFieldGet(this, _Rooms_ws, "f")) === null || _a === void 0 ? void 0 : _a.bufferedAmount) !== null && _b !== void 0 ? _b : 0;
+        return ((_b = (_a = __classPrivateFieldGet(this, _Rooms_ws, "f")) === null || _a === void 0 ? void 0 : _a.bufferedAmount) !== null && _b !== void 0 ? _b : 0) + __classPrivateFieldGet(this, _Rooms_queued, "f");
     }
     /** This member's state: everyone hears it, and members() shows it. */
     state(data) {
-        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_send).call(this, "webapps.room.state", data);
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_publish).call(this, "webapps.room.state", data);
     }
     /** A link that joins the room once, as the role given: the opener's or the leader's to make. */
     async link(o = {}) {
+        var _a;
         const { page } = o, rest = __rest(o, ["page"]);
-        const l = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.link", rest);
+        const room = o.owner ? (_a = o.room) !== null && _a !== void 0 ? _a : "" : this.room;
+        const seal = __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_sealFor).call(this, room);
         const base = new URL(page !== null && page !== void 0 ? page : location.pathname + location.search, location.href);
-        base.hash = `webapps.room=${encodeURIComponent(l.room)}&webapps.ticket=${encodeURIComponent(l.ticket)}`;
+        if (seal && base.origin !== location.origin)
+            throw new RoomsError("invalid", "A sealed link must open this app's own page.");
+        const l = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.link", rest);
+        if (l.room !== room || seal !== __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_sealFor).call(this, room))
+            throw new RoomsError("invalid", "the room changed while making this link");
+        base.hash =
+            `webapps.room=${encodeURIComponent(l.room)}&webapps.ticket=${encodeURIComponent(l.ticket)}` +
+                (seal ? `&webapps.key=${seal.text}` : "");
         return Object.assign(Object.assign({}, l), { url: base.href });
     }
     /** A QR code of a link of this app's own, as a PNG data URL. */
     async qr(text) {
+        // QR rendering is a server call. A sealed link must be drawn on the page.
+        const url = new URL(text, location.href);
+        const keyed = [url.hash, url.search].some(part => {
+            var _a;
+            const fields = new URLSearchParams(part.slice(1));
+            return fields.has("webapps.key") || fields.has("join.key") || /^[A-Za-z0-9_-]{43}$/.test((_a = fields.get("key")) !== null && _a !== void 0 ? _a : "");
+        });
+        const includesKey = (key) => key !== "" && text.indexOf(key) !== -1;
+        if (keyed || includesKey(this.key) || Array.from(__classPrivateFieldGet(this, _Rooms_opened, "f").values()).some(s => includesKey(s.text)))
+            throw new RoomsError("unsupported", "Draw a sealed link's QR code on the page.");
         const d = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.qr", { text });
         return d.qr;
     }
@@ -206,8 +361,10 @@ export class Rooms {
     }
     /** Ends a room: its opener's. */
     async close(room, owner) {
+        var _a;
         await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.close", { room, owner });
-        if (this.room === room)
+        __classPrivateFieldGet(this, _Rooms_opened, "f").delete(room);
+        if (this.room === room || ((_a = __classPrivateFieldGet(this, _Rooms_active, "f")) === null || _a === void 0 ? void 0 : _a.room) === room)
             __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_clearRoom).call(this);
     }
     /** Leaves the room this page is in. */
@@ -222,11 +379,12 @@ export class Rooms {
             return;
         __classPrivateFieldSet(this, _Rooms_ended, true, "f");
         clearTimeout(__classPrivateFieldGet(this, _Rooms_reconnect, "f"));
+        __classPrivateFieldGet(this, _Rooms_opened, "f").clear();
         __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_clearRoom).call(this);
         (_a = __classPrivateFieldGet(this, _Rooms_ws, "f")) === null || _a === void 0 ? void 0 : _a.close(1000);
     }
 }
-_Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakMap(), _Rooms_ws = new WeakMap(), _Rooms_pending = new WeakMap(), _Rooms_handlers = new WeakMap(), _Rooms_rejoin = new WeakMap(), _Rooms_ended = new WeakMap(), _Rooms_reconnect = new WeakMap(), _Rooms_tries = new WeakMap(), _Rooms_instances = new WeakSet(), _Rooms_emit = function _Rooms_emit(type, e) {
+_Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakMap(), _Rooms_ws = new WeakMap(), _Rooms_pending = new WeakMap(), _Rooms_handlers = new WeakMap(), _Rooms_rejoin = new WeakMap(), _Rooms_ended = new WeakMap(), _Rooms_reconnect = new WeakMap(), _Rooms_tries = new WeakMap(), _Rooms_opened = new WeakMap(), _Rooms_active = new WeakMap(), _Rooms_joining = new WeakMap(), _Rooms_out = new WeakMap(), _Rooms_queued = new WeakMap(), _Rooms_in = new WeakMap(), _Rooms_instances = new WeakSet(), _Rooms_emit = function _Rooms_emit(type, e) {
     var _a;
     for (const fn of (_a = __classPrivateFieldGet(this, _Rooms_handlers, "f").get(type)) !== null && _a !== void 0 ? _a : []) {
         try {
@@ -237,26 +395,73 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakM
             setTimeout(() => { throw err; }, 0);
         }
     }
+}, _Rooms_resetWrites = function _Rooms_resetWrites(seal = __classPrivateFieldGet(this, _Rooms_active, "f")) {
+    __classPrivateFieldSet(this, _Rooms_active, seal, "f");
+    __classPrivateFieldGet(this, _Rooms_out, "f").length = 0;
+    __classPrivateFieldSet(this, _Rooms_queued, 0, "f");
+}, _Rooms_encrypt = function _Rooms_encrypt(seal, plain, send, binary = false) {
+    const ws = __classPrivateFieldGet(this, _Rooms_ws, "f");
+    if (!ws || ws.readyState !== WebSocket.OPEN)
+        throw new RoomsError("disconnected", "not connected");
+    const sealed = plain.length + 12 + 16; // IV and authentication tag
+    const size = binary ? 3 + sealed : Math.ceil(sealed * 4 / 3);
+    if (__classPrivateFieldGet(this, _Rooms_out, "f").length >= MAX_WRITES || __classPrivateFieldGet(this, _Rooms_queued, "f") + size > MAX_QUEUED)
+        return false;
+    __classPrivateFieldSet(this, _Rooms_queued, __classPrivateFieldGet(this, _Rooms_queued, "f") + size, "f");
+    __classPrivateFieldGet(this, _Rooms_out, "f").push({ size, plain: new Uint8Array(plain), send });
+    if (__classPrivateFieldGet(this, _Rooms_out, "f").length === 1)
+        void __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_flush).call(this, ws, seal);
+    return true;
+}, _Rooms_flush = async function _Rooms_flush(ws, seal) {
+    while (__classPrivateFieldGet(this, _Rooms_out, "f").length) {
+        const write = __classPrivateFieldGet(this, _Rooms_out, "f")[0];
+        try {
+            const iv = crypto.getRandomValues(new Uint8Array(12));
+            const ct = new Uint8Array(await subtle().encrypt({ name: "AES-GCM", iv, additionalData: encode(seal.room) }, seal.key, write.plain));
+            if (write !== __classPrivateFieldGet(this, _Rooms_out, "f")[0])
+                return;
+            const out = new Uint8Array(12 + ct.length);
+            out.set(iv);
+            out.set(ct, 12);
+            if (ws.readyState === WebSocket.OPEN)
+                write.send(out);
+        }
+        catch (_a) {
+            // Skip this write. Never send the plaintext or stall later writes.
+        }
+        if (write !== __classPrivateFieldGet(this, _Rooms_out, "f")[0])
+            return;
+        __classPrivateFieldGet(this, _Rooms_out, "f").shift();
+        __classPrivateFieldSet(this, _Rooms_queued, __classPrivateFieldGet(this, _Rooms_queued, "f") - write.size, "f");
+    }
 }, _Rooms_heard = function _Rooms_heard(raw) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r;
+    var _a, _b, _c, _d, _e, _f;
     if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
         return;
+    const seal = __classPrivateFieldGet(this, _Rooms_active, "f");
     if (raw instanceof ArrayBuffer) {
+        if (__classPrivateFieldGet(this, _Rooms_joining, "f") && !this.room)
+            return;
         const b = new Uint8Array(raw);
-        if (b.length >= 3)
-            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "bytes", {
-                channel: (_a = b[0]) !== null && _a !== void 0 ? _a : 0,
-                from: (_b = b[1]) !== null && _b !== void 0 ? _b : 0,
-                droppable: (((_c = b[2]) !== null && _c !== void 0 ? _c : 0) & 1) === 1,
-                bytes: b.subarray(3),
-            });
+        if (b.length < 3)
+            return;
+        const head = { channel: (_a = b[0]) !== null && _a !== void 0 ? _a : 0, from: (_b = b[1]) !== null && _b !== void 0 ? _b : 0, droppable: (((_c = b[2]) !== null && _c !== void 0 ? _c : 0) & 1) === 1 };
+        if (!seal) {
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "bytes", Object.assign(Object.assign({}, head), { bytes: b.subarray(3) }));
+            return;
+        }
+        __classPrivateFieldSet(this, _Rooms_in, __classPrivateFieldGet(this, _Rooms_in, "f").then(async () => {
+            const bytes = await decrypt(seal, b.subarray(3));
+            if (seal === __classPrivateFieldGet(this, _Rooms_active, "f"))
+                __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "bytes", Object.assign(Object.assign({}, head), { bytes }));
+        }).catch(() => undefined), "f");
         return;
     }
     let e;
     try {
         e = JSON.parse(String(raw));
     }
-    catch (_s) {
+    catch (_g) {
         return;
     }
     const waiting = e.inreplyto === undefined ? undefined : __classPrivateFieldGet(this, _Rooms_pending, "f").get(e.inreplyto);
@@ -272,27 +477,50 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakM
         }
         return;
     }
-    const d = ((_g = e.data) !== null && _g !== void 0 ? _g : {});
+    if (__classPrivateFieldGet(this, _Rooms_joining, "f") && !this.room)
+        return;
+    if (seal) {
+        __classPrivateFieldSet(this, _Rooms_in, __classPrivateFieldGet(this, _Rooms_in, "f").then(() => __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_dispatch).call(this, e, seal)).catch(() => undefined), "f");
+        return;
+    }
+    void __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_dispatch).call(this, e, null);
+}, _Rooms_dispatch = async function _Rooms_dispatch(e, seal) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m;
+    if (seal) {
+        if (e.type === "webapps.room.message" || e.type === "webapps.room.state") {
+            const data = await unseal(seal, e.data);
+            if (data === undefined)
+                return;
+            e.data = data;
+        }
+        else if (e.type === "webapps.room.members") {
+            const d = ((_a = e.data) !== null && _a !== void 0 ? _a : {});
+            await readStates(seal, (_b = d.members) !== null && _b !== void 0 ? _b : []);
+        }
+        if (seal !== __classPrivateFieldGet(this, _Rooms_active, "f"))
+            return;
+    }
+    const d = ((_c = e.data) !== null && _c !== void 0 ? _c : {});
     switch (e.type) {
         case "webapps.room.message":
             __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "message", {
-                from: (_h = e.from) !== null && _h !== void 0 ? _h : 0,
-                to: (_j = e.to) !== null && _j !== void 0 ? _j : "all",
-                channel: (_k = e.channel) !== null && _k !== void 0 ? _k : 0,
+                from: (_d = e.from) !== null && _d !== void 0 ? _d : 0,
+                to: (_e = e.to) !== null && _e !== void 0 ? _e : "all",
+                channel: (_f = e.channel) !== null && _f !== void 0 ? _f : 0,
                 data: e.data,
                 type: e.type,
                 id: e.id,
             });
             break;
         case "webapps.room.members":
-            this.members = (_l = d["members"]) !== null && _l !== void 0 ? _l : [];
-            this.leader = Number((_m = d["leader"]) !== null && _m !== void 0 ? _m : 0);
+            this.members = (_g = d["members"]) !== null && _g !== void 0 ? _g : [];
+            this.leader = Number((_h = d["leader"]) !== null && _h !== void 0 ? _h : 0);
             if (this.you)
-                this.you = (_o = this.members.find((m) => { var _a; return m.n === ((_a = this.you) === null || _a === void 0 ? void 0 : _a.n); })) !== null && _o !== void 0 ? _o : this.you;
+                this.you = (_j = this.members.find((m) => { var _a; return m.n === ((_a = this.you) === null || _a === void 0 ? void 0 : _a.n); })) !== null && _j !== void 0 ? _j : this.you;
             __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "members", { members: this.members, leader: this.leader });
             break;
         case "webapps.room.leader":
-            this.leader = Number((_p = d["leader"]) !== null && _p !== void 0 ? _p : 0);
+            this.leader = Number((_k = d["leader"]) !== null && _k !== void 0 ? _k : 0);
             __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "leader", { leader: this.leader });
             break;
         case "webapps.room.state": {
@@ -301,11 +529,11 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakM
                 member.state = e.data;
             if (this.you && this.you.n === e.from)
                 this.you.state = e.data;
-            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "state", { from: (_q = e.from) !== null && _q !== void 0 ? _q : 0, data: e.data });
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "state", { from: (_l = e.from) !== null && _l !== void 0 ? _l : 0, data: e.data });
             break;
         }
         case "webapps.room.closed":
-            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_closed).call(this, String((_r = d["reason"]) !== null && _r !== void 0 ? _r : ""));
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_closed).call(this, String((_m = d["reason"]) !== null && _m !== void 0 ? _m : ""));
             break;
     }
 }, _Rooms_closed = function _Rooms_closed(reason) {
@@ -316,6 +544,7 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakM
 }, _Rooms_lost = function _Rooms_lost(code, reason) {
     var _a, _b;
     __classPrivateFieldSet(this, _Rooms_ws, null, "f");
+    __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_resetWrites).call(this);
     for (const p of __classPrivateFieldGet(this, _Rooms_pending, "f").values())
         p.reject(new RoomsError("disconnected", reason || "the connection went"));
     __classPrivateFieldGet(this, _Rooms_pending, "f").clear();
@@ -361,17 +590,37 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakM
             reject(err);
         }
     });
+}, _Rooms_sealFor = function _Rooms_sealFor(room) {
+    var _a;
+    var _b;
+    return ((_a = __classPrivateFieldGet(this, _Rooms_active, "f")) === null || _a === void 0 ? void 0 : _a.room) === room ? __classPrivateFieldGet(this, _Rooms_active, "f") : (_b = __classPrivateFieldGet(this, _Rooms_opened, "f").get(room)) !== null && _b !== void 0 ? _b : null;
+}, _Rooms_publish = function _Rooms_publish(type, data, ext = {}) {
+    if (__classPrivateFieldGet(this, _Rooms_joining, "f"))
+        throw new RoomsError("unavailable", "a join is in progress");
+    if (!__classPrivateFieldGet(this, _Rooms_active, "f")) {
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_send).call(this, type, data, ext);
+        return;
+    }
+    if (!__classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_encrypt).call(this, __classPrivateFieldGet(this, _Rooms_active, "f"), encode(JSON.stringify(data)), bytes => __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_send).call(this, type, { sealed: toB64(bytes) }, ext)))
+        throw new RoomsError("unavailable", "too many messages waiting for encryption");
 }, _Rooms_clearRoom = function _Rooms_clearRoom() {
+    __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_resetWrites).call(this, null);
     __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
     this.you = null;
     this.room = "";
     this.members = [];
     this.leader = 0;
 };
-/** Connects this page to its app's rooms: by the page's WebSocket, or WS. */
+/** Whether this page can seal a room: a secure page (https) with Web Crypto, or the old phones' stand-ins. */
+export function canSeal() {
+    return sealable();
+}
+/** Connect to this app's rooms with the same transport security as the page. */
 export async function connect(o = {}) {
-    const url = new URL(PATH, location.href);
-    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    if (location.protocol !== "http:" && location.protocol !== "https:")
+        throw new RoomsError("unsupported", "rooms need an HTTP or HTTPS page");
+    const url = new URL(PATH, location.origin);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const r = new Rooms(url.href, o.WebSocket);
     await r.start();
     return r;
@@ -383,8 +632,12 @@ export function joinFromLocation() {
     const ticket = h.get("webapps.ticket");
     if (!room || !ticket)
         return null;
+    const key = h.get("webapps.key");
+    if (key !== null)
+        carried.set(linkID(room, ticket), key);
     h.delete("webapps.room");
     h.delete("webapps.ticket");
+    h.delete("webapps.key");
     const rest = h.toString();
     history.replaceState(history.state, "", location.pathname + location.search + (rest ? `#${rest}` : ""));
     return { room, ticket };

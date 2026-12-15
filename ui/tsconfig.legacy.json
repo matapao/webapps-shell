@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.rooms.json",
+  "compilerOptions": { "allowImportingTsExtensions": true, "noEmit": true },
+  "include": ["rooms-legacy.ts"],
+  "exclude": []
+}

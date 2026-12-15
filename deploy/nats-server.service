@@ -1,0 +1,34 @@
+[Unit]
+Description=WebApps NATS hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=webapps-nats
+Group=webapps-nats
+UMask=0077
+StateDirectory=webapps-nats
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/nats-server --config /etc/webapps/nats/nats.conf
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

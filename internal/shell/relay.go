@@ -1,7 +1,7 @@
 package shell
 
 // The relay: another device's browser reaches an app of this shell from
-// anywhere, through a public gateway and the hub's subjects (internal/tunnel),
+// anywhere, through a public gateway and the hub's subjects (indre/capsule),
 // once `remote join` ran. The devices' home, and each app as a device first
 // opens it, gets a random name under the gateway's zone, which says nothing of the app, the shell or the person: the
 // gateway ends the device's TLS with the zone's certificate and passes what
@@ -17,6 +17,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,7 +27,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/matapao/webapps-shell/internal/tunnel"
+	tunnel "github.com/matapao/indre/capsule"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 	"golang.org/x/crypto/acme/autocert"
@@ -207,8 +208,43 @@ func (rm *remote) checkHub() error {
 // a join to another zone or as another host is none.
 func (rm *remote) ours(n string) bool {
 	conf, _ := rm.confNow()
-	host, ok := tunnel.HostOf(n, conf.Zone)
+	parse := tunnel.HostOf
+	if conf.Own {
+		parse = tunnel.SealedHostOf
+	}
+	host, ok := parse(n, conf.Zone)
 	return ok && host == conf.Host
+}
+
+// connectorOurs says whether n is this shell's connector name as its
+// settings name it now: under connectorZone, for this host. One made under
+// another zone (as the own-root variant once made under its sealed zone,
+// which no public certificate covers) is none, and the next AI chat added
+// makes a new one.
+// On the control channel, it is also the name of the key kept for it.
+func (rm *remote) connectorOurs(n string) bool {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	return rm.connectorOursLocked(n)
+}
+
+// connectorOursLocked is connectorOurs, with mu held (and so the settings,
+// which change only with it too).
+func (rm *remote) connectorOursLocked(n string) bool {
+	host, ok := tunnel.HostOf(n, rm.conf.connectorZone())
+	if !ok || host != rm.conf.Host || n != strings.ToLower(n) {
+		return false
+	}
+	if rm.conf.Control {
+		if rm.connPin == nil || rm.connPin.name != n {
+			ck, err := loadConnectorKey(rm.dir, rm.conf.Host, rm.conf.connectorZone())
+			if err != nil || ck.name != n {
+				return false
+			}
+			rm.connPin = ck
+		}
+	}
+	return true
 }
 
 // confNow is the hub's settings as joined, and whether the shell is: for
@@ -223,7 +259,11 @@ func (rm *remote) confNow() (RemoteConf, bool) {
 // none and there is a zone.
 func (rm *remote) nameLocked(key string) {
 	if rm.names[key] == "" && rm.conf.Zone != "" {
-		rm.names[key] = tunnel.NewName(rm.conf.Host, rm.conf.Zone)
+		if rm.conf.Own {
+			rm.names[key] = tunnel.NewSealedName(rm.conf.Host, rm.conf.Zone)
+		} else {
+			rm.names[key] = tunnel.NewName(rm.conf.Host, rm.conf.Zone)
+		}
 	}
 }
 
@@ -309,6 +349,15 @@ func (rm *remote) connect(ctx context.Context) error {
 		nc.Close()
 		return err
 	}
+	var cl net.Listener
+	var ctl *http.Server
+	if conf.Control {
+		if cl, err = rm.listenControl(conf, func(host string) (net.Listener, error) { return tunnel.ListenControl(nc, host) }); err != nil {
+			_ = ln.Close()
+			nc.Close()
+			return err
+		}
+	}
 	tc := rm.tls
 	if tc == nil {
 		// Let's Encrypt, whose check comes through the tunnel too, for the public
@@ -326,6 +375,32 @@ func (rm *remote) connect(ctx context.Context) error {
 		tc = m.TLSConfig()
 		tc.MinVersion = tls.VersionTLS12
 	}
+	if conf.Own && conf.Zone != "" {
+		own, err := loadOwnRoot(filepath.Join(rm.dir, "root"), conf.Host, conf.Zone)
+		if err != nil {
+			if cl != nil {
+				_ = cl.Close()
+			}
+			_ = ln.Close()
+			nc.Close()
+			return fmt.Errorf("the shell's own root: %w", err)
+		}
+		rm.mu.Lock()
+		rm.own = own
+		rm.mu.Unlock()
+		tc = tc.Clone()
+		public := tc.GetCertificate
+		tc.GetCertificate = func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			name := strings.ToLower(h.ServerName)
+			if rm.ours(name) {
+				return own.cert(name)
+			}
+			if public == nil {
+				return nil, errors.New("no certificate for " + name)
+			}
+			return public(h)
+		}
+	}
 	// A connection idle for 2 minutes goes: a gateway that went away says nothing.
 	// What the gateway ended TLS for comes as it came, HTTP/1.1 or HTTP/2.
 	// Nothing of a connection is logged, its errors neither.
@@ -334,6 +409,9 @@ func (rm *remote) connect(ctx context.Context) error {
 	protocols.SetHTTP2(true)
 	protocols.SetUnencryptedHTTP2(true)
 	relayCtx, stop := context.WithCancel(ctx)
+	if cl != nil {
+		ctl = rm.controlServer(relayCtx)
+	}
 	hs := rm.deviceServer(relayCtx, rm.relayHandler(rm.next))
 	hs.Protocols = protocols
 	stopped := make(chan struct{})
@@ -369,9 +447,20 @@ func (rm *remote) connect(ctx context.Context) error {
 			}
 		})
 	}
+	if ctl != nil {
+		serving.Go(func() {
+			if err := ctl.Serve(cl); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				slog.Warn("control channel", "err", err)
+			}
+		})
+	}
 	go func() {
 		<-relayCtx.Done()
 		_ = hs.Close()
+		if ctl != nil {
+			_ = ctl.Close()
+			_ = cl.Close()
+		}
 		_ = ln.Close()
 		_ = plain.Close()
 		_ = sealed.Close()
@@ -383,7 +472,7 @@ func (rm *remote) connect(ctx context.Context) error {
 		nc.Close()
 		close(stopped)
 	}()
-	slog.Info("relay: at the hub")
+	slog.Info("relay: at the hub", "control", ctl != nil)
 	return nil
 }
 
@@ -468,7 +557,7 @@ func (rm *remote) relayHandler(next http.Handler) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		if app, home, ok := rm.publicFor(name); ok && sealed {
+		if app, home, ok := rm.publicFor(name); ok {
 			if host, _, _ := strings.Cut(r.Host, ":"); !strings.EqualFold(host, name) {
 				http.Error(w, "misdirected", http.StatusMisdirectedRequest)
 				return
@@ -476,12 +565,19 @@ func (rm *remote) relayHandler(next http.Handler) http.Handler {
 			rm.public(w, r, next, name, app, home)
 			return
 		}
-		if sealed {
-			http.NotFound(w, r) // a random name's TLS ends at the gateway, never here
+		conf, _ := rm.confNow()
+		if rm.isConnector(name) {
+			if sealed || conf.Control {
+				http.NotFound(w, r) // on the control channel alone
+				return
+			}
+			rm.serveAssistant(w, r, name)
 			return
 		}
-		if rm.isConnector(name) {
-			rm.serveAssistant(w, r, name)
+		// A stream name supplied by the gateway is not proof of device TLS.
+		// The shell must terminate TLS itself for every sealed device name.
+		if sealed != conf.Own {
+			http.NotFound(w, r)
 			return
 		}
 		key := rm.keyFor(name)

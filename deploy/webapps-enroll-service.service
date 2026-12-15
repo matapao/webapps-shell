@@ -1,0 +1,36 @@
+[Unit]
+Description=WebApps enrollment
+After=network-online.target nats-server.service
+Wants=network-online.target nats-server.service
+
+[Service]
+User=webapps-enroll
+Group=webapps-enroll
+UMask=0077
+EnvironmentFile=/etc/webapps/enroll-service/settings
+ExecStart=/usr/local/bin/webapps-shell enroll-service \
+    -hub tls://127.0.0.1:4222 -ca /etc/webapps/enroll-service/hub-ca.pem \
+    -creds /etc/webapps/enroll-service/enroll-service.creds \
+    -signer /etc/webapps/enroll-service/signer.seed -account ${ACCOUNT}
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -81,6 +81,8 @@ type shell struct {
 	remote            *remote // nil until `remote join`
 	rooms             *rooms.Manager
 	resources         resources.Registry
+	wires             wireAccess
+	binding           chan struct{}
 
 	storage *storage
 
@@ -182,6 +184,11 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 	s.rooms = rooms.New(qrImage)
 	context.AfterFunc(ctx, s.rooms.Close)
 	context.AfterFunc(ctx, s.resources.Close)
+	s.binding = make(chan struct{}, 64)
+	if err := s.wires.load(s); err != nil {
+		slog.Warn("wire imports disabled", "err", err)
+	}
+	context.AfterFunc(ctx, s.wires.Close)
 	srv.SetCallers(s.caller)
 	if s.remote, err = openRemote(s); err != nil {
 		slog.Warn("remote devices are off", "err", err) // the shell serves on without them
@@ -635,7 +642,11 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET "+roomsPath, s.roomsSocket)
+	mux.HandleFunc("GET "+wiresPath, s.wireSocket)
+	mux.HandleFunc("GET "+wiresModule, pageModule("wires.js"))
+	mux.HandleFunc("GET "+resourcesModule, pageModule("resources.js"))
 	mux.HandleFunc("GET "+roomsModule, pageModule("rooms.js"))
+	mux.HandleFunc("GET "+roomsLegacy, pageModule("rooms.legacy.js"))
 	s.makingRoutes(mux)
 	s.storageRoutes(mux)
 	s.catalogueRoutes(mux)

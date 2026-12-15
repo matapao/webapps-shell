@@ -243,19 +243,24 @@ func TestMCPAuthorization(t *testing.T) {
 	s, mux, _, _ := localMux(t)
 	for _, method := range []string{"", "tools/call"} {
 		for _, tc := range []struct {
-			peer, auth, origin string
-			code               int
+			peer, auth string
+			origins    []string
+			code       int
 		}{
-			{"127.0.0.1:1234", "", "", 401},
-			{"127.0.0.1:1234", "Bearer absent", "", 401},
-			{"192.0.2.1:1234", "Bearer absent", "", 403},
-			{"127.0.0.1:1234", "Bearer absent", "http://app.localhost", 403},
+			{"127.0.0.1:1234", "", nil, 401},
+			{"127.0.0.1:1234", "Bearer absent", nil, 401},
+			{"192.0.2.1:1234", "Bearer absent", nil, 403},
+			{"127.0.0.1:1234", "Bearer absent", []string{"http://app.localhost"}, 403},
+			{"127.0.0.1:1234", "Bearer absent", []string{""}, 403},
+			{"127.0.0.1:1234", "Bearer absent", []string{"", "http://app.localhost"}, 403},
 		} {
 			r := httptest.NewRequestWithContext(t.Context(), "POST", "/mcp", nil)
 			r.RemoteAddr = tc.peer
 			r.Header.Set("Mcp-Method", method)
 			r.Header.Set("Authorization", tc.auth)
-			r.Header.Set("Origin", tc.origin)
+			for _, o := range tc.origins {
+				r.Header.Add("Origin", o)
+			}
 			w := httptest.NewRecorder()
 			mux.ServeHTTP(w, r)
 			if w.Code != tc.code {

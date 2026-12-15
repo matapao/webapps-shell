@@ -1,0 +1,14 @@
+; Documentation addresses only. Split the records by zone and replace both addresses.
+hub.infra.example.   IN A    192.0.2.10
+hub.infra.example.   IN AAAA 2001:db8::10
+*.d.infra.example.   IN A    192.0.2.10
+*.d.infra.example.   IN AAAA 2001:db8::10
+pair.infra.example.  IN A    192.0.2.10
+pair.infra.example.  IN AAAA 2001:db8::10
+*.c.infra.example.   IN A    192.0.2.20
+*.c.infra.example.   IN AAAA 2001:db8::20
+
+apps.example.        IN A    192.0.2.10
+apps.example.        IN AAAA 2001:db8::10
+*.apps.example.      IN A    192.0.2.10
+*.apps.example.      IN AAAA 2001:db8::10

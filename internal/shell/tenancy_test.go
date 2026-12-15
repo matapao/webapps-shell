@@ -350,6 +350,16 @@ func TestLocalSeatAndCredentialFiles(t *testing.T) {
 	if _, _, err := readRegistry(a.s.registry.file); err == nil {
 		t.Fatal("followed another profile's connector registry")
 	}
+	if err := writeAtomic(b.s.wires.file, []byte("[]")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b.s.wires.file, a.s.wires.file); err != nil {
+		t.Fatal(err)
+	}
+	var imported wireAccess
+	if err := imported.load(a.s); err == nil {
+		t.Fatal("followed another profile's wire approvals")
+	}
 	if err := os.Symlink("mcp-tokens", filepath.Join(a.data, "token")); err != nil {
 		t.Fatal(err)
 	}

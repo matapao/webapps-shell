@@ -35,7 +35,6 @@ import (
 
 	"github.com/matapao/webapps-shell/internal/graph"
 	"github.com/matapao/webapps-shell/internal/textutil"
-	"github.com/matapao/webapps-shell/internal/tunnel"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -56,6 +55,13 @@ type Assistant struct {
 	Manage    []string  `json:"manage,omitempty"` // the apps whose files and versions it may read and change
 	Create    bool      `json:"create,omitempty"` // it may make new apps
 	Version   uint64    `json:"version"`
+	// ClientID: a chat signed in by OAuth (authserver.go), by its client, with
+	// no key in its address: Refresh is its refresh token's hash, Rotated the
+	// one before it, used again only by someone who isn't the chat.
+	ClientID     string    `json:"clientId,omitempty"`
+	Refresh      string    `json:"refresh,omitempty"`
+	Rotated      string    `json:"rotated,omitempty"`
+	RefreshUntil time.Time `json:"refreshUntil,omitzero"`
 }
 
 type assistantKey struct{}
@@ -98,7 +104,8 @@ func (rm *remote) assistantOf(r *http.Request) *Assistant {
 	return &cp
 }
 
-// serveAssistant is the connector's name: a chat's MCP, by its key, and nothing else.
+// serveAssistant is the connector's name: a chat's MCP, by its key or by its
+// OAuth token (authserver.go), and that OAuth's own addresses; nothing else.
 func (rm *remote) serveAssistant(w http.ResponseWriter, r *http.Request, name string) {
 	h := w.Header()
 	h.Set("Strict-Transport-Security", "max-age=31536000")
@@ -110,24 +117,41 @@ func (rm *remote) serveAssistant(w http.ResponseWriter, r *http.Request, name st
 		http.Error(w, "misdirected", http.StatusMisdirectedRequest)
 		return
 	}
+	// Streamable HTTP requires a 403 for an invalid Origin even before
+	// authentication. The OAuth discovery and sign-in routes are separate.
+	if (r.URL.Path == oauthResource || strings.HasPrefix(r.URL.Path, assistantPath)) && !originMatchesOrAbsent(r, issuerOf(name)) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	if rm.serveOAuth(w, r, name) {
+		return
+	}
 	a := rm.assistantOf(r)
 	if a == nil {
 		http.NotFound(w, r) // the same for no key, a wrong one and one removed
 		return
 	}
-	rm.sawAssistant(a.ID, r.UserAgent())
+	if !rm.dispatchChat(w, r, a.ID) {
+		http.NotFound(w, r)
+	}
+}
+
+// Both public-client OAuth and the original address must resolve the same
+// chat-specific server. A removal during authentication grants no session.
+func (rm *remote) dispatchChat(w http.ResponseWriter, r *http.Request, id string) bool {
+	rm.sawAssistant(id, r.UserAgent())
 	rm.mu.Lock()
-	handler := rm.aiMCP[a.ID]
-	if handler == nil && rm.assistants[a.ID] != nil {
+	handler := rm.aiMCP[id]
+	if handler == nil && rm.assistants[id] != nil {
 		handler = rm.assistantsMCP()
-		rm.aiMCP[a.ID] = handler
+		rm.aiMCP[id] = handler
 	}
 	rm.mu.Unlock()
 	if handler == nil {
-		http.NotFound(w, r)
-		return
+		return false
 	}
-	handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), assistantKey{}, a.ID)))
+	handler.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), assistantKey{}, id)))
+	return true
 }
 
 // assistantsMCP serves each chat its own MCP server: the stateless revision
@@ -202,7 +226,7 @@ func (rm *remote) assistantsViewLocked() []Assistant {
 	out := []Assistant{}
 	for _, a := range rm.assistants {
 		cp := *a
-		cp.Hash = ""
+		cp.Hash, cp.Refresh, cp.Rotated = "", "", ""
 		cp.Manage = slices.Clone(a.Manage)
 		out = append(out, cp)
 	}
@@ -233,12 +257,17 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 		id, secret := randID()[:16], randID()+randID()
 		sum := sha256.Sum256([]byte(secret))
 		rm.mu.Lock()
-		if rm.conn == "" {
-			rm.conn = tunnel.NewName(rm.conf.Host, rm.conf.Zone) // the connector's random name, made once
+		var err error
+		if rm.conn == "" || !rm.connectorOursLocked(rm.conn) {
+			if rm.conn, err = rm.newConnectorLocked(); err != nil { // the connector's random name, made once
+				rm.mu.Unlock()
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
 		}
 		conn := rm.conn
 		rm.assistants[id] = &Assistant{ID: id, Version: 1, Label: label, Hash: hex.EncodeToString(sum[:]), Added: time.Now()}
-		err := rm.saveLocked()
+		err = rm.saveLocked()
 		if err != nil {
 			delete(rm.assistants, id)
 		}
@@ -257,11 +286,7 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 			if rm.assistants[id] == nil {
 				return 404, errors.New("no such AI chat")
 			}
-			delete(rm.assistants, id)
-			delete(rm.aiServers, id)
-			delete(rm.aiMCP, id)
-			if err := rm.saveLocked(); err != nil {
-				rm.revokedLocked()
+			if err := rm.removeChatLocked(id); err != nil {
 				return 500, err
 			}
 			return 204, nil

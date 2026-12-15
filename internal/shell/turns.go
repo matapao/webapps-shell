@@ -411,16 +411,15 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		t.mu.Unlock()
 		t.cancel()
 	}
-	dir := ""
+	var dir string
 	var err error
 	switch {
 	case spec.Make != "":
 		dir = appDir(ts.s.data, spec.Make)
 	case spec.Folder == "none":
-		tmp, terr := os.MkdirTemp("", "webapps-shell-turn-")
-		dir, err = tmp, terr
+		dir, err = os.MkdirTemp("", "webapps-shell-turn-")
 		if err == nil {
-			defer func() { _ = os.RemoveAll(tmp) }()
+			defer func() { _ = os.RemoveAll(dir) }()
 		}
 	default:
 		dir, err = ts.s.folder(spec.App, spec.Folder, true)
@@ -799,7 +798,7 @@ func (ts *turns) Routes(mux *http.ServeMux) {
 		w.WriteHeader(204)
 	}))
 	mux.HandleFunc("/mcp/turn/{key}", func(w http.ResponseWriter, r *http.Request) {
-		if !gates.LocalOnly(w, r) {
+		if !gates.LocalMCP(w, r) {
 			return
 		}
 		ts.mu.Lock()

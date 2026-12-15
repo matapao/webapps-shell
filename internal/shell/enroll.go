@@ -20,7 +20,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/matapao/webapps-shell/internal/tunnel"
+	tunnel "github.com/matapao/indre/capsule"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
@@ -37,6 +37,15 @@ type EnrollConf struct {
 	Zone  string `json:"zone"`
 	Creds string `json:"creds"`
 	CA    string `json:"ca,omitempty"`
+	// Own: the zone's names are sealed, each ending its TLS at the shell with
+	// a root of the shell's own; Pair: the gateway's pairing page.
+	Own  bool   `json:"own,omitempty"`
+	Pair string `json:"pair,omitempty"`
+	// ConnZone: where the AI chats' connector is named, when not the
+	// default (RemoteConf.connectorZone).
+	ConnZone string `json:"connZone,omitempty"`
+	// Control: the connector on the hub's control channel (RemoteConf.Control).
+	Control bool `json:"control,omitempty"`
 }
 
 // ReadEnroll reads an EnrollConf from its file.
@@ -139,7 +148,7 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 	if ec.CA != "" {
 		ca = []byte(ec.CA)
 	}
-	conf, err := joinWith(rm.s.data, RemoteConf{Hub: ec.Hub, Zone: ec.Zone}, creds, ca)
+	conf, err := joinWith(rm.s.data, RemoteConf{Hub: ec.Hub, Zone: ec.Zone, Own: ec.Own, Pair: ec.Pair, ConnZone: ec.ConnZone, Control: ec.Control}, creds, ca)
 	if err != nil {
 		return err
 	}
@@ -169,8 +178,9 @@ func newHost() string {
 func hostClaims(key, host string) *jwt.UserClaims {
 	uc := jwt.NewUserClaims(key)
 	uc.Name = host
-	uc.Sub.Allow.Add("tunnel."+host+".open", "tunnel."+host+".*.up")
-	uc.Pub.Allow.Add("tunnel." + host + ".*.down")
+	open, up, down := tunnel.ControlSubjects(host)
+	uc.Sub.Allow.Add("tunnel."+host+".open", "tunnel."+host+".*.up", open, up)
+	uc.Pub.Allow.Add("tunnel."+host+".*.down", down)
 	uc.Resp = &jwt.ResponsePermission{MaxMsgs: 1} // its answer to each open
 	return uc
 }

@@ -162,11 +162,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 		sessions.ServeHTTP(w, r)
 	}))
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
-		if !LocalOnly(w, r) {
-			return
-		}
-		if r.Header.Get("Origin") != "" {
-			http.Error(w, "not a page endpoint", http.StatusForbidden)
+		if !LocalMCP(w, r) {
 			return
 		}
 		serve.ServeHTTP(w, r)

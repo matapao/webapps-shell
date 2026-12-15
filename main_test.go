@@ -24,7 +24,7 @@ func TestFlagOrder(t *testing.T) {
 }
 
 func TestGatewayRejectsIncompleteZone(t *testing.T) {
-	for _, extra := range [][]string{{"-key", "key"}, {"-cert", "cert"}, {"-zone", "example.org", "-key", "key"}, {"-zone", "example.org", "-cert", "cert"}, {"extra"}} {
+	for _, extra := range [][]string{{"-zone", "example.org"}, {"-cert", "cert", "-key", "key"}, {"-key", "key"}, {"-cert", "cert"}, {"-zone", "example.org", "-key", "key"}, {"-zone", "example.org", "-cert", "cert"}, {"extra"}} {
 		args := append([]string{"-hub", "invalid", "-creds", "missing", "-route", "name=host"}, extra...)
 		if err := gateway(args); err == nil || !strings.Contains(err.Error(), "usage:") {
 			t.Errorf("accepted %v: %v", extra, err)

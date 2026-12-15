@@ -16,20 +16,23 @@ import (
 const (
 	roomsPath   = "/.webapps/rooms"    // a page's socket
 	roomsModule = "/.webapps/rooms.js" // its client, which the page imports
+	// The same client as a classic script, for browsers too old to import
+	// rooms.js (iOS 9 and 10, Chrome before 61): a phone kept as a controller.
+	roomsLegacy = "/.webapps/rooms.legacy.js"
 )
 
 // pageOriginKey is the origin a page that reached the shell through the
 // gateway has: its links are of it.
 type pageOriginKey struct{}
 
-// roomsSocket takes an app's page's socket: from its own origin alone.
+// roomsSocket takes the app from its current host, never from a join event.
 func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
 	app, _ := s.origin(r)
 	if app == "" {
 		http.NotFound(w, r)
 		return
 	}
-	if !strings.EqualFold(r.Header.Get("Origin"), "http://"+r.Host) {
+	if !originMatchesOrAbsent(r, "http://"+r.Host) {
 		http.Error(w, "the app's own page alone", http.StatusForbidden)
 		return
 	}
@@ -37,9 +40,12 @@ func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
 		refuseChanged(w, r)
 		return
 	}
-	page, _ := r.Context().Value(pageOriginKey{}).(string)
-	if page == "" {
-		page = "http://" + strings.ToLower(r.Host)
+	var page string
+	if r.Header.Get("Origin") != "" {
+		page, _ = r.Context().Value(pageOriginKey{}).(string)
+		if page == "" {
+			page = "http://" + strings.ToLower(r.Host)
+		}
 	}
 	s.rooms.ServeCurrent(w, r, app, page, func() bool {
 		a, ok := s.hostApp(r.Host)

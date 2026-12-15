@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"html"
 	"io"
 	"math/big"
@@ -27,11 +26,9 @@ import (
 	"testing"
 	"time"
 
+	tunnel "github.com/matapao/indre/capsule"
 	"github.com/matapao/webapps-shell/internal/graph"
-	"github.com/matapao/webapps-shell/internal/tunnel"
 	"github.com/nats-io/jwt/v2"
-	"github.com/nats-io/nats-server/v2/server"
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 )
 
@@ -74,7 +71,9 @@ func TestDeviceAppDispatch(t *testing.T) {
 	} {
 		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, wy.origin+test.path, nil)
 		r.Header.Set("Cookie", deviceCookie+"=phone.fixture")
-		r.Header.Set("Origin", test.origin)
+		if test.origin != "" {
+			r.Header.Set("Origin", test.origin)
+		}
 		if test.token != "" {
 			r.Header.Set("Authorization", "Bearer "+rm.deviceToken("phone", test.token, false))
 		}
@@ -220,10 +219,34 @@ func TestDeviceAppGrantChangesDuringRead(t *testing.T) {
 // and a device's browser that reaches the gateway by any name.
 type remoteEnv struct {
 	*shellEnv
-	device *http.Client
+	device   *http.Client
+	homeHost string
+	// control: a chat's client of the control edge, which serves the
+	// connector alone (newRemoteControl), trusting public roots alone.
+	control *http.Client
+	// dataEdge opens a data edge with conf on the hub, as its NATS user, and
+	// is a device's client of it.
+	dataEdge func(conf tunnel.GatewayConf) *http.Client
 }
 
+// controlZone is the control edge's, for the connector (newRemoteControl).
+const controlZone = "c." + zone
+
 func newRemote(t *testing.T) *remoteEnv {
+	t.Helper()
+	return newRemoteOn(t, newOperatorHub(t), "h1testhost", RemoteConf{})
+}
+
+// newRemoteControl is newRemote with the connector on the control channel: a
+// control edge of its own in front of it, its NATS user allowed control
+// streams alone, the data edge's user data streams alone, as the hub would
+// have them; the shell enrolled with control streams; no connector name yet.
+func newRemoteControl(t *testing.T) *remoteEnv {
+	t.Helper()
+	return newRemoteOn(t, newOperatorHub(t), "h1testhost", RemoteConf{Control: true})
+}
+
+func newRemoteOn(t *testing.T, h *operatorHub, host string, rc RemoteConf) *remoteEnv {
 	t.Helper()
 	e := newShell(t)
 	installAnother(t, e, `{"id":"other","name":"Other"}`)
@@ -231,57 +254,29 @@ func newRemote(t *testing.T) *remoteEnv {
 		t.Fatal(err)
 	}
 
-	// The hub, its TLS from a CA of its own, which the shell and the gateway
-	// pin.
-	dir := t.TempDir()
-	hubKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	hubTmpl := &x509.Certificate{SerialNumber: big.NewInt(9), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, IsCA: true,
-		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		NotBefore:   time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	hubDer, _ := x509.CreateCertificate(rand.Reader, hubTmpl, hubTmpl, &hubKey.PublicKey, hubKey)
-	caFile := filepath.Join(dir, "hub-ca.pem")
-	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hubDer}), 0o600)
-	ns, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, TLS: true,
-		TLSConfig: &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{hubDer}, PrivateKey: hubKey}}, MinVersion: tls.VersionTLS12}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go ns.Start()
-	if !ns.ReadyForConnections(5 * time.Second) {
-		t.Fatal("nats server not ready")
-	}
-	t.Cleanup(ns.Shutdown)
-
-	// The shell's credentials: a user named as the host (the test server
-	// checks none, as the hub checks them).
-	akp, _ := nkeys.CreateAccount()
-	ukp, _ := nkeys.CreateUser()
-	upub, _ := ukp.PublicKey()
-	uc := jwt.NewUserClaims(upub)
-	uc.Name = "h1testhost"
-	ujwt, err := uc.Encode(akp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seed, _ := ukp.Seed()
-	creds, _ := jwt.FormatUserConfig(ujwt, seed)
-	credsFile := filepath.Join(dir, "host.creds")
-	_ = os.WriteFile(credsFile, creds, 0o600)
-
 	// A certificate for the name, and a device that trusts it.
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), DNSNames: []string{"*." + zone, homeName, pubName},
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7), DNSNames: []string{"*." + zone, homeName, pubName, "*." + controlZone},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	leaf, _ := x509.ParseCertificate(der)
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
 
-	hubURL := strings.Replace(ns.ClientURL(), "nats://", "tls://", 1)
-	conf, err := RemoteJoin(e.data, RemoteConf{Hub: hubURL, Zone: zone, Home: homeName, Public: map[string]string{pubName: "other"}}, credsFile, caFile)
-	if err != nil || conf.Host != "h1testhost" {
-		t.Fatalf("join: %v %+v", err, conf)
+	rc.Hub, rc.Home = h.url, homeName
+	if rc.Public == nil {
+		rc.Public = map[string]string{pubName: "other"}
+	}
+	rc.Zone = zone
+	if rc.Own {
+		rc.Zone, rc.Pair = "d."+zone, "pair."+zone
+	}
+	if rc.Control {
+		rc.ConnZone = strings.ToUpper(controlZone) // enrollments may spell DNS names in mixed case
+	}
+	conf, err := RemoteJoin(e.data, rc, h.hostCreds(t, host), h.caFile)
+	if err != nil || conf.Host != host {
+		t.Fatalf("join: %v", err)
 	}
 	if e.s.remote, err = openRemote(e.s); err != nil {
 		t.Fatal(err)
@@ -289,7 +284,15 @@ func newRemote(t *testing.T) *remoteEnv {
 	// Names as the shell makes them, known here: the devices' home's, as the
 	// first code is made, demo's, as a device first opens it, and the
 	// connector's, as the first AI chat is added.
-	e.s.remote.names["demo"], e.s.remote.names[deviceHome], e.s.remote.conn = remoteName, deviceName, aiName
+	if rc.Own {
+		e.s.remote.nameLocked(deviceHome)
+	} else {
+		e.s.remote.names["demo"], e.s.remote.names[deviceHome] = remoteName, deviceName
+	}
+	if !rc.Control {
+		e.s.remote.conn = aiName
+	}
+	homeHost := e.s.remote.names[deviceHome]
 	cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 	e.s.remote.tls = &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -298,19 +301,41 @@ func newRemote(t *testing.T) *remoteEnv {
 		t.Fatal(err)
 	}
 
-	gw, err := nats.Connect(hubURL, nats.CustomInboxPrefix("_INBOX.gateway"), nats.RootCAs(caFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(gw.Close)
+	gw := h.connect(t, "gateway")
 	pub, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		_ = tunnel.Gateway(ctx, pub, gw, tunnel.GatewayConf{Routes: map[string]string{homeName: "h1testhost", pubName: "h1testhost"},
-			Zone: zone, Cert: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert, nil }})
-	}()
+	data := tunnel.GatewayConf{Routes: map[string]string{homeName: host, pubName: host},
+		Zone: rc.Zone, Pair: rc.Pair, Cert: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert, nil }}
+	if rc.Own {
+		delete(data.Routes, pubName)
+		data.Edge = map[string]string{pubName: host}
+		data.ConnZone = zone
+	}
+	go func() { _ = tunnel.Gateway(ctx, pub, gw, data) }()
+
+	var chat *http.Client
+	if rc.Control {
+		cgw := h.connect(t, "control-gateway")
+		edge, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			_ = tunnel.Gateway(ctx, edge, cgw, tunnel.GatewayConf{Control: true, ConnZone: controlZone,
+				Cert: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert, nil }})
+		}()
+		chat = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}, Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, ForceAttemptHTTP2: true,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", edge.Addr().String())
+			},
+		}}
+		t.Cleanup(chat.CloseIdleConnections)
+	}
 
 	jar, _ := cookiejar.New(nil)
 	device := &http.Client{Jar: jar, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -322,7 +347,24 @@ func newRemote(t *testing.T) *remoteEnv {
 		},
 	}}
 	t.Cleanup(device.CloseIdleConnections)
-	return &remoteEnv{shellEnv: e, device: device}
+	dataEdge := func(conf tunnel.GatewayConf) *http.Client {
+		nc := h.connect(t, "gateway")
+		l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conf.Cert = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert, nil }
+		go func() { _ = tunnel.Gateway(ctx, l, nc, conf) }()
+		c := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr().String())
+			},
+		}}
+		t.Cleanup(c.CloseIdleConnections)
+		return c
+	}
+	return &remoteEnv{shellEnv: e, homeHost: homeHost, device: device, control: chat, dataEdge: dataEdge}
 }
 
 // at is what the device gets at https://name+path, with the Host and other
@@ -358,7 +400,7 @@ func (r *remoteEnv) get(method, path, body string, header map[string]string) (in
 // home is what the device gets at its home.
 func (r *remoteEnv) home(method, path, body string, header map[string]string) (int, string, http.Header) {
 	r.t.Helper()
-	return r.at(deviceName, method, path, body, header)
+	return r.at(r.homeHost, method, path, body, header)
 }
 
 // code is a one-time code for a device that reaches demo, and its link.
@@ -379,7 +421,7 @@ func (r *remoteEnv) code() (code, link string) {
 func (r *remoteEnv) pair(code string) int {
 	r.t.Helper()
 	st, _, _ := r.home("POST", pairPath, url.Values{"code": {code}, "name": {"Tablet"}}.Encode(),
-		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + deviceName})
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://" + r.homeHost})
 	return st
 }
 
@@ -426,7 +468,7 @@ func (r *remoteEnv) seatApps() []string {
 	}
 	ids := []string{}
 	for _, a := range got.Apps {
-		if a.URL != "https://"+deviceName+openPath+a.ID {
+		if a.URL != "https://"+r.homeHost+openPath+a.ID {
 			r.t.Fatalf("%s opens at %s", a.ID, a.URL)
 		}
 		ids = append(ids, a.ID)
@@ -434,13 +476,15 @@ func (r *remoteEnv) seatApps() []string {
 	return ids
 }
 
-// approve approves the one device there is.
+// approve approves the one waiting device.
 func (r *remoteEnv) approve() string {
 	r.t.Helper()
 	r.s.remote.mu.Lock()
 	var id string
-	for k := range r.s.remote.devices {
-		id = k
+	for k, d := range r.s.remote.devices {
+		if !d.Approved {
+			id = k
+		}
 	}
 	r.s.remote.mu.Unlock()
 	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"revision":1,"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 204 {
@@ -628,8 +672,15 @@ func TestRemoteDevice(t *testing.T) {
 			}
 		}
 	}
-	if st, _, _ := r.get("PUT", "/shell/apps/demo/state", `{}`, map[string]string{"Origin": "https://evil.example", "Authorization": token["Authorization"]}); st != 403 {
-		t.Fatalf("another site's page through the device: %d", st)
+	for _, bad := range []string{"https://evil.example", ""} {
+		if st, _, _ := r.get("PUT", "/shell/apps/demo/state", `{}`, map[string]string{"Origin": bad, "Authorization": token["Authorization"]}); st != 403 {
+			t.Fatalf("device app Origin %q: %d", bad, st)
+		}
+		seat := r.seat()
+		seat["Origin"] = bad
+		if st, _, _ := r.home("GET", "/shell/apps", "", seat); st != 403 {
+			t.Fatalf("device home Origin %q: %d", bad, st)
+		}
 	}
 	if st, _, _ := r.get("GET", "/apps/demo/", "", map[string]string{"Host": "other.example.test"}); st != 421 {
 		t.Fatalf("another name over the same TLS: %d", st)
@@ -701,10 +752,12 @@ func TestRemoteCodes(t *testing.T) {
 	if r.pair(first) != 403 {
 		t.Fatal("a code after a newer one")
 	}
-	st, _, _ := r.home("POST", pairPath, url.Values{"code": {code}, "name": {"Tablet"}}.Encode(),
-		map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example"})
-	if st != 403 {
-		t.Fatalf("a code from another site's page: %d", st)
+	for _, bad := range []string{"https://evil.example", ""} {
+		st, _, _ := r.home("POST", pairPath, url.Values{"code": {code}, "name": {"Tablet"}}.Encode(),
+			map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": bad})
+		if st != 403 {
+			t.Fatalf("pairing Origin %q: %d", bad, st)
+		}
 	}
 	for range 20 {
 		if st := r.pair("AAAAAAAA"); st != 403 {

@@ -229,26 +229,33 @@ func (p installation) publish(data, tmp string, app AppInfo, m appMeta, mode ins
 	id := app.ID
 	files := []string{tmp}
 	var retire func() error
+	var old *appState
+	var oldHost string
 	switch mode {
 	case installReset:
+		retire = p.retireLegacy
+		if p.live != nil {
+			nodes := p.live.appNodes(id)
+			oldHost = p.live.browserHost(id, m)
+			old = p.live.state(id)
+			old.mu.Lock()
+			defer old.mu.Unlock()
+			retire = func() error {
+				if err := p.live.retire(id, nodes); err != nil {
+					return err
+				}
+				return p.live.wires.retire(oldHost)
+			}
+		}
 		// Move the old app, folders, state and entire repository aside together.
 		files = append(files, "", "", "")
 		m = appMeta{Installation: randID()}
-		retire = p.retireLegacy
 	case installUpdate:
 		if _, err := commitLocked(data, id, "As it was"); err != nil {
 			return err
 		}
 	}
 	m.Source, m.Kind = p.origin, p.kind
-	var old *appState
-	if mode == installReset && p.live != nil {
-		nodes := p.live.appNodes(id)
-		old = p.live.state(id)
-		old.mu.Lock()
-		defer old.mu.Unlock()
-		retire = func() error { return p.live.retire(id, nodes) }
-	}
 	err := publishApp(data, app, p.live, files, func() error {
 		if _, err := commitLocked(data, id, "Installed "+app.Name+" "+app.Version); err != nil {
 			return err
@@ -269,6 +276,7 @@ func (p installation) publish(data, tmp string, app AppInfo, m appMeta, mode ins
 		return sealAsMade(data, app)
 	}, retire)
 	if err == nil && old != nil {
+		p.live.wires.Forget(oldHost)
 		p.live.clearInstallation(id, old)
 	}
 	return err

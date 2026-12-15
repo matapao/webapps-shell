@@ -23,6 +23,8 @@ import (
 	"github.com/cloudevents/sdk-go/v2/event"
 	"github.com/coder/websocket"
 
+	"github.com/matapao/indre/group"
+	"github.com/matapao/indre/port"
 	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
@@ -99,7 +101,7 @@ type room struct {
 	listed, open  bool
 	meta          json.RawMessage
 	grace         time.Duration
-	members       map[int]*member
+	members       group.Members[*member]
 	leader        int
 	leaderAway    time.Time
 	tickets       map[string]ticket
@@ -178,8 +180,9 @@ func (m *Manager) disconnectLocked(group *appRooms) {
 	}
 }
 
-// ServeCurrent takes a socket from a page of app, rechecking its installation
-// at admission. origin is the page's origin as the browser sees it.
+// ServeCurrent rechecks the installation at admission. A verified page
+// supplies its origin. An empty origin allows only capability-based joins
+// and member messages in the joined room.
 func (m *Manager) ServeCurrent(w http.ResponseWriter, r *http.Request, app, origin string, current func() bool) {
 	m.mu.Lock()
 	a := m.app(app)
@@ -188,7 +191,7 @@ func (m *Manager) ServeCurrent(w http.ResponseWriter, r *http.Request, app, orig
 		http.Error(w, "room sockets unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	c := &client{m: m, app: app, group: a, origin: origin, out: make(chan frame, queued), done: make(chan struct{}),
+	c := &client{m: m, app: app, group: a, origin: origin, out: make(port.Queue[frame], queued), done: make(chan struct{}),
 		source: "/apps/" + app + "/rooms"}
 	m.clients[c] = struct{}{}
 	a.clients++
@@ -302,7 +305,7 @@ func (c *client) command(e event.Event, dst any) bool {
 func (c *client) handle(e event.Event) {
 	m := c.m
 	// Rendering a QR code does not need the manager lock.
-	if e.Type() == TypeQR {
+	if e.Type() == TypeQR && c.origin != "" {
 		var d struct{ Text string }
 		if !c.command(e, &d) {
 			return
@@ -323,6 +326,14 @@ func (c *client) handle(e event.Event) {
 	defer m.mu.Unlock()
 	if m.closed || m.apps[c.app] != c.group {
 		return
+	}
+	if c.origin == "" && e.Type() != TypeJoin {
+		// A capability admits a member, even a leader, to this room only.
+		member := e.Type() == TypeSend || e.Type() == TypeState || e.Type() == TypeLeave || e.Type() == TypeTime
+		if c.me == nil || !member {
+			c.fail(e, "forbidden", "a room capability permits member messages only")
+			return
+		}
 	}
 	switch e.Type() {
 	case TypeOpen:
@@ -352,7 +363,7 @@ func (c *client) handle(e event.Event) {
 			_ = out.SetData(event.ApplicationJSON, state)
 		}
 		out.SetExtension(extFrom, c.me.n)
-		if !m.fanout(c.room.connectedExcept(0), eventFrame(out), false) {
+		if !m.fanout(c.room.clients(), eventFrame(out), false) {
 			c.fail(e, "limit", "room traffic limit")
 			return
 		}
@@ -535,7 +546,8 @@ func (c *client) joinLocked(e event.Event) {
 			name = t.name
 		}
 		observer = observer || t.observer
-	case d.Code != "", same(d.Invite, r.invite), same(d.Owner, r.owner), r.open:
+	case d.Code != "", same(d.Invite, r.invite):
+	case c.origin != "" && (same(d.Owner, r.owner) || r.open):
 	default:
 		c.fail(e, "forbidden", "an invite, ticket or code is needed")
 		return
@@ -650,7 +662,7 @@ func (c *client) welcomeLocked(e event.Event, r *room, me *member) bool {
 
 // membersLocked tells everyone connected who is in the room now.
 func (m *Manager) membersLocked(r *room) {
-	m.notifyLocked(r.connectedExcept(0), r.snapshot())
+	m.notifyLocked(r.clients(), r.snapshot())
 }
 
 func (r *room) snapshot() event.Event {
@@ -670,34 +682,20 @@ func (m *Manager) notifyLocked(targets []*client, e event.Event) {
 	}
 }
 
-func (r *room) connectedExcept(from int) []*client {
-	out := make([]*client, 0, len(r.members))
-	for _, me := range r.members {
-		if me.n != from && me.c != nil {
-			out = append(out, me.c)
-		}
-	}
-	return out
+func (r *room) clients() []*client {
+	all, _ := r.targets("all", 0) // server events have no sending member
+	return all
 }
 
-// targets leaves the sender out of broadcasts.
+// Collect the recipients before charging shared capacity for the broadcast.
 func (r *room) targets(to string, from int) ([]*client, error) {
-	n := r.leader
-	switch to {
-	case "", "all":
-		return r.connectedExcept(from), nil
-	case "leader":
-	default:
-		var err error
-		n, err = strconv.Atoi(to)
-		if err != nil || n < 1 || n > 253 {
-			return nil, errors.New("to is all, leader or a member's number")
+	var clients []*client
+	err := r.members.Send(to, from, r.leader, func(me *member) {
+		if me.c != nil {
+			clients = append(clients, me.c)
 		}
-	}
-	if me := r.members[n]; me != nil && me.c != nil {
-		return []*client{me.c}, nil
-	}
-	return nil, nil
+	})
+	return clients, err
 }
 
 func (c *client) sendLocked(e event.Event) {
@@ -710,12 +708,7 @@ func (c *client) sendLocked(e event.Event) {
 		c.fail(e, "invalid", err.Error())
 		return
 	}
-	// As it came, but for its type, its source and who sent it.
-	out := e.Clone()
-	out.SetExtension(extReplyTo, nil)
-	out.SetType(TypeMessage)
-	out.SetSource(c.roomSource() + "/members/" + strconv.Itoa(c.me.n))
-	out.SetExtension(extFrom, c.me.n)
+	out := group.Message(e, c.roomSource(), TypeMessage, c.me.n)
 	if !c.m.fanout(to, eventFrame(out), false) {
 		c.fail(e, "limit", "room traffic limit")
 	}
@@ -891,7 +884,7 @@ func (m *Manager) electLocked(r *room) {
 	}
 	if best != r.leader {
 		r.leader, r.leaderAway = best, time.Time{}
-		m.notifyLocked(r.connectedExcept(0), newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeLeader, map[string]int{"leader": best}))
+		m.notifyLocked(r.clients(), newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeLeader, map[string]int{"leader": best}))
 	}
 }
 
@@ -901,7 +894,7 @@ func (m *Manager) endLocked(r *room, reason string) {
 		return
 	}
 	r.closed = true
-	m.notifyLocked(r.connectedExcept(0), newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeClosed, map[string]string{"reason": reason}))
+	m.notifyLocked(r.clients(), newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeClosed, map[string]string{"reason": reason}))
 	for _, me := range r.members {
 		if c := me.c; c != nil {
 			c.room, c.me = nil, nil

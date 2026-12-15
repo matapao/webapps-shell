@@ -1932,6 +1932,15 @@ body.resizing .app-frame {
   user-select: all;
 }
 
+.ai-code {
+  font: 600 1.6rem/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.12em;
+}
+
+.ai-by-address {
+  margin-top: 0.5rem;
+}
+
 .ai-add input {
   min-width: 14ch;
 }

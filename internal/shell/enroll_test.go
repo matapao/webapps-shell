@@ -14,7 +14,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 
-	"github.com/matapao/webapps-shell/internal/tunnel"
+	tunnel "github.com/matapao/indre/capsule"
 )
 
 // A shell never at a hub joins one as its hub switch is turned on: a name of
@@ -88,7 +88,8 @@ func TestEnroll(t *testing.T) {
 		t.Fatalf("joined %v off %v conf %+v", joined, off, conf)
 	}
 
-	// Its credentials: its own key, its name, the streams to it alone.
+	// Its credentials: its own key, its name, the streams to it alone, on the
+	// data channel and the control channel.
 	creds, err := os.ReadFile(filepath.Join(remoteDir(e.data), "host.creds"))
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +103,8 @@ func TestEnroll(t *testing.T) {
 	h := conf.Host
 	if uc.Name != h || uc.Issuer != apub || uc.Subject == upub ||
 		!uc.Sub.Allow.Contains("tunnel."+h+".open") || !uc.Sub.Allow.Contains("tunnel."+h+".*.up") ||
-		!uc.Pub.Allow.Contains("tunnel."+h+".*.down") || len(uc.Pub.Allow) != 1 || len(uc.Sub.Allow) != 2 {
+		!uc.Pub.Allow.Contains("tunnel."+h+".*.down") || len(uc.Pub.Allow) != 2 || len(uc.Sub.Allow) != 4 ||
+		controlAllowed(filepath.Join(remoteDir(e.data), "host.creds"), h) != nil {
 		t.Fatalf("claims: %+v", uc)
 	}
 	kp, err := jwt.ParseDecoratedNKey(creds)

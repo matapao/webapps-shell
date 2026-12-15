@@ -5,7 +5,9 @@ import { qrImage } from "/shell/js/qr.js";
 export async function exerciseSteering(phone, { query, check, until }) {
   const room = "0123456789ab", ticket = "b".repeat(36), key = "A".repeat(43);
   const link = `${location.origin}/?steer#webapps.room=${room}&webapps.ticket=${ticket}&webapps.key=${key}`;
-  const app = { id: "a", name: "A", url: "https://a.example/apps/a/" };
+  const app = { id: "a", name: "Atlas", url: "https://a.example/apps/a/" };
+  const other = { id: "b", name: "Birch", url: "https://b.example/apps/b/" };
+  const all = selector => [...document.querySelectorAll(selector)];
   const home = { id: "", url: "" };
   const leader = { n: 1, name: "", connected: true, observer: false, state: home };
   const observer = { n: 2, name: "", connected: true, observer: true };
@@ -16,7 +18,7 @@ export async function exerciseSteering(phone, { query, check, until }) {
   window.BroadcastChannel = undefined; // This public tab has no peer with a token.
   window.fetch = async (path, { method = "GET" } = {}) => {
     if (method === "GET" && path === "/shell/seat") return new Response(null, { status: 404 });
-    if (method === "GET" && path === "/shell/public") return Response.json({ apps: [app] });
+    if (method === "GET" && path === "/shell/public") return Response.json({ apps: [app, other] });
     unexpected.push(path);
     return new Response(null, { status: 404 });
   };
@@ -52,6 +54,55 @@ export async function exerciseSteering(phone, { query, check, until }) {
     query("#steer-preview").click();
     await until(() => query("#steer-pop:popover-open"), "QR preview did not open");
     check(query("#steer-qr").src === image && query("#steer-stop"), "missing invitation or stop control");
+    query("#steer-pop").hidePopover();
+
+    // Pick in reverse catalogue order. Each choice redraws the tiles and the mode bar.
+    const order = [other, app];
+    const tile = a => query(`#app-grid a[data-app="${a.id}"]`);
+    const open = () => query("#mode-bar button.primary");
+    check(!query("#to-split").hidden && !query("#to-split").disabled, "split picker unavailable");
+    query("#to-split").click();
+    check(open().disabled && order.every(a => tile(a).getAttribute("aria-pressed") === "false"), "preselected an app");
+    tile(other).click();
+    check(open().disabled && tile(other).getAttribute("aria-pressed") === "true", "split allowed one app");
+    tile(app).click();
+    check(!open().disabled, "split refused two apps");
+    open().click();
+    const frames = () => all("#stage .slot .app-frame");
+    await until(() => frames().length === 2, "missing split frames");
+    const original = frames();
+    check(order.every((a, i) => original[i].src === a.url), "lost split selection order");
+    query(".split-handle").click();
+    const dialog = query("dialog.split-tools");
+    const turns = () => all("dialog.split-tools .split-turn");
+    function split(layout, turned) {
+      check(dialog.open && dialog.isConnected, "split tools closed during an edit");
+      const now = frames();
+      check(now.length === 2 && original.every((frame, i) => now[i] === frame), "split replaced an app");
+      const buttons = turns();
+      check(buttons.length === 2 && order.every((a, i) =>
+        (buttons[i].getAttribute("aria-label") || buttons[i].textContent).includes(a.name) &&
+        buttons[i].getAttribute("aria-pressed") === String(i === 1 && turned)), "wrong rotation controls");
+      const [first, second] = now.map(frame => frame.closest(".slot"));
+      check(!first.classList.contains("turned") && second.classList.contains("turned") === turned, "wrong pane turned");
+      if (turned) {
+        const matrix = new DOMMatrixReadOnly(getComputedStyle(second).transform);
+        check(matrix.a === -1 && matrix.d === -1 && Math.abs(matrix.b) < 1e-6 && Math.abs(matrix.c) < 1e-6, "missing half turn");
+      }
+      const [a, b] = [first, second].map(slot => slot.getBoundingClientRect());
+      check(layout === "cols" ? b.left > a.left && b.top === a.top : b.top > a.top && b.left === a.left, "wrong split axis");
+    }
+    split("cols", false);
+    turns()[1].click();
+    split("cols", true);
+    for (const axis of ["rows", "cols"]) {
+      query(".split-axis").click();
+      split(axis, true);
+    }
+    query(".split-close").click();
+    check(!dialog.open, "split tools stayed open");
+    location.hash = "";
+    await until(() => !query("#home").hidden && !frames().length, "did not return to the public home");
   } else {
     await until(() => events.has("state") && joined, "phone did not join");
     check(joined.room === room && joined.ticket === ticket && joined.observer, "wrong room or role");
@@ -66,13 +117,23 @@ export async function exerciseSteering(phone, { query, check, until }) {
       const message = sent.shift();
       check(message.to === "leader" && message.data.id === id && !sent.length, "wrong target or app");
     };
-    await request("#app-grid a", app.id);
+    await request('#app-grid a[data-app="a"]', app.id);
     const url = app.url + "pad/#sealed";
     publish({ id: app.id, url });
     await until(() => query("iframe#steer-controller")?.src === url, "controller did not open");
+    const pads = [{ id: app.id, url }, { id: other.id, url: other.url + "#sealed" }];
+    publish({ pads });
+    const choices = () => all("#steer-choose button");
+    check(choices().length === 2 && choices()[0].textContent === app.name && choices()[1].textContent === other.name &&
+      choices()[0].getAttribute("aria-pressed") === "true", "missing controller choices");
+    choices()[1].click();
+    check(choices()[1].getAttribute("aria-pressed") === "true" && choices()[0].getAttribute("aria-pressed") === "false" &&
+      all("#steer-controller").length === 1 && query("#steer-controller").src === pads[1].url && !sent.length,
+      "switching controllers changed the display or left the wrong controller open");
     await request("#steer-home", "");
     publish(home);
     await until(() => !query("#steer-controller"), "controller remained open at home");
+    check(query("#dock").hidden && !query("#app-grid").hidden && !choices().length, "controller picker remained at home");
   }
   check(!unexpected.length, "unexpected public home request");
 }

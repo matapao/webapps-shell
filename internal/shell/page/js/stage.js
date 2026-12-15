@@ -7,7 +7,6 @@ import { arrange, makeOf, viewOf } from "./layout.js";
 import { w } from "./words.js";
 /** A narrow screen, as a phone's held upright: apps side by side there stack, each the screen's width. */
 const narrow = matchMedia("(max-width: 640px)");
-const shapeOf = (v) => (narrow.matches && v.layout === "cols" ? "rows" : v.layout);
 // Capture the launch mode before an app enters native fullscreen.
 export const standalone = matchMedia("(display-mode: standalone)").matches ||
     navigator.standalone === true;
@@ -64,6 +63,44 @@ export function setupStage(o) {
     let lines = [];
     let view = null;
     let cancelDrag;
+    // The divider belongs to the shell. Turning a slot preserves its frame, origin and live session.
+    const handle = h("button", { type: "button", class: "split-handle", title: w("splitTools"),
+        "aria-label": w("splitTools"), "aria-haspopup": "dialog", hidden: true }, icon(icons.dots));
+    const axis = h("button", { type: "button", class: "split-axis" });
+    const tools = h("dialog", { class: "split-tools", "aria-label": w("splitTools") });
+    stage.append(handle, tools);
+    let manualColumns = false;
+    let dragged = false;
+    handle.onclick = (e) => {
+        if (!view || handle.hidden || (dragged && e.detail > 0))
+            return;
+        const turns = view.panes.map((key) => {
+            const label = w("turnPane", o.app(key)?.name || key);
+            const turn = h("button", { type: "button", class: "split-turn",
+                "aria-pressed": String(slots.get(key)?.classList.contains("turned") ?? false) }, icon(icons.turn), label);
+            turn.onclick = () => {
+                const slot = slots.get(key);
+                if (slot)
+                    turn.setAttribute("aria-pressed", String(slot.classList.toggle("turned")));
+            };
+            return turn;
+        });
+        tools.replaceChildren(axis, ...turns, h("button", { type: "button", onclick: o.home }, icon(icons.grid), w("stageHome")), h("button", { type: "button", class: "split-close", onclick: () => tools.close() }, w("done")));
+        tools.showModal();
+    };
+    tools.onclick = (e) => { if (e.target === tools)
+        tools.close(); };
+    axis.onclick = () => {
+        const line = lines[0];
+        if (!view || !line || handle.hidden)
+            return;
+        const layout = line.dir === "v" ? "rows" : "cols";
+        const share = line.dir === "v" ? line.x : line.y;
+        manualColumns = layout === "cols";
+        view = { ...view, layout, sizes: [share, 100 - share] };
+        place(view.sizes);
+        o.resized(view);
+    };
     function slotFor(key) {
         let slot = slots.get(key);
         if (slot)
@@ -90,7 +127,8 @@ export function setupStage(o) {
     function place(sizes) {
         if (!view)
             return;
-        const got = arrange(shapeOf(view), view.panes.length, sizes);
+        const stack = !manualColumns && narrow.matches && view.layout === "cols";
+        const got = arrange(stack ? "rows" : view.layout, view.panes.length, sizes);
         view.panes.forEach((key, i) => {
             const r = got.rects[i];
             const slot = slots.get(key);
@@ -114,6 +152,18 @@ export function setupStage(o) {
         });
         for (const extra of lineEls.splice(lines.length))
             extra.remove();
+        const divider = lines[0];
+        handle.hidden = !divider || view.panes.length !== 2 || view.panes.some(makeOf);
+        if (divider && !handle.hidden) {
+            const vertical = divider.dir === "v";
+            handle.style.left = vertical ? divider.x + "%" : "50%";
+            handle.style.top = vertical ? "50%" : divider.y + "%";
+            handle.onpointerdown = lineEls[0]?.onpointerdown ?? null;
+            if (axis.dataset["direction"] !== divider.dir) {
+                axis.dataset["direction"] = divider.dir;
+                axis.replaceChildren(icon(vertical ? icons.rows : icons.cols), w(vertical ? "layoutRows" : "layoutCols"));
+            }
+        }
     }
     function lineEl(i, dir) {
         const el = h("div", {
@@ -132,41 +182,46 @@ export function setupStage(o) {
             view = { ...view, sizes: l.move(pct) };
             place(view.sizes);
         };
-        el.addEventListener("pointerdown", (e) => {
+        el.onpointerdown = (e) => {
             if (!e.isPrimary || e.button !== 0)
                 return;
             e.preventDefault();
             cancelDrag?.();
-            el.setPointerCapture(e.pointerId);
+            dragged = false;
+            const grip = e.currentTarget === handle ? handle : el;
+            grip.setPointerCapture(e.pointerId);
             document.body.classList.add("resizing", dir === "v" ? "resizing-v" : "resizing-h");
             const box = stage.getBoundingClientRect();
             const move = (ev) => {
                 if (ev.pointerId !== e.pointerId)
                     return;
+                if (!dragged && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 5)
+                    return;
+                dragged = true;
                 moveTo(dir === "v" ? ((ev.clientX - box.left) * 100) / box.width : ((ev.clientY - box.top) * 100) / box.height);
             };
             const up = (event) => {
                 if (event.pointerId !== e.pointerId)
                     return;
                 cancelDrag?.();
-                if (view)
+                if (dragged && view)
                     o.resized(view);
             };
             cancelDrag = () => {
                 cancelDrag = undefined;
                 document.body.classList.remove("resizing", "resizing-v", "resizing-h");
-                el.removeEventListener("pointermove", move);
-                el.removeEventListener("pointerup", up);
-                el.removeEventListener("pointercancel", up);
-                el.removeEventListener("lostpointercapture", up);
-                if (el.hasPointerCapture(e.pointerId))
-                    el.releasePointerCapture(e.pointerId);
+                grip.removeEventListener("pointermove", move);
+                grip.removeEventListener("pointerup", up);
+                grip.removeEventListener("pointercancel", up);
+                grip.removeEventListener("lostpointercapture", up);
+                if (grip.hasPointerCapture(e.pointerId))
+                    grip.releasePointerCapture(e.pointerId);
             };
-            el.addEventListener("pointermove", move);
-            el.addEventListener("pointerup", up);
-            el.addEventListener("pointercancel", up);
-            el.addEventListener("lostpointercapture", up);
-        });
+            grip.addEventListener("pointermove", move);
+            grip.addEventListener("pointerup", up);
+            grip.addEventListener("pointercancel", up);
+            grip.addEventListener("lostpointercapture", up);
+        };
         el.addEventListener("keydown", (e) => {
             const l = lines[i];
             if (!l || !view)
@@ -191,6 +246,12 @@ export function setupStage(o) {
             cancelDrag?.();
             if (menu && !history.state?.fromHome)
                 history.replaceState({ fromHome: true }, "");
+            if (v.panes.length !== 2 || view?.panes.join() !== v.panes.join()) {
+                manualColumns = false;
+                tools.close();
+                for (const slot of slots.values())
+                    slot.classList.remove("turned");
+            }
             view = v;
             stage.hidden = false;
             for (const [key, slot] of slots) {
@@ -206,6 +267,9 @@ export function setupStage(o) {
         hide() {
             cancelDrag?.();
             menu?.close();
+            tools.close();
+            handle.hidden = true;
+            handle.onpointerdown = null;
             view = null;
             stage.hidden = true;
             for (const slot of slots.values())
@@ -217,6 +281,7 @@ export function setupStage(o) {
         },
         forget(app) {
             menu?.close();
+            tools.close();
             for (const [key, slot] of slots) {
                 if ((makeOf(key) || key) !== app)
                     continue;

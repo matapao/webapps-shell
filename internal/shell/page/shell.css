@@ -3678,7 +3678,7 @@ body.public {
   background: var(--accent);
 }
 
-.stage-nav {
+.stage-nav, .split-tools {
   margin: auto auto auto max(12px, env(safe-area-inset-left));
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -3688,12 +3688,12 @@ body.public {
   box-shadow: var(--shadow-lg);
 }
 
-.stage-nav[open], .stage-nav button {
+.stage-nav[open], .stage-nav button, .split-tools button {
   display: flex;
   align-items: center;
 }
 
-.stage-nav button {
+.stage-nav button, .split-tools button {
   gap: 7px;
   min-height: 44px;
   min-width: 44px;
@@ -3707,7 +3707,8 @@ body.public {
   cursor: pointer;
 }
 
-.stage-nav button:is(:hover, :focus-visible) {
+.stage-nav button:is(:hover, :focus-visible),
+.split-tools button:is(:hover, :focus-visible) {
   background: var(--surface-2);
 }
 
@@ -3718,4 +3719,58 @@ body.public {
   transform: rotate(-45deg);
   border: solid currentColor;
   border-width: 2px 0 0 2px;
+}
+
+
+/* One small grip for two people sharing a screen. Turn only the chosen app. */
+.slot.turned { transform: rotate(180deg); }
+
+.split-handle {
+  position: absolute;
+  z-index: 3;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.split-handle .icon {
+  width: 32px;
+  height: 32px;
+  padding: 4px;
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-lg);
+}
+
+.split-tools {
+  margin: auto;
+  width: min(20rem, 100% - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+}
+
+.split-tools button {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.split-tools button[aria-pressed="true"] {
+  background: var(--surface-2);
+  color: var(--accent);
+}
+
+.split-tools button.split-close {
+  justify-content: center;
+  color: var(--accent);
 }

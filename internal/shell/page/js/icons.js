@@ -7,6 +7,8 @@ export const icons = {
     // A gear.
     settings: svg('<path d="M18.65 9.24L18.88 9.87L21.36 10.39L21.36 13.61L18.88 14.13L18.65 14.76L18.37 15.36L19.76 17.48L17.48 19.76L15.36 18.37L14.76 18.65L14.13 18.88L13.61 21.36L10.39 21.36L9.87 18.88L9.24 18.65L8.64 18.37L6.52 19.76L4.24 17.48L5.63 15.36L5.35 14.76L5.12 14.13L2.64 13.61L2.64 10.39L5.12 9.87L5.35 9.24L5.63 8.64L4.24 6.52L6.52 4.24L8.64 5.63L9.24 5.35L9.87 5.12L10.39 2.64L13.61 2.64L14.13 5.12L14.76 5.35L15.36 5.63L17.48 4.24L19.76 6.52L18.37 8.64z"/><circle cx="12" cy="12" r="3"/>'),
     split: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M12 4.5v15"/>'),
+    dots: svg('<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.5"/>'),
+    turn: svg('<path d="M5 10a7 7 0 1 1 7 9H4m4-4-4 4 4 4"/>'),
     // The layouts of a split, drawn as they lay the panes out.
     cols: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M12 4.5v15"/>'),
     rows: svg('<rect x="3.5" y="4.5" width="17" height="15" rx="1.5"/><path d="M3.5 12h17"/>'),

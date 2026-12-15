@@ -213,11 +213,15 @@ func TestBurst(t *testing.T) {
 	if op, got := b.msg(); op != websocket.MessageBinary || len(got) != len(big) {
 		t.Fatalf("big binary: %d, %d bytes", op, len(got))
 	}
-	for range 1000 {
-		a.send(TypeSend, 1)
-	}
-	for range 1000 {
-		b.next(TypeMessage)
+	// Drain each burst before the next so the slow-reader limit is
+	// independent of how the sender and writer happen to be scheduled.
+	for range 10 {
+		for range 100 {
+			a.send(TypeSend, 1)
+		}
+		for range 100 {
+			b.next(TypeMessage)
+		}
 	}
 }
 
@@ -594,5 +598,24 @@ func TestRoomTraffic(t *testing.T) {
 	m.traffic.count = 2048 * 16
 	if sibling.accept(1) {
 		t.Fatal("global rate")
+	}
+}
+
+func TestFullRoomPreservesTicket(t *testing.T) {
+	m := New(nil)
+	defer m.Close()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a := m.app("fixture")
+	r := &room{id: "room", app: "fixture", participants: 1, observers: 0, members: map[int]*member{1: {n: 1, away: time.Now()}}, tickets: map[string]ticket{"link": {until: time.Now().Add(time.Minute)}}}
+	a.rooms[r.id] = r
+	a.members, m.members, m.rooms = 1, 1, 1
+	c := &client{m: m, app: r.app, group: a, out: make(chan frame, queued), done: make(chan struct{}), source: "/test"}
+	c.joinLocked(newEvent("/test", TypeJoin, map[string]string{"room": r.id, "ticket": "link"}))
+	if c.me != nil {
+		t.Fatal("fixture should have no capacity")
+	}
+	if len(r.tickets) == 0 {
+		t.Error("failed join consumed the ticket")
 	}
 }

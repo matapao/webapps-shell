@@ -1,6 +1,6 @@
 // What waits for the person in the shell itself: the calls of its own chat,
 // and those no app made, waiting to be sent or delivered, as cards above the
-// chat's composer. Calls using a borrowed tool need the person's decision here too.
+// chat's composer. Apps show their own cards, including those for borrowed tools.
 // Polls GET /boxes and renders each pending one as a card.
 
 import { w } from "./words.js";
@@ -14,6 +14,8 @@ type Status = "pending" | "approved" | "rejected";
 
 /** Something the shell noticed about a call or its answer (gates.Flag). */
 interface Flag {
+  code?: string;
+  count?: number;
   level: string; // warn | info
   text: string;
   match?: string;
@@ -78,29 +80,55 @@ interface BoxItem {
 type Scope = "identical" | "tool-reads" | "tool";
 type Decide = (path: string, body: Record<string, unknown>) => () => Promise<void>;
 
-const BY = "person (shell)";
 const POLL_MS = 2000;
 
-const ALWAYS: Record<Box, ReadonlyArray<readonly [scope: Scope, label: string, hint: string]>> = {
+type Word = Parameters<typeof w>[0];
+const ALWAYS: Record<Box, ReadonlyArray<readonly [scope: Scope, label: Word, hint: Word]>> = {
   outbox: [
-    ["identical", "This exact request", "Send it now, and send this same request again without asking."],
-    ["tool-reads", "Look-ups with this tool", "Any request from this tool that only reads."],
-    ["tool", "Anything with this tool", "Every request from this tool, writes included."],
+    ["identical", "cardSameRequest", "cardSameRequestHint"],
+    ["tool-reads", "cardLookups", "cardLookupsHint"],
+    ["tool", "cardAllRequests", "cardAllRequestsHint"],
   ],
   inbox: [
-    ["identical", "This exact answer", "Deliver it now, and this same answer again; a changed answer is asked about."],
-    ["tool-reads", "Answers to look-ups", "Answers to requests from this tool that only read."],
-    ["tool", "Every answer from this tool", "Any answer from this tool."],
+    ["identical", "cardSameAnswer", "cardSameAnswerHint"],
+    ["tool-reads", "cardReadAnswers", "cardReadAnswersHint"],
+    ["tool", "cardAllAnswers", "cardAllAnswersHint"],
   ],
 };
 
-// The shell's own: its chat's turns, and calls no app made.
 const own = (it: BoxItem): boolean => !it.app || it.app === "shell";
 
-const STATUS_WORD: Record<Box, Partial<Record<Status, string>>> = {
-  outbox: { approved: "Sent", rejected: "Declined" },
-  inbox: { approved: "Delivered", rejected: "Withheld" },
+const STATUS_WORD: Record<Box, Record<Exclude<Status, "pending">, Word>> = {
+  outbox: { approved: "cardSent", rejected: "cardDeclined" },
+  inbox: { approved: "cardDelivered", rejected: "cardWithheld" },
 };
+
+function actionOf(req: Partial<CallRequest>, box: Box): string {
+  if (req.discover) return w("cardDiscover");
+  if (req.action === "Send for processing") return w("cardProcess");
+  switch (req.effect) {
+    case "read": return w("cardRead");
+    case "write": return w("cardWrite");
+    case "destructive write": return w("cardDelete");
+    default: return req.action || w(box === "inbox" ? "cardAnswer" : "kindCall");
+  }
+}
+
+function flagWords(f: Flag, service = ""): string {
+  const n = String(f.count ?? 0);
+  switch (f.code) {
+    case "instruction": return w("cardInstruction");
+    case "secret": return w("cardSecret");
+    case "service-error": return w("cardServiceError");
+    case "links": return w("cardLinks", n);
+    case "emails": return w("cardEmails", n);
+    case "long": return w("cardLong", n);
+    case "sending-secret": return w("cardSendingSecret", service);
+    case "sending-emails": return w("cardSendingEmails", service).replace("{n}", n);
+    case "destructive": return w("cardDestructive", service);
+    default: return f.text;
+  }
+}
 
 export interface BoxesOptions {
   /** Whether the chat is on screen. */
@@ -137,7 +165,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
         cache.clear();
         $("held-cards").replaceChildren();
         if (errorStatus(err) !== 401) {
-          $("held-error").textContent = "Couldn't read what waits: " + errorMessage(err);
+          $("held-error").textContent = w("cardReadFailed") + errorMessage(err);
           $("held-error").hidden = false;
         }
       } finally {
@@ -152,6 +180,10 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
 
   function update(): void {
     const n = waiting().length;
+    const label = w("waiting", String(n));
+    $("held").setAttribute("aria-label", label);
+    const heading = $("held").querySelector(".decided-head");
+    if (heading) heading.textContent = label;
     const badge = $("badge-chat");
     badge.hidden = n === 0;
     badge.textContent = n > 99 ? "99+" : String(n);
@@ -198,20 +230,20 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       h(
         "div",
         { class: "card-what" },
-        h("span", { class: "action action-" + effectClass(req), text: req.action || (box === "inbox" ? "Answer" : "Call") }),
+        h("span", { class: "action action-" + effectClass(req), text: actionOf(req, box) }),
         h("span", { class: "dot", "aria-hidden": "true", text: "·" }),
         h("span", { class: "service", text: req.service || req.client || "" }),
       ),
       timeEl(pending ? it.created : it.decided || it.created),
     );
 
-    const summary = req.summary || req.title || req.node || it.node;
+    const summary = req.discover ? w("cardDiscoverHint", req.service) : req.summary || req.title || req.node || it.node;
     const flagList = flags.length
       ? h(
           "ul",
           { class: "flags" + (box === "inbox" ? " prominent" : "") },
           flags.map((f) =>
-            h("li", { class: "flag " + (f.level === "warn" ? "warn" : "info") }, icon(f.level === "warn" ? icons.warn : icons.info, "flag-icon"), h("span", { text: f.text }), f.match ? h("q", { class: "match", text: f.match }) : null),
+            h("li", { class: "flag " + (f.level === "warn" ? "warn" : "info") }, icon(f.level === "warn" ? icons.warn : icons.info, "flag-icon"), h("span", { text: flagWords(f, req.service) }), f.match && f.code !== "secret" ? h("q", { class: "match", text: f.match }) : null),
           ),
         )
       : null;
@@ -230,22 +262,23 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     const where = [it.app, it.folder].filter(Boolean).join(" / ");
     const chain = Array.isArray(req.chain) && req.chain.length > 1 ? req.chain.join(" → ") : "";
     const meta = [
-      where ? h("span", {}, h("span", { class: "k", text: "App " }), where) : null,
-      req.askedBy ? h("span", {}, h("span", { class: "k", text: "Asked by " }), req.askedBy) : null,
-      it.node ? h("span", {}, h("span", { class: "k", text: "Tool " }), h("code", { text: it.node })) : null,
-      chain ? h("span", { title: "The calls this one is part of" }, h("span", { class: "k", text: "Chain " }), chain) : null,
+      where ? h("span", {}, h("span", { class: "k", text: w("kindApp") + " " }), where) : null,
+      req.askedBy ? h("span", {}, h("span", { class: "k", text: w("cardAskedBy") + " " }), req.askedBy) : null,
+      it.node ? h("span", {}, h("span", { class: "k", text: w("cardTool") + " " }), h("code", { text: it.node })) : null,
+      chain ? h("span", { title: w("cardChainHint") }, h("span", { class: "k", text: w("cardChain") + " " }), chain) : null,
     ].filter(Boolean);
 
     const exact = h(
       "details",
       { class: "exact" },
-      h("summary", { text: box === "inbox" ? "What was asked, exactly" : "Exactly what is sent" }),
+      h("summary", { text: w(box === "inbox" ? "cardAsked" : "cardSending") }),
       req.line ? h("pre", { class: "payload", text: req.line }) : null,
       req.payload ? h("pre", { class: "payload", text: JSON.stringify(req.payload, null, 2) }) : null,
       h(
         "p",
         { class: "muted small" },
-        [req.kind && `Kind ${req.kind}`, req.client && `client ${req.client}`, req.effect && `effect ${req.effect}`, req.digest && `digest ${String(req.digest).slice(0, 12)}`]
+        [req.kind && w("cardKind", req.kind), req.client && w("cardClient", req.client),
+          req.effect && w("cardEffect", actionOf({ effect: req.effect }, box)), req.digest && w("cardDigest", String(req.digest).slice(0, 12))]
           .filter(Boolean)
           .join(" · "),
       ),
@@ -253,7 +286,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
 
     const el = h(
       "article",
-      { class: `card ${it.status} ${box}`, "aria-label": `${req.action || ""} ${req.service || ""}: ${summary || ""}`.trim() },
+      { class: `card ${it.status} ${box}`, "aria-label": `${actionOf(req, box)} ${req.service || ""}: ${summary || ""}`.trim() },
       head,
       summary ? h("p", { class: "summary", text: summary }) : null,
       box === "inbox" ? flagList : null,
@@ -278,20 +311,20 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       h(
         "div",
         { class: "content-head small" },
-        h("span", { text: c.isError ? "The answer is an error" : "The answer" }),
-        h("span", { class: "muted", text: `${(c.chars ?? text.length).toLocaleString()} characters${c.json ? " · JSON" : ""}` }),
+        h("span", { text: w(c.isError ? "cardError" : "cardAnswer") }),
+        h("span", { class: "muted", text: w("cardCharacters", (c.chars ?? text.length).toLocaleString()) + (c.json ? " · JSON" : "") }),
       ),
       h("pre", { class: "content-text", tabindex: "0", text }),
     );
   }
 
   function decidedLine(it: BoxItem): HTMLElement {
-    const word = STATUS_WORD[it.box]?.[it.status] || it.status;
+    const word = it.status === "pending" ? "" : w(STATUS_WORD[it.box][it.status]);
     return h(
       "footer",
       { class: "decided-line small" },
       icon(it.status === "approved" ? icons.check : icons.cross, "decided-icon"),
-      h("span", {}, h("strong", { text: word }), it.edited ? " (edited)" : "", it.decidedBy ? ` by ${it.decidedBy}` : ""),
+      h("span", {}, h("strong", { text: word }), it.edited ? " " + w("cardEdited") : "", it.decidedBy ? " " + w("cardBy", it.decidedBy) : ""),
       it.note ? h("span", { class: "note", text: "“" + it.note + "”" }) : null,
     );
   }
@@ -310,11 +343,11 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       for (const b of row.querySelectorAll("button")) b.disabled = true;
       try {
         const digest = it.content?.digest ?? it.request?.digest;
-        const got = await api(`/boxes/${encodeURIComponent(it.id)}/${path}`, { method: "POST", body: { by: BY, digest, ...body } });
+        const got = await api(`/boxes/${encodeURIComponent(it.id)}/${path}`, { method: "POST", body: { digest, ...body } });
         const fresh = objectOf<BoxItem>(got); // the item as it is now
         if (fresh && fresh.id) items = items.map((x) => (x.id === fresh.id ? fresh : x));
       } catch (err) {
-        errLine.textContent = "Couldn't decide: " + errorMessage(err);
+        errLine.textContent = w("cardDecideFailed") + errorMessage(err);
         errLine.hidden = false;
         for (const b of row.querySelectorAll("button")) b.disabled = false;
       } finally {
@@ -325,23 +358,23 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       void poll();
     };
 
-    const approve = h("button", { class: "button primary", type: "button", disabled: isBusy, onclick: decide("approve", {}) }, box === "outbox" ? "Approve" : "Deliver");
+    const approve = h("button", { class: "button primary", type: "button", disabled: isBusy, onclick: decide("approve", {}) }, w(box === "outbox" ? "remoteApprove" : "cardDeliver"));
     approve.dataset.primary = "1";
-    const reject = h("button", { class: "button", type: "button", disabled: isBusy, onclick: decide("reject", {}) }, box === "outbox" ? "Decline" : "Withhold");
+    const reject = h("button", { class: "button", type: "button", disabled: isBusy, onclick: decide("reject", {}) }, w(box === "outbox" ? "remoteDecline" : "cardWithhold"));
     row.append(approve, reject);
 
     if (box === "inbox" && it.content && !it.request?.discover) {
       const editor = h("div", { class: "editor", hidden: true });
-      const area = h("textarea", { class: "edit-text", rows: 8, "aria-label": "The answer to deliver instead", spellcheck: "false" });
+      const area = h("textarea", { class: "edit-text", rows: 8, "aria-label": w("cardInstead"), spellcheck: "false" });
       area.value = it.content.text || "";
       const deliverEdited = h(
         "button",
         { class: "button primary", type: "button", onclick: () => decide("approve", { text: area.value })() },
-        "Deliver edited",
+        w("cardEditedDeliver"),
       );
-      const cancel = h("button", { class: "button", type: "button", onclick: () => toggleEdit(false) }, "Cancel");
+      const cancel = h("button", { class: "button", type: "button", onclick: () => toggleEdit(false) }, w("cancel"));
       editor.append(area, h("div", { class: "card-actions" }, deliverEdited, cancel));
-      const edit = h("button", { class: "button", type: "button", disabled: isBusy, "aria-expanded": "false", onclick: () => toggleEdit(Boolean(editor.hidden)) }, "Edit…");
+      const edit = h("button", { class: "button", type: "button", disabled: isBusy, "aria-expanded": "false", onclick: () => toggleEdit(Boolean(editor.hidden)) }, w("cardEdit"));
       const menu = it.borrowed ? null : alwaysMenu(it, decide);
       function toggleEdit(on: boolean): void {
         editor.hidden = !on;
@@ -379,13 +412,13 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
               void decide("always", { scope })();
             },
           },
-          h("span", { class: "menu-label", text: label }),
-          h("span", { class: "menu-hint", text: hint }),
+          h("span", { class: "menu-label", text: w(label) }),
+          h("span", { class: "menu-hint", text: w(hint) }),
         ),
       ),
-      warned && it.box === "inbox" ? h("p", { class: "menu-foot", text: "Answers with a warning are always asked about." }) : null,
+      warned && it.box === "inbox" ? h("p", { class: "menu-foot", text: w("cardWarned") }) : null,
     );
-    const details = h("details", { class: "menu" }, h("summary", { class: "button", "aria-haspopup": "menu" }, "Always allow…"), list);
+    const details = h("details", { class: "menu" }, h("summary", { class: "button", "aria-haspopup": "menu" }, w("cardAlways")), list);
     details.addEventListener("toggle", () => {
       if (details.open) {
         list.querySelector("button")?.focus();

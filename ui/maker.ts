@@ -13,6 +13,7 @@ import { Conversation, conversationDom } from "./chat.js";
 /** An app as the maker needs it (the shell's apps, with what the shell keeps of each). */
 export interface MakerApp {
   id: string;
+  installation?: string;
   name: string;
   url: string;
   locked?: boolean;
@@ -59,6 +60,7 @@ export interface MakerOptions {
 
 export interface Maker {
   el: HTMLElement;
+  dispose: () => void;
   /** It came on screen, or its app changed. */
   shown: () => void;
   /** Its app's files changed under it: the app and its versions are loaded anew. */
@@ -80,10 +82,15 @@ type Tab = (typeof TABS)[number]["key"];
 
 let makers = 0;
 
+export function makerKey(id: string, installation = ""): string {
+  return "webapps-shell-make-" + id + (installation ? ":" + installation : "");
+}
+
 export function makeMaker(id: string, o: MakerOptions): Maker {
   const n = ++makers;
   const uid = (part: string): string => `maker-${n}-${part}`;
   const app = (): MakerApp => o.app() ?? { id, name: id, url: "about:blank" };
+  const installation = app().installation ?? "";
   const locked = (): boolean => Boolean(app().locked);
   let loads = 0;
   let tab: Tab = o.agent ? "chat" : "history";
@@ -197,8 +204,8 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   // The conversation: the person's agent, working in the app's own folder.
   const conv = conversationDom(uid("conv"));
   const conversation: Conversation | null = o.agent ? new Conversation(conv.els, {
-    key: "webapps-shell-make-" + id,
-    body: { make: id },
+    key: makerKey(id, installation),
+    body: { make: id, installation },
     isStopped: o.isStopped,
     blocked: () => {
       if (app().maker) return w("makerLockedNote", app().name);
@@ -290,7 +297,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   async function back(v: Revision, button: HTMLButtonElement): Promise<void> {
     button.disabled = true;
     try {
-      await api(`/shell/apps/${encodeURIComponent(id)}/restore`, { method: "POST", body: { hash: v.hash } });
+      await api(`/shell/apps/${encodeURIComponent(id)}/restore`, { method: "POST", installation, body: { hash: v.hash } });
       selected = "";
       reload();
       await loadVersions();
@@ -382,7 +389,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   lockButton.addEventListener("click", () => {
     headError.hidden = true;
     lockButton.disabled = true;
-    api(`/shell/apps/${encodeURIComponent(id)}/lock`, { method: "PUT", body: { locked: !locked() } })
+    api(`/shell/apps/${encodeURIComponent(id)}/lock`, { method: "PUT", installation, body: { locked: !locked() } })
       .then(() => o.appsChanged())
       .catch((err: unknown) => failed(w("lockError"), err))
       .finally(() => {
@@ -392,7 +399,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   copyButton.addEventListener("click", () => {
     headError.hidden = true;
     copyButton.disabled = true;
-    api(`/shell/apps/${encodeURIComponent(id)}/copy`, { method: "POST", body: { name: w("copyName", app().name) } })
+    api(`/shell/apps/${encodeURIComponent(id)}/copy`, { method: "POST", installation, body: { name: w("copyName", app().name) } })
       .then(async (got) => {
         await o.appsChanged();
         const newId = isRecord(got) ? text(got.id) : "";
@@ -414,6 +421,10 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   let shownLocked = locked();
   return {
     el,
+    dispose() {
+      conversation?.dispose();
+      el.remove();
+    },
     shown() {
       renderHead();
       conversation?.shown();

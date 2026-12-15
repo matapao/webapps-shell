@@ -116,7 +116,7 @@ func TestAssistant(t *testing.T) {
 	if res, _ := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"code":"invalid"}`, nil); res.StatusCode != 403 {
 		t.Fatalf("a wrong code approved it: %d", res.StatusCode)
 	}
-	if res, b := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"code":"`+code+`","manage":["demo"],"create":true}`, nil); res.StatusCode != 204 {
+	if res, b := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"version":1,"code":"`+code+`","manage":["demo"],"create":true}`, nil); res.StatusCode != 204 {
 		t.Fatalf("approve: %d %s", res.StatusCode, b)
 	}
 
@@ -298,7 +298,7 @@ func TestAssistantPermissions(t *testing.T) {
 		t.Fatalf("before it is approved: %d", res.StatusCode)
 	}
 	code := r.s.remote.assistantCode(id)
-	if res, b := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"code":"`+code+`","manage":["demo"]}`, nil); res.StatusCode != 204 {
+	if res, b := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"version":1,"code":"`+code+`","manage":["demo"]}`, nil); res.StatusCode != 204 {
 		t.Fatalf("approve: %d %s", res.StatusCode, b)
 	}
 	cs := r.chat(address)

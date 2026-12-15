@@ -43,17 +43,18 @@ const assistantPath = "/mcp/k/"
 
 // Assistant is an AI chat the person added.
 type Assistant struct {
-	ID       string    `json:"id"`
-	Label    string    `json:"label"`
-	Hash     string    `json:"hash,omitempty"`   // of its secret; the secret is in the chat's address alone
-	Client   string    `json:"client,omitempty"` // what it says it is (its User-Agent), as it last asked
-	Added    time.Time `json:"added"`
-	Seen     time.Time `json:"seen,omitzero"`
-	Asked    bool      `json:"asked,omitempty"` // it asked before it was approved: the chat shows the person its code
-	Approved bool      `json:"approved"`
-	Manage   []string  `json:"manage,omitempty"` // the apps whose files and versions it may read and change
-	Create   bool      `json:"create,omitempty"` // it may make new apps
-	Version  uint64    `json:"version"`
+	ID        string    `json:"id"`
+	Label     string    `json:"label"`
+	Hash      string    `json:"hash,omitempty"`   // of its secret; the secret is in the chat's address alone
+	Client    string    `json:"client,omitempty"` // what it says it is (its User-Agent), as it last asked
+	Added     time.Time `json:"added"`
+	Seen      time.Time `json:"seen,omitzero"`
+	savedSeen time.Time // last value successfully written to state.json
+	Asked     bool      `json:"asked,omitempty"` // it asked before it was approved: the chat shows the person its code
+	Approved  bool      `json:"approved"`
+	Manage    []string  `json:"manage,omitempty"` // the apps whose files and versions it may read and change
+	Create    bool      `json:"create,omitempty"` // it may make new apps
+	Version   uint64    `json:"version"`
 }
 
 type assistantKey struct{}
@@ -76,12 +77,13 @@ func (rm *remote) assistantCode(id string) string {
 
 // assistantOf is the chat whose key the request's path is, nil for none.
 func (rm *remote) assistantOf(r *http.Request) *Assistant {
+	const lowerHex = "0123456789abcdef"
 	key, ok := strings.CutPrefix(r.URL.Path, assistantPath)
 	if !ok {
 		return nil
 	}
 	id, secret, ok := strings.Cut(key, ".")
-	if !ok || secret == "" || strings.Trim(secret, "0123456789abcdef") != "" {
+	if !ok || secret == "" || strings.Trim(secret, lowerHex) != "" {
 		return nil
 	}
 	sum := sha256.Sum256([]byte(secret))
@@ -160,7 +162,7 @@ func (rm *remote) sawAssistant(id, agent string) {
 		return
 	}
 	now := time.Now()
-	save := a.Seen.IsZero() || a.Client != agent || now.Sub(a.Seen) > time.Hour
+	save := a.savedSeen.IsZero() || a.Client != agent || now.Sub(a.savedSeen) >= time.Hour
 	a.Seen, a.Client = now, agent
 	if save {
 		if err := rm.saveLocked(); err != nil {
@@ -252,9 +254,10 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 	// Approved with the code the chat shows: the person has it in front of them.
 	mux.HandleFunc("POST /shell/remote/assistants/{a}/approve", joined(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Code   string   `json:"code"`
-			Manage []string `json:"manage"`
-			Create bool     `json:"create"`
+			Code    string   `json:"code"`
+			Manage  []string `json:"manage"`
+			Create  bool     `json:"create"`
+			Version uint64   `json:"version"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
@@ -277,6 +280,8 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 			writeJSON(w, 409, map[string]any{"error": "already approved"})
 		case subtle.ConstantTimeCompare([]byte(digits), []byte(strings.ReplaceAll(rm.assistantCode(id), " ", ""))) != 1:
 			writeJSON(w, 403, map[string]any{"error": "that isn't the code the chat shows"})
+		case body.Version != a.Version:
+			writeJSON(w, 409, map[string]any{"error": "the chat's permissions have changed"})
 		default:
 			a.Approved, a.Manage, a.Create = true, managed, body.Create
 			if err := rm.saveLocked(); err != nil {
@@ -401,6 +406,14 @@ func (rm *remote) assistantServer(id string) *mcp.Server {
 			case "app_api", "list_apps":
 			default:
 				app := str(args, "app")
+				if app != "" {
+					if _, ok := rm.s.installed(app); !ok {
+						return errorResult("No such app."), nil
+					}
+					access := rm.s.appAccess(app)
+					access.RLock()
+					defer access.RUnlock()
+				}
 				if !rm.canManage(id, app, t.tool.Name == "deploy_app") {
 					return errorResult("The person hasn't allowed this chat to manage that app."), nil
 				}
@@ -569,27 +582,17 @@ type deployFile struct {
 }
 
 func (s *shell) deployTool(chatID, who string, args map[string]any) *mcp.CallToolResult {
-	var files []deployFile
-	var remove []string
-	b, _ := json.Marshal(args["files"])
-	_ = json.Unmarshal(b, &files)
-	b, _ = json.Marshal(args["remove"])
-	_ = json.Unmarshal(b, &remove)
-	if len(files)+len(remove) == 0 {
-		return errorResult("Give files to write, or remove.")
+	files, remove, err := decodeEdits(args)
+	if err != nil {
+		return errorResult("%s", err)
 	}
-	id, made := str(args, "app"), false
-	if id == "" {
-		name := str(args, "name")
-		if name == "" {
-			return errorResult("Give app, an installed app's id, to change it, or name to make a new one.")
+	id := str(args, "app")
+	made := id == ""
+	if made {
+		id = str(args, "name")
+		if id == "" {
+			return errorResult("Give app to change an existing app or name to make one.")
 		}
-		app, err := newApp(s.data, name)
-		if err != nil {
-			return errorResult("%s", err.Error())
-		}
-		id, made = app.ID, true
-		s.note(activity{Kind: "app", App: id, Text: fmt.Sprintf("%s made %s", who, app.Name)})
 	}
 	note := str(args, "note")
 	if note == "" {
@@ -599,26 +602,8 @@ func (s *shell) deployTool(chatID, who string, args map[string]any) *mcp.CallToo
 	if err != nil {
 		return errorResult("%s", err.Error())
 	}
+	id = app.ID
 	s.storage.changed(id)
-	s.reinstalled(id)
-	if made {
-		rm := s.remote
-		rm.mu.Lock()
-		a := rm.assistants[chatID]
-		if a == nil || !a.Approved || !a.Create {
-			rm.mu.Unlock()
-			return errorResult("Approval to make apps was revoked.")
-		}
-		before := *a
-		a.Manage = append(slices.Clone(a.Manage), id)
-		a.Version++
-		if err := rm.saveLocked(); err != nil {
-			*a = before
-			rm.mu.Unlock()
-			return errorResult("Made the app but couldn't save access.")
-		}
-		rm.mu.Unlock()
-	}
 	s.note(activity{Kind: "app", App: id, Text: fmt.Sprintf("%s changed %s: %s", who, app.Name, note)})
 	if rev == "" {
 		return textResult(fmt.Sprintf("%s (%s): nothing changed.", app.Name, app.ID))
@@ -667,25 +652,38 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 	}
 	revMu.Lock()
 	defer revMu.Unlock()
-	before, ok := s.verifiedApp(id)
-	if !ok {
-		return before, "", fmt.Errorf("no app %q: list_apps says which there are", id)
+	work, err := os.MkdirTemp(s.data, ".deploying-")
+	if err != nil {
+		return AppInfo{}, "", err
 	}
-	if metaOf(s.data, id).Locked {
-		return before, "", errLocked
+	defer func() { _ = os.RemoveAll(work) }()
+	var before AppInfo
+	if made {
+		name := id
+		id, err = freeID(s.data, slug(name))
+		if err != nil {
+			return before, "", err
+		}
+		before, err = prepareApp(work, id, name)
+		if err == nil {
+			_, err = commitLocked(work, id, "Made "+before.Name)
+		}
+	} else {
+		var ok bool
+		before, ok = s.verifiedApp(id)
+		if !ok {
+			return before, "", fmt.Errorf("no app %q: list_apps says which there are", id)
+		}
+		if metaOf(s.data, id).Locked {
+			return before, "", errLocked
+		}
+		err = copyTree(appDir(s.data, id), appDir(work, id))
 	}
-	dest := appDir(s.data, id)
-	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".deploying-")
 	if err != nil {
 		return before, "", err
 	}
-	fail := func(err error) (AppInfo, string, error) {
-		_ = os.RemoveAll(tmp)
-		return before, "", err
-	}
-	if err := copyTree(dest, tmp); err != nil {
-		return fail(err)
-	}
+	tmp := appDir(work, id)
+	fail := func(err error) (AppInfo, string, error) { return before, "", err }
 	if err := editAppFiles(tmp, files, remove); err != nil {
 		return fail(err)
 	}
@@ -700,26 +698,57 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 		return fail(fmt.Errorf("its app.json: %w", err))
 	case after.ID != id:
 		return fail(fmt.Errorf("app.json's id stays %q", id))
+	case after.Editable != nil && !*after.Editable:
+		return fail(errMakerLocked)
 	case !sameReach(before, after):
 		return fail(errors.New("what the app reaches outside the computer (graph and https in app.json) is the person's to change, in WebApps"))
 	}
 	if err := s.validateAppGraph(after); err != nil {
 		return fail(err)
 	}
-	requested := id
-	if made {
-		requested = ""
+	if !fileExists(filepath.Join(tmp, "index.html")) {
+		return fail(errors.New("the app needs an index.html"))
 	}
-	if !s.remote.canManage(chatID, requested, true) {
+	incoming := []string{tmp}
+	if made {
+		if err := os.MkdirAll(filepath.Join(s.data, "revisions"), 0700); err != nil {
+			return fail(err)
+		}
+		incoming = append(incoming, "", "", revDir(work, id))
+	}
+	rm := s.remote
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	a := rm.assistants[chatID]
+	if a == nil || !a.Approved || (made && !a.Create) || (!made && !slices.Contains(a.Manage, id)) {
 		return fail(errors.New("approval was revoked"))
 	}
+	previous := *a
 	var rev string
-	err = replaceAll(s.data, id, []string{tmp}, func() error {
-		var commitErr error
-		rev, commitErr = commitLocked(s.data, id, message)
-		return commitErr
+	err = replaceAll(s.data, id, incoming, func() error {
+		var e error
+		rev, e = commitLocked(s.data, id, message)
+		if e != nil {
+			return e
+		}
+		if made {
+			if e := recordLocalApp(s.data, id, ""); e != nil {
+				return e
+			}
+			a.Manage = append(slices.Clone(a.Manage), id)
+			a.Version++
+			if e := rm.saveLocked(); e != nil {
+				return e
+			}
+		}
+		// Edits cannot change the graph. Retain existing live registrations.
+		return nil
 	})
 	if err != nil {
+		if made && a.Version != previous.Version {
+			*a = previous
+			err = errors.Join(err, rm.saveLocked())
+		}
 		return fail(err)
 	}
 	return after, rev, nil
@@ -727,6 +756,9 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 
 // sameReach says whether two apps reach the same outside the computer.
 func sameReach(a, b AppInfo) bool {
+	if a.LocalTools != b.LocalTools {
+		return false
+	}
 	if a.Graph != nil && b.Graph != nil {
 		for name, c := range a.Graph.Clients {
 			other := b.Graph.Clients[name]
@@ -787,7 +819,7 @@ func (s *shell) restoreTool(chatID, who string, args map[string]any) *mcp.CallTo
 		s.turns.mu.Unlock()
 		return errorResult("%s", errBusy)
 	}
-	rev, err := restoreChecked(s.data, app.ID, str(args, "revision"), func(candidate AppInfo) error {
+	rev, err := restoreRevision(s.data, app.ID, str(args, "revision"), s, func(candidate AppInfo) error {
 		current, ok := s.verifiedApp(app.ID)
 		if !ok || metaOf(s.data, app.ID).Locked {
 			return errLocked
@@ -806,6 +838,59 @@ func (s *shell) restoreTool(chatID, who string, args map[string]any) *mcp.CallTo
 	}
 	s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("%s took %s back to an earlier version", who, app.Name)})
 	s.storage.changed(app.ID)
-	s.reinstalled(app.ID)
 	return textResult(fmt.Sprintf("%s is back as that version had it, as version %s. The person sees it the next time they open or reload the app.", app.Name, rev))
+}
+
+// Even an MCP client that bypasses schema validation must supply every
+// file's text explicitly. A legitimate empty string is a valid edit.
+func decodeEdits(args map[string]any) ([]deployFile, []string, error) {
+	invalid := errors.New("give files with string paths and text, or paths to remove")
+	raw, err := json.Marshal(args)
+	var input struct {
+		App    *string
+		Name   *string
+		Note   *string
+		Files  []struct{ Path, Text *string }
+		Remove []string
+	}
+	if err != nil || len(raw) > maxPackage {
+		return nil, nil, invalid
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if d.Decode(&input) != nil || len(input.Files)+len(input.Remove) == 0 || len(input.Files)+len(input.Remove) > maxAppEntries {
+		return nil, nil, invalid
+	}
+	for key, v := range args {
+		switch key {
+		case "app", "name", "note", "files", "remove":
+		default:
+			return nil, nil, invalid
+		}
+		if v == nil {
+			return nil, nil, invalid
+		}
+	}
+	var files []deployFile
+	seen := map[string]bool{}
+	check := func(p string) bool {
+		name, e := inApp(p)
+		if e != nil || seen[name] {
+			return false
+		}
+		seen[name] = true
+		return true
+	}
+	for _, f := range input.Files {
+		if f.Path == nil || f.Text == nil || !check(*f.Path) {
+			return nil, nil, invalid
+		}
+		files = append(files, deployFile{Path: *f.Path, Text: *f.Text})
+	}
+	for _, p := range input.Remove {
+		if !check(p) {
+			return nil, nil, invalid
+		}
+	}
+	return files, input.Remove, nil
 }

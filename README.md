@@ -117,7 +117,8 @@ runs the gateway on a Linux machine beside its hub.
 A shell can also serve the public, as a web server does: `-home NAME` is a page of its public apps' icons, and
 `-public NAME=APP` an app anyone may open (its own files and its rooms, nothing of the person's). Neither offers
 anything to install or download. These names are fixed: the gateway routes each with `-route NAME=HOST` and passes its
-TLS unread, to end at the shell with a certificate of its own.
+TLS unread, to end at the shell with a certificate of its own. A public name belongs to the installation selected
+when joining. After replacing it with an unrelated app, use `remote join` again to publish the replacement.
 
 ## Make an app
 
@@ -136,8 +137,8 @@ An app is always on this computer. In **Edit**, its **Storage** also keeps it in
 disk, or a cloud folder a provider keeps in step, which WebApps finds by itself. After each change the app is kept
 there again, its files, its document and its folders, and **Bring back** puts it back as it was any time it was kept.
 The folder holds plain files, each stored once by its content's SHA-256 under `WebApps/<app>/files/`, and one JSON
-list per time kept under `WebApps/<app>/kept/`; nothing there is changed after it is written, so a folder synced
-between computers never holds half of anything.
+list per time kept under `WebApps/<app>/kept/`. Choose a folder outside the WebApps data folder. Each profile keeps its own
+recovery points and checks stored files before reusing them. Let the app finish its work before bringing it back.
 
 The **Assistant** on the home makes one too, when asked. To add WebApps to a local MCP client, use
 `http://127.0.0.1:8099/mcp` with bearer authentication. On first start the shell creates
@@ -163,9 +164,11 @@ icons and packages itself: the browser asks the site nothing.
 An app put in place of one from elsewhere (another site, or a file) starts over, once confirmed: the one it replaces is
 removed with its data, folders, versions and lock, its connectors and their keys, the apps it was let use or that were
 let use it, its rules in the outbox and inbox, and the devices it was given to. What it left waiting for an OK is
-refused, and stays the person's alone. An agent installing a local folder in place of one from elsewhere does the same.
-A copy kept in a chosen folder stays. Keeping both keeps the one installed. A maker-locked update must have a higher
-numeric version from its recorded source. Packages may contain at most 10,000 entries and 512 MiB of expanded data.
+refused, and stays the person's alone. Its old browser address, sessions and app-specific AI chat permissions end too.
+An agent installing a local folder in place of one from elsewhere does the same.
+A copy kept in a chosen folder stays. Keeping both keeps the one installed. Maker-locked apps need a numeric
+version. Only a higher version from the recorded source can update one. Packages may contain at most 10,000 entries
+and 512 MiB of expanded data.
 A download is limited to 128 MiB, and a pending offer expires after 15 minutes.
 
 - A `.webapp` file is the zip of an app's folder, its `app.json` at the root. An app's **Share**, in **Edit**, saves one
@@ -177,8 +180,10 @@ A download is limited to 128 MiB, and a pending offer expires after 15 minutes.
 - A site's install button is a link: `webapps://install?from=<the catalogue's or the package's address>&id=<the app>`.
   The installers make WebApps open such links, and `.webapp` files opened from the downloads, on that app.
 - `webapps-shell install` takes the same, with nothing to confirm: a folder, a `.webapp` file or an address (`-id` names
-  one app of a catalogue). It replaces an app from elsewhere only with what comes after it there; anything else is for
-  **Add an app**. An app shipped with WebApps doesn't replace one from elsewhere either.
+  one app of a catalogue). Quit WebApps before using this command on the same data folder. If you use
+  `serve -graph FILE`, pass `-graph FILE` to `install` too so it checks for conflicts. For a second file with
+  the same app id, use **Add an app** to review what will be replaced. WebApps also asks for review if it has no
+  record of where the installed app came from. Bundled updates apply at startup to apps recorded as bundled.
 
 ## Connectors
 

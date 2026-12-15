@@ -44,7 +44,15 @@ def stage(source, target):
                 shutil.copyfileobj(src, out)
             receipt.append((hashlib.sha256(dst.read_bytes()).hexdigest(), rel))
 
-    manifest = json.loads((files / "app.json").read_text(encoding="utf-8"))
+    # Look at the top-level pairs before converting to a dict. A repeated key
+    # would disappear, and the runtime also recognizes case variants.
+    pairs = json.loads((files / "app.json").read_text(encoding="utf-8"), object_pairs_hook=tuple)
+    if not isinstance(pairs, tuple):
+        raise ValueError("app.json must be an object")
+    for field in ("id", "version"):
+        if [key for key, _ in pairs if key.casefold() == field] != [field]:
+            raise ValueError(f"app.json needs exactly one {field!r} field, in lower case")
+    manifest = dict(pairs)
     app, version = manifest["id"], manifest["version"]
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", app) or app in ("shell", "webapps-shell"):
         raise ValueError("invalid or reserved installer app id")

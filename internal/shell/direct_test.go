@@ -194,7 +194,7 @@ func TestDirectDevice(t *testing.T) {
 		t.Fatalf("the waiting device: %+v", devs)
 	}
 	id := devs[0].ID
-	if res, _ := d.do("POST", "/shell/remote/devices/"+id+"/approve", `{"code":"`+d.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 204 {
+	if res, _ := d.do("POST", "/shell/remote/devices/"+id+"/approve", `{"revision":1,"code":"`+d.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 204 {
 		t.Fatalf("approving: %d", res.StatusCode)
 	}
 
@@ -281,11 +281,11 @@ func TestDirectDevice(t *testing.T) {
 		t.Fatalf("its page again: %v %v", res, err)
 	}
 	// What it reaches changed: demo no longer, and its home lists none.
-	if res, _ := d.do("PUT", "/shell/remote/devices/"+id, `{"apps":["other"]}`, nil); res.StatusCode != 404 {
+	if res, _ := d.do("PUT", "/shell/remote/devices/"+id, `{"revision":2,"apps":["other"]}`, nil); res.StatusCode != 404 {
 		t.Fatalf("an app not installed: %d", res.StatusCode)
 	}
 	installAnother(t, d.shellEnv, `{"id":"other","name":"Other"}`)
-	if res, _ := d.do("PUT", "/shell/remote/devices/"+id, `{"apps":["other"]}`, nil); res.StatusCode != 204 {
+	if res, _ := d.do("PUT", "/shell/remote/devices/"+id, `{"revision":2,"apps":["other"]}`, nil); res.StatusCode != 204 {
 		t.Fatalf("changing what it reaches: %d", res.StatusCode)
 	}
 	if res, err := d.get("GET", base, "/apps/demo/", "", nil); err != nil || res.StatusCode != 303 {
@@ -295,7 +295,7 @@ func TestDirectDevice(t *testing.T) {
 		t.Fatalf("demo's API, no longer its: %v %v", res, err)
 	}
 	// Forgotten: nothing, at home or at the app.
-	if res, _ := d.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 204 {
+	if res, _ := d.do("DELETE", "/shell/remote/devices/"+id, `{"revision":3}`, nil); res.StatusCode != 204 {
 		t.Fatalf("forgetting: %d", res.StatusCode)
 	}
 	if res, err := d.get("GET", home, "/", "", nil); err != nil || res.StatusCode != 401 {
@@ -318,5 +318,24 @@ func TestDirectPeer(t *testing.T) {
 		if got := directPeer(a); got != want {
 			t.Errorf("%s: %v", addr, got)
 		}
+	}
+}
+
+func TestDirectInstallation(t *testing.T) {
+	d := newDirect(t)
+	if res, _ := d.do("PUT", "/shell/remote/direct", `{"on":true}`, nil); res.StatusCode != 204 {
+		t.Fatalf("direct on: %d", res.StatusCode)
+	}
+	rm := d.s.remote
+	old := rm.frontFor("demo")
+	if old == 0 {
+		t.Fatal("missing initial address")
+	}
+	replaceFromFile(t, d.shellEnv, "demo")
+	if d.port("demo") != 0 || d.fronts() != 1 {
+		t.Fatal("old listener stayed open")
+	}
+	if fresh := rm.frontFor("demo"); fresh == 0 || fresh == old {
+		t.Fatalf("new app reused port %d", old)
 	}
 }

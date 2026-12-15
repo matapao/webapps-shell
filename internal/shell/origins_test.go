@@ -154,8 +154,12 @@ func TestAppGraphIsAnAppsOwn(t *testing.T) {
 	if err := s.placeApp(AppInfo{ID: "bad", Graph: mustFile(t, `{"clients":{"r":{"kind":"runtime","runtime":"codex"}}}`)}); err == nil {
 		t.Fatal("an app's client was an agent runtime")
 	}
-	if err := s.placeApp(AppInfo{ID: "zoned", Name: "Zoned", Graph: mustFile(t,
-		`{"clients":{"api":{"kind":"mcp","url":"https://mcp.example/mcp","zone":"internal"}},"nodes":{"zoned_tools":{"zone":"internal","behind":{"client":"api","discover":{}}}}}`)}); err != nil {
+	// A discovery is admissible only while the originating app is installed.
+	dir := appFolder(t, map[string]string{
+		"app.json":   `{"id":"zoned","name":"Zoned","graph":{"clients":{"api":{"kind":"mcp","url":"https://mcp.example/mcp","zone":"internal"}},"nodes":{"zoned_tools":{"zone":"internal","behind":{"client":"api","discover":{}}}}}}`,
+		"index.html": "Zoned",
+	})
+	if _, err := s.addApp(dir, "test"); err != nil {
 		t.Fatal(err)
 	}
 	n := s.g.Node("zoned_tools")

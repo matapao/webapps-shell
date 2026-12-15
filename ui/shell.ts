@@ -15,7 +15,7 @@ import { setupChat } from "./chat.js";
 import { setupBoxes } from "./cards.js";
 import { LAYOUTS, MAX_PANES, hashOf, makeKey, makeOf, sizesFor, viewOf, type Layout, type View } from "./layout.js";
 import { setupStage, type Stage } from "./stage.js";
-import { makeMaker, type Maker } from "./maker.js";
+import { makeMaker, makerKey, type Maker } from "./maker.js";
 import { setupTour, type Tour } from "./tour.js";
 import { assistantFunctions, type SavedView } from "./assistant.js";
 import { openStorage } from "./storage.js";
@@ -25,6 +25,7 @@ import { showConnectors } from "./connectors.js";
 /** An installed app (shell.AppInfo). */
 interface App {
   id: string;
+  installation?: string;
   name: string;
   version?: string;
   icon?: string;
@@ -85,7 +86,7 @@ let publicMode = false;
  */
 let seat: { label: string; edit: boolean } | null = null;
 /** Whether this page may make and change apps, with the person's own agent. */
-// Making and changing apps with the agent: this computer's alone. A device never starts a turn.
+// The device home has no maker agent. Individual apps can run their own tasks there.
 const canEdit = (): boolean => !publicMode && seat === null;
 
 function showNoToken(): void {
@@ -321,19 +322,26 @@ function showStatus(): void {
 }
 
 let statusTimer = 0;
-/** While the home shows, how each app is now: every few seconds. */
+/** Refresh status on the home and retire replaced frames even in an open editor. */
 async function pollStatus(): Promise<void> {
   clearTimeout(statusTimer);
   if (stopped || publicMode || document.visibilityState !== "visible") return;
-  if (view.kind === "home" && appsLoaded) {
+  if (view.kind !== "settings" && appsLoaded) {
     try {
+      const before = apps;
       const now = listIn<App>(await api("/shell/apps"), "apps");
-      for (const app of apps) {
-        const st = now.find((a) => a.id === app.id)?.status;
-        if (st) app.status = st;
-        else delete app.status;
+      if (before === apps) {
+        if (now.length !== apps.length || apps.some((a) => !now.some((b) => sameInstallation(a, b)))) {
+          await loadApps();
+        } else if (view.kind === "home") {
+          for (const app of apps) {
+            const st = now.find((a) => a.id === app.id)?.status;
+            if (st) app.status = st;
+            else delete app.status;
+          }
+          showStatus();
+        }
       }
-      showStatus();
     } catch {
       // The next one tries again.
     }
@@ -527,16 +535,18 @@ function renderApps(): void {
         h("span", { class: "app-name", text: s.name }),
         mode === "edit" ? h("span", { class: "edit-mark remove-mark" }, icon(icons.cross), w("viewRemove")) : null,
       );
-      if (mode === "edit") {
-        link.addEventListener("click", (e) => {
-          e.preventDefault();
-          void removeView(s.id).catch((err: unknown) => {
-            $("apps-error").textContent = errorMessage(err);
-            $("apps-error").hidden = false;
-          });
+      const remove = (e: Event): void => {
+        e.preventDefault();
+        void removeView(s.id).catch((err: unknown) => {
+          $("apps-error").textContent = errorMessage(err);
+          $("apps-error").hidden = false;
         });
-      }
-      grid.append(h("li", {}, link));
+      };
+      if (mode === "edit") link.addEventListener("click", remove);
+      // A device without Edit still owns the layouts it saved.
+      const button = seat && !seat.edit ? h("button", { class: "button", type: "button",
+        "aria-label": w("viewRemove") + " " + s.name, text: w("viewRemove"), onclick: remove }) : null;
+      grid.append(h("li", {}, link, button));
     }
   }
   // The last tile makes a new app, with the person's own agent: in Edit, or on a home with no app yet. Never on a public
@@ -621,6 +631,7 @@ const makers = new Map<string, Maker>();
 function makerFor(id: string): HTMLElement {
   let m = makers.get(id);
   if (!m) {
+    const installation = apps.find((a) => a.id === id)?.installation ?? "";
     m = makeMaker(id, {
       agent: canEdit(),
       app: () => apps.find((a) => a.id === id),
@@ -633,7 +644,7 @@ function makerFor(id: string): HTMLElement {
         ? {}
         : {
             storage: () =>
-              openStorage(id, apps.find((a) => a.id === id)?.name ?? id, () => {
+              openStorage(id, apps.find((a) => a.id === id)?.name ?? id, installation, () => {
                 stage?.reload(id);
                 makers.get(id)?.changed();
               }),
@@ -645,19 +656,35 @@ function makerFor(id: string): HTMLElement {
   return m.el;
 }
 
+function sameInstallation(a: App, b: App): boolean {
+  return a.id === b.id && a.installation === b.installation;
+}
+
+let loading = 0;
 async function loadApps(): Promise<void> {
+  const request = ++loading;
   try {
     const [got, views] = await Promise.all([
       api(publicMode ? "/shell/public" : "/shell/apps"),
       publicMode ? null : api("/shell/views").catch(() => null),
     ]);
-    apps = listIn<App>(got, "apps");
+    if (request !== loading) return;
+    const next = listIn<App>(got, "apps");
+    for (const old of apps) {
+      if (next.some((a) => sameInstallation(a, old))) continue;
+      stage?.forget(old.id);
+      makers.get(old.id)?.dispose();
+      makers.delete(old.id);
+      picked = picked.filter((id) => id !== old.id);
+      sessionStorage.removeItem(makerKey(old.id, old.installation));
+    }
+    apps = next;
     if (views) saved = listIn<SavedView>(views, "views");
     appsLoaded = true;
     setAppsPending(apps.reduce((n, a) => n + (a.status?.waiting ?? 0), 0));
     $("apps-error").hidden = true;
   } catch (err) {
-    if (errorStatus(err) === 401) return;
+    if (request !== loading || errorStatus(err) === 401) return;
     $("apps-error").textContent = w("appsError") + errorMessage(err);
     $("apps-error").hidden = false;
   }
@@ -838,7 +865,7 @@ async function start(): Promise<void> {
           if (!(await putName(name, error))) throw new Error(error.textContent || "It couldn't be renamed.");
           return shellName;
         },
-        addDevice: showDeviceCode,
+        addDevice: (scope: Parameters<typeof showDeviceCode>[0]) => showDeviceCode(scope, apps),
       };
   const chat = canEdit()
     ? setupChat({
@@ -861,7 +888,7 @@ async function start(): Promise<void> {
   window.addEventListener("hashchange", route);
   window.addEventListener("popstate", route);
   window.addEventListener("focus", () => {
-    if (view.kind === "home") void loadApps();
+    if (view.kind !== "settings") void loadApps();
   });
 
   const adding = seat ? null : takeAddStart();

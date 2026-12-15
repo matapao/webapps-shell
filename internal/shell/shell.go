@@ -46,6 +46,7 @@ var pageFiles embed.FS
 
 // shell is the shell's state beside the graph's.
 type shell struct {
+	access   sync.Map // app id -> *sync.RWMutex guarding requests across replacement
 	exports  packageCache
 	launches launches
 	srv      *gates.Server
@@ -75,8 +76,9 @@ type shell struct {
 	seenMu sync.Mutex
 	seen   map[string]time.Time // when the person last opened each app, for its tile's status
 
-	remote *remote // nil until `remote join`
-	rooms  *rooms.Manager
+	remoteUnavailable bool
+	remote            *remote // nil until `remote join`
+	rooms             *rooms.Manager
 
 	storage *storage
 
@@ -103,6 +105,7 @@ type AppInfo struct {
 	Description string      `json:"description,omitempty"`
 	Icon        string      `json:"icon,omitempty"`
 	URL         string      `json:"url"`
+	LocalTools  bool        `json:"localTools,omitempty"`
 	Graph       *graph.File `json:"graph,omitempty"`
 	// HTTPS: the addresses the app's page may reach through the shell, each
 	// one exact address and method, by the app's name for it.
@@ -171,6 +174,7 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 	if s.remote, err = openRemote(s); err != nil {
 		slog.Warn("remote devices are off", "err", err) // the shell serves on without them
 		s.remote = nil
+		s.remoteUnavailable = true
 	}
 	if s.registry, err = openRegistry(ctx, srv, filepath.Join(data, "registry.json"), s.activeApp); err != nil {
 		return nil, err
@@ -195,12 +199,31 @@ func readToken(data string) (string, error) {
 		_ = os.Unsetenv("WEBAPPS_SHELL_APPROVER_TOKEN")
 		return t, nil
 	}
-	file := filepath.Join(data, "token")
-	if b, err := os.ReadFile(file); err == nil && len(strings.TrimSpace(string(b))) >= 16 { //nolint:gosec // the token file in the shell's data folder
-		return strings.TrimSpace(string(b)), nil
+	tok, err := storedToken(data)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return tok, err
 	}
+	// Only the serving process owns the profile lock. Publish a complete
+	// token in one rename so a racing launcher cannot read a partial one.
 	t := randID() + randID()
-	return t, os.WriteFile(file, []byte(t+"\n"), 0o600)
+	return t, writeAtomic(filepath.Join(data, "token"), []byte(t+"\n"))
+}
+
+func storedToken(data string) (string, error) {
+	root, err := os.OpenRoot(data)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile("token")
+	if err != nil {
+		return "", err
+	}
+	tok := strings.TrimSpace(string(b))
+	if len(tok) < 16 {
+		return "", errors.New("invalid owner token in the data folder")
+	}
+	return tok, nil
 }
 
 func (s *shell) note(a activity) {
@@ -267,6 +290,9 @@ func readApp(dir string) (AppInfo, error) {
 	if err != nil {
 		return app, err
 	}
+	if err := manifestIdentity(b); err != nil {
+		return app, err
+	}
 	if err := json.Unmarshal(b, &app); err != nil {
 		return app, fmt.Errorf("app.json: %w", err)
 	}
@@ -308,7 +334,13 @@ func readApp(dir string) (AppInfo, error) {
 // it reaches, never a program it starts here, and every call through the
 // gates (no zone of their own); what they discover waits in the outbox, as
 // the app asks for it, and in the inbox.
-func (s *shell) placeApp(app AppInfo) error         { return s.updateGraph(app, true) }
+func (s *shell) placeApp(app AppInfo) error {
+	if err := s.updateGraph(app, true); err != nil {
+		return err
+	}
+	s.discoverApp(app)
+	return nil
+}
 func (s *shell) validateAppGraph(app AppInfo) error { return s.updateGraph(app, false) }
 
 func (s *shell) updateGraph(app AppInfo, live bool) error {
@@ -321,7 +353,9 @@ func (s *shell) updateGraph(app AppInfo, live bool) error {
 			}
 			c := *original
 			c.Name, c.Literal, c.Zone = app.ID+".manifest."+name, true, ""
-			c.CanSend = func() bool { return s.activeApp(app.ID) }
+			generation := s.appHost(app.ID)
+			_, c.Revision, _ = strings.Cut(generation, ".")
+			c.CanSend = func() bool { return generation == s.appHost(app.ID) && s.activeApp(app.ID) }
 			clients[c.Name] = &c
 		}
 		for name, original := range app.Graph.Nodes {
@@ -329,109 +363,60 @@ func (s *shell) updateGraph(app AppInfo, live bool) error {
 				return fmt.Errorf("missing app node %q", name)
 			}
 			n := *original
+			if app.LocalTools {
+				n.LocalName = graph.Canon(name)
+			}
 			n.Zone = ""
-			if n.Behind != nil && n.Behind.Client != "" {
+			if n.Behind != nil {
 				b := *n.Behind
-				b.Client = app.ID + ".manifest." + b.Client
+				if b.Client != "" {
+					b.Client = app.ID + ".manifest." + b.Client
+				}
+				b.Opens = slices.Clone(b.Opens)
+				for i, key := range b.Opens {
+					b.Opens[i] = app.nodeName(key)
+				}
 				n.Behind = &b
 			}
-			nodes[name] = &n
+			key := app.nodeName(name)
+			if canon := graph.Canon(name); nodes[key] != nil || canon == "" || len(canon) > 56 {
+				return fmt.Errorf("invalid or duplicate tool name %q", name)
+			}
+			nodes[key] = &n
 		}
 	}
 	group := "app:" + app.ID
 	if !live {
 		return s.g.ValidateReplacement(group, clients, nodes)
 	}
-	if err := s.g.Replace(group, clients, nodes); err != nil {
-		return err
+	return s.g.Replace(group, clients, nodes)
+}
+
+func (s *shell) discoverApp(app AppInfo) {
+	if s.srv == nil || app.Graph == nil {
+		return
 	}
-	for name, n := range nodes {
+	for name, n := range app.Graph.Nodes {
 		if n.Behind != nil && len(n.Behind.Discover) > 0 {
-			if placed := s.g.Node(name); placed != nil {
+			if placed := s.g.Node(app.nodeName(name)); placed != nil {
 				startDiscovery(s.srv, s.g, placed, app.ID, app.Name+" (its app.json)", "", false)
 			}
 		}
 	}
-	return nil
 }
 
-// Install copies an app's folder into the data folder, in place of the same
-// app installed before, and keeps it as a revision (revisions.go): what was
-// there before stays in its history. An app's own folder installs as it is.
-func Install(data, src string) (AppInfo, error) { return installChecked(data, src, nil, nil) }
-func installChecked(data, src string, origin *source, check func(AppInfo) error) (AppInfo, error) {
-	app, err := readApp(src)
-	if err != nil {
-		return app, err
+func (app AppInfo) nodeName(name string) string {
+	if app.LocalTools {
+		return copyNodeName(app.ID, name)
 	}
-	dest := appDir(data, app.ID)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		return app, err
-	}
-	revMu.Lock()
-	defer revMu.Unlock()
-	if err := recoverUpdate(data, app.ID); err != nil {
-		return app, err
-	}
-	if err := replaceable(data, app.ID, origin); err != nil {
-		return app, err
-	}
-	if origin != nil && origin.ID != "" && origin.ID != app.ID {
-		return app, errors.New("package identity differs from the listing")
-	}
-	m := metaOf(data, app.ID)
-	if m.Maker {
-		previous := m.LockedVersion
-		if previous == "" {
-			have, e := readApp(dest)
-			if e != nil {
-				return app, e
-			}
-			previous = have.Version
-		}
-		if !newer(app.Version, previous) {
-			return app, errMakerLocked
-		}
-	}
-	if check != nil {
-		if err := check(app); err != nil {
-			return app, err
-		}
-	}
-	if same(src, dest) {
-		if _, err := commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version)); err != nil {
-			return app, err
-		}
-		return app, sealAsMade(data, app)
-	}
-	if _, err := os.Stat(dest); err == nil {
-		if _, err := commitLocked(data, app.ID, "As it was"); err != nil {
-			return app, err
-		}
-	}
-	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".installing-")
-	if err != nil {
-		return app, err
-	}
-	if err := copyTree(src, tmp); err != nil {
-		_ = os.RemoveAll(tmp)
-		return app, err
-	}
-	defer func() { _ = os.RemoveAll(tmp) }()
-	stage, err := readApp(tmp)
-	if err != nil || stage.manifestSum != app.manifestSum {
-		return app, errors.New("the app changed while it was being installed")
-	}
-	err = replaceAll(data, app.ID, []string{tmp}, func() error {
-		if _, e := commitLocked(data, app.ID, fmt.Sprintf("Installed %s %s", app.Name, app.Version)); e != nil {
-			return e
-		}
-		if e := sealAsMade(data, app); e != nil {
-			return e
-		}
-		return setMeta(data, app.ID, func(m *appMeta) { m.Source = origin })
-	})
-	return app, err
+	return name
+}
+
+// A registered name is private to the copy. Hashing the two parts avoids
+// collisions when graph normalization merges repeated terms across them.
+func copyNodeName(id, name string) string {
+	sum := sha256.Sum256([]byte(id + "\x00" + graph.Canon(name)))
+	return fmt.Sprintf("copy_%x", sum[:16])
 }
 
 // same says whether two paths are one folder.
@@ -446,6 +431,15 @@ func same(a, b string) bool {
 // app puts it there: a bundle's Helpers holds code alone), that isn't
 // installed at the version shipped; and says which it installed.
 func InstallShipped(data string) ([]AppInfo, error) {
+	lock, err := lockProfile(data)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = lock.Close() }()
+	return shippedApps(data, true, nil)
+}
+
+func shippedApps(data string, apply bool, base []byte) ([]AppInfo, error) {
 	self, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -462,7 +456,7 @@ func InstallShipped(data string) ([]AppInfo, error) {
 	}
 	var done []AppInfo
 	for _, shipped := range places {
-		got, err := installFrom(data, shipped)
+		got, err := scanShipped(data, shipped, apply, base)
 		done = append(done, got...)
 		if err != nil {
 			return done, err
@@ -472,6 +466,9 @@ func InstallShipped(data string) ([]AppInfo, error) {
 }
 
 func installFrom(data, shipped string) ([]AppInfo, error) {
+	return scanShipped(data, shipped, true, nil)
+}
+func scanShipped(data, shipped string, apply bool, base []byte) ([]AppInfo, error) {
 	entries, err := os.ReadDir(shipped)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -486,11 +483,21 @@ func installFrom(data, shipped string) ([]AppInfo, error) {
 		if !e.IsDir() || err != nil {
 			continue
 		}
-		if have, err := readApp(filepath.Join(data, "apps", app.ID)); err == nil && (!newer(app.Version, have.Version) || metaOf(data, app.ID).Locked || metaOf(data, app.ID).Source != nil) {
-			continue // as shipped or newer, locked, or from elsewhere: only what comes after it there replaces it
+		if app.ID != e.Name() {
+			return done, errors.New("a bundled app's directory does not match its id")
 		}
-		if app, err = Install(data, src); err != nil {
-			return done, err
+		if have, err := readApp(appDir(data, app.ID)); err == nil {
+			m := metaOf(data, app.ID)
+			if m.Kind != "shipped" || m.Source != nil || m.Locked && !m.Maker || !newer(app.Version, have.Version) {
+				continue
+			}
+		}
+		if apply {
+			plan := installation{kind: "shipped", id: app.ID, check: func(a AppInfo) error { return validateOffline(data, a, base) }}
+			app, err = plan.install(data, src)
+			if err != nil {
+				return done, err
+			}
 		}
 		done = append(done, app)
 	}
@@ -503,6 +510,9 @@ func (s *shell) state(id string) *appState {
 	}
 	s.smu.Lock()
 	defer s.smu.Unlock()
+	if s.states == nil {
+		s.states = map[string]*appState{}
+	}
 	st := s.states[id]
 	if st == nil {
 		st = &appState{file: filepath.Join(s.data, "state", id+".json"), saved: func() { s.storage.changed(id) }}
@@ -659,15 +669,18 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			Status  *appStatus `json:"status,omitempty"`  // what waits for the person, works or ended since they last looked
 		}
 		who := callerOf(r)
+		var status map[string]appStatus
+		if who == "" {
+			status = s.turns.status(s.srv.Waiting(), s.seenAt)
+		}
+		// The URL, its token and the editor's installation identifier all
+		// have to describe the same version of the profile.
+		revMu.RLock()
 		meta := map[string]appMeta{}
 		if who == "" {
 			metaMu.Lock()
 			meta = readMeta(s.data)
 			metaMu.Unlock()
-		}
-		var status map[string]appStatus
-		if who == "" {
-			status = s.turns.status(s.srv.Waiting(), s.seenAt)
 		}
 		apps := []appView{}
 		for _, app := range s.Apps() {
@@ -686,12 +699,15 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			if who == "" {
 				app.URL += "#token=" + s.appToken(app.ID)
 			}
-			v := appView{AppInfo: app, appMeta: meta[app.ID], Changed: who == "" && s.changed(app.ID, "")}
+			settings := meta[app.ID]
+			settings.Source = nil // the listing address is private to the update check
+			v := appView{AppInfo: app, appMeta: settings, Changed: who == "" && s.changed(app.ID, "")}
 			if st, ok := status[app.ID]; ok {
 				v.Status = &st
 			}
 			apps = append(apps, v)
 		}
+		revMu.RUnlock()
 		writeJSON(w, 200, map[string]any{"apps": apps})
 	}))
 	// The person opened the app: how its last turn ended is seen.
@@ -763,13 +779,14 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		w.WriteHeader(204)
 	})))
 	mux.HandleFunc("POST /shell/held/{id}/settle", s.guard(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Arrived bool `json:"arrived"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
 		it, ok := s.srv.ItemOf(r.PathValue("id"), callerOf(r))
 		if ok {
-			it, ok = s.srv.Settled(it.ID, body.Arrived)
+			arrived, valid := gates.DecodeSettlement(w, r)
+			if !valid {
+				http.Error(w, "an arrival decision is required", http.StatusBadRequest)
+				return
+			}
+			it, ok = s.srv.Settled(it.ID, arrived)
 		}
 		if !ok {
 			writeJSON(w, 404, map[string]any{"error": "no such item"})
@@ -870,7 +887,12 @@ func (s *shell) reach(w http.ResponseWriter, r *http.Request) {
 		refuse(http.StatusBadGateway, "incomplete or oversized service response")
 		return
 	}
+	// Responses are fetched as data. They must never run as an app or shell page.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", "attachment")
 	w.WriteHeader(res.StatusCode)
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 	_, _ = w.Write(raw)
 }
 

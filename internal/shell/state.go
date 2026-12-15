@@ -20,13 +20,17 @@ import (
 const maxState = 64 << 20
 
 type appState struct {
-	mu    sync.Mutex
-	file  string
-	saved func() // after each save
+	mu      sync.Mutex
+	file    string
+	retired bool   // the app was replaced while a request still held this handle
+	saved   func() // after each save
 }
 
 // read is the document and its revision: null before anything was saved.
 func (s *appState) read() ([]byte, string, error) {
+	if s.retired {
+		return nil, "", errStale
+	}
 	b, err := os.ReadFile(s.file)
 	if os.IsNotExist(err) {
 		b, err = []byte("null"), nil
@@ -49,6 +53,9 @@ func (s *appState) get(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("ETag", rev)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// State is served only as JSON.
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 	_, _ = w.Write(b)
 }
 

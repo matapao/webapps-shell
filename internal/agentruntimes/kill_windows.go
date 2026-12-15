@@ -21,5 +21,7 @@ func endLeft(*exec.Cmd) {}
 // node working. It is Windows' own taskkill, never one found on PATH.
 func killTree(cmd *exec.Cmd) error {
 	taskkill := filepath.Join(os.Getenv("SystemRoot"), "System32", "taskkill.exe")
+	// Use the OS utility with the shell's own numeric child PID.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	return exec.Command(taskkill, "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run() //nolint:gosec,noctx // Windows' own taskkill, on the shell's own child, as it is cancelled
 }

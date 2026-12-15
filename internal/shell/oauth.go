@@ -420,11 +420,19 @@ func reservedAuthParam(k string) bool {
 // listener of the shell's where the provider sends the person back, until
 // they come back or ten minutes go by.
 func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
+	return r.signIn(ctx, app, id, nil)
+}
+
+func (r *registry) signIn(ctx context.Context, app, id string, expected *int) (string, error) {
 	r.mu.Lock()
 	c := r.conns[app+"."+id]
 	if c == nil {
 		r.mu.Unlock()
 		return "", errNotFound
+	}
+	if expected != nil && (*expected <= 0 || c.Revision != *expected || r.signIns[c.client()] != nil) {
+		r.mu.Unlock()
+		return "", errChanged
 	}
 	if c.Auth == nil || c.Auth.grant() != "code" || c.Auth.AuthorizationURL == "" {
 		r.mu.Unlock()
@@ -441,10 +449,7 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 	for k, v := range a.AuthParams {
 		opts = append(opts, oauth2.SetAuthURLParam(k, v))
 	}
-	if old := r.signIns[c.client()]; old != nil {
-		delete(r.signIns, c.client())
-		_ = old.srv.Close()
-	}
+	r.cancelSignIn(c.client())
 	r.mu.Unlock()
 	if err != nil {
 		return "", err
@@ -480,7 +485,7 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 		}
 		r.mu.Lock()
 		cur := r.conns[key]
-		if s.used || r.signIns[key] != s || cur == nil || cur.Generation != snap.Generation {
+		if s.used || r.signIns[key] != s || cur == nil || cur.Generation != snap.Generation || cur.Revision != snap.Revision {
 			r.mu.Unlock()
 			http.Error(w, "The sign-in changed.", http.StatusConflict)
 			return
@@ -499,7 +504,7 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 		}
 		r.mu.Lock()
 		cur = r.conns[key]
-		if r.signIns[key] != s || cur == nil || cur.Generation != snap.Generation {
+		if r.signIns[key] != s || cur == nil || cur.Generation != snap.Generation || cur.Revision != snap.Revision {
 			why = "the connection changed"
 		} else {
 			delete(r.signIns, key)
@@ -520,6 +525,8 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if why != "" {
+			// The reason is a local error message escaped for HTML.
+			// nosemgrep: go.lang.security.audit.xss.no-fprintf-to-responsewriter.no-fprintf-to-responsewriter
 			_, _ = fmt.Fprintf(w, "<!doctype html><title>Not signed in</title><p>The sign-in didn't end with a token: %s</p><p>Close this tab and try again.</p>", html.EscapeString(why))
 		} else {
 			_, _ = fmt.Fprint(w, "<!doctype html><title>Signed in</title><p>Signed in. You can close this tab.</p><script>window.close()</script>")

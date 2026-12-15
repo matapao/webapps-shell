@@ -208,6 +208,7 @@ func (e *env) serve(askIn, rulesFile, restURL, mcpURL string) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(g.Close)
 	if e.app, err = NewServer(g, Options{MaxChars: 20000, GraphTools: true, AskIn: askIn}); err != nil {
 		t.Fatal(err)
 	}
@@ -243,13 +244,14 @@ func obj(props ...string) map[string]any {
 // records every message it was shown).
 type client struct {
 	s     *mcp.ClientSession
+	boxes *boxStore
 	mu    sync.Mutex
 	shown []string
 }
 
 func (e *env) connect(ask func(msg string) bool) *client {
 	e.t.Helper()
-	c := &client{}
+	c := &client{boxes: e.app.boxes}
 	opts := &mcp.ClientOptions{}
 	if ask != nil {
 		opts.ElicitationHandler = func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
@@ -276,7 +278,7 @@ func (e *env) connect(ask func(msg string) bool) *client {
 // approve = yes(message).
 func (e *env) connectForm(yes func(msg string) bool) *client {
 	e.t.Helper()
-	c := &client{}
+	c := &client{boxes: e.app.boxes}
 	s, err := mcp.NewClient(&mcp.Implementation{Name: "test-harness", Version: "1"}, &mcp.ClientOptions{
 		ElicitationHandler: func(_ context.Context, r *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
 			return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"approve": yes(r.Params.Message)}}, nil
@@ -364,38 +366,64 @@ func (e *env) pending() []BoxItem {
 	return items
 }
 
+// Wait on the same transitions as a held call. The deadline is only a
+// deadlock guard. ready reads the store under its lock.
+func awaitBoxes(t *testing.T, b *boxStore, ready func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		b.mu.Lock()
+		b.cond.Broadcast()
+		b.mu.Unlock()
+	})
+	defer stop()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for !ready() {
+		if ctx.Err() != nil {
+			t.Fatal("timed out waiting for the boxes")
+		}
+		b.cond.Wait()
+	}
+}
+
+func awaitPending(t *testing.T, b *boxStore, box, node string, count int) {
+	t.Helper()
+	awaitBoxes(t, b, func() bool {
+		n := 0
+		for _, it := range b.items {
+			if it.Box == box && it.Node == node && it.Status == "pending" {
+				n++
+			}
+		}
+		return n >= count
+	})
+}
+
+func awaitDone(t *testing.T, b *boxStore, id string) {
+	t.Helper()
+	awaitBoxes(t, b, func() bool { return b.helds[id] == nil || b.helds[id].Done })
+}
+
 // waitItem waits until a pending item for node in box shows up.
 func (e *env) waitItem(box, node string) BoxItem {
 	e.t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		for _, it := range e.pending() {
-			if it.Box == box && it.Node == node {
-				return it
-			}
+	awaitPending(e.t, e.app.boxes, box, node, 1)
+	for _, it := range e.pending() {
+		if it.Box == box && it.Node == node {
+			return it
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 	e.t.Fatalf("no pending %s item for %s", box, node)
 	return BoxItem{}
 }
 
-// follow polls graph_result until the held call is delivered or ends.
+// follow fetches graph_result after the held call finishes.
 func (c *client) follow(t *testing.T, id string) (string, *mcp.CallToolResult) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		text, r := c.call(t, "graph_result", map[string]any{"id": id})
-		if !strings.Contains(text, "is still held") {
-			return text, r
-		}
-		if strings.Contains(text, marker) {
-			t.Fatalf("held status leaked content: %s", text)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("%s never finished", id)
-	return "", nil
+	awaitDone(t, c.boxes, id)
+	return c.call(t, "graph_result", map[string]any{"id": id})
 }
 
 func heldID(t *testing.T, text string) string {
@@ -469,7 +497,8 @@ func TestOutboxRejectSendsNothing(t *testing.T) {
 	e.decide(ob.ID, "reject", map[string]any{"by": "ops lead", "note": "no refunds today"})
 	got, r := c.follow(t, id)
 	must(t, got, "declined in the outbox")
-	must(t, got, "ops lead")
+	must(t, got, "by approver")
+	mustNot(t, got, "ops lead")
 	if !r.IsError || len(e.rest.all()) != 0 {
 		t.Fatalf("rejected write reached the service: %v", e.rest.all())
 	}
@@ -508,7 +537,7 @@ func TestDestructiveIsMarked(t *testing.T) {
 		t.Fatalf("%+v %+v", ob.Request, ob.Flags)
 	}
 	e.decide(ob.ID, "reject", nil)
-	time.Sleep(50 * time.Millisecond)
+	awaitDone(t, e.app.boxes, ob.Call)
 	if len(e.rest.all()) != 0 {
 		t.Fatal("rejected delete was sent")
 	}
@@ -590,7 +619,8 @@ func TestElicitationDeclineLeavesItToApprovers(t *testing.T) {
 	e.decide(ob.ID, "reject", map[string]any{"by": "Kari"})
 	got, _ := c.follow(t, id)
 	must(t, got, "declined in the outbox")
-	must(t, got, "Kari")
+	must(t, got, "by approver")
+	mustNot(t, got, "Kari")
 
 	e2 := newEnv(t, "outbox", "")
 	no := e2.connectForm(func(string) bool { return false })
@@ -1016,15 +1046,8 @@ func TestManyConcurrentCalls(t *testing.T) {
 	for _, it := range items {
 		e.decide(it.ID, "approve", nil)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	var inbox []BoxItem
-	for time.Now().Before(deadline) {
-		inbox = e.pending()
-		if len(inbox) == n {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	awaitPending(t, e.app.boxes, "inbox", "orders_get", n)
+	inbox := e.pending()
 	for _, it := range inbox {
 		// each inbox item holds the answer to its own request
 		must(t, it.Content.Text, urlOf(it)[strings.LastIndex(urlOf(it), "/")+1:])
@@ -1128,11 +1151,8 @@ func TestTasksFollowTheBoxes(t *testing.T) {
 		t.Fatalf("before delivery: %s", raw)
 	}
 	e.decide(ib.ID, "approve", nil)
-	deadline := time.Now().Add(5 * time.Second)
-	for r["status"] != "completed" && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-		r = call("tasks/get", map[string]any{"taskId": task})
-	}
+	awaitDone(t, e.app.boxes, task)
+	r = call("tasks/get", map[string]any{"taskId": task})
 	raw, _ = json.Marshal(r)
 	must(t, string(raw), marker+"-T1")
 }
@@ -1171,10 +1191,7 @@ func TestExactAnswerRule(t *testing.T) {
 
 	e2 := e.restart("outbox", file) // a restart against the same source
 	e2.app.StartDiscoveries()
-	deadline := time.Now().Add(5 * time.Second)
-	for e2.app.g.Node("inv_stock_get") == nil && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
+	awaitBoxes(t, e2.app.boxes, func() bool { return e2.app.g.Node("inv_stock_get") != nil })
 	if e2.app.g.Node("inv_stock_get") == nil {
 		t.Fatal("the same answer was not delivered by the rule")
 	}
@@ -1207,7 +1224,8 @@ func TestDecisionLog(t *testing.T) {
 	if len(lines) != 3 {
 		t.Fatalf("%d lines:\n%s", len(lines), raw)
 	}
-	must(t, lines[0], `"by":"Kari"`)
+	must(t, lines[0], `"by":"approver"`)
+	mustNot(t, lines[0], "Kari")
 	mustNot(t, lines[0], "L1")
 	must(t, lines[0], `"request":"`)
 	must(t, lines[1], `"status":"rejected"`)
@@ -1276,12 +1294,12 @@ func TestStdioServerBehindANode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(g.Close)
 	app.StartDiscoveries()
 	var ib *BoxItem
-	for deadline := time.Now().Add(10 * time.Second); ib == nil && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		for _, it := range app.boxes.List(true, "") {
-			ib = it
-		}
+	awaitPending(t, app.boxes, "inbox", "harness", 1)
+	for _, it := range app.boxes.List(true, "") {
+		ib = it
 	}
 	if ib == nil || !strings.Contains(ib.Content.Text, "work(") || !strings.HasPrefix(ib.Request.Line, "MCP tools/list at stdio:") {
 		t.Fatalf("%+v", ib)

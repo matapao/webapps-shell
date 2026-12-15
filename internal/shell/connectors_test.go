@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matapao/webapps-shell/internal/gates"
+	"github.com/matapao/webapps-shell/internal/graph"
 )
 
 // agentsReach makes the shell read stand-ins for the person's Claude Code and
@@ -93,6 +96,13 @@ func TestConnectorsFromAgents(t *testing.T) {
 	if res, body := e.do("POST", "/shell/connectors", `{"from":"claude-code","name":"local"}`, nil); res.StatusCode != 400 {
 		t.Fatalf("one only the agent reaches: %d %s", res.StatusCode, body)
 	}
+	discovered := make(chan struct{}, 1)
+	e.s.srv.OnDecision(func(item gates.BoxItem) {
+		e.s.heard(item)
+		if item.Node == "standin" && item.Box == "inbox" {
+			discovered <- struct{}{}
+		}
+	})
 	res, body = e.do("POST", "/shell/connectors", `{"from":"claude-code","name":"standin"}`, nil)
 	if res.StatusCode != 200 || strings.Contains(body, "claude-secret") {
 		t.Fatalf("add: %d %s", res.StatusCode, body)
@@ -106,19 +116,16 @@ func TestConnectorsFromAgents(t *testing.T) {
 		t.Fatalf("found after: %s", body)
 	}
 	// Its tools come in with no one asked: the person added it.
-	var tool string
-	for deadline := time.Now().Add(5 * time.Second); tool == ""; {
-		conns, _ := e.connectors(t)
-		for _, c := range conns {
-			if c.ID == "standin" && len(c.Tools) == 2 {
-				tool = c.Tools[0].GraphName
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("its tools didn't come: %+v", conns)
-		}
-		time.Sleep(20 * time.Millisecond)
+	select {
+	case <-discovered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connector discovery was not delivered")
 	}
+	conns, _ := e.connectors(t)
+	if len(conns) != 1 || len(conns[0].Tools) != 2 {
+		t.Fatalf("its tools didn't come: %+v", conns)
+	}
+	tool := conns[0].Tools[0].GraphName
 	n := e.s.g.Node(tool)
 	if !e.s.turns.othersTool(n, "demo") {
 		t.Fatal("an app used the person's own connector unasked")
@@ -166,7 +173,7 @@ func TestConnectorsFromAgents(t *testing.T) {
 	if res, _ := e.do("POST", "/shell/connectors/_you/standin/apps", fmt.Sprintf(`{"apps":[],"expected":["demo"],"revision":%d}`, v.Revision+1), nil); res.StatusCode != 200 || !e.s.turns.othersTool(n, "demo") {
 		t.Fatal("taking it back")
 	}
-	if res, _ := e.do("POST", "/shell/connectors/_you/standin/remove", "", nil); res.StatusCode != 200 || e.s.g.Node(tool) != nil {
+	if res, _ := e.do("POST", "/shell/connectors/_you/standin/remove", fmt.Sprintf(`{"revision":%d}`, v.Revision+2), nil); res.StatusCode != 200 || e.s.g.Node(tool) != nil {
 		t.Fatalf("remove: %d", res.StatusCode)
 	}
 }
@@ -182,10 +189,12 @@ func TestConnectorsByAddress(t *testing.T) {
 	if res.StatusCode != 200 || strings.Contains(body, "k-1") || !strings.Contains(body, `"id":"my_books"`) || !strings.Contains(body, `"headers":["Authorization"]`) {
 		t.Fatalf("add: %d %s", res.StatusCode, body)
 	}
-	if _, body := e.do("POST", "/shell/connectors", `{"title":"My books","url":"`+srv.URL+`"}`, nil); !strings.Contains(body, `"id":"my_books_2"`) {
+	_, body = e.do("POST", "/shell/connectors", `{"title":"My books","url":"`+srv.URL+`"}`, nil)
+	var added connView
+	if json.Unmarshal([]byte(body), &added) != nil || added.ID != "my_books_2" {
 		t.Fatalf("a second of that name: %s", body)
 	}
-	if res, body := e.do("POST", "/shell/connectors/_you/my_books_2/key", `{"key":"k-2"}`, nil); res.StatusCode != 200 || !strings.Contains(body, `"headers":["Authorization"]`) {
+	if res, body := e.do("POST", "/shell/connectors/_you/my_books_2/key", fmt.Sprintf(`{"key":"k-2","revision":%d}`, added.Revision), nil); res.StatusCode != 200 || !strings.Contains(body, `"headers":["Authorization"]`) {
 		t.Fatalf("key: %d %s", res.StatusCode, body)
 	}
 	for _, addr := range []string{"http://example.test/mcp", "ftp://example.test", ""} {
@@ -193,13 +202,13 @@ func TestConnectorsByAddress(t *testing.T) {
 			t.Fatalf("%q: %d", addr, res.StatusCode)
 		}
 	}
-	if res, body := e.do("POST", "/shell/connections", `{"app":"demo","id":"srv","kind":"mcp","url":"`+srv.URL+`","enabled":true}`, e.as("demo", nil)); res.StatusCode != 200 {
+	if res, body := e.do("POST", "/shell/connections", `{"app":"demo","id":"srv","kind":"mcp","url":"`+srv.URL+`/private-address","enabled":true}`, e.as("demo", nil)); res.StatusCode != 200 {
 		t.Fatalf("the app's own: %d %s", res.StatusCode, body)
 	}
 	if res, _ := e.do("POST", "/shell/connectors/demo/srv/remove", "", nil); res.StatusCode != 400 {
 		t.Fatalf("removing an app's own: %d", res.StatusCode)
 	}
-	if res, body := e.do("POST", "/shell/connectors/demo/srv/disable", "", nil); res.StatusCode != 200 || !strings.Contains(body, `"enabled":false`) {
+	if res, body := e.do("POST", "/shell/connectors/demo/srv/disable", fmt.Sprintf(`{"revision":%d}`, e.s.registry.List("demo")[0].Revision), nil); res.StatusCode != 200 || !strings.Contains(body, `"enabled":false`) || strings.Contains(body, "private-address") {
 		t.Fatalf("turning an app's own off: %d %s", res.StatusCode, body)
 	}
 	if res, _ := e.do("POST", "/shell/connectors/demo/srv/explode", "", nil); res.StatusCode != 400 {
@@ -248,7 +257,144 @@ func TestConnectorTools(t *testing.T) {
 	if out := textOf(list.run(nil)); !strings.Contains(out, "Weather (http, the person's own, off)") {
 		t.Fatalf("list: %s", out)
 	}
-	if res, body := e.do("POST", "/shell/connectors/_you/weather/enable", "", nil); res.StatusCode != 200 || e.s.g.Node("weather_forecast") == nil {
+	if res, body := e.do("POST", "/shell/connectors/_you/weather/enable", fmt.Sprintf(`{"revision":%d}`, conns[0].Revision), nil); res.StatusCode != 200 || e.s.g.Node("weather_forecast") == nil {
 		t.Fatalf("turned on: %d %s", res.StatusCode, body)
+	}
+}
+
+func TestAgentConnectorAddressAndChanges(t *testing.T) {
+	srv := mcpStandIn()
+	t.Cleanup(srv.Close)
+	e := newShell(t)
+	address := srv.URL + "/private-fixture?path=hidden-fixture"
+	e.agentsReach(t, address)
+	check := func(method, path, payload string, status int) string {
+		t.Helper()
+		res, body := e.do(method, path, payload, nil)
+		if res.StatusCode != status || strings.Contains(body, "private-fixture") || strings.Contains(body, "hidden-fixture") {
+			t.Fatalf("%s %s sent a private path or returned %d, wanted %d", method, path, res.StatusCode, status)
+		}
+		return body
+	}
+	check("GET", "/shell/connectors/found", "", 200)
+	body := check("POST", "/shell/connectors", `{"from":"claude-code","name":"standin"}`, 200)
+	var v connView
+	if json.Unmarshal([]byte(body), &v) != nil || v.URL != srv.URL+"/…" {
+		t.Fatal("import did not shorten the destination")
+	}
+	check("GET", "/shell/connectors", "", 200)
+	check("GET", "/shell/connections?app=_you", "", 200)
+	const path = "/shell/connectors/_you/standin/"
+	check("POST", path+"disable", fmt.Sprintf(`{"revision":%d}`, v.Revision), 200)
+	for _, action := range []string{"key", "enable", "disable", "rediscover", "signin", "signout", "remove"} {
+		check("POST", path+action, fmt.Sprintf(`{"revision":%d,"key":"changed"}`, v.Revision), 409)
+		check("POST", path+action, `{"key":"changed"}`, 409)
+	}
+	check("POST", path+"key", fmt.Sprintf(`{"revision":%d,"key":false}`, v.Revision+1), 400)
+	check("POST", path+"key", fmt.Sprintf(`{"revision":%d}`, v.Revision+1), 400)
+	check("POST", path+"key", fmt.Sprintf(`{"revision":%d,"key":"fixture"}`, v.Revision+1), 200)
+	e.s.registry.mu.Lock()
+	defer e.s.registry.mu.Unlock()
+	c := e.s.registry.conns["_you.standin"]
+	if c == nil || c.URL != address || c.Enabled || c.Headers["Authorization"] != "Bearer fixture" {
+		t.Fatal("registry changed destination or applied a stale edit")
+	}
+}
+
+func TestConnectorGrantGeneration(t *testing.T) {
+	e := newShell(t)
+	r := e.s.registry
+	c, err := r.Put(&connection{App: yours, ID: "items", Kind: "http", Enabled: true, BaseURL: "https://items.example", Nodes: map[string]*graph.Node{
+		"list": {Behind: &graph.Behind{Call: json.RawMessage(`{"path":"/items","method":"GET"}`)}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := func() *graph.Request {
+		t.Helper()
+		n := e.s.g.Node("items_list")
+		req, err := e.s.g.Plan(n, nil)
+		if err != nil || req == nil {
+			t.Fatalf("plan: %v", err)
+		}
+		return req
+	}
+	grant, err := r.SetApps(yours, c.ID, []string{"demo"}, nil, c.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, borrowed := plan(), plan()
+	borrowed.Origin = &graph.Origin{App: "demo"}
+	borrowed.BindCaller(true)
+	if !borrowed.Current() {
+		t.Fatal("fresh grant expired")
+	}
+	removed, err := r.SetApps(yours, c.ID, nil, grant.Apps, grant.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.SetApps(yours, c.ID, grant.Apps, nil, removed.Revision); err != nil {
+		t.Fatal(err)
+	}
+	reshared := plan()
+	reshared.Origin = &graph.Origin{App: "demo"}
+	reshared.BindCaller(true)
+	if borrowed.Current() || !owner.Current() || !reshared.Current() || borrowed.Target == reshared.Target || borrowed.Digest == reshared.Digest {
+		t.Fatal("share generation did not isolate borrowed approvals")
+	}
+}
+
+func TestOfflineConnectionCollision(t *testing.T) {
+	e := newShell(t)
+	r := e.s.registry
+	if _, err := r.Put(&connection{App: yours, ID: "stock", Kind: "http", Enabled: true, BaseURL: "https://stock.example", Nodes: map[string]*graph.Node{
+		"find": {Behind: &graph.Behind{Call: json.RawMessage(`{"path":"/stock","method":"GET"}`)}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	src := appFolder(t, map[string]string{"app.json": `{"id":"fresh","graph":{"nodes":{"stock_find":{"description":"Conflict"}}}}`})
+	for _, fallback := range []bool{false, true} {
+		if fallback {
+			if err := os.Rename(r.file, r.fallback); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := Install(e.data, src); err == nil {
+			t.Fatal("offline install accepted an existing connector's tool")
+		}
+		if _, ok := e.s.installed("fresh"); ok {
+			t.Fatal("collision installed the candidate")
+		}
+		if fallback && !exists(r.fallback) {
+			t.Fatal("offline preflight rewrote a pending recovery file")
+		}
+	}
+}
+
+func TestConnectorGrantAfterReplacement(t *testing.T) {
+	e := newShell(t)
+	r := e.s.registry
+	c, err := r.Put(&connection{App: yours, ID: "private", Kind: "http", Enabled: true, BaseURL: "https://host.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaceFromFile(t, e, "demo")
+	all, apps := e.connectors(t)
+	if len(all) != 1 || all[0].Revision != c.Revision || len(apps) != 1 || apps[0].Installation == "" {
+		t.Fatal("an unrelated connector changed or the new app has no installation")
+	}
+	const path = "/shell/connectors/_you/private/apps"
+	body := fmt.Sprintf(`{"revision":%d,"apps":["demo"]`, c.Revision)
+	for _, suffix := range []string{`}`, `,"installations":{"demo":"old"}}`} {
+		if res, _ := e.do("POST", path, body+suffix, asJSON); res.StatusCode != 409 || r.Lets("_you.private", "demo") {
+			t.Fatalf("stale app received grant: %d", res.StatusCode)
+		}
+	}
+	if res, _ := e.do("POST", path, body+`,"installations":{"demo":"`+apps[0].Installation+`"}}`, asJSON); res.StatusCode != 200 || !r.Lets("_you.private", "demo") {
+		t.Fatalf("new grant: %d", res.StatusCode)
+	}
+	replaceFromFile(t, e, "demo")
+	if r.Lets("_you.private", "demo") {
+		t.Fatal("grant transferred to next installation")
 	}
 }

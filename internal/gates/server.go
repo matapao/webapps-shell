@@ -289,7 +289,7 @@ func hasExt(caps *mcp.ClientCapabilities, id string) bool {
 
 func (s *Server) annotationsOf(n *graph.Node) *mcp.ToolAnnotations {
 	t := &mcp.ToolAnnotations{}
-	t.ReadOnlyHint = n.Annotations["readOnlyHint"] == true
+	t.ReadOnlyHint = n.ReadOnly()
 	t.IdempotentHint = n.Annotations["idempotentHint"] == true
 	if v, ok := n.Annotations["destructiveHint"].(bool); ok {
 		t.DestructiveHint = &v
@@ -303,8 +303,6 @@ func (s *Server) annotationsOf(n *graph.Node) *mcp.ToolAnnotations {
 	return t
 }
 
-func uiURI(n *graph.Node) string { return "ui://webapps/" + n.Name }
-
 // Tool is the node as an MCP tool.
 func (s *Server) Tool(n *graph.Node) *mcp.Tool {
 	desc := n.Description
@@ -316,7 +314,7 @@ func (s *Server) Tool(n *graph.Node) *mcp.Tool {
 		t.OutputSchema = n.OutputSchema
 	}
 	if n.Attach != nil && n.Attach.UI != nil {
-		t.Meta = mcp.Meta{"ui": map[string]any{"resourceUri": uiURI(n)}} // removed for clients without the Apps extension
+		t.Meta = mcp.Meta{"ui": map[string]any{"resourceUri": n.UIURI()}} // removed for clients without the Apps extension
 	}
 	return t
 }
@@ -340,7 +338,7 @@ func (s *Server) syncTools() {
 			continue
 		}
 		s.server.RemoveTools(name)
-		s.server.RemoveResources("webapps://node/" + name)
+		s.server.RemoveResources(n.ContractURI())
 		s.removeAttachments(n)
 	}
 	for name, n := range present {
@@ -348,7 +346,7 @@ func (s *Server) syncTools() {
 			continue
 		}
 		s.server.AddTool(s.Tool(n), s.nodeHandler(name))
-		s.server.AddResource(&mcp.Resource{URI: "webapps://node/" + name, Name: name, Title: n.Title, Description: "Contract of " + name, MIMEType: "text/markdown"}, s.readContract)
+		s.server.AddResource(&mcp.Resource{URI: n.ContractURI(), Name: name, Title: n.Title, Description: "Contract of " + name, MIMEType: "text/markdown"}, s.readContract)
 		s.registerAttachments(n)
 	}
 	s.registered = present
@@ -360,10 +358,10 @@ func (s *Server) removeAttachments(n *graph.Node) {
 		return
 	}
 	for _, r := range a.Resources {
-		s.server.RemoveResources(s.resourceURI(n, r))
+		s.server.RemoveResources(n.ResourceURI(r))
 	}
 	if a.UI != nil {
-		s.server.RemoveResources(uiURI(n))
+		s.server.RemoveResources(n.UIURI())
 	}
 	if a.Skill != nil {
 		for uri := range skillFiles(a.Skill) {
@@ -371,16 +369,39 @@ func (s *Server) removeAttachments(n *graph.Node) {
 		}
 	}
 	if a.Prompt != nil {
-		name := a.Prompt.Name
-		if name == "" {
-			name = n.Name
-		}
-		s.server.RemovePrompts(name)
+		s.server.RemovePrompts(n.PromptName())
 	}
 }
 
 func strProp(desc string) map[string]any {
 	return map[string]any{"type": "string", "description": desc}
+}
+
+func resultTool() *mcp.Tool {
+	no := false
+	return &mcp.Tool{Name: "graph_result", Title: "Read more of a result",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &no},
+		Description: "Continue reading a result using its result ID and byte offset.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"id": strProp("Result ID"),
+			"offset": map[string]any{"type": "integer", "minimum": 0}}, "required": []string{"id"}}}
+}
+
+// AddTurnResult exposes only the pages this turn created. A turn cannot
+// poll other callers' held calls through this tool.
+func (s *Server) AddTurnResult(srv *mcp.Server, turn string) {
+	srv.AddTool(resultTool(), func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var p struct {
+			ID     string `json:"id"`
+			Offset int    `json:"offset"`
+		}
+		if err := json.Unmarshal(req.Params.Arguments, &p); err != nil {
+			return nil, fmt.Errorf("invalid result arguments")
+		}
+		if turn == "" || p.ID == "" {
+			return ErrorResult("Invalid result ID or offset."), nil
+		}
+		return s.page(p.ID, p.Offset, "turn:"+turn), nil
+	})
 }
 
 func (s *Server) registerStatic() {
@@ -403,10 +424,7 @@ func (s *Server) registerStatic() {
 			{Name: "graph_run", Title: "Call any tool by name", InputSchema: call,
 				Annotations: &mcp.ToolAnnotations{DestructiveHint: &yes, OpenWorldHint: &yes},
 				Description: "Call any tool by name, including ones that change things."},
-			{Name: "graph_result", Title: "Read more of a result", Annotations: ro,
-				Description: "Continue reading a result that was cut off.",
-				InputSchema: map[string]any{"type": "object", "properties": map[string]any{"id": strProp("Result id, e.g. r3"),
-					"offset": map[string]any{"type": "integer", "minimum": 0}}, "required": []string{"id"}}},
+			resultTool(),
 		}
 		for _, t := range defs {
 			s.server.AddTool(t, s.graphHandler(t.Name))
@@ -444,7 +462,7 @@ func (s *Server) registerAttachments(n *graph.Node) {
 	}
 	for _, r := range at.Resources {
 		ar := r
-		s.server.AddResource(&mcp.Resource{URI: s.resourceURI(n, ar), Name: ar.Name, Title: ar.Title, Description: ar.Description, MIMEType: mimeOf(ar)},
+		s.server.AddResource(&mcp.Resource{URI: n.ResourceURI(ar), Name: ar.Name, Title: ar.Title, Description: ar.Description, MIMEType: mimeOf(ar)},
 			func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 				text, ok := readText(ar.Text, ar.File)
 				if !ok {
@@ -455,7 +473,7 @@ func (s *Server) registerAttachments(n *graph.Node) {
 	}
 	if at.UI != nil {
 		ui := at.UI
-		s.server.AddResource(&mcp.Resource{URI: uiURI(n), Name: n.Name + "-view", Title: ui.Title, MIMEType: "text/html;profile=mcp-app"},
+		s.server.AddResource(&mcp.Resource{URI: n.UIURI(), Name: n.Name + "-view", Title: ui.Title, MIMEType: "text/html;profile=mcp-app"},
 			func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 				html, ok := readText(ui.HTML, ui.File)
 				if !ok {
@@ -475,15 +493,11 @@ func (s *Server) registerAttachments(n *graph.Node) {
 	}
 	if at.Prompt != nil {
 		p := at.Prompt
-		name := p.Name
-		if name == "" {
-			name = n.Name
-		}
 		var args []*mcp.PromptArgument
 		for _, x := range p.Arguments {
 			args = append(args, &mcp.PromptArgument{Name: x.Name, Description: x.Description, Required: x.Required})
 		}
-		s.server.AddPrompt(&mcp.Prompt{Name: name, Title: p.Title, Description: p.Description, Arguments: args},
+		s.server.AddPrompt(&mcp.Prompt{Name: n.PromptName(), Title: p.Title, Description: p.Description, Arguments: args},
 			func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 				for _, x := range p.Arguments {
 					if x.Required && req.Params.Arguments[x.Name] == "" {
@@ -574,18 +588,28 @@ func ErrorResult(format string, a ...any) *mcp.CallToolResult {
 
 func (s *Server) render(n *graph.Node, out *graph.Outcome) *mcp.CallToolResult {
 	text := out.Text
+	var structured any
+	if out.Data != nil {
+		b, err := json.Marshal(out.Data)
+		if m, ok := out.Data.(map[string]any); ok && len(b) <= s.maxChars {
+			structured = m
+		} else if err == nil && !json.Valid([]byte(text)) {
+			// Some MCP tools return only structured data, or a short
+			// summary alongside it. Give a large answer a pageable form.
+			if strings.TrimSpace(text) != "" {
+				text += "\n\n"
+			}
+			text += string(b)
+		}
+	}
 	if strings.TrimSpace(text) == "" {
 		text = "(empty result)"
 	}
 	res := TextResult(text) // cut on delivery, after the inbox
-	if m, ok := out.Data.(map[string]any); ok {
-		if b, _ := json.Marshal(m); len(b) <= s.maxChars {
-			res.StructuredContent = m
-		}
-	}
+	res.StructuredContent = structured
 	if n.Attach != nil {
 		for _, ar := range n.Attach.Resources {
-			res.Content = append(res.Content, &mcp.ResourceLink{URI: s.resourceURI(n, ar), Name: ar.Name, Title: ar.Title, Description: ar.Description, MIMEType: mimeOf(ar)})
+			res.Content = append(res.Content, &mcp.ResourceLink{URI: n.ResourceURI(ar), Name: ar.Name, Title: ar.Title, Description: ar.Description, MIMEType: mimeOf(ar)})
 		}
 	}
 	return res
@@ -638,7 +662,7 @@ func (s *Server) extensionMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 			ctx = context.WithValue(ctx, taskPrincipal{}, principal(req))
 		case "tools/call":
 			if r, ok := req.(*mcp.CallToolRequest); ok && hasExt(r.ClientCapabilities(), extTasks) && r.Params.RequestState == "" {
-				if n := s.g.Node(r.Params.Name); n != nil {
+				if n := s.g.Node(r.Params.Name); n != nil && n.Name == r.Params.Name && (!s.graphTools || !graphToolKeys[n.Key()]) {
 					planned, err := s.g.Plan(n, argsOf(r.Params.Arguments))
 					if err == nil && planned != nil {
 						gated := s.g.External(n) && !s.canAsk(r)
@@ -766,10 +790,9 @@ func (s *Server) taskMethod(method string, p *taskParams, owner string) (*taskRe
 func (s *Server) hasSkills() bool { skills, _, _ := s.attachments(); return skills }
 
 func skillFiles(s *graph.AttachedSkill) map[string]string {
-	root := "skill://" + s.Name + "/"
-	files := map[string]string{root + "SKILL.md": fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", s.Name, s.Description, strings.TrimSpace(s.Body))}
+	files := map[string]string{s.URI("SKILL.md"): fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", s.Name, s.Description, strings.TrimSpace(s.Body))}
 	for path, text := range s.Files {
-		files[root+strings.TrimLeft(path, "/")] = text
+		files[s.URI(path)] = text
 	}
 	return files
 }
@@ -813,7 +836,7 @@ func (s *Server) skillEntries() []skillEntry {
 			manifest = append(manifest, map[string]any{"uri": u, "digest": "sha256:" + hex.EncodeToString(sum[:]), "size": len(files[u])})
 		}
 		s := n.Attach.Skill
-		out = append(out, skillEntry{URI: "skill://" + s.Name + "/SKILL.md",
+		out = append(out, skillEntry{URI: s.URI("SKILL.md"),
 			Frontmatter: map[string]string{"name": s.Name, "description": s.Description}, Resources: manifest})
 	}
 	return out
@@ -860,13 +883,6 @@ func mimeOf(r *graph.AttachedResource) string {
 		return r.MimeType
 	}
 	return "text/markdown"
-}
-
-func (s *Server) resourceURI(n *graph.Node, r *graph.AttachedResource) string {
-	if r.URI != "" {
-		return r.URI
-	}
-	return "webapps://node/" + n.Name + "/" + strings.Join(graph.Terms(r.Name), "-")
 }
 
 func readText(text, file string) (string, bool) {

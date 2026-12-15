@@ -62,9 +62,6 @@ func main() {
 		if err := os.MkdirAll(*data, 0o700); err != nil {
 			fatal(cmd+" failed", "err", err)
 		}
-		if _, err := shell.InstallShipped(*data); err != nil { // for a shell that is running already
-			fatal(cmd+" failed", "err", err)
-		}
 		// A package file or an address opened with WebApps (a .webapp, a webapps: link): offered to install.
 		if err := shell.Open(context.Background(), *addr, *data, *app, fs.Arg(0)); err != nil {
 			fatal(cmd+" failed", "err", err)
@@ -74,11 +71,12 @@ func main() {
 		fs := flag.NewFlagSet("install", flag.ExitOnError)
 		data := fs.String("data", shell.DefaultData(), "the shell's data folder")
 		id := fs.String("id", "", "the app to install, of a catalogue that offers several")
+		graph := fs.String("graph", "", "the graph file used with serve, if any")
 		_ = fs.Parse(reorder(args))
 		if fs.NArg() != 1 {
-			fatal("usage: webapps-shell install [-data D] [-id APP] <app folder | package file | address>")
+			fatal("usage: webapps-shell install [-data D] [-graph FILE] [-id APP] <app folder | package file | address>")
 		}
-		app, err := shell.InstallFrom(context.Background(), *data, fs.Arg(0), *id)
+		app, err := (shell.Options{Data: *data, Graph: *graph}).InstallFrom(context.Background(), fs.Arg(0), *id)
 		if err != nil {
 			fatal(cmd+" failed", "err", err)
 		}

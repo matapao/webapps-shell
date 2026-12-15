@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/matapao/webapps-shell/internal/gates"
 	"github.com/matapao/webapps-shell/internal/graph"
@@ -50,6 +51,9 @@ type connection struct {
 	Enabled    bool                   `json:"enabled"`
 	Generation string                 `json:"generation,omitempty"`
 	Revision   int                    `json:"revision"`
+	// Shared with the live graph client across edits that keep its tools.
+	// A borrowed call can check its grant without taking the registry lock.
+	sharing *atomic.Int64
 	// Inputs: an API's values, each filled in where its headers and
 	// addresses say {name}; secrets, never shown.
 	Inputs map[string]string `json:"inputs,omitempty"`
@@ -169,29 +173,11 @@ type registry struct {
 // openRegistry reads the connections kept in file and places those that are
 // on in a's graph.
 func openRegistry(ctx context.Context, srv *gates.Server, file string, active func(string) bool) (*registry, error) {
-	r := &registry{ctx: ctx, active: active, file: file, fallback: file + ".revoked", conns: map[string]*connection{}, srv: srv, g: srv.Graph(), signIns: map[string]*signIn{}}
-	b, err := os.ReadFile(r.fallback)
-	recovering := err == nil
-	if errors.Is(err, os.ErrNotExist) {
-		b, err = os.ReadFile(file) //nolint:gosec // the connections file the shell keeps in its data folder
-	}
-	if err == nil {
-		var list []*connection
-		if err := json.Unmarshal(b, &list); err != nil {
-			return nil, fmt.Errorf("%s: %w", file, err)
-		}
-		for _, c := range list {
-			if c == nil || !c.validID() {
-				return nil, errors.New("invalid connection entry")
-			}
-			if c.Generation == "" {
-				c.Generation = randID()
-			}
-			r.conns[c.client()] = c
-		}
-	} else if !os.IsNotExist(err) {
+	r, recovering, err := readRegistry(file)
+	if err != nil {
 		return nil, err
 	}
+	r.ctx, r.active, r.srv, r.g = ctx, active, srv, srv.Graph()
 	if recovering {
 		if err := r.save(); err != nil {
 			r.retrySave()
@@ -205,6 +191,55 @@ func openRegistry(ctx context.Context, srv *gates.Server, file string, active fu
 		}
 	}
 	return r, nil
+}
+
+func readRegistry(file string) (*registry, bool, error) {
+	r := &registry{file: file, fallback: file + ".revoked", conns: map[string]*connection{}, signIns: map[string]*signIn{}}
+	b, err := os.ReadFile(r.fallback)
+	recovering := err == nil
+	if errors.Is(err, os.ErrNotExist) {
+		b, err = os.ReadFile(file) //nolint:gosec // the connections file the shell keeps in its data folder
+	}
+	if err == nil {
+		var list []*connection
+		if err := json.Unmarshal(b, &list); err != nil {
+			return nil, false, fmt.Errorf("%s: %w", file, err)
+		}
+		for _, c := range list {
+			if c == nil || !c.validID() {
+				return nil, false, errors.New("invalid connection entry")
+			}
+			if c.Generation == "" {
+				c.Generation = randID()
+			}
+			if c.Revision <= 0 {
+				c.Revision = 1
+			}
+			r.conns[c.client()] = c
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, false, err
+	}
+	return r, recovering, nil
+}
+
+// Mirror startup's connection names and tools before checking a candidate
+// app. Offline validation never discovers tools, writes recovery files, or
+// permits calls to any configured service.
+func validateOfflineConnections(data string, g *graph.Graph) error {
+	r, _, err := readRegistry(filepath.Join(data, "registry.json"))
+	if err != nil {
+		return err
+	}
+	r.g, r.active = g, func(string) bool { return false }
+	for _, c := range r.sorted() {
+		if c.Enabled {
+			if err := r.place(c); err != nil {
+				return fmt.Errorf("checking connection %q: %w", c.client(), err)
+			}
+		}
+	}
+	return nil
 }
 
 func (r *registry) sorted() []*connection {
@@ -281,6 +316,10 @@ func (r *registry) place(c *connection) error {
 	}
 	cl.Name, cl.Literal, cl.Revision = c.client(), true, c.Generation
 	cl.CanSend = func() bool { return r.active(c.App) }
+	revision := new(atomic.Int64)
+	revision.Store(int64(c.Revision))
+	c.sharing = revision
+	cl.SharingRevision = func() string { return strconv.FormatInt(revision.Load(), 10) }
 	if c.Auth != nil && c.Kind == "http" {
 		key, gen := c.client(), c.Generation
 		cl.SetAuth(func(ctx context.Context) (map[string]string, error) { return r.authHeaders(ctx, key, gen) },
@@ -308,7 +347,7 @@ func (r *registry) place(c *connection) error {
 	if err := g.Replace(cl.Name, map[string]*graph.Client{cl.Name: &cl}, nodes); err != nil {
 		return err
 	}
-	if c.Kind == "mcp" {
+	if c.Kind == "mcp" && r.srv != nil {
 		n := g.Node(c.prefix())
 		if c.App == yours {
 			startDiscovery(r.srv, g, n, "", "you (your connector "+c.ID+")", "you", true)
@@ -373,6 +412,11 @@ type connView struct {
 func (r *registry) view(c *connection) connView {
 	v := connView{App: c.App, ID: c.ID, Kind: c.Kind, Title: c.Title, URL: c.URL, BaseURL: c.BaseURL, Headers: []string{},
 		Enabled: c.Enabled, Revision: c.Revision, Tools: []connTool{}, Filled: []string{}, Meta: c.Meta, From: c.From}
+	// The person supplied a manual address. An agent's import, including its
+	// immediate create or change response, may contain private path values.
+	if c.App == yours && c.From != "" && c.From != "assistant" {
+		v.URL, v.BaseURL = displayAddress(c.URL), displayAddress(c.BaseURL)
+	}
 	for k := range c.Inputs {
 		v.Filled = append(v.Filled, k)
 	}
@@ -498,12 +542,20 @@ func (r *registry) commit(key string, next *connection, place bool) error {
 			}
 			return err
 		}
-		if s := r.signIns[key]; s != nil {
-			delete(r.signIns, key)
-			_ = s.srv.Close()
-		}
+	} else if next != nil && next.sharing != nil {
+		next.sharing.Store(int64(next.Revision))
+	}
+	if place || old != nil && next != nil && next.Revision != old.Revision {
+		r.cancelSignIn(key)
 	}
 	return nil
+}
+
+func (r *registry) cancelSignIn(key string) {
+	if pending := r.signIns[key]; pending != nil {
+		delete(r.signIns, key)
+		_ = pending.srv.Close()
+	}
 }
 
 func (r *registry) SetApps(owner, id string, apps, expected []string, revision int) (connView, error) {
@@ -573,6 +625,10 @@ func (c *connection) checkEndpoint() error {
 func (r *registry) Put(c *connection) (connView, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.putLocked(c)
+}
+
+func (r *registry) putLocked(c *connection) (connView, error) {
 	if !c.validID() {
 		return connView{}, errors.New("invalid or reserved app or connection id")
 	}
@@ -612,12 +668,21 @@ func (r *registry) Put(c *connection) (connView, error) {
 }
 
 func (r *registry) Change(app, id, action string, values map[string]string, meta json.RawMessage) (connView, error) {
+	return r.change(app, id, action, values, meta, nil)
+}
+
+// Settings edits must still describe the connector on screen. An app may
+// change its own connection directly, without a Settings revision.
+func (r *registry) change(app, id, action string, values map[string]string, meta json.RawMessage, expected *int) (connView, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	key := app + "." + id
 	old := r.conns[key]
 	if old == nil {
 		return connView{}, errNotFound
+	}
+	if expected != nil && (*expected <= 0 || old.Revision != *expected) {
+		return connView{}, errChanged
 	}
 	c := *old
 	c.Inputs, c.Headers = maps.Clone(old.Inputs), maps.Clone(old.Headers)
@@ -662,6 +727,11 @@ func (r *registry) Change(app, id, action string, values map[string]string, meta
 	}
 	if action == "signout" {
 		r.revoke(old)
+	}
+	if expected != nil {
+		// Settings also changes connections registered by an app. Its
+		// response must hide the same address details as the list.
+		return r.seenByOthers(&c), nil
 	}
 	return r.view(&c), nil
 }

@@ -238,26 +238,33 @@ func refuseChanged(w http.ResponseWriter, r *http.Request) {
 
 // Automatic updates require a demonstrably later dotted numeric release.
 // Unordered version labels are never silently treated as upgrades.
+func numericVersion(s string) bool {
+	_, ok := versionParts(s)
+	return ok
+}
 func newer(next, previous string) bool {
-	parts := func(s string) ([]uint64, bool) {
-		var out []uint64
-		for item := range strings.SplitSeq(strings.TrimPrefix(s, "v"), ".") {
-			n, err := strconv.ParseUint(item, 10, 64)
-			if err != nil {
-				return nil, false
-			}
-			out = append(out, n)
+	a, ok := versionParts(next)
+	if !ok {
+		return false
+	}
+	b, ok := versionParts(previous)
+	if !ok {
+		return false
+	}
+	return later(a, b)
+}
+func versionParts(s string) ([]uint64, bool) {
+	var out []uint64
+	for item := range strings.SplitSeq(strings.TrimPrefix(s, "v"), ".") {
+		n, err := strconv.ParseUint(item, 10, 64)
+		if err != nil {
+			return nil, false
 		}
-		return out, true
+		out = append(out, n)
 	}
-	a, ok := parts(next)
-	if !ok {
-		return false
-	}
-	b, ok := parts(previous)
-	if !ok {
-		return false
-	}
+	return out, true
+}
+func later(a, b []uint64) bool {
 	for i := range max(len(a), len(b)) {
 		var x, y uint64
 		if i < len(a) {

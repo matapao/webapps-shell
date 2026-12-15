@@ -2,7 +2,7 @@ package shell
 
 // Who a request is from. The shell's own page is served at 127.0.0.1 (or
 // localhost) and holds the shell's token: the person's. Each app is served on
-// an origin of its own, http://<app>.localhost:<port>, which no other app's
+// an origin of its own under localhost, which no other app's
 // page can script or read, and its page is given a token of its own, which
 // the shell's API takes only from that origin and only for that app: its
 // document, folders, connections, turns and held calls. Any other name is
@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/matapao/webapps-shell/internal/gates"
 )
@@ -34,8 +35,10 @@ func (s *shell) hostApp(host string) (app string, known bool) {
 	if !ok || id == "" {
 		return "", ok
 	}
+	id, _, _ = strings.Cut(id, ".")
 	_, ok = s.installed(id)
-	return id, ok
+	hostID := s.appHost(id)
+	return id, ok && hostID != id+".unavailable" && strings.EqualFold(name, hostID+".localhost")
 }
 
 type originKey struct{}
@@ -57,14 +60,14 @@ func (s *shell) origin(r *http.Request) (app string, known bool) {
 // every time and is never kept.
 func (s *shell) appToken(app string) string {
 	m := hmac.New(sha256.New, []byte(s.token))
-	m.Write([]byte("app:" + app))
+	m.Write([]byte("app:" + s.appHost(app)))
 	return hex.EncodeToString(m.Sum(nil))
 }
 
 // appOrigin is the app's own origin.
 func (s *shell) appOrigin(app string) string {
 	_, port, _ := net.SplitHostPort(s.addr)
-	return "http://" + app + ".localhost:" + port
+	return "http://" + s.appHost(app) + ".localhost:" + port
 }
 
 // caller is who a request of the API is from: "" for the person, on the
@@ -147,6 +150,13 @@ func forApp(value string, h http.HandlerFunc) http.HandlerFunc {
 func (s *shell) hosts(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		app, known := s.hostApp(r.Host)
+		if app != "" && known && r.URL.Path != roomsPath {
+			// A replacement never waits on a streaming request while holding the turn lock.
+			lease := s.appAccess(app)
+			lease.RLock()
+			defer lease.RUnlock()
+			app, known = s.hostApp(r.Host)
+		}
 		r = r.WithContext(context.WithValue(r.Context(), originKey{}, origin{app, known}))
 		p := path.Clean("/" + r.URL.Path)
 		under := func(prefix string) bool { return p == prefix || strings.HasPrefix(p, prefix+"/") }
@@ -161,4 +171,16 @@ func (s *shell) hosts(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		}
 	})
+}
+
+func (s *shell) appHost(id string) string {
+	if generation := metaOf(s.data, id).Installation; generation != "" {
+		return id + "." + generation
+	}
+	return id
+}
+
+func (s *shell) appAccess(id string) *sync.RWMutex {
+	lock, _ := s.access.LoadOrStore(id, &sync.RWMutex{})
+	return lock.(*sync.RWMutex) //nolint:forcetypeassert // appAccess is the only writer and stores only *sync.RWMutex values
 }

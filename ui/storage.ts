@@ -52,7 +52,7 @@ function placeName(p: Place): string {
 let dialog: HTMLDialogElement | null = null;
 
 /** Opens the storage of the app id, named name; onBack runs when it was brought back from its folder. */
-export function openStorage(id: string, name: string, onBack: () => void): void {
+export function openStorage(id: string, name: string, installation: string, onBack: () => void): void {
   dialog?.remove();
   const d = h("dialog", { class: "make-dialog storage-dialog", "aria-labelledby": "storage-title" });
   dialog = d;
@@ -118,7 +118,7 @@ export function openStorage(id: string, name: string, onBack: () => void): void 
         save.disabled = true;
         error.hidden = true;
         try {
-          await api(path, { method: "PUT", body: { folder: chosen() } });
+          await api(path, { method: "PUT", installation, body: { folder: chosen() } });
           await load(w("storageSaved"));
         } catch (err) {
           error.textContent = w("storageFailed") + errorMessage(err);
@@ -152,7 +152,7 @@ export function openStorage(id: string, name: string, onBack: () => void): void 
         void (async () => {
           back.disabled = true;
           try {
-            await api(`${path}/back`, { method: "POST", body: { name: k.name } });
+            await api(`${path}/back`, { method: "POST", installation, body: { name: k.name } });
             onBack();
             await load(w("storageBackDone"));
           } catch (err) {

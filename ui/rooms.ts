@@ -280,15 +280,20 @@ export class Rooms {
       case "webapps.room.members":
         this.members = (d["members"] as Member[] | undefined) ?? [];
         this.leader = Number(d["leader"] ?? 0);
+        if (this.you) this.you = this.members.find((m) => m.n === this.you?.n) ?? this.you;
         this.#emit("members", { members: this.members, leader: this.leader });
         break;
       case "webapps.room.leader":
         this.leader = Number(d["leader"] ?? 0);
         this.#emit("leader", { leader: this.leader });
         break;
-      case "webapps.room.state":
+      case "webapps.room.state": {
+        const member = this.members.find((m) => m.n === e.from);
+        if (member) member.state = e.data;
+        if (this.you && this.you.n === e.from) this.you.state = e.data;
         this.#emit("state", { from: e.from ?? 0, data: e.data });
         break;
+      }
       case "webapps.room.closed":
         this.#closed(String(d["reason"] ?? ""));
         break;
@@ -307,6 +312,7 @@ export class Rooms {
     this.#ws = null;
     for (const p of this.#pending.values()) p.reject(new RoomsError("disconnected", reason || "the connection went"));
     this.#pending.clear();
+    if (code === 4001 || code === 4002 || code === 1008) this.#clearRoom();
     this.#emit("connection", { connected: false, code, reason });
     if (code === 4002) this.#closed(reason || "ended");
     if (this.#ended || code === 4001 || code === 1008) return;
@@ -352,6 +358,7 @@ export class Rooms {
   /** Joins a room: one a socket. */
   async join(o: JoinOptions): Promise<Welcome> {
     const w = await this.#ask<Welcome>("webapps.room.join", o);
+    if (this.#ended) throw new RoomsError("closed", "the room closed");
     this.you = w.you;
     this.room = w.room;
     this.leader = w.leader;
@@ -434,14 +441,21 @@ export class Rooms {
   /** Ends a room: its opener's. */
   async close(room: string, owner: string): Promise<void> {
     await this.#ask("webapps.room.close", { room, owner });
+    if (this.room === room) this.#clearRoom();
   }
 
   /** Leaves the room this page is in. */
   async leave(): Promise<void> {
+    await this.#ask("webapps.room.leave");
+    this.#clearRoom();
+  }
+
+  #clearRoom(): void {
     this.#rejoin = null;
     this.you = null;
     this.room = "";
-    await this.#ask("webapps.room.leave");
+    this.members = [];
+    this.leader = 0;
   }
 
   /** Closes the socket for good. */
@@ -449,7 +463,7 @@ export class Rooms {
     if (this.#ended) return;
     this.#ended = true;
     clearTimeout(this.#reconnect);
-    this.#rejoin = null;
+    this.#clearRoom();
     this.#ws?.close(1000);
   }
 }

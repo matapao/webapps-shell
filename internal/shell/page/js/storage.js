@@ -25,7 +25,7 @@ function placeName(p) {
 }
 let dialog = null;
 /** Opens the storage of the app id, named name; onBack runs when it was brought back from its folder. */
-export function openStorage(id, name, onBack) {
+export function openStorage(id, name, installation, onBack) {
     dialog?.remove();
     const d = h("dialog", { class: "make-dialog storage-dialog", "aria-labelledby": "storage-title" });
     dialog = d;
@@ -89,7 +89,7 @@ export function openStorage(id, name, onBack) {
                 save.disabled = true;
                 error.hidden = true;
                 try {
-                    await api(path, { method: "PUT", body: { folder: chosen() } });
+                    await api(path, { method: "PUT", installation, body: { folder: chosen() } });
                     await load(w("storageSaved"));
                 }
                 catch (err) {
@@ -127,7 +127,7 @@ export function openStorage(id, name, onBack) {
                 void (async () => {
                     back.disabled = true;
                     try {
-                        await api(`${path}/back`, { method: "POST", body: { name: k.name } });
+                        await api(`${path}/back`, { method: "POST", installation, body: { name: k.name } });
                         onBack();
                         await load(w("storageBackDone"));
                     }

@@ -33,25 +33,52 @@ type Options struct {
 	AskIn      string // which boxes a client that declares elicitation is asked about: none, outbox or both
 	Rules      string // the file approvers' rules are kept in (default: rules.json in Data)
 	Log        string // the file the decision log is appended to (default: log.jsonl in Data)
-	Catalogue  string // the catalogue of apps shown first (default: webapps.sh's)
+	Catalogue  string // the catalogue of apps shown first (empty by default)
 	Enroll     string // where a shell never at a hub enrolls as its hub switch is turned on (enroll.go): an EnrollConf's file
 }
 
 // Serve runs the shell until ctx ends, its HTTP server fails or, with Stdio,
 // the stdio client ends.
 func Serve(ctx context.Context, o Options) error {
-	if !localAddr(o.Addr) {
+	if !localAddr(o.Addr) && o.Addr != "127.0.0.1:0" {
 		return errors.New("the shell must listen on a loopback address")
 	}
 	ctx, stop := context.WithCancel(ctx) // however it ends, its turns end with it
 	defer stop()
-	if err := os.MkdirAll(o.Data, 0o700); err != nil {
+	ln, listenErr := (&net.ListenConfig{}).Listen(ctx, "tcp", o.Addr)
+	if listenErr != nil && !o.Stdio {
+		return listenErr
+	}
+	if ln != nil {
+		defer func() { _ = ln.Close() }()
+		if o.Addr == "127.0.0.1:0" {
+			o.Addr = ln.Addr().String()
+		}
+	}
+	lock, err := lockProfile(o.Data)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+	// Startup and the bundled-app preflight use the same bytes, even if
+	// the owner changes the configured graph during startup.
+	raw, err := baseGraph(o.Graph)
+	if err != nil {
+		return err
+	}
+	g, err := graph.Load("", raw)
+	if err != nil {
+		return err
+	}
+	defer g.Close()
+	// Only the process that owns the profile can discard abandoned offers.
+	if err := os.RemoveAll(filepath.Join(o.Data, "offers")); err != nil {
 		return err
 	}
 	if err := recoverUpdates(o.Data); err != nil {
 		return err
 	}
-	if _, err := InstallShipped(o.Data); err != nil { // before the apps' graphs are placed
+	if _, err := shippedApps(o.Data, true, raw); err != nil { // before the apps' graphs are placed
 		return err
 	}
 	if o.Rules == "" {
@@ -59,16 +86,6 @@ func Serve(ctx context.Context, o Options) error {
 	}
 	if o.Log == "" {
 		o.Log = filepath.Join(o.Data, "log.jsonl")
-	}
-	var g *graph.Graph
-	var err error
-	if o.Graph != "" {
-		g, err = graph.Load(o.Graph, nil)
-	} else {
-		g, err = graph.Load("", []byte(`{"name":"webapps-shell"}`))
-	}
-	if err != nil {
-		return err
 	}
 	srv, err := gates.NewServer(g, gates.Options{MaxChars: o.MaxChars, GraphTools: o.GraphTools, AskIn: o.AskIn})
 	if err != nil {
@@ -114,12 +131,8 @@ func Serve(ctx context.Context, o Options) error {
 	}
 	done := make(chan error, 2)
 	hs := &http.Server{Handler: s.hosts(mux), ReadHeaderTimeout: 30 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", o.Addr)
-	if err != nil {
-		if !o.Stdio {
-			return err
-		}
-		slog.Warn("HTTP not started; stdio only", "err", err)
+	if listenErr != nil {
+		slog.Warn("HTTP not started, stdio only", "err", listenErr)
 	} else {
 		go func() { done <- hs.Serve(ln) }()
 		slog.Info("MCP (Streamable HTTP)", "url", "http://"+o.Addr+"/mcp")
@@ -151,7 +164,7 @@ func Serve(ctx context.Context, o Options) error {
 		err = errors.Join(err, shutdownErr)
 	}
 	s.turns.running.Wait()
-	return errors.Join(err, s.storage.flush())
+	return errors.Join(err, s.storage.flush(), s.remote.flushSeen())
 }
 
 // ------------------------------------------------------------- open ---
@@ -170,15 +183,39 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 		return err
 	}
 	fromEnv := os.Getenv("WEBAPPS_SHELL_APPROVER_TOKEN")
-	tok, err := readToken(data)
-	if err != nil {
-		return err
+	if fromEnv != "" {
+		_ = os.Unsetenv("WEBAPPS_SHELL_APPROVER_TOKEN")
 	}
 	client := launcherClient()
 	defer func() { client.CloseIdleConnections() }()
-	ticket, err := launchTicket(ctx, client, addr, tok, data)
+	var tok string
+	launch := func(ctx context.Context) (string, error) {
+		tok = fromEnv
+		if tok == "" {
+			var err error
+			tok, err = storedToken(data)
+			if err != nil {
+				return "", err
+			}
+		}
+		return launchTicket(ctx, client, addr, tok, data)
+	}
+	ticket, err := launch(ctx)
+	if tok == "" && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if errors.Is(err, errWrongShell) {
 		return err
+	}
+	if err == nil {
+		// Only the serving process installs bundled updates, before it loads tools.
+		pending, e := shippedApps(data, false, nil)
+		if e != nil {
+			return e
+		}
+		if len(pending) > 0 {
+			return errors.New("quit WebApps and reopen it to finish the app update")
+		}
 	}
 	if err != nil {
 		self, err := os.Executable()
@@ -187,6 +224,8 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 		}
 		logf, _ := os.OpenFile(filepath.Join(data, "shell.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // the log in the shell's data folder
 		// The shell itself, started to outlive this command.
+		// Only this executable, with fixed flags and separate arguments, can be launched.
+		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 		cmd := exec.CommandContext(context.WithoutCancel(ctx), self, "serve", "-addr", addr, "-data", data) //nolint:gosec // the shell's own program
 		if fromEnv != "" {
 			cmd.Env = append(os.Environ(), "WEBAPPS_SHELL_APPROVER_TOKEN="+fromEnv)
@@ -205,7 +244,7 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 		for {
 			client.CloseIdleConnections()
 			client = launcherClient()
-			ticket, err = launchTicket(wait, client, addr, tok, data)
+			ticket, err = launch(wait)
 			if err == nil {
 				break
 			}
@@ -277,4 +316,17 @@ func browse(ctx context.Context, page string) error {
 	default:
 		return exec.CommandContext(ctx, "xdg-open", page).Run() //nolint:gosec // the shell's own address, as above
 	}
+}
+
+// The kernel releases the profile on close, including after a crash. Never
+// unlink the lock file while another process may still have it open.
+func lockProfile(data string) (*os.File, error) {
+	if err := os.MkdirAll(data, 0700); err != nil {
+		return nil, err
+	}
+	f, err := exclusiveFile(filepath.Join(data, "profile.lock"))
+	if err != nil {
+		return nil, fmt.Errorf("cannot open this profile exclusively, close WebApps and try again: %w", err)
+	}
+	return f, nil
 }

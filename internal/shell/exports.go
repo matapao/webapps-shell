@@ -15,7 +15,7 @@ import (
 	"sync"
 )
 
-// A public visitor may trigger an export. Keep a fixed number of small,
+// Only the owner can export an app. Keep a fixed number of small,
 // immutable packages and bound the number of simultaneous temporary files.
 // Each entry is identified by the actual file contents, including uncommitted edits.
 const (

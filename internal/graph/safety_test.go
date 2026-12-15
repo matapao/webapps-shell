@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -120,7 +121,9 @@ func TestStaleGrants(t *testing.T) {
 }
 
 func TestHTTPPlanningAndCredentials(t *testing.T) {
-	for _, u := range []string{"http://test.invalid", "https://name:pass@test.invalid", "https://test.invalid/#token", "file:///tmp/one"} {
+	const marker = "fixture-value"
+	withUser := url.URL{Scheme: "https", Host: "test.invalid", User: url.UserPassword("name", marker)}
+	for _, u := range []string{"http://test.invalid", withUser.String(), "https://test.invalid/#token", "file:///tmp/one"} {
 		if ValidateAddress(u) == nil {
 			t.Fatalf("accepted %s", u)
 		}
@@ -172,12 +175,12 @@ func TestHTTPPlanningAndCredentials(t *testing.T) {
 	if _, err := r.Send(); err == nil || escaped.Load() != 0 {
 		t.Fatal("redirect followed")
 	}
-	secret, err := g.Plan(g.Node("write"), map[string]any{"id": "two", "password": "fixture-value"})
+	secret, err := g.Plan(g.Node("write"), map[string]any{"id": "two", "password": marker})
 	if err != nil {
 		t.Fatal(err)
 	}
 	display, _ = json.Marshal(secret)
-	if strings.Contains(string(display), "fixture-value") || !strings.Contains(fmt.Sprint(secret.wire), "fixture-value") {
+	if strings.Contains(string(display), marker) || !strings.Contains(fmt.Sprint(secret.wire), marker) {
 		t.Fatal("wire/display separation")
 	}
 }

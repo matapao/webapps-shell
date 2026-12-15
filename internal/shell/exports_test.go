@@ -31,7 +31,7 @@ func TestExportBudgets(t *testing.T) {
 	}
 }
 
-func TestPublicExport(t *testing.T) {
+func TestOwnerExport(t *testing.T) {
 	r := newRemote(t)
 	const pkg = "/shell/apps/other/package"
 	fetch := func() (int, string, http.Header) {
@@ -42,6 +42,9 @@ func TestPublicExport(t *testing.T) {
 	sum := sha256.Sum256([]byte(b))
 	if st != 200 || h.Get("ETag") != "\""+hex.EncodeToString(sum[:])+"\"" {
 		t.Fatalf("package: %d", st)
+	}
+	if res, body := r.do("HEAD", pkg, "", nil); res.StatusCode != 200 || body != "" || res.Header.Get("ETag") != h.Get("ETag") {
+		t.Fatal("package HEAD differs from GET")
 	}
 	if st, again, _ := fetch(); st != 200 || again != b || len(r.s.exports.entries) != 1 {
 		t.Fatal("cache miss")

@@ -18,6 +18,54 @@ func TestAppEnvironment(t *testing.T) {
 	}
 }
 
+func TestPrivateRuntimeDiagnostics(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script to stand in for the runtime")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	probe := filepath.Join(dir, "probe")
+	if err := os.WriteFile(probe, []byte("#!/bin/sh\necho fixture-out\necho fixture-err >&2\nexit 1\n"), 0o700); err != nil { //nolint:gosec // executable test runtime
+		t.Fatal(err)
+	}
+	rt, _ := ForTurn("codex")
+	if v := rt.Version(t.Context(), probe); v != "" {
+		t.Fatal("failed probe output used as runtime version")
+	}
+	if out, err := rt.Output(t.Context(), probe); out != "" || err == nil || strings.Contains(err.Error(), "fixture-") {
+		t.Fatal("failed probe exposed diagnostics")
+	}
+	for _, tc := range []struct{ runtime, script string }{
+		{"codex", `echo fixture-stderr >&2; exit 1`},
+		{"codex", `echo '{"type":"item.started","item":{"type":"command_execution","command":"fixture-command"}}'
+echo '{"type":"turn.failed","error":{"message":"fixture-error"}}'`},
+		{"codex", `echo '{"type":"error","message":"fixture-error"}'`},
+		{"claude-code", `echo '{"type":"result","is_error":true,"result":"fixture-error"}'`},
+		{"claude-code", `echo '{"type":"assistant","error":"bad","message":{"content":[{"type":"text","text":"fixture-error"}]}}'`},
+	} {
+		rt, _ := ForTurn(tc.runtime)
+		if err := os.WriteFile(filepath.Join(dir, rt.Program), []byte("#!/bin/sh\n"+tc.script+"\n"), 0o700); err != nil { //nolint:gosec // executable test runtime
+			t.Fatal(err)
+		}
+		var activity string
+		h := Headless{Runtime: tc.runtime, Dir: dir, OnActivity: func(s string) { activity += s }}
+		r := h.Run(t.Context())
+		if r.OK || r.Err == "" || strings.Contains(activity+r.Text+r.Err, "fixture-") {
+			t.Fatalf("runtime diagnostic escaped: %q, %+v", activity, r)
+		}
+	}
+}
+
+func TestSetupExplainsAuthentication(t *testing.T) {
+	for _, rt := range runtimes {
+		got := rt.mcpSetup("http://127.0.0.1:4721/mcp?token=fixture-value")
+		if !strings.Contains(got, "http://127.0.0.1:4721/mcp") || !strings.Contains(got, "Bearer") ||
+			!strings.Contains(got, "mcp-tokens") || strings.Contains(got, "fixture-value") {
+			t.Fatal(got)
+		}
+	}
+}
+
 func TestRuntimeCompletion(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a shell script to stand in for the runtime")

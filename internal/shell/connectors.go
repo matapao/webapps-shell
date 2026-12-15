@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -175,13 +176,11 @@ func (s *shell) findInAgents(ctx context.Context) []agentServer {
 
 // freeConnector is an id for one of the person's own, from its name, that
 // none of theirs has.
-func (r *registry) freeConnector(name string) string {
+func (r *registry) freeConnectorLocked(name string) string {
 	base := graph.Canon(name)
 	if base == "" {
 		base = "connector"
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	id := base
 	for i := 2; r.conns[yours+"."+id] != nil; i++ {
 		id = base + "_" + strconv.Itoa(i)
@@ -247,8 +246,11 @@ func (s *shell) addConnector(title, mcpURL, baseURL string, calls map[string]cal
 		}
 		c.Title = title
 	}
-	c.ID = s.registry.freeConnector(title)
-	return s.registry.Put(c)
+	r := s.registry
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c.ID = r.freeConnectorLocked(title)
+	return r.putLocked(c)
 }
 
 func cmpOr(a, b string) string {
@@ -261,18 +263,20 @@ func cmpOr(a, b string) string {
 // appUse is an app as Settings shows it: the connections it registered, the
 // person's and others' it may use, and what it reaches of its own.
 type appUse struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Own      []string `json:"own"`      // its connections' ids
-	Uses     []string `json:"uses"`     // others' it may use: "<owner>.<id>"
-	Reaches  []string `json:"reaches"`  // the addresses its page reaches without asking
-	Services []string `json:"services"` // the services its graph brings
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Installation string   `json:"installation"`
+	Own          []string `json:"own"`      // its connections' ids
+	Uses         []string `json:"uses"`     // others' it may use: "<owner>.<id>"
+	Reaches      []string `json:"reaches"`  // the addresses its page reaches without asking
+	Services     []string `json:"services"` // the services its graph brings
 }
 
 func (s *shell) appUses(conns []connView) []appUse {
 	out := []appUse{}
 	for _, a := range s.Apps() {
-		u := appUse{ID: a.ID, Name: a.Name, Own: []string{}, Uses: []string{}, Reaches: []string{}, Services: []string{}}
+		u := appUse{ID: a.ID, Name: a.Name, Installation: metaOf(s.data, a.ID).Installation,
+			Own: []string{}, Uses: []string{}, Reaches: []string{}, Services: []string{}}
 		for _, c := range conns {
 			if c.App == a.ID {
 				u.Own = append(u.Own, c.ID)
@@ -295,8 +299,8 @@ func (s *shell) appUses(conns []connView) []appUse {
 //   - GET /shell/connectors/found: {found}, what the person's agents reach.
 //   - POST /shell/connectors: {title, url, key?}, an MCP server of their own;
 //     or {from, name, where?}, one their agent reaches.
-//   - POST /shell/connectors/{owner}/{id}/apps {apps, expected, revision}: the other apps that may use it.
-//   - POST /shell/connectors/{owner}/{id}/{action}: enable, disable, rediscover,
+//   - POST /shell/connectors/{owner}/{id}/apps {apps, installations, expected, revision}: the other apps that may use it.
+//   - POST /shell/connectors/{owner}/{id}/{action} {revision}: enable, disable, rediscover,
 //     signin, signout, key {key}; remove, for one of the person's own.
 func (s *shell) connectorRoutes(mux *http.ServeMux) {
 	r := s.registry
@@ -307,8 +311,13 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 		return views
 	}
 	mux.HandleFunc("GET /shell/connectors", s.guard(personOnly(func(w http.ResponseWriter, req *http.Request) {
+		// A replacement changes both the app list and the grants. Never
+		// pair an old name with a replacement's installation identifier.
+		revMu.Lock()
 		all := installed(r.All())
-		writeJSON(w, 200, map[string]any{"connectors": all, "apps": s.appUses(all)})
+		apps := s.appUses(all)
+		revMu.Unlock()
+		writeJSON(w, 200, map[string]any{"connectors": all, "apps": apps})
 	})))
 	mux.HandleFunc("GET /shell/connectors/found", s.guard(personOnly(func(w http.ResponseWriter, req *http.Request) {
 		list := s.findInAgents(req.Context())
@@ -365,21 +374,32 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 	})))
 	mux.HandleFunc("POST /shell/connectors/{owner}/{id}/apps", s.guard(personOnly(func(w http.ResponseWriter, req *http.Request) {
 		var body struct {
-			Apps     []string `json:"apps"`
-			Expected []string
-			Revision int
+			Apps          []string          `json:"apps"`
+			Installations map[string]string `json:"installations"`
+			Expected      []string
+			Revision      int
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
+		// Keep validation and publication together. A connector that was
+		// never shared with a replaced app keeps its own revision.
+		revMu.Lock()
 		for _, a := range body.Apps {
 			if _, ok := s.installed(a); !ok {
+				revMu.Unlock()
 				writeJSON(w, 400, map[string]any{"error": "no app " + a})
+				return
+			}
+			if metaOf(s.data, a).Installation != body.Installations[a] {
+				revMu.Unlock()
+				writeJSON(w, 409, map[string]any{"error": "the app has changed"})
 				return
 			}
 		}
 		v, err := r.SetApps(req.PathValue("owner"), req.PathValue("id"), body.Apps, body.Expected, body.Revision)
+		revMu.Unlock()
 		if errors.Is(err, errChanged) {
 			writeJSON(w, 409, map[string]any{"error": err.Error()})
 			return
@@ -397,9 +417,14 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /shell/connectors/{owner}/{id}/{action}", s.guard(personOnly(func(w http.ResponseWriter, req *http.Request) {
 		owner, id, action := req.PathValue("owner"), req.PathValue("id"), req.PathValue("action")
 		var body struct {
-			Key string `json:"key"`
+			Key      *string `json:"key"`
+			Revision int     `json:"revision"`
 		}
-		_ = json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&body)
+		dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20))
+		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) || dec.Decode(new(any)) != io.EOF {
+			writeJSON(w, 400, map[string]any{"error": "invalid connector change"})
+			return
+		}
 		var values map[string]string
 		switch action {
 		case "enable", "disable", "rediscover", "signout":
@@ -409,13 +434,19 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 				return
 			}
 		case "key":
+			if body.Key == nil {
+				writeJSON(w, 400, map[string]any{"error": "a key is required"})
+				return
+			}
 			action, values = "headers", map[string]string{"Authorization": ""}
-			if k := strings.TrimSpace(body.Key); k != "" {
+			if k := strings.TrimSpace(*body.Key); k != "" {
 				values["Authorization"] = "Bearer " + k
 			}
 		case "signin":
-			u, err := r.SignIn(req.Context(), owner, id)
+			u, err := r.signIn(req.Context(), owner, id, &body.Revision)
 			switch {
+			case errors.Is(err, errChanged):
+				writeJSON(w, 409, map[string]any{"error": err.Error()})
 			case errors.Is(err, errNotFound):
 				writeJSON(w, 404, map[string]any{"error": err.Error()})
 			case err != nil:
@@ -428,8 +459,10 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]any{"error": "unknown change " + action})
 			return
 		}
-		v, err := r.Change(owner, id, action, values, nil) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		v, err := r.change(owner, id, action, values, nil, &body.Revision) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 		switch {
+		case errors.Is(err, errChanged):
+			writeJSON(w, 409, map[string]any{"error": err.Error()})
 		case errors.Is(err, errNotFound):
 			writeJSON(w, 404, map[string]any{"error": err.Error()})
 		case err != nil:

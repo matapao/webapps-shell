@@ -18,6 +18,7 @@ package agentruntimes
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -131,9 +132,18 @@ func Report(mcpURL string) {
 			auth = "not signed in (run: " + r.Login + ")"
 		}
 		fmt.Printf("%s %s\n  program: %s\n  %s\n", r.Name, version, p, auth)
-		fmt.Printf("  use the graph from it:  "+r.AddMCP+"\n", mcpURL)
+		fmt.Println(r.mcpSetup(mcpURL))
 		fmt.Printf("  put it behind a node:   {\"kind\": \"runtime\", \"runtime\": %q}\n\n", key)
 	}
+}
+
+func (r Runtime) mcpSetup(address string) string {
+	u, err := url.Parse(address)
+	if err != nil || u.Hostname() == "" || u.Path != "/mcp" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "  Supply the local WebApps /mcp address to see the setup command."
+	}
+	return fmt.Sprintf("  use the graph from it:  "+r.AddMCP+"\n", u.Scheme+"://"+u.Host+"/mcp") +
+		"  Bearer authentication is required. In this client's secret settings, use a separate line from mcp-tokens in the WebApps data folder. Keep the token private."
 }
 
 func runQuiet(ctx context.Context, p string, args ...string) (string, error) {
@@ -143,6 +153,12 @@ func runQuiet(ctx context.Context, p string, args ...string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out, err := cmd.Output()
-	return string(out), Ended(cmd, err)
+	// Diagnostics from a failed probe are private, even if the command
+	// printed them to stdout. Do not retain stderr on an ExitError either.
+	var out strings.Builder
+	cmd.Stdout = &out
+	if err := Ended(cmd, cmd.Run()); err != nil {
+		return "", fmt.Errorf("runtime command failed")
+	}
+	return out.String(), nil
 }

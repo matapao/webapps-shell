@@ -35,12 +35,11 @@ func validateAttachments(a *Attach, trusted bool) error {
 		return errors.New("app views cannot name host files")
 	}
 	if sk := a.Skill; sk != nil {
-		root := "skill://" + sk.Name + "/"
-		if _, err := url.Parse(root + "SKILL.md"); err != nil {
+		if _, err := url.Parse(sk.URI("SKILL.md")); err != nil || sk.Name == "" {
 			return errors.New("invalid skill name")
 		}
 		for path := range sk.Files {
-			if _, err := url.Parse(root + path); err != nil {
+			if _, err := url.Parse(sk.URI(path)); err != nil {
 				return errors.New("invalid skill file name")
 			}
 		}
@@ -57,6 +56,52 @@ func validateAttachments(a *Attach, trusted bool) error {
 		}
 	}
 	return nil
+}
+
+// The graph and the server must agree on every generated registration.
+func (n *Node) ContractURI() string { return "webapps://node/" + n.Name }
+func (n *Node) UIURI() string       { return "ui://webapps/" + n.Name }
+
+func (n *Node) ResourceURI(r *AttachedResource) string {
+	if r.URI != "" {
+		return r.URI
+	}
+	return n.ContractURI() + "/" + strings.Join(Terms(r.Name), "-")
+}
+
+func (n *Node) PromptName() string {
+	if n.Attach.Prompt.Name != "" {
+		return n.Attach.Prompt.Name
+	}
+	return n.Name
+}
+
+func (sk *AttachedSkill) URI(path string) string {
+	return "skill://" + sk.Name + "/" + strings.TrimLeft(path, "/")
+}
+
+func (n *Node) exports() []string {
+	keys := []string{"resource " + n.ContractURI()}
+	a := n.Attach
+	if a == nil {
+		return keys
+	}
+	for _, r := range a.Resources {
+		keys = append(keys, "resource "+n.ResourceURI(r))
+	}
+	if a.UI != nil {
+		keys = append(keys, "resource "+n.UIURI())
+	}
+	if a.Prompt != nil {
+		keys = append(keys, "prompt "+n.PromptName())
+	}
+	if sk := a.Skill; sk != nil {
+		keys = append(keys, "resource "+sk.URI("SKILL.md"))
+		for path := range sk.Files {
+			keys = append(keys, "resource "+sk.URI(path))
+		}
+	}
+	return keys
 }
 
 // Snapshot enumerates one generation. Published nodes are immutable.
@@ -83,11 +128,21 @@ func (g *Graph) ValidateReplacement(group string, clients map[string]*Client, no
 func (g *Graph) Replace(group string, clients map[string]*Client, nodes map[string]*Node) error {
 	g.mu.Lock()
 	next, err := g.replacement(group, clients, nodes)
+	var retired []*Client
 	if err == nil {
+		for name, old := range g.clients {
+			if old != next.clients[name] {
+				old.retire()
+				retired = append(retired, old)
+			}
+		}
 		g.publish(next)
 	}
 	changed := g.changed
 	g.mu.Unlock()
+	for _, c := range retired {
+		c.close()
+	}
 	if err == nil && changed != nil {
 		changed("tools")
 	}
@@ -97,6 +152,7 @@ func (g *Graph) Replace(group string, clients map[string]*Client, nodes map[stri
 // Under g.mu, copy only the indexes. The definitions they refer to are immutable.
 func (g *Graph) copyIndexes() *Graph {
 	next := &Graph{clients: maps.Clone(g.clients), nodes: maps.Clone(g.nodes), keys: maps.Clone(g.keys), revealed: maps.Clone(g.revealed), edges: maps.Clone(g.edges)}
+	next.exports = maps.Clone(g.exports)
 	for k, v := range next.edges {
 		next.edges[k] = maps.Clone(v)
 	}
@@ -105,11 +161,15 @@ func (g *Graph) copyIndexes() *Graph {
 
 func (g *Graph) publish(next *Graph) {
 	g.clients, g.nodes, g.keys, g.edges, g.revealed = next.clients, next.nodes, next.keys, next.edges, next.revealed
+	g.exports = next.exports
 	g.stale.Store(true)
 }
 
 func (g *Graph) dropNode(name string) {
 	n := g.nodes[name]
+	for _, key := range n.exports() {
+		delete(g.exports, key)
+	}
 	delete(g.nodes, name)
 	delete(g.keys, n.key)
 	delete(g.revealed, name)
@@ -120,6 +180,9 @@ func (g *Graph) dropNode(name string) {
 }
 
 func (g *Graph) replacement(group string, clients map[string]*Client, nodes map[string]*Node) (*Graph, error) {
+	if g.closed {
+		return nil, errors.New("the graph is closed")
+	}
 	if group == "" {
 		return nil, errors.New("a replacement needs an owner")
 	}
@@ -143,7 +206,6 @@ func (g *Graph) replacement(group string, clients map[string]*Client, nodes map[
 		}
 		cp := *c
 		cp.Name, cp.group = name, group
-		cp.Headers = maps.Clone(c.Headers)
 		if err := next.PutClient(&cp); err != nil {
 			return nil, err
 		}
@@ -164,6 +226,7 @@ func (g *Graph) replacement(group string, clients map[string]*Client, nodes map[
 		if err := json.Unmarshal(raw, &cp); err != nil {
 			return nil, err
 		}
+		cp.LocalName = n.LocalName // assigned by the shell, never by a manifest
 		if _, err := next.add(name, &cp, group); err != nil {
 			return nil, err
 		}
@@ -189,7 +252,8 @@ func (g *Graph) replacement(group string, clients map[string]*Client, nodes map[
 // App-controlled groups must not hide a built-in tool from the person.
 func reservedTool(name string) bool {
 	switch name {
-	case "app_api", "install_app", "list_apps", "add_connector", "list_connectors", "read_app", "deploy_app", "app_history", "app_changes", "restore_version":
+	case "app_api", "install_app", "list_apps", "add_connector", "list_connectors", "read_app", "deploy_app", "app_history", "app_changes", "restore_version",
+		"find_graph", "describe_graph", "call_graph", "run_graph", "result_graph":
 		return true
 	}
 	return strings.HasPrefix(name, "graph_")

@@ -66,8 +66,8 @@ OutputBaseFilename={#Stem}-{#FileVersion}-windows-{#Arch}-setup
 Source: "{#Stage}\webapps-shell.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 ; The app it carries, which the program installs when it opens.
-Source: "{#Stage}\carried-files"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#Stage}\apps\*"; DestDir: "{app}\apps"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#Stage}\carried-files"; DestDir: "{app}\.webapps-update\new"; Flags: ignoreversion uninsneveruninstall skipifsourcedoesntexist
+Source: "{#Stage}\apps\*"; DestDir: "{app}\.webapps-update\new\apps"; Flags: ignoreversion recursesubdirs uninsneveruninstall skipifsourcedoesntexist
 
 [Icons]
 ; The shortcut runs "webapps-shell.exe open": start WebApps if it isn't running, then open it in the browser. Its
@@ -106,13 +106,15 @@ begin
 end;
 
 // Only visit real directories. Every carried file must match our earlier receipt.
-// Inno's own file log removes the installed files (and only those files) on uninstall.
+// Consume each receipt entry exactly once. Staging never creates empty directories.
 function CheckCarried(const Dir, Prefix: String; Receipt: TStringList; Remove: Boolean): Boolean;
 var
   Entry: TFindRec;
   Path, Rel: String;
+  Before, Index: Integer;
 begin
   Result := False;
+  Before := Receipt.Count;
   if IsLink(Dir) then Exit;
   if FindFirst(Dir + '\*', Entry) then begin
     try
@@ -123,9 +125,14 @@ begin
           Rel := Prefix + Entry.Name;
           if (Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then begin
             if not CheckCarried(Path, Rel + '/', Receipt, Remove) then Exit;
+            if Remove then
+              if not RemoveDir(Path) then Exit;
           end else begin
-            if Receipt.IndexOf(Lowercase(GetSHA256OfFile(Path)) + '  ' + Rel) < 0 then Exit;
-            if Remove and not DeleteFile(Path) then Exit;
+            Index := Receipt.IndexOf(Lowercase(GetSHA256OfFile(Path)) + '  ' + Rel);
+            if Index < 0 then Exit;
+            Receipt.Delete(Index);
+            if Remove then
+              if not DeleteFile(Path) then Exit;
           end;
         end;
       until not FindNext(Entry);
@@ -133,7 +140,89 @@ begin
       FindClose(Entry);
     end;
   end;
+  Result := Receipt.Count < Before;
+end;
+
+function Carried(const Base: String; Remove: Boolean): Boolean;
+var
+  Dir, List: String;
+  Receipt: TStringList;
+  Data: AnsiString;
+begin
+  Result := False;
+  Dir := Base + '\apps';
+  List := Base + '\carried-files';
+  if IsLink(Dir) or IsLink(List) or FileExists(Dir) or DirExists(List) then Exit;
+  if not DirExists(Dir) then begin
+    Result := not FileExists(List);
+    Exit;
+  end;
+  if not FileExists(List) then Exit;
+  Receipt := TStringList.Create;
+  try
+    if not LoadStringFromFile(List, Data) then Exit;
+    Receipt.Text := UTF8Decode(Data);
+    if not CheckCarried(Dir, '', Receipt, Remove) or (Receipt.Count <> 0) then Exit;
+    if Remove then
+      if not (RemoveDir(Dir) and DeleteFile(List)) then Exit;
+    Result := True;
+  finally
+    Receipt.Free;
+  end;
+end;
+
+// The payload and receipt move together via a journal in the installation.
+// A restart can finish undoing either rename, even after a partial rollback.
+function MoveCarried(const FromDir, ToDir: String): Boolean;
+begin
+  Result := False;
+  if IsLink(FromDir + '\apps') or IsLink(FromDir + '\carried-files') then Exit;
+  if DirExists(FromDir + '\apps') and not RenameFile(FromDir + '\apps', ToDir + '\apps') then Exit;
+  if FileExists(FromDir + '\carried-files') and
+      not RenameFile(FromDir + '\carried-files', ToDir + '\carried-files') then Exit;
   Result := True;
+end;
+
+function RecoverUpdate(const Dir: String): Boolean;
+var
+  Tx: String;
+  Marker: AnsiString;
+begin
+  Result := False;
+  Tx := Dir + '\.webapps-update';
+  if IsLink(Tx) or FileExists(Tx) then Exit;
+  if not DirExists(Tx) then begin
+    Result := True;
+    Exit;
+  end;
+  if IsLink(Tx + '\new') or IsLink(Tx + '\old') or IsLink(Tx + '\path') or
+      not LoadStringFromFile(Tx + '\path', Marker) or (UTF8Decode(Marker) <> Dir) then Exit;
+  if not FileExists(Tx + '\committed') then begin
+    if FileExists(Tx + '\publishing') then begin
+      if not MoveCarried(Dir, Tx + '\new') then Exit;
+      if not DeleteFile(Tx + '\publishing') then Exit;
+    end;
+    if not MoveCarried(Tx + '\old', Dir) then Exit;
+  end;
+  // Keep the commit marker until the old payload is gone. A restart while
+  // cleaning up must never restore a partially deleted previous version.
+  if DirExists(Tx + '\old') and not DelTree(Tx + '\old', True, True, True) then Exit;
+  if DirExists(Tx + '\new') and not DelTree(Tx + '\new', True, True, True) then Exit;
+  if FileExists(Tx + '\committed') and not DeleteFile(Tx + '\committed') then Exit;
+  Result := DeleteFile(Tx + '\path') and RemoveDir(Tx);
+end;
+
+function PublishUpdate(const Dir: String): Boolean;
+var
+  Tx: String;
+begin
+  Result := False;
+  Tx := Dir + '\.webapps-update';
+  if not Carried(Dir, False) or not Carried(Tx + '\new', False) then Exit;
+  if not MoveCarried(Dir, Tx + '\old') then Exit;
+  if not SaveStringToFile(Tx + '\publishing', '1', False) then Exit;
+  if not MoveCarried(Tx + '\new', Dir) then Exit;
+  Result := RenameFile(Tx + '\publishing', Tx + '\committed');
 end;
 
 function OwnLink(const Path: String): Boolean;
@@ -180,8 +269,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Dir, List: String;
-  Receipt: TStringList;
+  Dir: String;
 begin
   Dir := ExpandConstant('{app}');
   Result := 'Choose an empty directory or an existing WebApps installation.';
@@ -194,19 +282,7 @@ begin
   Result := 'Another program already uses the WebApps shortcut.';
   if NeedShortcut and (IsLink(MenuPath) or (FileExists(MenuPath) and not OwnLink(MenuPath))) then Exit;
   Result := 'The apps directory contains unrecognized files. Move them before updating.';
-  List := Dir + '\carried-files';
-  if IsLink(List) or IsLink(Dir + '\apps') then Exit;
-  if DirExists(Dir + '\apps') then begin
-    if not FileExists(List) then Exit;
-    Receipt := TStringList.Create;
-    try
-      Receipt.LoadFromFile(List);
-      if not CheckCarried(Dir + '\apps', '', Receipt, False) then Exit;
-      if not CheckCarried(Dir + '\apps', '', Receipt, True) then Exit;
-    finally
-      Receipt.Free;
-    end;
-  end;
+  if not RecoverUpdate(Dir) or not Carried(Dir, False) then Exit;
   Result := '';
 end;
 
@@ -219,6 +295,7 @@ begin
   Result := False;
   ProgramFile := ExpandConstant('{app}\webapps-shell.exe');
   if IsLink(ExpandConstant('{app}')) or IsLink(ExpandConstant('{app}\apps')) or IsLink(ProgramFile) then Exit;
+  if not RecoverUpdate(ExpandConstant('{app}')) or not Carried(ExpandConstant('{app}'), False) then Exit;
   if FileExists(ProgramFile) then begin
     try
       Handle := TFileStream.Create(ProgramFile, fmOpenReadWrite or fmShareExclusive);
@@ -234,9 +311,22 @@ end;
 // Pin the bytes of the verified shortcut for renames by the program.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Path: String;
+  Path, Dir, Tx: String;
 begin
-  if CurStep <> ssPostInstall then Exit;
+  if (CurStep <> ssInstall) and (CurStep <> ssPostInstall) then Exit;
+  Dir := ExpandConstant('{app}');
+  Tx := Dir + '\.webapps-update';
+  if CurStep = ssInstall then begin
+    if DirExists(Tx) or IsLink(Tx) or not ForceDirectories(Tx + '\new') or
+        not ForceDirectories(Tx + '\old') or not SaveStringToFile(Tx + '\path', UTF8Encode(Dir), False) then
+      RaiseException('Could not prepare the app update.');
+    Exit;
+  end;
+  try
+    if not PublishUpdate(Dir) then RaiseException('Could not install the carried app.');
+  finally
+    if not RecoverUpdate(Dir) then RaiseException('Run the installer again to recover the previous app.');
+  end;
   Path := RecordedPath;
   if not OwnLink(Path) then Path := MenuPath;
   if OwnLink(Path) then
@@ -248,6 +338,7 @@ var
   Path: String;
 begin
   if CurUninstallStep <> usUninstall then Exit;
+  if not Carried(ExpandConstant('{app}'), True) then RaiseException('Could not remove the carried app.');
   Path := RecordedPath;
   if OwnLink(Path) then DeleteFile(Path);
   if OwnLink(MenuPath) then DeleteFile(MenuPath);

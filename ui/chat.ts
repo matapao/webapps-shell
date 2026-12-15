@@ -73,7 +73,7 @@ export interface TurnEnd {
 }
 
 type OnEvent = (ev: StreamEvent) => void;
-type Open = (onEvent: OnEvent) => Promise<void>;
+type Open = (onEvent: OnEvent, signal: AbortSignal) => Promise<void>;
 
 /** A conversation's elements: the chat's own in the page, or a maker's (conversationDom). */
 export interface ConvEls {
@@ -148,7 +148,7 @@ function endOf(d: Record<string, unknown>): TurnEnd {
 
 /** A turn's stream from after its event `after`, to attach to it again. */
 function reattach(turn: string, after: string): Open {
-  return (onEvent) => stream(`/shell/turns?turn=${encodeURIComponent(turn)}&after=${encodeURIComponent(after)}`, { onEvent });
+  return (onEvent, signal) => stream(`/shell/turns?turn=${encodeURIComponent(turn)}&after=${encodeURIComponent(after)}`, { onEvent, signal });
 }
 
 // -------------------------------------------------------- conversation ---
@@ -157,6 +157,9 @@ export class Conversation {
   private state: ConvState;
   private readonly answering = new Set<string>();
   private busy = false;
+  private disconnected = false;
+  private readonly retryButton: HTMLButtonElement;
+  private reader?: AbortController;
   private readonly els: ConvEls;
   private readonly o: ConvOptions;
 
@@ -176,6 +179,8 @@ export class Conversation {
     els.picker.setAttribute("aria-label", w("agent"));
     els.send.append(icon(icons.send));
     els.stop.append(icon(icons.stop));
+    this.retryButton = h("button", { type: "button", class: "button", text: w("retry"), hidden: true, onclick: () => void this.retry() });
+    els.status.append(this.retryButton);
     els.newButton.append(icon(icons.newChat));
     els.form.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -231,6 +236,14 @@ export class Conversation {
     return this.busy;
   }
 
+  /** A maker for a retired installation must never resume or save another message. */
+  dispose(): void {
+    conversations.delete(this);
+    this.reader?.abort();
+    this.state.running = null;
+    sessionStorage.removeItem(this.o.key);
+  }
+
   private load(): ConvState {
     try {
       const s: unknown = JSON.parse(sessionStorage.getItem(this.o.key) || "null");
@@ -243,6 +256,7 @@ export class Conversation {
   }
 
   private save(): void {
+    if (!conversations.has(this)) return;
     try {
       sessionStorage.setItem(this.o.key, JSON.stringify(this.state));
     } catch {
@@ -429,6 +443,7 @@ export class Conversation {
     const blocked = Boolean(this.o.blocked?.()) || (runtimes.length > 0 && !ready(cur));
     send.hidden = this.busy;
     stop.hidden = !this.busy;
+    this.retryButton.hidden = !this.disconnected;
     stop.disabled = Boolean(this.state.running?.stopping);
     send.disabled = blocked || !input.value.trim();
     input.disabled = Boolean(this.o.blocked?.());
@@ -460,17 +475,26 @@ export class Conversation {
     if (this.o.functions?.length) body.functions = this.o.functions.map(({ name, description, input }) => ({ name, description, input }));
     this.state.running = { turn: "", lastId: "", runtime };
     this.save();
-    await this.follow((onEvent) => stream("/shell/turns", { body, onEvent }));
+    await this.follow((onEvent, signal) => stream("/shell/turns", { body, onEvent, signal }));
+  }
+
+  private async retry(): Promise<void> {
+    const r = this.state.running;
+    if (this.disconnected && r?.turn) await this.follow(reattach(r.turn, r.lastId || "0"));
   }
 
   /** Reads one turn's stream until its done event, attaching again if it drops. */
   private async follow(open: Open): Promise<void> {
+    const active = this.state.running;
+    if (!active) return;
+    const { signal } = this.reader = new AbortController();
+    this.disconnected = false;
     this.setBusy(true);
-    this.status(w("starting"));
+    this.status(w(active.turn ? "reconnecting" : "starting"));
     let finished = false;
     const onEvent: OnEvent = (ev) => {
       const running = this.state.running;
-      if (finished || !running) return;
+      if (finished || running !== active) return;
       if (ev.id) running.lastId = ev.id;
       const d = isRecord(ev.data) ? ev.data : {};
       switch (ev.event) {
@@ -515,10 +539,11 @@ export class Conversation {
 
     let attempts = 0;
     let current = open;
-    while (!finished) {
+    while (!finished && this.state.running === active && !signal.aborted) {
       try {
-        await current(onEvent);
+        await current(onEvent, signal);
       } catch (err) {
+        if (finished || signal.aborted || this.state.running !== active) return;
         const known = Boolean(this.state.running?.turn);
         const code = errorStatus(err);
         // The shell refused the turn, or no longer keeps it: nothing to attach to.
@@ -528,21 +553,25 @@ export class Conversation {
           break;
         }
       }
-      if (finished || this.o.isStopped()) break;
+      if (finished || this.o.isStopped() || signal.aborted || this.state.running !== active) break;
       // The stream ended without done: attach to the turn again from the last event.
       const turn = this.state.running?.turn;
-      if (!turn || attempts >= 4) {
-        finished = true;
-        this.finish({ ok: false, error: w(turn ? "lostConnection" : "notStarted") });
-        break;
+      if (!turn) {
+        this.finish({ ok: false, error: w("notStarted") });
+        return;
+      }
+      if (attempts >= 4) {
+        // A kept turn outlives its readers. The cursor, replies and permission
+        // cards still belong to it, and Stop must still address that same turn.
+        this.disconnected = true;
+        this.status(w("lostConnection"));
+        this.updateComposer();
+        return;
       }
       attempts++;
       this.status(w("reconnecting"));
       await new Promise<void>((resolve) => setTimeout(resolve, 600 * attempts));
       current = reattach(turn, this.state.running?.lastId || "0");
-    }
-    if (!finished && !this.o.isStopped()) {
-      this.finish({ ok: false, error: w("lostConnection") });
     }
   }
 
@@ -574,11 +603,13 @@ export class Conversation {
     try {
       await api("/shell/turns/stop", { method: "POST", body: { turn: running.turn } });
       // Only the turn's done event confirms cancellation.
+      if (this.state.running === running && this.disconnected) void this.retry();
     } catch (err) {
       if (this.state.running !== running) return;
       running.stopping = false;
       this.save();
       this.updateComposer();
+      if (this.disconnected && errorStatus(err) === 404) return void this.retry();
       this.status(w("cantStop") + errorMessage(err));
     }
   }

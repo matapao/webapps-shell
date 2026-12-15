@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"sort"
@@ -43,15 +44,16 @@ const Version = "3.0.0"
 // are common to every kind, and the rest of the client's JSON belongs to the
 // kind (base_url for http, url for mcp, ...).
 type Client struct {
-	Name        string `json:"-"`
-	Revision    string `json:"-"` // credential/configuration generation
-	group       string
-	CanSend     func() bool       `json:"-"` // current service owner is still allowed to use this definition
-	Kind        string            `json:"kind"`
-	Title       string            `json:"title,omitempty"`       // how people name this service, e.g. "Customer database"
-	Description string            `json:"description,omitempty"` // shown to approvers
-	Headers     map[string]string `json:"headers,omitempty"`     // values may use ${ENV}; never shown, never in a request's payload
-	TimeoutSec  int               `json:"timeout_sec,omitempty"`
+	Name            string `json:"-"`
+	Revision        string `json:"-"` // credential/configuration generation
+	group           string
+	CanSend         func() bool       `json:"-"` // current service owner is still allowed to use this definition
+	SharingRevision func() string     `json:"-"` // current generation of access by other apps
+	Kind            string            `json:"kind"`
+	Title           string            `json:"title,omitempty"`       // how people name this service, e.g. "Customer database"
+	Description     string            `json:"description,omitempty"` // shown to approvers
+	Headers         map[string]string `json:"headers,omitempty"`     // values may use ${ENV}; never shown, never in a request's payload
+	TimeoutSec      int               `json:"timeout_sec,omitempty"`
 	// Zone says whether traffic to this client leaves the system: "external"
 	// (the default) passes the outbox and inbox; "internal" does not.
 	Zone string `json:"zone,omitempty"`
@@ -65,8 +67,12 @@ type Client struct {
 	auth       func(context.Context) (map[string]string, error)
 	authFailed func()
 
-	raw  json.RawMessage // the whole client object, for the kind
-	conn conn
+	raw      json.RawMessage // the whole client object, for the kind
+	conn     conn
+	endpoint string            // private expansion of an endpoint template, if any
+	headers  map[string]string // resolved when the client opens
+	lifetime context.Context   // cancelled when this client generation is withdrawn
+	retire   context.CancelFunc
 }
 
 // RunsHere reports whether the client starts a program on this computer: an
@@ -88,6 +94,22 @@ func (c *Client) expand(s string) string {
 		return s
 	}
 	return expandEnv(s)
+}
+
+func (c *Client) openEndpoint(template string) string {
+	resolved := c.expand(template)
+	if resolved != template {
+		c.endpoint = resolved
+	}
+	return resolved
+}
+
+func (c *Client) resolvedHeaders() map[string]string {
+	headers := make(map[string]string, len(c.Headers))
+	for k, v := range c.Headers {
+		headers[k] = c.expand(v)
+	}
+	return headers
 }
 
 // SetAuth signs the client's calls in: auth gives the headers each call
@@ -129,6 +151,7 @@ type Behind struct {
 
 // Node is one tool of the graph, and what is behind it.
 type Node struct {
+	LocalName    string         `json:"-"` // page-facing name when a copy has its own private registration
 	Name         string         `json:"-"`
 	Title        string         `json:"title,omitempty"`
 	Description  string         `json:"description,omitempty"`
@@ -151,7 +174,7 @@ func (n *Node) reveals() bool {
 	return b != nil && (len(b.Discover) > 0 || len(b.Opens) > 0)
 }
 
-// ReadOnly reports whether the node is marked read-only.
+// ReadOnly reports the conservative effect assigned when registering the node.
 func (n *Node) ReadOnly() bool { return n.Annotations["readOnlyHint"] == true }
 
 // Terms are the terms of the node's name, in their order.
@@ -274,9 +297,11 @@ type Graph struct {
 	clients  map[string]*Client
 	nodes    map[string]*Node // by name
 	keys     map[string]string
+	exports  map[string]string          // resource URIs and prompt names -> owning node
 	edges    map[string]map[string]bool // reveals: from -> to
 	changed  func(kind string)          // called after nodes are added or removed
-	revealed map[string]bool            // nodes whose discovery has been delivered
+	closed   bool
+	revealed map[string]bool // nodes whose discovery has been delivered
 	rules    []Rule
 	idx      *searchIndex // rebuilt when stale
 	imu      sync.Mutex
@@ -321,7 +346,7 @@ func Load(path string, raw []byte) (*Graph, error) {
 		return nil, fmt.Errorf("graph: %w", err)
 	}
 	g := &Graph{name: f.Name, extra: f.Instructions, clients: map[string]*Client{}, nodes: map[string]*Node{},
-		keys: map[string]string{}, edges: map[string]map[string]bool{}, revealed: map[string]bool{}, rules: f.Rules}
+		keys: map[string]string{}, exports: map[string]string{}, edges: map[string]map[string]bool{}, revealed: map[string]bool{}, rules: f.Rules}
 	for name, c := range f.Clients {
 		if c == nil {
 			return nil, fmt.Errorf("missing client %q", name)
@@ -330,16 +355,9 @@ func Load(path string, raw []byte) (*Graph, error) {
 			return nil, fmt.Errorf("client %s: a dot names an app's client (<app>.<name>)", name)
 		}
 		c.Name = name
-		k := kinds[c.Kind]
-		if k == nil {
-			return nil, fmt.Errorf("client %s: unknown kind %q (known: %s)", name, c.Kind, strings.Join(kindNames(), ", "))
+		if err := g.PutClient(c); err != nil {
+			return nil, err
 		}
-		opened, err := k.Open(c)
-		if err != nil {
-			return nil, fmt.Errorf("client %s: %w", name, err)
-		}
-		c.conn = opened
-		g.clients[name] = c
 	}
 	names := make([]string, 0, len(f.Nodes))
 	for n := range f.Nodes {
@@ -376,7 +394,7 @@ func (g *Graph) add(raw string, n *Node, importer string) (*Node, error) {
 		return nil, fmt.Errorf("node %q: name longer than 56 characters (keep %s_<name> under the 64-character tool-name limit)", raw, "mcp__server__")
 	}
 	key := setKey(terms)
-	if importer != "" && reservedTool(name) {
+	if importer != "" && (reservedTool(name) || reservedTool(n.LocalName)) {
 		return nil, fmt.Errorf("reserved tool name %q", name)
 	}
 	if other, dup := g.keys[key]; dup {
@@ -401,17 +419,30 @@ func (g *Graph) add(raw string, n *Node, importer string) (*Node, error) {
 	if n.Annotations == nil {
 		n.Annotations = map[string]any{}
 	}
-	if n.reveals() {
-		n.Annotations["readOnlyHint"] = true
-		if n.OutputSchema == nil {
-			n.OutputSchema = revealSchema
+	knownRead := n.Behind == nil || n.reveals()
+	if !knownRead {
+		if c := g.clients[n.Behind.Client]; c != nil && c.Kind == "http" {
+			var call httpCall
+			knownRead = json.Unmarshal(n.Behind.Call, &call) == nil && call.readOnly()
 		}
+	}
+	if knownRead || n.Annotations["readOnlyHint"] != nil {
+		n.Annotations["readOnlyHint"] = effectOf(n, knownRead) == "read"
+	}
+	if n.reveals() && n.OutputSchema == nil {
+		n.OutputSchema = revealSchema
 	}
 	if n.Title == "" {
 		n.Title = strings.Join(terms, " ")
 	}
 	if err := ValidateTool(&mcp.Tool{Name: name, InputSchema: n.InputSchema, OutputSchema: n.OutputSchema}); err != nil {
 		return nil, err
+	}
+	for _, export := range n.exports() {
+		if owner := g.exports[export]; owner != "" {
+			return nil, fmt.Errorf("node %q: %s already belongs to %q", name, export, owner)
+		}
+		g.exports[export] = name
 	}
 	g.nodes[name] = n
 	g.keys[key] = name
@@ -650,17 +681,75 @@ func (g *Graph) PutClient(c *Client) error {
 	}
 	k := kinds[c.Kind]
 	if k == nil {
-		return fmt.Errorf("client %s: unknown kind %q", c.Name, c.Kind)
+		return fmt.Errorf("client %s: unknown kind %q (known: %s)", c.Name, c.Kind, strings.Join(kindNames(), ", "))
 	}
-	opened, err := k.Open(c)
+	// Header names are case-insensitive on the wire. Reject ambiguous
+	// credentials instead of choosing one according to map iteration order.
+	if !c.RunsHere() {
+		seen := map[string]bool{}
+		for name := range c.Headers {
+			key := strings.ToLower(name)
+			if seen[key] {
+				return fmt.Errorf("client %s: duplicate header name", c.Name)
+			}
+			seen[key] = true
+		}
+	}
+	// Keep the old generation immutable even if its configuration is reused.
+	next := *c
+	next.Headers = maps.Clone(c.Headers)
+	next.headers, next.endpoint = next.resolvedHeaders(), ""
+	opened, err := k.Open(&next)
 	if err != nil {
 		return fmt.Errorf("client %s: %w", c.Name, err)
 	}
-	c.conn = opened
 	g.mu.Lock()
-	g.clients[c.Name] = c
+	old := g.clients[c.Name]
+	if g.closed || (old != nil && old.Kind != c.Kind) {
+		g.mu.Unlock()
+		return fmt.Errorf("client %s: replace the graph and its tools together", c.Name)
+	}
+	next.conn = opened
+	next.lifetime, next.retire = context.WithCancel(context.Background())
+	if old != nil {
+		next.group = old.group
+		old.retire()
+	}
+	g.clients[c.Name] = &next
 	g.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
 	return nil
+}
+
+// Close stops new calls, cancels existing calls and closes upstream sessions.
+// Never wait on the network while holding the graph lock.
+func (g *Graph) Close() {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
+	g.closed = true
+	var retired []*Client
+	for _, c := range g.clients {
+		c.retire()
+		retired = append(retired, c)
+	}
+	g.mu.Unlock()
+	for _, c := range retired {
+		c.close()
+	}
+}
+
+func (c *Client) close() {
+	switch conn := c.conn.(type) {
+	case *httpConn:
+		conn.hc.CloseIdleConnections()
+	case *mcpConn:
+		conn.reset(nil)
+	}
 }
 
 // Canon is a name as the graph spells it: its terms joined by "_".
@@ -671,6 +760,10 @@ func Canon(name string) string { return strings.Join(Terms(name), "_") }
 // importer holds is theirs: names are identities, never taken over.
 func (g *Graph) PutNode(raw string, n *Node, importer string) (*Node, error) {
 	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return nil, fmt.Errorf("the graph is closed")
+	}
 	if old := g.lookup(raw); old != nil && old.importer != importer {
 		g.mu.Unlock()
 		return nil, fmt.Errorf("node %q is another's: give it another name", raw)
@@ -694,7 +787,10 @@ func (g *Graph) PutNode(raw string, n *Node, importer string) (*Node, error) {
 // RemoveClient takes a client out of the graph with every node behind it.
 func (g *Graph) RemoveClient(name string) {
 	g.mu.Lock()
-	_, had := g.clients[name]
+	old, had := g.clients[name]
+	if old != nil {
+		old.retire()
+	}
 	delete(g.clients, name)
 	for key, n := range g.nodes {
 		if (n.Behind != nil && n.Behind.Client == name) || n.importer == name {
@@ -705,6 +801,9 @@ func (g *Graph) RemoveClient(name string) {
 	}
 	changed := g.changed
 	g.mu.Unlock()
+	if old != nil {
+		old.close()
+	}
 	if had && changed != nil {
 		changed("tools")
 	}

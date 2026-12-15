@@ -126,7 +126,7 @@ export function assistantFunctions(host) {
                 name: "add_device",
                 description: "Shows the person a one-time code (a QR) on this screen, to add another device, such as a phone " +
                     "or a tablet, that may open every app (those added later too) or only the apps given. The person scans it " +
-                    "with the device and approves it here themselves; a device opens apps and nothing else.",
+                    "with the device and approves it here themselves. Those apps can run their own tasks. This code grants no permission to manage apps.",
                 input: {
                     type: "object",
                     properties: {

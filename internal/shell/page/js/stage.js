@@ -145,6 +145,14 @@ export function setupStage(o) {
                 el.remove();
             lineEls = [];
         },
+        forget(app) {
+            for (const [key, slot] of slots) {
+                if ((makeOf(key) || key) !== app)
+                    continue;
+                slot.remove();
+                slots.delete(key);
+            }
+        },
         reload(app) {
             const frame = slots.get(app)?.querySelector("iframe.app-frame");
             const url = o.apps().find((a) => a.id === app)?.url;

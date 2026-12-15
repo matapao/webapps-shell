@@ -136,6 +136,7 @@ func serverName(ctx context.Context, c net.Conn) (string, []byte) {
 	var read bytes.Buffer
 	var name string
 	_ = tls.Server(peek{c, io.TeeReader(c, &read)}, &tls.Config{
+		MinVersion: tls.VersionTLS12,
 		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
 			name = h.ServerName
 			return nil, errPeeked

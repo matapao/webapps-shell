@@ -80,7 +80,9 @@ func directHost(host string, port int) bool {
 		return false
 	}
 	h = strings.ToLower(h)
-	if label, ok := strings.CutSuffix(h, ".local"); h == "localhost" || (ok && label != "" && !strings.Contains(label, ".")) {
+	if label, ok := strings.CutSuffix(h, ".local"); h == "localhost" ||
+		(ok && label != "" && len(label) <= 63 && strings.Trim(label, "abcdefghijklmnopqrstuvwxyz0123456789-") == "" &&
+			!strings.HasPrefix(label, "-") && !strings.HasSuffix(label, "-")) {
 		return true
 	}
 	ip, err := netip.ParseAddr(h)
@@ -216,6 +218,9 @@ func (rm *remote) stopDirect() {
 func (rm *remote) listenDirect(key string) (*directFront, error) {
 	rm.mu.Lock()
 	port, taken := rm.ports[key], map[int]bool{}
+	for _, p := range rm.retired {
+		taken[p] = true
+	}
 	for k, p := range rm.ports {
 		if k != key {
 			taken[p] = true
@@ -246,6 +251,9 @@ func (rm *remote) listenDirect(key string) (*directFront, error) {
 		return nil, err
 	}
 	rm.mu.Lock()
+	if previous := rm.ports[key]; previous != 0 && previous != port {
+		rm.retired = append(rm.retired, previous)
+	}
 	rm.ports[key] = port
 	rm.mu.Unlock()
 	hs := &http.Server{Handler: rm.directHandler(key, port), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
@@ -273,7 +281,7 @@ func (rm *remote) directHandler(key string, port int) http.Handler {
 			return
 		}
 		rm.mu.Lock()
-		on := rm.direct
+		on := rm.direct && rm.ports[key] == port
 		rm.mu.Unlock()
 		wy := way{origin: "http://" + strings.ToLower(r.Host), direct: true}
 		switch _, installed := rm.s.verifiedApp(key); {

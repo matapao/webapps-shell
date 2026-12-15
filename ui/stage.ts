@@ -27,6 +27,8 @@ export interface StageOptions {
 export interface Stage {
   show: (v: Panes) => void;
   hide: () => void;
+  /** Remove every frame of an app that was replaced, including its maker. */
+  forget: (app: string) => void;
   /** Loads an app's pane anew: it changed under it. */
   reload: (app: string) => void;
 }
@@ -158,6 +160,13 @@ export function setupStage(o: StageOptions): Stage {
       slots.clear();
       for (const el of lineEls) el.remove();
       lineEls = [];
+    },
+    forget(app) {
+      for (const [key, slot] of slots) {
+        if ((makeOf(key) || key) !== app) continue;
+        slot.remove();
+        slots.delete(key);
+      }
     },
     reload(app) {
       const frame = slots.get(app)?.querySelector<HTMLIFrameElement>("iframe.app-frame");

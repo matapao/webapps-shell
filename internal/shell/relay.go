@@ -17,7 +17,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"log/slog"
@@ -37,9 +36,10 @@ import (
 
 // relayConn is the remote's connection to the hub; its mu is held.
 type relayConn struct {
-	nc      *nats.Conn
-	stop    context.CancelFunc // ends the connection to the hub; nil while there is none
-	stopped chan struct{}      // closed once the connection stop ends has closed
+	nc          *nats.Conn
+	stop        context.CancelFunc // ends the connection to the hub; nil while there is none
+	stopped     chan struct{}      // closed once the connection stop ends has closed
+	publicRooms map[net.Conn]bool  // public room connections handed off by HTTP
 }
 
 // atHubLocked says whether the shell is at the hub now.
@@ -50,10 +50,16 @@ func (rm *remote) atHubLocked() bool { return rm.nc != nil && rm.nc.IsConnected(
 // hub is its credentials' user. caFile, if given, is the hub's own CA: then it
 // alone is trusted for the hub's TLS, not the system's.
 func RemoteJoin(data string, conf RemoteConf, credsFile, caFile string) (RemoteConf, error) {
+	lock, err := lockProfile(data)
+	if err != nil {
+		return conf, err
+	}
+	defer func() { _ = lock.Close() }()
 	creds, err := os.ReadFile(credsFile) //nolint:gosec // the file the person names
 	if err != nil {
 		return conf, err
 	}
+	defer clear(creds)
 	var ca []byte
 	if caFile != "" {
 		if ca, err = os.ReadFile(caFile); err != nil { //nolint:gosec // the file the person names
@@ -74,34 +80,103 @@ func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error
 	}
 	tok, err := jwt.ParseDecoratedJWT(creds)
 	if err != nil {
-		return conf, fmt.Errorf("credentials: %w", err)
+		return conf, errors.New("missing credential token")
 	}
 	uc, err := jwt.DecodeUserClaims(tok)
 	if err != nil {
-		return conf, fmt.Errorf("credentials: %w", err)
+		return conf, errors.New("invalid credential token")
 	}
+	validation := jwt.CreateValidationResults()
+	uc.Validate(validation)
+	if validation.IsBlocking(true) {
+		return conf, errors.New("invalid or expired credentials")
+	}
+	key, err := jwt.ParseDecoratedUserNKey(creds)
+	if err != nil {
+		return conf, errors.New("credentials need a user key")
+	}
+	defer key.Wipe()
+	seed, err := key.Seed()
+	if err != nil {
+		return conf, errors.New("credentials need a user seed")
+	}
+	defer clear(seed)
+	// The SDK verifies the public subject against the seed, then formats
+	// exactly one credential pair as the NATS client will read it.
+	creds, err = jwt.FormatUserConfig(tok, seed)
+	if err != nil {
+		return conf, errors.New("the key does not match the credentials")
+	}
+	defer clear(creds)
 	if !tunnel.ValidHost(uc.Name) {
-		return conf, fmt.Errorf("credentials: the user %q is no host's name (8 to 32 of a-z and 0-9)", uc.Name)
+		return conf, errors.New("credentials: the user is no host's name (8 to 32 of a-z and 0-9)")
 	}
 	conf.Host = uc.Name
 	dir := remoteDir(data)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return conf, err
 	}
-	if err := writeAtomic(filepath.Join(dir, "host.creds"), creds); err != nil {
+	// Write the inactive credential pair first. Replacing remote.json is the
+	// single publication point, including after a crash. Existing profiles
+	// and first enrollments use the original filenames.
+	config := filepath.Join(dir, "remote.json")
+	var old RemoteConf
+	b, err := os.ReadFile(config) //nolint:gosec // fixed remote.json inside the selected profile
+	switch {
+	case err == nil:
+		if json.Unmarshal(b, &old) != nil {
+			return conf, errors.New("cannot read the existing relay settings")
+		}
+		conf.Alternate = !old.Alternate
+	case errors.Is(err, os.ErrNotExist):
+		conf.Alternate = false
+	default:
 		return conf, err
 	}
-	pin := filepath.Join(dir, hubCA)
-	if ca == nil {
-		err = os.Remove(pin)
-	} else {
-		err = writeAtomic(pin, ca)
+	for _, pair := range []RemoteConf{old, conf} {
+		for _, file := range []string{"host.creds", hubCA} {
+			fi, err := os.Lstat(pair.hubFile(dir, file))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return conf, err
+			}
+			if !fi.Mode().IsRegular() {
+				return conf, errors.New("unexpected file in the relay settings")
+			}
+		}
 	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	conf.Installations = map[string]string{}
+	for _, app := range conf.Public {
+		if !appID.MatchString(app) {
+			return conf, errors.New("invalid public app id")
+		}
+		conf.Installations[app] = metaOf(data, app).Installation
+	}
+	if err := writeAtomic(conf.hubFile(dir, "host.creds"), creds); err != nil {
 		return conf, err
 	}
-	b, _ := json.MarshalIndent(conf, "", "  ")
-	return conf, writeAtomic(filepath.Join(dir, "remote.json"), b)
+	pin := conf.hubFile(dir, hubCA)
+	if ca != nil {
+		if err := writeAtomic(pin, ca); err != nil {
+			return conf, err
+		}
+	} else if err := os.Remove(pin); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return conf, err
+	}
+	b, err = json.MarshalIndent(conf, "", "  ")
+	if err != nil {
+		return conf, err
+	}
+	return conf, writeAtomic(config, b)
+}
+
+func (conf RemoteConf) hubFile(dir, name string) string {
+	if conf.Alternate {
+		name = "alternate-" + name
+	}
+	return filepath.Join(dir, name)
 }
 
 // Remember the CA of a pre-existing enrollment before the first connection.
@@ -113,7 +188,7 @@ func (rm *remote) checkHub() error {
 	if rm.conf.Pinned {
 		return nil
 	}
-	_, err := os.Stat(filepath.Join(rm.dir, hubCA))
+	_, err := os.Stat(rm.conf.hubFile(rm.dir, hubCA))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -181,7 +256,7 @@ func (rm *remote) publicFor(name string) (app string, home, ok bool) {
 		return "", true, true
 	}
 	app = conf.Public[name]
-	if app == "" {
+	if app == "" || metaOf(rm.s.data, app).Installation != conf.Installations[app] {
 		return "", false, false
 	}
 	if _, installed := rm.s.verifiedApp(app); !installed {
@@ -201,12 +276,12 @@ func (rm *remote) connect(ctx context.Context) error {
 		rm.changedLocked()
 		rm.mu.Unlock()
 	}
-	opts := []nats.Option{nats.UserCredentials(filepath.Join(rm.dir, "host.creds")),
+	conf, _ := rm.confNow()
+	opts := []nats.Option{nats.UserCredentials(conf.hubFile(rm.dir, "host.creds")),
 		nats.MaxReconnects(-1), nats.Name("webapps-shell"), nats.RetryOnFailedConnect(true),
 		nats.ConnectHandler(status), nats.ReconnectHandler(status),
 		nats.DisconnectErrHandler(func(c *nats.Conn, _ error) { status(c) })}
-	conf, _ := rm.confNow()
-	ca, err := os.ReadFile(filepath.Join(rm.dir, hubCA))
+	ca, err := os.ReadFile(conf.hubFile(rm.dir, hubCA))
 	if err == nil {
 		o, err := hubTLS(ca)
 		if err != nil {
@@ -261,18 +336,14 @@ func (rm *remote) connect(ctx context.Context) error {
 	stopped := make(chan struct{})
 	rm.mu.Lock()
 	rm.nc, rm.stop, rm.stopped = nc, stop, stopped
+	rm.publicRooms = make(map[net.Conn]bool)
 	rm.changedLocked()
 	rm.mu.Unlock()
 	go func() {
 		<-ctx.Done()
 		_ = hs.Close()
 		_ = ln.Close() // ends the accepting below
-		// WebSockets were handed off by HTTP. Send their EOF and flush it
-		// before closing NATS, otherwise the gateway can wait indefinitely.
-		rm.mu.Lock()
-		active := rm.deviceConnsLocked(func(d *Device) bool { return !d.Direct })
-		rm.mu.Unlock()
-		closeDeviceConns(active)
+		rm.closeRelaySockets()
 		if nc.IsConnected() {
 			_ = nc.FlushTimeout(2 * time.Second)
 		}
@@ -307,6 +378,19 @@ func (rm *remote) connect(ctx context.Context) error {
 	}
 	slog.Info("relay: at the hub")
 	return nil
+}
+
+// HTTP handed WebSockets off to rooms. Send their EOF and flush it before
+// closing NATS, otherwise the gateway can wait indefinitely.
+func (rm *remote) closeRelaySockets() {
+	rm.mu.Lock()
+	active := rm.deviceConnsLocked(func(d *Device) bool { return !d.Direct })
+	for c := range rm.publicRooms {
+		active = append(active, c)
+	}
+	rm.publicRooms = nil
+	rm.mu.Unlock()
+	closeDeviceConns(active)
 }
 
 // connQueue is a listener of the connections put on it.

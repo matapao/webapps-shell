@@ -86,17 +86,6 @@ func (s *shell) installApp(folder string) (AppInfo, error) {
 	if folder == "" || !filepath.IsAbs(folder) {
 		return AppInfo{}, errors.New("the folder must be an absolute path")
 	}
-	if have, err := readApp(folder); err == nil {
-		if err := replaceable(s.data, have.ID, nil); err != nil {
-			return have, err
-		}
-		// A folder here in place of an app from elsewhere: that one starts over (reset.go).
-		if _, ok := s.installed(have.ID); ok && !same(folder, appDir(s.data, have.ID)) && metaOf(s.data, have.ID).Source != nil {
-			if err := s.resetApp(have.ID); err != nil {
-				return have, err
-			}
-		}
-	}
 	return s.addApp(folder, folder)
 }
 

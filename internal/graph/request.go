@@ -63,6 +63,7 @@ type Request struct {
 	node    *Node
 	client  *Client
 	account string
+	sharing *string
 	wire    map[string]any
 	conn    conn
 	timeout time.Duration
@@ -72,6 +73,7 @@ type Request struct {
 // Origin is where a call in the gates comes from: an app's turn.
 type Origin struct {
 	App, Folder, Turn string
+	Installation      string // nonempty once an app has been replaced
 	CanSend           func() bool
 }
 
@@ -100,7 +102,7 @@ func expandEnv(s string) string { return os.Expand(s, os.Getenv) }
 // nothing: opening configured nodes, or a discovery already in the graph.
 func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 	g.mu.RLock()
-	if n == nil || g.nodes[n.Name] != n {
+	if g.closed || n == nil || g.nodes[n.Name] != n {
 		g.mu.RUnlock()
 		return nil, fmt.Errorf("tool changed or no longer available")
 	}
@@ -186,11 +188,30 @@ func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 }
 
 func accountOf(c *Client) string {
-	headers := make(map[string]string, len(c.Headers))
-	for k, v := range c.Headers {
-		headers[k] = c.expand(v)
+	// ConfigDigest already includes a literal endpoint. If it is a
+	// template, bind the actual destination the client opened too.
+	if c.endpoint != "" {
+		return digest([]any{c.ConfigDigest(), c.headers, c.endpoint})
 	}
-	return digest([]any{c.ConfigDigest(), headers})
+	return digest([]any{c.ConfigDigest(), c.headers})
+}
+
+// BindCaller ties a standing permission to this install and, for borrowed
+// tools, to the grant that lets it use the tool. Sharing changes leave the
+// owner's own calls unaffected.
+func (r *Request) BindCaller(shared bool) {
+	if r.Origin == nil {
+		return
+	}
+	if shared && r.client != nil && r.client.SharingRevision != nil {
+		revision := r.client.SharingRevision()
+		r.sharing = &revision
+	}
+	if r.Origin.Installation == "" && r.sharing == nil {
+		return
+	}
+	r.Target = digest([]any{r.Target, r.Origin.Installation, r.sharing})
+	r.Digest = digest([]any{r.Target, r.wire})
 }
 
 // Hints may increase caution. Only a known read operation can authorize a read.
@@ -207,7 +228,11 @@ func effectOf(n *Node, kindReadOnly bool) string {
 // Current checks the original grant and generation, even when a new definition
 // with the very same name now exists.
 func (r *Request) Current() bool {
-	if r.client == nil || r.account != accountOf(r.client) || r.client.CanSend != nil && !r.client.CanSend() {
+	if r.client == nil || r.account != accountOf(r.client) || !maps.Equal(r.client.headers, r.client.resolvedHeaders()) ||
+		r.client.CanSend != nil && !r.client.CanSend() {
+		return false
+	}
+	if r.sharing != nil && *r.sharing != r.client.SharingRevision() {
 		return false
 	}
 	if r.Origin != nil && r.Origin.CanSend != nil && !r.Origin.CanSend() {
@@ -216,7 +241,7 @@ func (r *Request) Current() bool {
 	g := r.graph
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	return g.nodes[r.Node] == r.node && g.clients[r.Client] == r.client && (!r.Discover || !g.revealed[r.Node])
+	return !g.closed && g.nodes[r.Node] == r.node && g.clients[r.Client] == r.client && (!r.Discover || !g.revealed[r.Node])
 }
 
 // Send transmits only the plan whose bytes and target were approved.
@@ -228,6 +253,11 @@ func (r *Request) SendContext(parent context.Context) (*Outcome, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithValue(parent, chainCtx{}, r.Chain), r.timeout)
 	defer cancel()
+	stop := context.AfterFunc(r.client.lifetime, cancel) //nolint:contextcheck // withdrawal is a second cancellation source in addition to parent
+	defer stop()
+	if r.client.lifetime.Err() != nil {
+		return nil, fmt.Errorf("the client was withdrawn")
+	}
 	return r.conn.Send(ctx, r.wire)
 }
 
@@ -265,6 +295,10 @@ func (r *Request) Found(out *Outcome) ([]Discovered, error) {
 // Reject ambiguous results rather than silently replacing another tool.
 func (g *Graph) Commit(n *Node, found []Discovered) error {
 	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return fmt.Errorf("the graph is closed")
+	}
 	next := g.copyIndexes()
 	_, err := next.prepare(n, found)
 	if err == nil {

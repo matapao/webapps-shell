@@ -186,3 +186,50 @@ func TestFolderNames(t *testing.T) {
 		t.Error("an app that isn't one")
 	}
 }
+
+func TestMenuEntryOwnership(t *testing.T) {
+	dir := t.TempDir()
+	exe := "/opt/apps 100%/$x/y\\z/\"quote/webapps-shell"
+	line := `Exec="/opt/apps 100%%/\\$x/y\\\\z/\\"quote/webapps-shell" open %u`
+	const header = "[Desktop Entry]\nName=WebApps\nName[nb]=WebApps\n"
+	const actions = "\n[Desktop Action Open]\nName=WebApps\nExec=another\n"
+	for _, test := range []struct {
+		entry string
+		owned bool
+	}{
+		{header + line + actions, true},
+		{header + strings.Replace(line, "shell", "shell-other", 1), false},
+		{header + "Exec=other " + line, false},
+		{header + line + "\nExec=other", false},
+		{header + line + "\n[Desktop Entry]\nName=another", false},
+		{header + "Exec=other\n[Desktop Action Open]\n" + line, false},
+	} {
+		file := filepath.Join(dir, "webapps-shell.desktop")
+		if err := os.WriteFile(file, []byte(test.entry), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := renameMenuEntry(file, exe, "New"); err != nil {
+			t.Fatal(err)
+		}
+		want := test.entry
+		if test.owned {
+			want = strings.Replace(want, "Name=WebApps", "Name=New", 1)
+		}
+		if b, err := os.ReadFile(file); err != nil || string(b) != want { //nolint:gosec // desktop entry in this test’s temporary directory
+			t.Fatalf("desktop changed unexpectedly: %q %v", b, err)
+		}
+	}
+	target, linked := filepath.Join(dir, "source.desktop"), filepath.Join(dir, "link.desktop")
+	if err := os.WriteFile(target, []byte(header+line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, linked); err != nil {
+		t.Skip("cannot create a symlink here")
+	}
+	if err := renameMenuEntry(linked, exe, "New"); err == nil {
+		t.Fatal("accepted linked launcher")
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != header+line { //nolint:gosec // target in this test's temporary directory
+		t.Fatalf("renamed link target: %v", err)
+	}
+}

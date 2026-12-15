@@ -92,32 +92,43 @@ func seesView(d *Device, view string) bool {
 // seatApp is an app as a device's page has it: its icon at the device's
 // home, and its address there, which opens it (openPath).
 type seatApp struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Version string `json:"version,omitempty"`
-	Icon    string `json:"icon,omitempty"`
-	URL     string `json:"url"`
-	Locked  bool   `json:"locked,omitempty"`
-	Maker   bool   `json:"maker,omitempty"`
-	CopyOf  string `json:"copyOf,omitempty"`
+	ID           string `json:"id"`
+	Installation string `json:"installation"`
+	Name         string `json:"name"`
+	Version      string `json:"version,omitempty"`
+	Icon         string `json:"icon,omitempty"`
+	URL          string `json:"url"`
+	Locked       bool   `json:"locked,omitempty"`
+	Maker        bool   `json:"maker,omitempty"`
+	CopyOf       string `json:"copyOf,omitempty"`
 }
 
 // seatApps answers the apps d reaches; with what the shell keeps of each
 // (locks, copies) when it may change them.
 func (rm *remote) seatApps(w http.ResponseWriter, d *Device, wy way) {
-	meta := map[string]appMeta{}
-	if d.Edit {
-		metaMu.Lock()
-		meta = readMeta(rm.s.data)
-		metaMu.Unlock()
+	revMu.Lock()
+	rm.mu.Lock()
+	current := rm.devices[d.ID]
+	valid := current != nil && current.Revision == d.Revision
+	rm.mu.Unlock()
+	if !valid {
+		revMu.Unlock()
+		http.Error(w, "the device changed", http.StatusForbidden)
+		return
 	}
+	metaMu.Lock()
+	meta := readMeta(rm.s.data)
+	metaMu.Unlock()
 	apps := []seatApp{}
 	for _, a := range rm.s.Apps() {
 		if !d.reaches(a.ID) || !rm.s.activeApp(a.ID) {
 			continue
 		}
-		sa := seatApp{ID: a.ID, Name: a.Name, Version: a.Version, URL: wy.origin + openPath + a.ID, Locked: meta[a.ID].Locked, Maker: meta[a.ID].Maker}
-		if from := meta[a.ID].CopyOf; d.reaches(from) {
+		sa := seatApp{ID: a.ID, Name: a.Name, Version: a.Version, URL: wy.origin + openPath + a.ID, Installation: meta[a.ID].Installation}
+		if d.Edit {
+			sa.Locked, sa.Maker = meta[a.ID].Locked, meta[a.ID].Maker
+		}
+		if from := meta[a.ID].CopyOf; d.Edit && d.reaches(from) {
 			sa.CopyOf = from
 		}
 		if a.Icon != "" {
@@ -125,6 +136,7 @@ func (rm *remote) seatApps(w http.ResponseWriter, d *Device, wy way) {
 		}
 		apps = append(apps, sa)
 	}
+	revMu.Unlock()
 	writeJSON(w, 200, map[string]any{"apps": apps})
 }
 
@@ -136,11 +148,24 @@ func (rm *remote) seatEdit(w http.ResponseWriter, r *http.Request, d *Device, p 
 	if after, ok := strings.CutPrefix(p, "/shell/apps/"); ok {
 		app, rest, _ = strings.Cut(after, "/")
 	}
+	if !appID.MatchString(app) || !d.reaches(app) {
+		http.NotFound(w, r)
+		return
+	}
+	// The forwarded route runs with the owner's token. Hold the installation
+	// still and check our copy of the device against the current grant.
+	lease := rm.s.appAccess(app)
+	lease.RLock()
+	defer lease.RUnlock()
+	if !d.Edit || !rm.attach(r, d, app) {
+		http.NotFound(w, r)
+		return
+	}
 	switch m := r.Method; {
-	case app != "" && d.reaches(app) && (m == http.MethodGet && (rest == "revisions" || strings.HasPrefix(rest, "revisions/")) ||
-		m == http.MethodPost && rest == "restore" || m == http.MethodPut && rest == "lock"):
+	case m == http.MethodGet && (rest == "revisions" || strings.HasPrefix(rest, "revisions/")) ||
+		m == http.MethodPost && rest == "restore" || m == http.MethodPut && rest == "lock":
 		rm.asPerson(w, r, true)
-	case app != "" && d.reaches(app) && m == http.MethodPost && rest == "copy":
+	case m == http.MethodPost && rest == "copy":
 		rm.made(w, r, d, app)
 	default:
 		http.NotFound(w, r)
@@ -157,10 +182,12 @@ func (rm *remote) made(w http.ResponseWriter, r *http.Request, d *Device, src st
 	}
 	if rec.Code == http.StatusOK && json.Unmarshal(rec.Body.Bytes(), &got) == nil && got.ID != "" {
 		rm.mu.Lock()
-		if kept := rm.devices[d.ID]; kept != nil && kept.Edit && kept.reaches(src) && !kept.reaches(got.ID) {
+		if kept := rm.devices[d.ID]; kept != nil && kept.Revision == d.Revision && kept.Edit && kept.reaches(src) && !kept.reaches(got.ID) {
 			kept.Apps = append(kept.Apps, got.ID)
+			kept.Revision++
 			if err := rm.saveLocked(); err != nil {
 				kept.Apps = kept.Apps[:len(kept.Apps)-1]
+				kept.Revision--
 				rm.mu.Unlock()
 				writeJSON(w, 500, map[string]any{"error": err.Error()})
 				return
@@ -171,6 +198,8 @@ func (rm *remote) made(w http.ResponseWriter, r *http.Request, d *Device, src st
 	}
 	maps.Copy(w.Header(), rec.Header())
 	w.WriteHeader(rec.Code)
+	// The copy route returns the shell's own JSON response with its content type.
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 	_, _ = w.Write(rec.Body.Bytes())
 }
 
@@ -184,6 +213,9 @@ func (rm *remote) asPerson(w http.ResponseWriter, r *http.Request, api bool) {
 	q.Header.Del("Origin")
 	q.Header.Del("Authorization")
 	if api {
+		// Forward exactly the path authorized above, without alternate
+		// escaped segments that the receiving mux could route differently.
+		q.URL.Path, q.URL.RawPath = path.Clean("/"+r.URL.Path), ""
 		q.Header.Set("Authorization", "Bearer "+rm.s.token)
 	}
 	rm.next.ServeHTTP(noStore{w}, q)

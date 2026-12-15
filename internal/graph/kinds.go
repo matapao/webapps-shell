@@ -91,6 +91,8 @@ func timeoutOf(c *Client) time.Duration {
 
 type httpKind struct{}
 
+const maxServiceResponse = 16 << 20
+
 type httpConn struct {
 	c    *Client
 	base string
@@ -107,7 +109,7 @@ func (httpKind) Open(c *Client) (conn, error) {
 	if cfg.BaseURL == "" {
 		return nil, fmt.Errorf("http clients need base_url")
 	}
-	base := c.expand(cfg.BaseURL)
+	base := c.openEndpoint(cfg.BaseURL)
 	if err := ValidateAddress(base); err != nil {
 		return nil, err
 	}
@@ -119,8 +121,17 @@ type httpCall struct {
 	Method string   `json:"method"`
 	Path   string   `json:"path"`            // "/orders/{id}"; {x} filled from arguments
 	Query  []string `json:"query,omitempty"` // arguments sent as query parameters; the rest go in the body
+	// OpenAPI operations retain the body shape and required fields. A
+	// property called "body" must not be mistaken for a whole JSON body.
+	Body         string   `json:"body,omitempty"` // fields | value | none
+	Required     []string `json:"required,omitempty"`
+	BodyRequired bool     `json:"bodyRequired,omitempty"`
 	// Rename: the API's own name for an argument, where it differs.
 	Rename map[string]string `json:"rename,omitempty"`
+}
+
+func (c httpCall) readOnly() bool {
+	return strings.EqualFold(c.Method, "GET") || strings.EqualFold(c.Method, "HEAD")
 }
 
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -157,6 +168,11 @@ func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, err
 		c.Method = "POST"
 	}
 	c.Method = strings.ToUpper(c.Method)
+	for _, field := range c.Required {
+		if _, ok := args[field]; !ok {
+			return planned{}, fmt.Errorf("missing required argument %s", field)
+		}
+	}
 	rest := map[string]any{}
 	maps.Copy(rest, args)
 	var missing []string
@@ -209,15 +225,27 @@ func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, err
 		u += sep + q.Encode()
 	}
 	p := map[string]any{"method": c.Method, "url": u}
-	if c.Method != "GET" && c.Method != "HEAD" && c.Method != "DELETE" {
-		payload := any(rest)
-		if b, ok := rest["body"]; ok && len(rest) == 1 {
-			payload = b
+	switch {
+	case c.BodyRequired && len(rest) == 0:
+		return planned{}, fmt.Errorf("a request body is required")
+	case c.readOnly() || c.Body == "none":
+		if len(rest) != 0 {
+			return planned{}, fmt.Errorf("unexpected arguments for a call without a request body")
 		}
-		raw, _ := json.Marshal(payload)
+	case len(rest) != 0 || (c.Method != "DELETE" && c.Body != "value"):
+		payload := any(rest)
+		if b, ok := rest["body"]; ok && len(rest) == 1 && c.Body != "fields" {
+			payload = b
+		} else if c.Body == "value" {
+			return planned{}, fmt.Errorf("expected a single body argument")
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return planned{}, fmt.Errorf("invalid request body")
+		}
 		p["body"] = string(raw)
 	}
-	return planned{Payload: p, Line: c.Method + " " + u, ReadOnly: c.Method == "GET" || c.Method == "HEAD"}, nil
+	return planned{Payload: p, Line: c.Method + " " + u, ReadOnly: c.readOnly()}, nil
 }
 
 // An http discovery reads an OpenAPI 3 JSON document: {"openapi": "/openapi.json"}.
@@ -253,8 +281,8 @@ func (h *httpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	for k, v := range h.c.Headers {
-		req.Header.Set(k, h.c.expand(v))
+	for k, v := range h.c.headers {
+		req.Header.Set(k, v)
 	}
 	if h.c.auth != nil {
 		signed, err := h.c.auth(ctx)
@@ -276,12 +304,11 @@ func (h *httpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error)
 	if resp.StatusCode == http.StatusUnauthorized && h.c.authFailed != nil {
 		h.c.authFailed()
 	}
-	const maxResponse = 16 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxServiceResponse+1))
 	if err != nil {
 		return nil, fmt.Errorf("incomplete service response")
 	}
-	if len(raw) > maxResponse {
+	if len(raw) > maxServiceResponse {
 		return nil, fmt.Errorf("service response exceeds 16 MiB")
 	}
 	if resp.StatusCode >= 300 {
@@ -312,11 +339,12 @@ type mcpKind struct{}
 // An mcp client is reached over Streamable HTTP ("url"), or over stdio by
 // starting a local process ("command"), e.g. ["claude", "mcp", "serve"].
 type mcpConn struct {
-	c       *Client
-	url     string
-	command []string
-	mu      sync.Mutex
-	session *mcp.ClientSession
+	c         *Client
+	url       string
+	command   []string
+	mu        sync.Mutex
+	session   *mcp.ClientSession
+	transport *http.Transport
 }
 
 func (mcpKind) Open(c *Client) (conn, error) {
@@ -331,12 +359,12 @@ func (mcpKind) Open(c *Client) (conn, error) {
 		return nil, fmt.Errorf("mcp clients need url or command (one of them)")
 	}
 	if cfg.URL != "" {
-		cfg.URL = c.expand(cfg.URL)
+		cfg.URL = c.openEndpoint(cfg.URL)
 		if err := ValidateAddress(cfg.URL); err != nil {
 			return nil, err
 		}
 	}
-	return &mcpConn{c: c, url: cfg.URL, command: cfg.Command}, nil
+	return &mcpConn{c: c, url: cfg.URL, command: cfg.Command, transport: &http.Transport{}}, nil
 }
 
 func (m *mcpConn) argv() []string { return m.command }
@@ -386,7 +414,6 @@ type headerTransport struct {
 	origin  string
 	headers map[string]string
 	base    http.RoundTripper
-	expand  func(string) string
 }
 
 func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -395,7 +422,7 @@ func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	r = r.Clone(r.Context())
 	for k, v := range t.headers {
-		r.Header.Set(k, t.expand(v))
+		r.Header.Set(k, v)
 	}
 	return t.base.RoundTrip(r)
 }
@@ -403,6 +430,9 @@ func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if ctx.Err() != nil || m.c.lifetime.Err() != nil {
+		return nil, fmt.Errorf("MCP connection cancelled")
+	}
 	if m.session != nil {
 		return m.session, nil
 	}
@@ -411,12 +441,13 @@ func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, er
 	}
 	argv := m.argv()
 	var t mcp.Transport = &mcp.StreamableClientTransport{Endpoint: m.url,
-		HTTPClient: &http.Client{CheckRedirect: refuseRedirect, Transport: headerTransport{origin: m.url, headers: m.c.Headers, base: &http.Transport{Proxy: nil}, expand: m.c.expand}}}
+		HTTPClient: &http.Client{CheckRedirect: refuseRedirect, Transport: headerTransport{origin: m.url, headers: m.c.headers, base: m.transport}}}
 	if len(argv) > 0 {
 		// The process lives as long as the session; it is not tied to one call.
-		// Stdio servers take configuration as environment.
-		cmd := exec.CommandContext(context.WithoutCancel(ctx), argv[0], argv[1:]...) //nolint:gosec // the server the graph's owner configured
-		cmd.Env = append(os.Environ(), envOf(m.c.Headers)...)
+		// Only the operator's graph can select a stdio program and arguments.
+		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+		cmd := exec.CommandContext(m.c.lifetime, argv[0], argv[1:]...) //nolint:gosec,contextcheck // operator-configured server lives until the client is retired
+		cmd.Env = append(os.Environ(), envOf(m.c.headers)...)
 		t = &mcp.CommandTransport{Command: cmd}
 	}
 	client := mcp.NewClient(&mcp.Implementation{Name: "webapps", Version: Version}, nil)
@@ -428,13 +459,18 @@ func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, er
 	return s, nil
 }
 
-func (m *mcpConn) reset() {
+// Only reset the failed session. A concurrent call may have reconnected.
+// Passing nil closes the whole withdrawn client.
+func (m *mcpConn) reset(failed *mcp.ClientSession) {
 	m.mu.Lock()
-	if m.session != nil {
-		_ = m.session.Close()
+	defer m.mu.Unlock()
+	if failed == nil || m.session == failed {
+		if m.session != nil {
+			_ = m.session.Close()
+			m.session = nil
+		}
+		m.transport.CloseIdleConnections()
 	}
-	m.session = nil
-	m.mu.Unlock()
 }
 
 func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) {
@@ -448,7 +484,7 @@ func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) 
 		var tools []any
 		for t, err := range s.Tools(ctx, nil) {
 			if err != nil {
-				m.reset()
+				m.reset(s)
 				return nil, fmt.Errorf("MCP discovery failed")
 			}
 			tools = append(tools, asMap(t))
@@ -463,7 +499,7 @@ func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) 
 		}
 		r, err := s.CallTool(ctx, params)
 		if err != nil {
-			m.reset()
+			m.reset(s)
 			return nil, fmt.Errorf("MCP call failed")
 		}
 		text := joinText(r)
@@ -504,12 +540,11 @@ func (m *mcpConn) Tools(_ json.RawMessage, out *Outcome) ([]Discovered, error) {
 	return found, nil
 }
 
-// envOf turns a client's headers into environment entries for a stdio
-// server: {"OPENAI_API_KEY": "${KEY}"} -> OPENAI_API_KEY=<value>.
+// envOf turns the resolved client headers into environment entries.
 func envOf(h map[string]string) []string {
 	var out []string
 	for k, v := range h {
-		out = append(out, k+"="+expandEnv(v))
+		out = append(out, k+"="+v)
 	}
 	return out
 }
@@ -588,17 +623,17 @@ func (r *runtimeConn) Send(ctx context.Context, p map[string]any) (*Outcome, err
 		return nil, err
 	}
 	cmd.Stdin = strings.NewReader(prompt)
-	cmd.Env = append(os.Environ(), envOf(r.c.Headers)...)
+	cmd.Env = append(os.Environ(), envOf(r.c.headers)...)
 	if chain := chainFrom(ctx); len(chain) > 0 {
 		cmd.Env = append(cmd.Env, "WEBAPPS_SHELL_CHAIN="+strings.Join(chain, ","))
 	}
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
+	var out bytes.Buffer
+	cmd.Stdout = &out
 	if err := agentruntimes.Ended(cmd, cmd.Run()); err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("%s gave no answer in time", r.rt.Name)
 		}
-		return nil, fmt.Errorf("%s: %w: %s", r.rt.Name, err, clip(strings.TrimSpace(errb.String()), 600))
+		return nil, fmt.Errorf("%s failed to complete the request", r.rt.Name)
 	}
 	return &Outcome{Text: strings.TrimSpace(out.String())}, nil
 }
@@ -619,7 +654,8 @@ type oaOp struct {
 	Description string    `json:"description"`
 	Parameters  []oaParam `json:"parameters"`
 	RequestBody *struct {
-		Content map[string]struct {
+		Required bool `json:"required"`
+		Content  map[string]struct {
 			Schema map[string]any `json:"schema"`
 		} `json:"content"`
 	} `json:"requestBody"`
@@ -640,12 +676,30 @@ func fromOpenAPI(text string) ([]Discovered, error) {
 	if err := json.Unmarshal([]byte(text), &doc); err != nil {
 		return nil, fmt.Errorf("openapi: %w (JSON documents only)", err)
 	}
+	// Depth alone does not bound a schema with many references to the
+	// same large component. Charge its encoded size on every expansion.
+	remaining := maxServiceResponse
+	sizes := map[string]int{}
 	var resolve func(v any, depth int) any
 	resolve = func(v any, depth int) any {
+		if remaining < 0 {
+			return nil
+		}
 		switch x := v.(type) {
 		case map[string]any:
 			if r, ok := x["$ref"].(string); ok && depth < 8 {
-				return resolve(doc.Components.Schemas[strings.TrimPrefix(r, "#/components/schemas/")], depth+1)
+				name := strings.TrimPrefix(r, "#/components/schemas/")
+				component := doc.Components.Schemas[name]
+				if sizes[name] == 0 {
+					b, err := json.Marshal(component)
+					if err != nil {
+						remaining = -1
+						return nil
+					}
+					sizes[name] = len(b)
+				}
+				remaining -= sizes[name]
+				return resolve(component, depth+1)
 			}
 			out := map[string]any{}
 			for k, e := range x {
@@ -674,16 +728,24 @@ func fromOpenAPI(text string) ([]Discovered, error) {
 	}
 	sort.Strings(paths)
 	var found []Discovered
+	var unsupported error
 	for _, p := range paths {
 		if !strings.HasPrefix(p, "/") {
 			return nil, fmt.Errorf("OpenAPI paths must be relative to the service")
 		}
 		methods := make([]string, 0, len(doc.Paths[p]))
+		var inherited []oaParam
+		if raw := doc.Paths[p]["parameters"]; raw != nil && json.Unmarshal(raw, &inherited) != nil {
+			return nil, fmt.Errorf("invalid OpenAPI path parameters")
+		}
 		for m := range doc.Paths[p] {
 			methods = append(methods, m)
 		}
 		sort.Strings(methods)
 		for _, method := range methods {
+			if remaining < 0 {
+				break
+			}
 			m := strings.ToUpper(method)
 			if !slices.Contains([]string{"GET", "POST", "PUT", "PATCH", "DELETE"}, m) {
 				continue
@@ -696,43 +758,12 @@ func fromOpenAPI(text string) ([]Discovered, error) {
 			if id == "" {
 				id = strings.ToLower(m) + "_" + p
 			}
-			props := map[string]any{}
-			var required, query []string
-			for _, prm := range op.Parameters {
-				if prm.In != "path" && prm.In != "query" {
-					continue
-				}
-				s := map[string]any{}
-				maps.Copy(s, schema(prm.Schema))
-				if prm.Description != "" {
-					s["description"] = prm.Description
-				}
-				props[prm.Name] = s
-				if prm.Required || prm.In == "path" {
-					required = append(required, prm.Name)
-				}
-				if prm.In == "query" {
-					query = append(query, prm.Name)
-				}
-			}
-			if op.RequestBody != nil {
-				if ct, ok := op.RequestBody.Content["application/json"]; ok {
-					bs := schema(ct.Schema)
-					if bp, ok := bs["properties"].(map[string]any); ok {
-						maps.Copy(props, bp)
-						if req, ok := bs["required"].([]any); ok {
-							for _, r := range req {
-								required = append(required, fmt.Sprint(r))
-							}
-						}
-					} else if bs != nil {
-						props["body"] = bs
-					}
-				}
-			}
-			in := map[string]any{"type": "object", "properties": props}
-			if len(required) > 0 {
-				in["required"] = required
+			spec, in, err := op.input(m, p, inherited, schema)
+			if err != nil {
+				// Unsupported operations cannot safely be called. They do not
+				// prevent unrelated, fully mapped operations from being used.
+				unsupported = fmt.Errorf("OpenAPI operation %s: %w", id, err)
+				continue
 			}
 			var outSchema map[string]any
 			for _, code := range []string{"200", "201"} {
@@ -757,10 +788,94 @@ func fromOpenAPI(text string) ([]Discovered, error) {
 			if op.Description != "" {
 				desc = strings.TrimSpace(desc + ". " + op.Description)
 			}
-			call, _ := json.Marshal(httpCall{Method: m, Path: p, Query: query})
+			call, _ := json.Marshal(spec)
 			found = append(found, Discovered{Name: id, Node: &Node{Description: desc, InputSchema: in, OutputSchema: outSchema,
 				Annotations: ann, Behind: &Behind{Call: call}}})
 		}
 	}
+	if remaining < 0 {
+		return nil, fmt.Errorf("OpenAPI schema expansion exceeds 16 MiB")
+	}
+	if len(found) == 0 && unsupported != nil {
+		return nil, unsupported
+	}
 	return found, nil
+}
+
+// input builds the public schema and its matching wire mapping together.
+// A caller supplies one flat object, so a name in two locations is ambiguous.
+func (op oaOp) input(method, path string, inherited []oaParam, schema func(map[string]any) map[string]any) (httpCall, map[string]any, error) {
+	c := httpCall{Method: method, Path: path, Body: "none"}
+	props := map[string]any{}
+	type field struct{ in, name string }
+	own := map[field]bool{}
+	for _, p := range op.Parameters {
+		own[field{p.In, p.Name}] = true
+	}
+	params := slices.Clone(op.Parameters)
+	for _, base := range inherited {
+		if !own[field{base.In, base.Name}] {
+			params = append(params, base)
+		}
+	}
+	for _, p := range params {
+		if p.In != "path" && p.In != "query" {
+			if p.Required || p.In == "" {
+				return c, nil, fmt.Errorf("unsupported parameter")
+			}
+			continue
+		}
+		if _, exists := props[p.Name]; exists || p.Name == "" || (p.In == "path") != strings.Contains(path, "{"+p.Name+"}") {
+			return c, nil, fmt.Errorf("ambiguous parameter")
+		}
+		s := map[string]any{}
+		maps.Copy(s, schema(p.Schema))
+		if p.Description != "" {
+			s["description"] = p.Description
+		}
+		props[p.Name] = s
+		if p.Required || p.In == "path" {
+			c.Required = append(c.Required, p.Name)
+		}
+		if p.In == "query" {
+			c.Query = append(c.Query, p.Name)
+		}
+	}
+	if op.RequestBody != nil {
+		ct, ok := op.RequestBody.Content["application/json"]
+		bs := schema(ct.Schema)
+		if !ok || bs == nil || method == "GET" {
+			return c, nil, fmt.Errorf("unsupported request body")
+		}
+		c.BodyRequired = op.RequestBody.Required
+		bp, _ := bs["properties"].(map[string]any)
+		if len(bp) == 0 {
+			c.Body = "value"
+			bp = map[string]any{"body": bs}
+			if c.BodyRequired {
+				c.Required = append(c.Required, "body")
+			}
+		} else {
+			c.Body = "fields"
+			req, _ := bs["required"].([]any)
+			for _, raw := range req {
+				name, ok := raw.(string)
+				if !ok || bp[name] == nil {
+					return c, nil, fmt.Errorf("unmapped required field")
+				}
+				c.Required = append(c.Required, name)
+			}
+		}
+		for k, v := range bp {
+			if _, exists := props[k]; exists || strings.Contains(path, "{"+k+"}") {
+				return c, nil, fmt.Errorf("ambiguous body field")
+			}
+			props[k] = v
+		}
+	}
+	in := map[string]any{"type": "object", "properties": props}
+	if len(c.Required) > 0 {
+		in["required"] = c.Required
+	}
+	return c, in, nil
 }

@@ -119,6 +119,11 @@ export function listIn(got, key) {
 export function objectOf(got) {
     return isRecord(got) ? got : null;
 }
+/** Bind a grant to the installations that were shown when the person chose the apps. */
+export function installationsOf(apps, chosen) {
+    const selected = new Set(chosen);
+    return Object.fromEntries(apps.flatMap((a) => selected.has(a.id) && a.installation ? [[a.id, a.installation]] : []));
+}
 const unauthorisedListeners = new Set();
 export function onUnauthorised(fn) {
     unauthorisedListeners.add(fn);
@@ -159,8 +164,9 @@ function request(method, body, signal, extra) {
     return init;
 }
 /** GET or POST JSON; resolves to the parsed body (or null for an empty one). */
-export async function api(path, { method = "GET", body, signal } = {}) {
-    const res = await fetch(path, request(method, body, signal));
+export async function api(path, { method = "GET", body, signal, installation } = {}) {
+    const check = installation === undefined ? undefined : { "X-WebApps-Installation": installation };
+    const res = await fetch(path, request(method, body, signal, check));
     if (!res.ok)
         throw await failure(res);
     const answer = await res.text();

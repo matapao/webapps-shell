@@ -128,3 +128,79 @@ test("a synchronous page failure sends an answer and retries without repeating t
   assert.deepEqual(JSON.parse(fetch.mock.calls[1].arguments[1].body), { id: "call", error: "view deleted" });
   assert.deepEqual(chat.state.running.replies, []);
 });
+
+test("a lost stream keeps Retry, Stop, the cursor and permission until a terminal event", async (t) => {
+  const chat = conversation();
+  let requests = 0;
+  t.mock.method(globalThis, "setTimeout", (fn) => fn());
+  const fetch = t.mock.method(globalThis, "fetch", async (path) => {
+    assert.equal(path, "/shell/turns?turn=active&after=2");
+    requests++;
+    throw new TypeError("offline");
+  });
+  await chat.follow(async (hear) => {
+    hear({ id: "1", event: "turn", data: { turn: "active" } });
+    hear({ id: "2", event: "call", data: { id: "approval", name: "permission", arguments: { tool_name: "tool" } } });
+    throw new TypeError("interrupted");
+  });
+  assert.equal(requests, 4);
+  assert.ok(chat.busy && chat.disconnected);
+  assert.equal(chat.state.running.turn, "active");
+  assert.equal(chat.state.running.lastId, "2");
+  assert.equal(chat.state.asks[0].id, "approval");
+  fetch.mock.mockImplementationOnce(async (path, init) => {
+    assert.equal(path, "/shell/turns/stop");
+    assert.deepEqual(JSON.parse(init.body), { turn: "active" });
+    return Response.json({ error: "offline" }, { status: 503 });
+  });
+  await chat.stop();
+  assert.ok(!chat.state.running.stopping && chat.disconnected);
+  fetch.mock.mockImplementationOnce(async (path) => {
+    assert.equal(path, "/shell/turns?turn=active&after=2");
+    return new Response('id: 3\nevent: done\ndata: {"ok":true}\n\n');
+  });
+  await chat.retry();
+  assert.equal(chat.state.running, null);
+  assert.equal(chat.busy, false);
+  assert.deepEqual(chat.state.asks, []);
+});
+
+test("an authoritative missing turn ends a disconnected conversation", async (t) => {
+  const chat = conversation();
+  Object.assign(chat.state.running, { turn: "missing", lastId: "3" });
+  chat.disconnected = true;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ error: "gone" }, { status: 404 }));
+  await chat.retry();
+  assert.equal(chat.state.running, null);
+  assert.equal(chat.busy, false);
+});
+
+test("room events update the public roster first and leave clears it only after acknowledgement", async () => {
+  const { rooms, ws } = await connect();
+  const reply = (type, data) => ws.receive({ type: "webapps.room." + type, inreplyto: ws.sent.id, source: "/apps/demo/rooms", data });
+  const join = rooms.join({ room: "r" });
+  const member = { n: 1, connected: true, state: { x: 2 } };
+  reply("welcome", { you: member, leader: 1, members: [member], room: "r", resume: "fixture" });
+  await join;
+  let seen;
+  rooms.on("state", ({ data }) => {
+    seen = data;
+    assert.deepEqual(rooms.members[0].state, data);
+    assert.deepEqual(rooms.you.state, data);
+  });
+  ws.receive({ type: "webapps.room.state", from: 1, data: { x: 3 } });
+  assert.deepEqual(seen, { x: 3 });
+  const refused = rooms.leave();
+  reply("error", { message: "refused" });
+  await assert.rejects(refused, /refused/);
+  assert.equal(rooms.leading, true);
+  assert.equal(rooms.room, "r");
+  assert.deepEqual(rooms.members[0].state, seen);
+  const leave = rooms.leave();
+  reply("ok", {});
+  await leave;
+  assert.deepEqual([rooms.you, rooms.room, rooms.members, rooms.leader], [null, "", [], 0]);
+  ws.receive({ type: "webapps.room.members", data: { members: [member], leader: 1 } });
+  rooms.end();
+  assert.deepEqual([rooms.members, rooms.leader], [[], 0]);
+});

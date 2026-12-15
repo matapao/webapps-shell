@@ -197,7 +197,7 @@ func TestStorageTidies(t *testing.T) {
 		if i == 0 { // the oldest, which goes, alone lists it
 			files["x"] = gone
 		}
-		k, _ := json.Marshal(keptApp{App: "demo", Computer: e.s.storage.computer, Files: files})
+		k, _ := json.Marshal(keptApp{App: "demo", Computer: e.s.storage.computer, Owner: e.s.storage.owner, Files: files})
 		name := time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC).Format("20060102T150405Z") + "-" + e.s.storage.computer + ".json"
 		if err := p.write(base+"/kept/"+name, k); err != nil {
 			t.Fatal(err)

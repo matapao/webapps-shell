@@ -188,7 +188,7 @@ func TestMakerTurn(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>Demo</h1>"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Done"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Done\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	done := next(t, ch, "done")
@@ -198,8 +198,8 @@ func TestMakerTurn(t *testing.T) {
 	}
 
 	// A turn whose agent installed the app itself (install_app): that install is the turn's revision.
-	for _, f := range []string{"ready", "go"} {
-		_ = os.Remove(filepath.Join(out, f))
+	if err := os.Remove(filepath.Join(out, "ready")); err != nil {
+		t.Fatal(err)
 	}
 	ch = e.startTurn(`{"app":"shell","runtime":"claude-code","prompt":"Again","make":"demo","keep":true}`)
 	waitFile(t, filepath.Join(out, "ready"))
@@ -209,7 +209,7 @@ func TestMakerTurn(t *testing.T) {
 	if _, err := e.s.installApp(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Done"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Done\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	done = next(t, ch, "done")

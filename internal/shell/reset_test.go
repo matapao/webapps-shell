@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,41 @@ import (
 
 	"github.com/matapao/webapps-shell/internal/graph"
 )
+
+// resetApp is the explicit removal path. Replacements use the journal
+// instead, so they never remove files ahead of validation.
+func (s *shell) resetApp(id string) error {
+	if !appID.MatchString(id) {
+		return fmt.Errorf("no app %q", id)
+	}
+	s.turns.mu.Lock()
+	defer s.turns.mu.Unlock()
+	if s.turns.inUseLocked(id) {
+		return errBusy
+	}
+	if err := s.retire(id, s.appNodes(id)); err != nil {
+		return err
+	}
+	if err := s.g.Replace("app:"+id, nil, nil); err != nil {
+		return err
+	}
+	st := s.state(id)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	s.clearInstallation(id, st)
+	for _, p := range []string{
+		appDir(s.data, id),
+		filepath.Join(s.data, "state", id+".json"),
+		filepath.Join(s.data, "folders", id),
+		revDir(s.data, id),
+		sealFile(s.data, id),
+	} {
+		if err := os.RemoveAll(p); err != nil {
+			return err
+		}
+	}
+	return setMeta(s.data, id, func(m *appMeta) { *m = appMeta{Installation: randID()} })
+}
 
 // exists says whether the data folder holds p.
 func (e *shellEnv) exists(p ...string) bool {

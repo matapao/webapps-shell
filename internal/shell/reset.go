@@ -12,10 +12,6 @@ package shell
 
 import (
 	"errors"
-	"fmt"
-	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -32,34 +28,19 @@ func sameSource(have, src *source) bool {
 // whose data and permissions would go with it unseen.
 var errElsewhere = errors.New("an app of that id is installed from elsewhere: replace it in WebApps (Add an app), which says what goes with it")
 
-// fromHere says whether the command line may install what comes from src
-// (nil: a folder here) in place of the app id: an app from elsewhere is
-// replaced only by what comes after it there, or in WebApps.
-func fromHere(data, id string, src *source) error {
-	if _, err := readApp(appDir(data, id)); err != nil {
-		return nil //nolint:nilerr // nothing installed under the id: nothing replaced
-	}
-	have := metaOf(data, id).Source
-	if have == nil && src == nil || sameSource(have, src) {
-		return nil
-	}
-	return errElsewhere
-}
-
-// resetApp forgets everything of the installed app id, its files too: the
-// install that follows puts the new one's in their place.
-func (s *shell) resetApp(id string) error {
-	if !appID.MatchString(id) {
-		return fmt.Errorf("no app %q", id)
+// retire runs only after the new app has passed validation and its files,
+// revision and seal have been staged for commit. Revocation errors fail
+// closed and roll back the application transaction.
+func (s *shell) retire(id string, nodes map[string]bool) error {
+	if s.remote != nil {
+		if err := s.remote.forgetApp(id); err != nil {
+			return err
+		}
+	} else if s.remoteUnavailable {
+		return errors.New("device permissions unavailable")
 	}
 	// What its rules name: its clients, and the nodes it brought.
 	prefix := id + "."
-	nodes := map[string]bool{}
-	for _, name := range s.g.Names() {
-		if n := s.g.Node(name); n != nil && s.g.AppOf(n) == id {
-			nodes[name] = true
-		}
-	}
 	if err := s.srv.ForgetApp(id, func(r graph.Rule) bool {
 		return strings.HasPrefix(r.Client, prefix) || nodes[r.Node]
 	}); err != nil {
@@ -70,32 +51,47 @@ func (s *shell) resetApp(id string) error {
 			return err
 		}
 	}
-	if err := s.g.Replace("app:"+id, nil, nil); err != nil { // what its app.json placed
-		return err
-	}
-	if s.remote != nil {
-		if err := s.remote.forgetApp(id); err != nil {
-			return err
-		}
-	}
-	if s.storage != nil {
-		s.storage.forget(id)
-	}
+	return nil
+}
+
+// The caller holds the turn and document locks.
+func (s *shell) clearInstallation(id string, st *appState) {
+	st.retired = true
 	s.smu.Lock()
 	delete(s.states, id)
 	s.smu.Unlock()
-	for _, p := range []string{
-		appDir(s.data, id),
-		filepath.Join(s.data, "state", id+".json"),
-		filepath.Join(s.data, "folders", id),
-		revDir(s.data, id),
-		sealFile(s.data, id),
-	} {
-		if err := os.RemoveAll(p); err != nil {
-			return err
+	if s.storage != nil {
+		s.storage.forget(id)
+	}
+	if s.rooms != nil {
+		s.rooms.Forget(id)
+	}
+	s.turns.order = slices.DeleteFunc(s.turns.order, func(key string) bool {
+		t := s.turns.byID[key]
+		if t == nil {
+			return true
+		}
+		if t.spec.App != id && t.spec.Make != id {
+			return false
+		}
+		delete(s.turns.byID, key)
+		return true
+	})
+	s.seenMu.Lock()
+	delete(s.seen, id)
+	s.seenMu.Unlock()
+	s.amu.Lock()
+	s.activities = slices.DeleteFunc(s.activities, func(a activity) bool { return a.App == id || a.Folder == "make:"+id })
+	s.amu.Unlock()
+}
+
+func (ts *turns) inUseLocked(id string) bool {
+	for _, t := range ts.byID {
+		if (t.spec.App == id || t.spec.Make == id) && !t.ended() {
+			return true
 		}
 	}
-	return setMeta(s.data, id, func(m *appMeta) { *m = appMeta{} })
+	return false
 }
 
 // ForgetApp removes app's own connections (their keys and sign-in with
@@ -103,45 +99,59 @@ func (s *shell) resetApp(id string) error {
 func (r *registry) ForgetApp(app string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	var errs []error
-	for _, key := range slices.Sorted(maps.Keys(r.conns)) {
-		c := r.conns[key]
-		switch {
-		case c.App == app:
-			errs = append(errs, r.commit(key, nil, true))
-		case slices.Contains(c.Apps, app):
-			next := *c
-			next.Apps = slices.DeleteFunc(slices.Clone(c.Apps), func(a string) bool { return a == app })
-			next.Revision++
-			errs = append(errs, r.commit(key, &next, false))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// forgetApp takes the app from the devices it was given to, and closes their
-// connections, so none reaches the app that comes in its place unless it
-// reaches every app.
-func (rm *remote) forgetApp(id string) error {
-	rm.mu.Lock()
-	defer rm.mu.Unlock()
-	had := map[string]bool{}
-	for _, d := range rm.devices {
-		_, key := d.Keys[id]
-		if i := slices.Index(d.Apps, id); i >= 0 {
-			d.Apps = slices.Delete(d.Apps, i, i+1)
-			had[d.ID] = true
-		}
-		if key {
-			delete(d.Keys, id)
-			had[d.ID] = true
-		}
-	}
-	if len(had) == 0 {
+	if len(r.conns) == 0 && !r.retrying {
 		return nil
 	}
-	rm.closeLocked(func(d *Device) bool { return had[d.ID] })
-	return rm.saveLocked()
+	before := r.conns
+	next := make(map[string]*connection, len(before))
+	changed := false
+	for key, c := range before {
+		if c.App == app {
+			changed = true
+			continue
+		}
+		if !slices.Contains(c.Apps, app) {
+			next[key] = c
+			continue
+		}
+		copy := *c
+		changed = true
+		copy.Apps = slices.DeleteFunc(slices.Clone(c.Apps), func(a string) bool { return a == app })
+		copy.Revision++
+		next[key] = &copy
+	}
+	if !changed && !r.retrying {
+		return nil
+	}
+	r.conns = next
+	if err := r.save(); err != nil {
+		r.conns = before
+		return err
+	}
+	for key, old := range before {
+		if next[key] == old {
+			continue
+		}
+		r.cancelSignIn(key)
+		if c := next[key]; c == nil {
+			if err := r.g.Replace(key, nil, nil); err != nil {
+				return err
+			}
+		} else if c.sharing != nil {
+			c.sharing.Store(int64(c.Revision))
+		}
+	}
+	return nil
+}
+
+func (s *shell) appNodes(app string) map[string]bool {
+	nodes := map[string]bool{}
+	for _, n := range s.g.Snapshot() {
+		if s.g.AppOf(n) == app {
+			nodes[n.Name] = true
+		}
+	}
+	return nodes
 }
 
 // forget stops keeping the app: what was waiting to be kept isn't.

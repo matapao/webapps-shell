@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -36,6 +38,8 @@ type Flag struct {
 	Level string `json:"level"` // warn | info
 	Text  string `json:"text"`
 	Match string `json:"match,omitempty"` // the words that raised it
+	Code  string `json:"code,omitempty"`
+	Count int    `json:"count,omitempty"`
 }
 
 // Received is what came back, as the approver sees it: all of it.
@@ -50,25 +54,27 @@ type Received struct {
 // BoxItem is a call waiting in the outbox, or its answer in the inbox, and
 // how it was decided.
 type BoxItem struct {
-	Borrowed  bool           `json:"borrowed,omitempty"`
-	ID        string         `json:"id"`
-	Box       string         `json:"box"` // outbox | inbox
-	Call      string         `json:"call"`
-	Node      string         `json:"node"`
-	Status    string         `json:"status"` // pending | approved | rejected
-	DecidedBy string         `json:"decidedBy,omitempty"`
-	Note      string         `json:"note,omitempty"`
-	Edited    bool           `json:"edited,omitempty"`
-	Created   time.Time      `json:"created"`
-	Decided   time.Time      `json:"decided,omitzero"`
-	Request   *graph.Request `json:"request"`
-	Content   *Received      `json:"content,omitempty"`
-	Flags     []Flag         `json:"flags,omitempty"`
-	App       string         `json:"app,omitempty"`    // the app whose turn made the call
-	Folder    string         `json:"folder,omitempty"` // the folder that turn works in
-	Turn      string         `json:"turn,omitempty"`
-	Settled   *bool          `json:"settled,omitempty"` // the person's word on whether a call cut off as it went arrived
-	held      *mcp.CallToolResult
+	Borrowed    bool           `json:"borrowed,omitempty"`
+	ID          string         `json:"id"`
+	Box         string         `json:"box"` // outbox | inbox
+	Call        string         `json:"call"`
+	Node        string         `json:"node"`
+	Status      string         `json:"status"` // pending | approved | rejected
+	DecidedBy   string         `json:"decidedBy,omitempty"`
+	Note        string         `json:"note,omitempty"`
+	Edited      bool           `json:"edited,omitempty"`
+	Created     time.Time      `json:"created"`
+	Decided     time.Time      `json:"decided,omitzero"`
+	Request     *graph.Request `json:"request"`
+	Content     *Received      `json:"content,omitempty"`
+	Flags       []Flag         `json:"flags,omitempty"`
+	App         string         `json:"app,omitempty"`    // the app whose turn made the call
+	Folder      string         `json:"folder,omitempty"` // the folder that turn works in
+	Turn        string         `json:"turn,omitempty"`
+	Interrupted bool           `json:"interrupted,omitempty"` // send stopped before the service answered
+	AuditFailed bool           `json:"auditFailed,omitempty"`
+	Settled     *bool          `json:"settled,omitempty"` // the person's word on whether a call cut off as it went arrived
+	held        *mcp.CallToolResult
 }
 
 // matches reports whether the rule decides the item.
@@ -96,19 +102,21 @@ func checkRule(r *graph.Rule) error {
 // Held is one call moving through the gates. Tasks, graph_result and
 // questions in the client are all views of it.
 type Held struct {
-	Owner   string
-	scope   string
-	ctx     context.Context
-	cancel  context.CancelFunc
-	timer   *time.Timer
-	ID      string
-	Node    string
-	Stage   string // in plain words
-	Waiting string // the pending item it waits on, if any
-	Done    bool
-	Final   *mcp.CallToolResult
-	Created time.Time
-	Updated time.Time
+	Owner    string
+	scope    string
+	provider string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	timer    *time.Timer
+	ID       string
+	Node     string
+	Stage    string // in plain words
+	Waiting  string // the pending item it waits on, if any
+	sending  string // approved outbox item being sent
+	Done     bool
+	Final    *mcp.CallToolResult
+	Created  time.Time
+	Updated  time.Time
 }
 
 type boxStore struct {
@@ -140,12 +148,16 @@ func (b *boxStore) KeepLog(file string) error {
 }
 
 // record writes one event to the log; the caller holds the lock.
-func (b *boxStore) record(event string, v map[string]any) {
+func (b *boxStore) record(event string, v map[string]any) bool {
 	if b.log == "" {
-		return
+		return true
 	}
 	v["time"], v["event"], v["server"] = time.Now().UTC().Format(time.RFC3339Nano), event, b.instance
-	_ = appendLine(b.log, v)
+	if err := appendLine(b.log, v); err != nil {
+		slog.Error("Could not write to the decision log", "event", event)
+		return false
+	}
+	return true
 }
 
 // appendLine appends v to file as one line of JSON, creating the file; with v
@@ -184,6 +196,7 @@ func (b *boxStore) Hold(h *Held, stage, box string, r *graph.Request, held *mcp.
 		return nil
 	}
 	it := b.add(box, h.ID, r, held, onDeliver)
+	h.sending = ""
 	h.Stage, h.Waiting, h.Updated = stage, it.ID, time.Now()
 	return it
 }
@@ -284,7 +297,7 @@ func (b *boxStore) decide(it *BoxItem, approve bool, by, note string, edit *stri
 			e["delivered"] = it.Content.Digest
 		}
 	}
-	b.record("decision", e)
+	it.AuditFailed = !b.record("decision", e)
 	if b.decided != nil {
 		b.decided(*it)
 	}
@@ -381,11 +394,16 @@ func (b *boxStore) Settled(id string, arrived bool) (BoxItem, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	it, ok := b.items[id]
-	if !ok {
+	if !ok || it.Box != "outbox" || it.Status != "approved" || !it.Interrupted {
 		return BoxItem{}, false
 	}
+	if it.Settled != nil {
+		return *it, *it.Settled == arrived
+	}
 	it.Settled = &arrived
-	b.record("settled", map[string]any{"item": id, "arrived": arrived})
+	if !b.record("settled", map[string]any{"item": id, "arrived": arrived}) {
+		it.AuditFailed = true
+	}
 	return *it, true
 }
 
@@ -398,6 +416,10 @@ const (
 )
 
 func (b *boxStore) newHeld(node, owner, scope string) *Held {
+	return b.newHeldFor(node, owner, scope, "")
+}
+
+func (b *boxStore) newHeldFor(node, owner, scope, provider string) *Held {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	count := 0
@@ -426,7 +448,7 @@ func (b *boxStore) newHeld(node, owner, scope string) *Held {
 		b.expire(oldest)
 	}
 	now := time.Now()
-	h := &Held{ID: "call-" + randID(), Node: node, Owner: owner, scope: scope, Created: now, Updated: now}
+	h := &Held{ID: "call-" + randID(), Node: node, Owner: owner, scope: scope, provider: provider, Created: now, Updated: now}
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 	b.helds[h.ID] = h
 	h.timer = time.AfterFunc(heldLifetime, func() {
@@ -459,15 +481,33 @@ func (b *boxStore) expire(h *Held) {
 	b.cond.Broadcast()
 }
 
+// sending records which item may need a settlement if the call is cut off.
+func (b *boxStore) sending(h *Held, id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.setLocked(h, "sent; waiting for the answer", nil) {
+		return false
+	}
+	h.sending = id
+	return true
+}
+
 // set moves a held call on, waiting on no item. final ends it.
 func (b *boxStore) set(h *Held, stage string, final *mcp.CallToolResult) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.setLocked(h, stage, final)
+}
+
+func (b *boxStore) setLocked(h *Held, stage string, final *mcp.CallToolResult) bool {
 	if b.helds[h.ID] != h || h.Done {
 		return false
 	}
 	h.Stage, h.Waiting, h.Updated = stage, "", time.Now()
 	if final != nil {
+		if it := b.items[h.sending]; it != nil {
+			it.Interrupted = true
+		}
 		h.Done, h.Final = true, final
 		h.cancel()
 	}
@@ -485,9 +525,7 @@ func (b *boxStore) cancelCall(id, owner string) {
 	if it := b.items[h.Waiting]; it != nil && it.Status == "pending" {
 		b.decide(it, false, "the caller (cancelled)", "", nil)
 	}
-	h.cancel()
-	h.Done, h.Final, h.Waiting, h.Stage, h.Updated = true, ErrorResult("The caller cancelled this call."), "", "cancelled", time.Now()
-	b.cond.Broadcast()
+	b.setLocked(h, "cancelled", ErrorResult("The caller cancelled this call."))
 }
 
 func (b *boxStore) Held(id string) (Held, bool) {
@@ -647,7 +685,7 @@ func receivedOf(r *mcp.CallToolResult) (*Received, []Flag) {
 			text = t.Text
 		}
 	}
-	rc.Chars = len(text)
+	rc.Chars = utf8.RuneCountInString(text)
 	var v any
 	rc.JSON = json.Unmarshal([]byte(text), &v) == nil && strings.TrimSpace(text) != ""
 	rc.Text = text
@@ -664,22 +702,22 @@ var (
 func inboxFlags(rc *Received, full string) []Flag {
 	var f []Flag
 	if m := instructionLike.FindString(full); m != "" {
-		f = append(f, Flag{"warn", fmt.Sprintf("This contains text written to instruct an AI assistant (%q). It may try to make the assistant do something you did not ask for. Withhold it, or edit that part out before delivering.", m), m})
+		f = append(f, Flag{Code: "instruction", Level: "warn", Text: fmt.Sprintf("This contains text written to instruct an AI assistant (%q). It may try to make the assistant do something you did not ask for. Withhold it, or edit that part out before delivering.", m), Match: m})
 	}
-	if m := secretLike.FindString(full); m != "" {
-		f = append(f, Flag{"warn", "This seems to contain a password, key or token. If you deliver it, the assistant can read it.", m})
+	if secretLike.MatchString(full) {
+		f = append(f, Flag{Code: "secret", Level: "warn", Text: "This seems to contain a password, key or token. If you deliver it, the assistant can read it."})
 	}
 	if rc.IsError {
-		f = append(f, Flag{"info", "The service reported a problem instead of an answer.", ""})
+		f = append(f, Flag{Code: "service-error", Level: "info", Text: "The service reported a problem instead of an answer."})
 	}
 	if n := len(urlLike.FindAllString(full, -1)); n > 0 {
-		f = append(f, Flag{"info", fmt.Sprintf("Contains %d web link(s). Check where they point before delivering.", n), ""})
+		f = append(f, Flag{Code: "links", Count: n, Level: "info", Text: fmt.Sprintf("Contains %d web link(s). Check where they point before delivering.", n)})
 	}
 	if n := len(emailLike.FindAllString(full, -1)); n > 0 {
-		f = append(f, Flag{"info", fmt.Sprintf("Contains %d email address(es), which is personal data.", n), ""})
+		f = append(f, Flag{Code: "emails", Count: n, Level: "info", Text: fmt.Sprintf("Contains %d email address(es), which is personal data.", n)})
 	}
 	if rc.Chars > longChars {
-		f = append(f, Flag{"info", fmt.Sprintf("Long: %d characters. The assistant will read it in parts.", rc.Chars), ""})
+		f = append(f, Flag{Code: "long", Count: rc.Chars, Level: "info", Text: fmt.Sprintf("Long: %d characters. The assistant will read it in parts.", rc.Chars)})
 	}
 	return f
 }
@@ -689,13 +727,13 @@ func outboxFlags(o *graph.Request) []Flag {
 	raw, _ := json.Marshal(o.Payload)
 	payload := string(raw)
 	if o.Secret || secretLike.MatchString(payload) {
-		f = append(f, Flag{"warn", "This would send something that looks like a password, key or token to " + o.Service + ".", ""})
+		f = append(f, Flag{Code: "sending-secret", Level: "warn", Text: "This would send something that looks like a password, key or token to " + o.Service + "."})
 	}
 	if n := len(emailLike.FindAllString(payload, -1)); n > 0 {
-		f = append(f, Flag{"info", fmt.Sprintf("This shares %d email address(es) with %s.", n, o.Service), ""})
+		f = append(f, Flag{Code: "sending-emails", Count: n, Level: "info", Text: fmt.Sprintf("This shares %d email address(es) with %s.", n, o.Service)})
 	}
 	if o.Effect == "destructive write" {
-		f = append(f, Flag{"warn", "This can delete or overwrite data in " + o.Service + ". It may not be possible to undo.", ""})
+		f = append(f, Flag{Code: "destructive", Level: "warn", Text: "This can delete or overwrite data in " + o.Service + ". It may not be possible to undo."})
 	}
 	return f
 }
@@ -710,33 +748,46 @@ func (b *boxStore) ForgetApp(app string, match func(graph.Rule) bool) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, it := range b.items {
-		if it.App != app {
-			continue
-		}
-		if it.Status == "pending" {
-			b.decide(it, false, "WebApps", "its app was replaced by one from elsewhere", nil)
-		}
-		it.App = ""
-	}
-	b.cond.Broadcast()
+	caller := "app:" + app
 	var kept, gone []*graph.Rule
 	for _, r := range b.rules {
-		if match(*r) {
+		if r.Caller == caller || (match != nil && match(*r)) {
 			gone = append(gone, r)
 		} else {
 			kept = append(kept, r)
 		}
 	}
-	if len(gone) == 0 {
-		return nil
+	if len(gone) != 0 {
+		if err := b.saveRules(kept, b.seq["r"]); err != nil {
+			return err
+		}
+		b.rules = kept
+		for _, r := range gone {
+			b.record("rule removed", map[string]any{"rule": r.ID})
+		}
 	}
-	if err := b.saveRules(kept, b.seq["r"]); err != nil {
-		return err
+	// Hold checks h.Done under this same lock. A service replying after
+	// replacement therefore cannot publish another item under the old ID.
+	stop := func(h *Held) {
+		if h != nil && !h.Done {
+			b.setLocked(h, "withheld", ErrorResult("The app was replaced. The call was stopped."))
+		}
 	}
-	b.rules = kept
-	for _, r := range gone {
-		b.record("rule removed", map[string]any{"rule": r.ID})
+	for _, h := range b.helds {
+		if h.scope == caller || h.provider == app {
+			stop(h)
+		}
 	}
+	for _, it := range b.items {
+		if it.App != app && it.Request.Owner != app {
+			continue
+		}
+		stop(b.helds[it.Call])
+		it.App = ""
+		if it.Status == "pending" {
+			b.decide(it, false, "WebApps", "its app was replaced by one from elsewhere", nil)
+		}
+	}
+	b.cond.Broadcast()
 	return nil
 }

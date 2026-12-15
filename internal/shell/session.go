@@ -4,17 +4,27 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 
 	"github.com/matapao/webapps-shell/internal/gates"
+	"github.com/matapao/webapps-shell/internal/graph"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Hash the session and its full audience. An app may resume only sessions
 // the runtime reported to that app, even after WebApps restarts.
 func (ts *turns) sessionFile(spec turnSpec, id string) string {
-	b, _ := json.Marshal([]string{spec.Runtime, spec.App, spec.Folder, spec.Make, id})
+	keys := []string{spec.Runtime, spec.App, spec.Folder, spec.Make, id}
+	app := spec.App
+	if spec.Make != "" {
+		app = spec.Make
+	}
+	if gen := metaOf(ts.s.data, app).Installation; gen != "" {
+		keys = append(keys, gen)
+	}
+	b, _ := json.Marshal(keys)
 	h := sha256.Sum256(b)
 	return filepath.Join(ts.s.data, "sessions", hex.EncodeToString(h[:]))
 }
@@ -30,7 +40,15 @@ func (ts *turns) rememberSession(spec turnSpec, id string) bool {
 }
 
 func validateTurnTools(spec turnSpec) error {
+	for _, u := range toolUses(spec.Tools) {
+		if graph.Canon(u.node) == "graph_result" {
+			return errors.New("graph_result is reserved for the turn")
+		}
+	}
 	validate := func(name string, schema map[string]any) error {
+		if name == "graph_result" {
+			return errors.New("graph_result is reserved for the turn")
+		}
 		if schema == nil {
 			schema = map[string]any{"type": "object"}
 		}

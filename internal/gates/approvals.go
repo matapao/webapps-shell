@@ -148,6 +148,9 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 				WriteJSON(w, 400, map[string]any{"error": "invalid decision"})
 				return
 			}
+			// Older clients send a display label. Only the authenticated
+			// caller determines attribution. Free text belongs in the note.
+			d.By = "approver"
 			if who != "" {
 				d.By = "app " + who
 			}
@@ -221,7 +224,7 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 		} else if c := s.g.Client(rule.Client); c != nil && rule.Service == "" {
 			rule.Service = c.Service()
 		}
-		rule.Manual = true
+		rule.Manual, rule.By = true, "approver"
 		got, err := s.boxes.AddRule(rule)
 		if err != nil {
 			WriteJSON(w, 400, map[string]any{"error": err.Error()})
@@ -239,6 +242,18 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 		}
 		WriteJSON(w, 200, map[string]any{"removed": r.PathValue("id")})
 	})
+}
+
+// DecodeSettlement requires an explicit answer, including for a negative
+// one. Use the same size, object and duplicate-field checks as approvals.
+func DecodeSettlement(w http.ResponseWriter, r *http.Request) (arrived, ok bool) {
+	var body struct {
+		Arrived *bool `json:"arrived"`
+	}
+	if !decodeCommand(w, r, &body) || body.Arrived == nil {
+		return false, false
+	}
+	return *body.Arrived, true
 }
 
 // item is the box item the request names, and who asks ("" the person),

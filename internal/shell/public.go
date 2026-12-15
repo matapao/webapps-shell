@@ -2,12 +2,12 @@ package shell
 
 // Public names: the home and the apps this shell serves to anyone through the
 // gateway, as a web server does. A visitor gets the home's page and its apps'
-// icons, a public app's own files, and the public apps as packages to install
-// in another WebApps, with their catalogue (catalogue.go): never the person's
-// API, an app's API, a device's pairing, or anything kept.
+// icons, a public app's own files and its rooms. The person's API, an app's
+// API, installation packages and device pairing stay private.
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"path"
 	"sort"
@@ -26,11 +26,13 @@ type publicApp struct {
 
 // publicApps are the public apps installed, by name.
 func (rm *remote) publicApps() []publicApp {
+	revMu.Lock()
+	defer revMu.Unlock()
 	out := []publicApp{}
 	conf, _ := rm.confNow()
 	for name, id := range conf.Public {
 		a, ok := rm.s.verifiedApp(id)
-		if !ok {
+		if !ok || metaOf(rm.s.data, id).Installation != conf.Installations[id] {
 			continue
 		}
 		p := publicApp{ID: a.ID, Name: a.Name, Version: a.Version, Description: a.Description,
@@ -66,6 +68,20 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		p += "/"
 	}
 	local, page := "", ""
+	if !home {
+		// publicFor may have matched a previous installation. Capture the
+		// exact local host while the public name still belongs to this app.
+		lease := rm.s.appAccess(app)
+		lease.RLock()
+		conf, _ := rm.confNow()
+		current := conf.Public[name] == app && metaOf(rm.s.data, app).Installation == conf.Installations[app]
+		local = strings.TrimPrefix(rm.s.appOrigin(app), "http://")
+		lease.RUnlock()
+		if !current {
+			http.NotFound(w, r)
+			return
+		}
+	}
 	switch {
 	case !home && p == roomsPath:
 		page = "https://" + name
@@ -73,7 +89,23 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 			http.Error(w, "the app's own page alone", http.StatusForbidden)
 			return
 		}
-		local = strings.TrimPrefix(rm.s.appOrigin(app), "http://")
+		// After the upgrade HTTP will no longer close this connection.
+		// Register before dispatch, and refuse upgrades during shutdown.
+		if c, ok := r.Context().Value(connKey{}).(net.Conn); ok {
+			rm.mu.Lock()
+			if rm.off || rm.publicRooms == nil {
+				rm.mu.Unlock()
+				http.Error(w, "relay is off", http.StatusServiceUnavailable)
+				return
+			}
+			rm.publicRooms[c] = true
+			rm.mu.Unlock()
+			defer func() {
+				rm.mu.Lock()
+				delete(rm.publicRooms, c)
+				rm.mu.Unlock()
+			}()
+		}
 	case home && p == "/shell/public":
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		h.Set("Cache-Control", "no-cache")
@@ -92,7 +124,6 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 			fa += " https://" + conf.Home
 		}
 		h.Set("Content-Security-Policy", "frame-ancestors "+fa)
-		local = strings.TrimPrefix(rm.s.appOrigin(app), "http://")
 	default:
 		http.NotFound(w, r)
 		return
@@ -101,7 +132,7 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 	// visitor's passed on: no cookie, no token.
 	q := r.Clone(context.WithValue(r.Context(), pageOriginKey{}, page))
 	q.Host, q.RemoteAddr, q.TLS = local, "127.0.0.1:0", nil
-	q.URL.Path = p
+	q.URL.Path, q.URL.RawPath = p, ""
 	q.Header.Del("Cookie")
 	q.Header.Del("Authorization")
 	q.Header.Del("Origin")

@@ -143,7 +143,7 @@ func TestLockSeals(t *testing.T) {
 
 func TestServedPath(t *testing.T) {
 	for p, want := range map[string]string{"/apps/a/": "", "/apps/a/x.js": "x.js", "/apps/a/sub/": "sub/", "/apps/a/sub/../x.js": "x.js",
-		"/apps/a/../../etc/passwd": "etc/passwd"} {
+		"/apps/a/../../etc/hosts": "etc/hosts"} {
 		if got := servedPath(p, "a"); got != want {
 			t.Fatalf("%s: %q, not %q", p, got, want)
 		}

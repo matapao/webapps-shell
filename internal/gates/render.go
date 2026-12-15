@@ -6,10 +6,12 @@ package gates
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -21,24 +23,41 @@ type resultPage struct {
 	expires     time.Time
 }
 type resultStore struct {
-	mu   sync.Mutex
-	data map[string]resultPage
-	ord  []string
+	mu    sync.Mutex
+	data  map[string]resultPage
+	ord   []string
+	bytes int
 }
+
+const (
+	maxPages       = 200
+	maxResultBytes = 64 << 20
+)
 
 func (r *resultStore) Put(text, owner string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if len(text) > maxResultBytes {
+		return ""
+	}
 	if r.data == nil {
 		r.data = map[string]resultPage{}
 	}
-	id := "r-" + randID()
-	r.data[id] = resultPage{text, owner, time.Now().Add(heldLifetime)}
-	r.ord = append(r.ord, id)
-	if len(r.ord) > 200 {
-		delete(r.data, r.ord[0])
+	now := time.Now()
+	for len(r.ord) != 0 {
+		first := r.ord[0]
+		page := r.data[first]
+		if len(r.ord) < maxPages && r.bytes+len(text) <= maxResultBytes && now.Before(page.expires) {
+			break
+		}
+		r.bytes -= len(page.text)
+		delete(r.data, first)
 		r.ord = r.ord[1:]
 	}
+	id := "r-" + randID()
+	r.data[id] = resultPage{text, owner, now.Add(heldLifetime)}
+	r.ord = append(r.ord, id)
+	r.bytes += len(text)
 	return id
 }
 
@@ -187,6 +206,29 @@ func (s *Server) revealed(n *graph.Node, tools []*graph.Node) *mcp.CallToolResul
 // all of what the caller can read. Running it twice changes nothing.
 func (s *Server) Deliver(r *mcp.CallToolResult) *mcp.CallToolResult { return s.deliver(r, "shell") }
 
+// DeliverForTurn keeps continuations private to the originating turn, even
+// when its agent runs with the shell's own set of connectors.
+func (s *Server) DeliverForTurn(r *mcp.CallToolResult, turn string) *mcp.CallToolResult {
+	return s.deliver(r, "turn:"+turn)
+}
+
+// ForgetTurnResults releases the remaining pages once this turn and all
+// its nested agents have stopped. No other caller can retrieve these pages.
+func (s *Server) ForgetTurnResults(turn string) {
+	r := &s.results
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ord = slices.DeleteFunc(r.ord, func(id string) bool {
+		page := r.data[id]
+		if page.owner != "turn:"+turn {
+			return false
+		}
+		r.bytes -= len(page.text)
+		delete(r.data, id)
+		return true
+	})
+}
+
 func (s *Server) deliver(r *mcp.CallToolResult, owner string) *mcp.CallToolResult {
 	if r == nil {
 		return nil
@@ -199,6 +241,14 @@ func (s *Server) deliver(r *mcp.CallToolResult, owner string) *mcp.CallToolResul
 		}
 		out.Content[i] = c
 	}
+	if strings.HasPrefix(owner, "turn:") && out.StructuredContent != nil {
+		// A discovery also carries full tool definitions. Keep those
+		// pageable rather than overflowing the turn's replay buffer.
+		if data, err := json.Marshal(out.StructuredContent); err == nil && len(data) > s.maxChars+200 {
+			out.Content = append(out.Content, &mcp.TextContent{Text: s.cut(string(data), owner)})
+			out.StructuredContent = nil
+		}
+	}
 	return &out
 }
 
@@ -207,22 +257,40 @@ func (s *Server) cut(text, owner string) string {
 		return text
 	}
 	id := s.results.Put(text, owner)
+	end := pageSize(text, s.maxChars)
+	if id == "" {
+		return text[:end] + fmt.Sprintf("\n… the result exceeds the %d MiB paging limit.", maxResultBytes>>20)
+	}
 	more := "continue with graph_result {\"id\": %q, \"offset\": %d}"
-	if !s.graphTools {
+	if !s.graphTools && !strings.HasPrefix(owner, "turn:") {
 		more = "result %q continues at offset %d"
 	}
-	return text[:s.maxChars] + fmt.Sprintf("\n… cut at %d of %d characters; "+more, s.maxChars, len(text), id, s.maxChars)
+	return text[:end] + fmt.Sprintf("\n… cut at %d of %d bytes; "+more, end, len(text), id, end)
+}
+
+// Offsets are bytes. Even a very small page must fit one whole character.
+func pageSize(text string, limit int) int {
+	if len(text) <= limit {
+		return len(text)
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	if limit == 0 {
+		_, limit = utf8.DecodeRuneInString(text)
+	}
+	return limit
 }
 
 func (s *Server) page(id string, offset int, owner string) *mcp.CallToolResult {
 	t, ok := s.results.Get(id, owner)
 	if !ok {
-		return ErrorResult("No result %q (the latest 200 are kept).", id)
+		return ErrorResult("No result %q (up to %d recent results are kept).", id, maxPages)
 	}
-	if offset < 0 || offset >= len(t) {
-		return ErrorResult("Offset %d is outside the result (%d characters).", offset, len(t))
+	if offset < 0 || offset >= len(t) || !utf8.RuneStart(t[offset]) {
+		return ErrorResult("Offset %d is not a character boundary in the result (%d bytes).", offset, len(t))
 	}
-	end := offset + s.maxChars
+	end := offset + pageSize(t[offset:], s.maxChars)
 	if end >= len(t) {
 		return TextResult(t[offset:] + "\n(end of result)")
 	}

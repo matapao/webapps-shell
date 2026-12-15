@@ -3,10 +3,37 @@ package shell
 import (
 	"encoding/json"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestSeatEditChecksCurrentGrant(t *testing.T) {
+	e := newShell(t)
+	rm := e.s.remote
+	d := Device{ID: "phone", Revision: 1, Added: time.Now(), Apps: []string{"demo"}, Approved: true, Edit: true}
+	copyOfDevice := d
+	rm.devices[d.ID] = &copyOfDevice
+	const allowed = "/shell/apps/demo/revisions"
+	rm.next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() != allowed || r.Host != e.s.addr || r.Header.Get("Authorization") != "Bearer "+e.s.token {
+			t.Fatal("forwarded an unreviewed path or wrong credentials")
+		}
+		w.WriteHeader(204)
+	})
+	for _, want := range []int{204, 404} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/shell/apps/demo/./%72evisions", nil)
+		w := httptest.NewRecorder()
+		rm.seatEdit(w, req, &d, allowed)
+		if w.Code != want {
+			t.Fatalf("current grant: got %d, want %d", w.Code, want)
+		}
+		copyOfDevice.Revision++
+	}
+}
 
 // A device's page at its home asks the shell what a device may: the apps it
 // reaches, and the views saved of them; never the devices, the settings or
@@ -105,7 +132,7 @@ func TestDeviceSeat(t *testing.T) {
 
 	// Let change its apps: their versions, their lock and copies of them.
 	// Never a turn: no assistant, no maker, no agent of this computer's.
-	if res, _ := r.do("PUT", "/shell/remote/devices/"+id, `{"apps":["demo"],"edit":true}`, nil); res.StatusCode != 204 {
+	if res, _ := r.do("PUT", "/shell/remote/devices/"+id, `{"revision":2,"apps":["demo"],"edit":true}`, nil); res.StatusCode != 204 {
 		t.Fatalf("letting it change apps: %d", res.StatusCode)
 	}
 	seat = r.seat()
@@ -145,7 +172,7 @@ func TestDeviceSeat(t *testing.T) {
 	}
 
 	// Forgotten: its views go with it; the computer's stay.
-	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 204 {
+	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, `{"revision":4}`, nil); res.StatusCode != 204 {
 		t.Fatalf("forgetting it: %d", res.StatusCode)
 	}
 	r.s.vmu.Lock()

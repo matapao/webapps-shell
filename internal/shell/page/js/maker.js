@@ -19,10 +19,14 @@ const TABS = [
     { key: "history", word: "tabHistory" },
 ];
 let makers = 0;
+export function makerKey(id, installation = "") {
+    return "webapps-shell-make-" + id + (installation ? ":" + installation : "");
+}
 export function makeMaker(id, o) {
     const n = ++makers;
     const uid = (part) => `maker-${n}-${part}`;
     const app = () => o.app() ?? { id, name: id, url: "about:blank" };
+    const installation = app().installation ?? "";
     const locked = () => Boolean(app().locked);
     let loads = 0;
     let tab = o.agent ? "chat" : "history";
@@ -126,8 +130,8 @@ export function makeMaker(id, o) {
     // The conversation: the person's agent, working in the app's own folder.
     const conv = conversationDom(uid("conv"));
     const conversation = o.agent ? new Conversation(conv.els, {
-        key: "webapps-shell-make-" + id,
-        body: { make: id },
+        key: makerKey(id, installation),
+        body: { make: id, installation },
         isStopped: o.isStopped,
         blocked: () => {
             if (app().maker)
@@ -214,7 +218,7 @@ export function makeMaker(id, o) {
     async function back(v, button) {
         button.disabled = true;
         try {
-            await api(`/shell/apps/${encodeURIComponent(id)}/restore`, { method: "POST", body: { hash: v.hash } });
+            await api(`/shell/apps/${encodeURIComponent(id)}/restore`, { method: "POST", installation, body: { hash: v.hash } });
             selected = "";
             reload();
             await loadVersions();
@@ -295,7 +299,7 @@ export function makeMaker(id, o) {
     lockButton.addEventListener("click", () => {
         headError.hidden = true;
         lockButton.disabled = true;
-        api(`/shell/apps/${encodeURIComponent(id)}/lock`, { method: "PUT", body: { locked: !locked() } })
+        api(`/shell/apps/${encodeURIComponent(id)}/lock`, { method: "PUT", installation, body: { locked: !locked() } })
             .then(() => o.appsChanged())
             .catch((err) => failed(w("lockError"), err))
             .finally(() => {
@@ -305,7 +309,7 @@ export function makeMaker(id, o) {
     copyButton.addEventListener("click", () => {
         headError.hidden = true;
         copyButton.disabled = true;
-        api(`/shell/apps/${encodeURIComponent(id)}/copy`, { method: "POST", body: { name: w("copyName", app().name) } })
+        api(`/shell/apps/${encodeURIComponent(id)}/copy`, { method: "POST", installation, body: { name: w("copyName", app().name) } })
             .then(async (got) => {
             await o.appsChanged();
             const newId = isRecord(got) ? text(got.id) : "";
@@ -326,6 +330,10 @@ export function makeMaker(id, o) {
     let shownLocked = locked();
     return {
         el,
+        dispose() {
+            conversation?.dispose();
+            el.remove();
+        },
         shown() {
             renderHead();
             conversation?.shown();

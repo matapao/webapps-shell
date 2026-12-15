@@ -58,6 +58,8 @@ func (s *Server) Dispatch(req *mcp.CallToolRequest, n *graph.Node, args map[stri
 		return ErrorResult("%s: %v", n.Name, err), nil
 	case r == nil:
 		return s.revealed(n, s.g.Children(n)), nil
+	case req.Params.Name == "graph_call" && r.Effect != "read":
+		return ErrorResult("%s may change data. Use graph_run or call it directly.", n.Name), nil
 	}
 	if refused := s.enter(req, n, r); refused != nil {
 		return refused, nil
@@ -90,10 +92,14 @@ func (s *Server) editOutbox(cur BoxItem, args map[string]any) (*graph.Request, e
 	if err != nil {
 		return nil, err
 	}
+	if r != nil {
+		r.Origin = old.Origin
+		r.BindCaller(cur.Borrowed)
+	}
 	if r == nil || r.Target != old.Target || !old.Current() {
 		return nil, errors.New("the service changed")
 	}
-	r.AskedBy, r.Caller, r.Chain, r.Origin, r.AutoInbox = old.AskedBy, old.Caller, old.Chain, old.Origin, old.AutoInbox
+	r.AskedBy, r.Caller, r.Chain, r.AutoInbox = old.AskedBy, old.Caller, old.Chain, old.AutoInbox
 	return r, nil
 }
 
@@ -112,6 +118,7 @@ func (s *Server) direct(ctx context.Context, n *graph.Node, r *graph.Request) *m
 // Start holds a call and moves it through the gates in the background.
 // outboxBy, when set, approves the outbox up front (operator configuration).
 func (s *Server) Start(n *graph.Node, r *graph.Request, outboxBy string) *Held {
+	r.BindCaller(borrowed(r))
 	if r.Caller == "" {
 		r.Caller = "operator"
 	}
@@ -127,8 +134,14 @@ func (s *Server) Start(n *graph.Node, r *graph.Request, outboxBy string) *Held {
 			owner = o.Turn
 		}
 	}
-	h := s.boxes.newHeld(n.Name, owner, r.Caller)
+	h := s.boxes.newHeldFor(n.Name, owner, r.Caller, r.Owner)
 	if h.ID == "" {
+		return h
+	}
+	// Also check discoveries and operator calls, which need no app-turn
+	// callback. A withdrawal between planning and Start invalidates them.
+	if !r.Current() {
+		s.boxes.set(h, "cancelled", ErrorResult("The tool or its permission changed. Nothing was sent."))
 		return h
 	}
 	ob := s.boxes.Hold(h, "waiting in the outbox; nothing has been sent", "outbox", r, nil, nil)
@@ -154,14 +167,21 @@ func (s *Server) pipeline(h *Held, n *graph.Node, r *graph.Request, ob string) {
 	if it, ok := s.boxes.Get(ob); ok && it.Request != nil {
 		r = it.Request
 	}
-	if !s.boxes.set(h, "sent; waiting for the answer", nil) {
-		return
-	}
 	if !r.Current() {
 		s.boxes.set(h, "cancelled", ErrorResult("The tool or its permission changed. Nothing was sent."))
 		return
 	}
+	if !s.boxes.sending(h, ob) {
+		return
+	}
 	res, commit := s.send(h.ctx, n, r)
+	if h.ctx.Err() != nil {
+		return
+	}
+	if !r.Current() {
+		s.boxes.set(h, "withheld", ErrorResult("The tool or its permission changed. The answer was withheld."))
+		return
+	}
 	ib := s.boxes.Hold(h, "answered; waiting in the inbox", "inbox", r, res, commit)
 	if ib == nil {
 		return

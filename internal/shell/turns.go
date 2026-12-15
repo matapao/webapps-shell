@@ -38,6 +38,7 @@ import (
 
 // turnSpec is a turn as an app asks for it.
 type turnSpec struct {
+	Installation    *string           `json:"installation,omitempty"`
 	App             string            `json:"app"`
 	Runtime         string            `json:"runtime"` // claude-code | codex
 	Prompt          string            `json:"prompt"`
@@ -65,7 +66,14 @@ type funcSpec struct {
 }
 
 // maxAsks is the most asks a turn has running at once, whatever its app asks for.
-const maxAsks = 64
+const (
+	maxAsks         = 64
+	maxActiveTurns  = 24
+	maxAppTurns     = 6
+	maxEvents       = 2048
+	maxEventBytes   = 4 << 20
+	maxHistoryBytes = 64 << 20
+)
 
 type turnGraph struct {
 	Entry    string      `json:"entry"`
@@ -94,9 +102,9 @@ type toolUse struct {
 
 // event is one event of a turn's stream.
 type event struct {
-	ID   int            `json:"id"`
-	Name string         `json:"event"`
-	Data map[string]any `json:"data"`
+	ID   int             `json:"id"`
+	Name string          `json:"event"`
+	Data json.RawMessage `json:"data"`
 }
 
 // turn is one turn, while it runs and until its end is read.
@@ -109,14 +117,17 @@ type turn struct {
 	read    bool
 	failed  bool // ended without its work done
 
-	mu     sync.Mutex
-	cond   *sync.Cond
-	events []event
-	done   bool
-	cancel context.CancelFunc
-	calls  map[string]chan funcAnswer
-	nCalls int
-	asks   chan struct{}
+	mu           sync.Mutex
+	cond         *sync.Cond
+	events       []event
+	eventBytes   int
+	requestBytes int
+	overflow     bool
+	done         bool
+	cancel       context.CancelFunc
+	calls        map[string]chan funcAnswer
+	nCalls       int
+	asks         chan struct{}
 }
 
 type funcAnswer struct {
@@ -136,7 +147,25 @@ func (t *turn) emitLocked(name string, data map[string]any) {
 	if t.done {
 		return
 	}
-	t.events = append(t.events, event{ID: len(t.events) + 1, Name: name, Data: data})
+	if t.overflow && name != "done" {
+		return
+	}
+	b, err := json.Marshal(data)
+	if t.overflow || err != nil || len(t.events) >= maxEvents || len(b) > maxEventBytes-t.eventBytes {
+		t.overflow = true
+		if name != "done" {
+			if t.cancel != nil {
+				t.cancel()
+			}
+			return
+		}
+		b, _ = json.Marshal(map[string]any{"ok": false, "error": "The turn reached its event limit."})
+	} else {
+		t.eventBytes += len(b)
+	}
+	// The SDK can annotate a result after the handler returns. Retain
+	// only immutable wire bytes, exactly what the replay budget counts.
+	t.events = append(t.events, event{ID: len(t.events) + 1, Name: name, Data: b})
 	if name == "session" {
 		t.session, _ = data["session"].(string)
 	}
@@ -155,11 +184,12 @@ type turns struct {
 	byID     map[string]*turn
 	order    []string
 	stopping bool
+	askSlots chan struct{}
 	servers  map[string]http.Handler // by key, for /mcp/turn/{key}
 }
 
 func newTurns(ctx context.Context, s *shell) *turns {
-	return &turns{s: s, base: ctx, byID: map[string]*turn{}, servers: map[string]http.Handler{}}
+	return &turns{s: s, base: ctx, askSlots: make(chan struct{}, maxAsks), byID: map[string]*turn{}, servers: map[string]http.Handler{}}
 }
 
 // busy says whether a turn of the app works in the folder now.
@@ -240,9 +270,11 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	if strings.TrimSpace(spec.Prompt) == "" {
 		return nil, errors.New("a turn needs a prompt")
 	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	var theirs []string
 	for _, u := range toolUses(spec.Tools) {
-		if ts.othersTool(ts.s.g.Node(u.node), spec.App) {
+		if ts.othersTool(ts.resolveTool(u.node, spec.App), spec.App) {
 			theirs = append(theirs, u.node)
 		}
 	}
@@ -252,8 +284,6 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	if err := validateTurnTools(spec); err != nil {
 		return nil, err
 	}
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
 	if spec.App == "" || spec.App == yours || !ts.s.activeApp(spec.App) {
 		return nil, errors.New("no such app")
 	}
@@ -263,6 +293,9 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	if spec.Make != "" {
 		if spec.App != "shell" {
 			return nil, errors.New("only WebApps' own turns make apps")
+		}
+		if spec.Installation != nil && *spec.Installation != metaOf(ts.s.data, spec.Make).Installation {
+			return nil, errors.New("the app was replaced, reload it")
 		}
 		if _, ok := ts.s.installed(spec.Make); !ok {
 			return nil, errors.New("no such app")
@@ -281,7 +314,20 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	if spec.Folder != "none" && ts.busyLocked(spec.App, spec.Folder) {
 		return nil, errBusy
 	}
-	t := &turn{ID: "turn-" + randID()[:12], spec: spec, Started: time.Now(), calls: map[string]chan funcAnswer{}}
+	if !ts.admitLocked(spec.App) {
+		return nil, errTooManyTurns
+	}
+	if spec.App == "shell" {
+		spec.Tools = nil
+		if spec.Runtime == "claude-code" {
+			spec.Functions = append(slices.Clone(spec.Functions), permissionFunc)
+		}
+	}
+	encoded, err := json.Marshal(spec)
+	if err != nil || len(encoded) > 16<<20 {
+		return nil, errors.New("the turn request is too large")
+	}
+	t := &turn{requestBytes: len(encoded), ID: "turn-" + randID()[:12], spec: spec, Started: time.Now(), calls: map[string]chan funcAnswer{}}
 	t.cond = sync.NewCond(&t.mu)
 	most := 4
 	if spec.Graph != nil && spec.Graph.MostAsks > 0 {
@@ -292,17 +338,42 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	t.cancel = cancel
 	ts.byID[t.ID] = t
 	ts.order = append(ts.order, t.ID)
-	for len(ts.order) > 200 {
-		old := ts.byID[ts.order[0]]
-		if old != nil && !old.ended() {
-			break
-		}
-		delete(ts.byID, ts.order[0])
-		ts.order = ts.order[1:]
-	}
 	ts.s.note(activity{Kind: "turn", App: spec.App, Folder: spec.Folder, Text: "A turn of " + runtimeName(spec.Runtime) + " started"})
 	ts.running.Go(func() { ts.run(ctx, t) })
 	return t, nil
+}
+
+var errTooManyTurns = errors.New("too many turns running, try again when one finishes")
+
+// Do not let one long-lived turn pin every completed turn after it.
+func (ts *turns) admitLocked(app string) bool {
+	active, own, used := 0, 0, 0
+	drop := map[string]bool{}
+	for i, id := range slices.Backward(ts.order) {
+		t := ts.byID[id]
+		if t == nil {
+			drop[id] = true
+			continue
+		}
+		t.mu.Lock()
+		ended, bytes := !t.Ended.IsZero(), t.eventBytes+t.requestBytes
+		t.mu.Unlock()
+		if !ended {
+			active++
+			if t.spec.App == app {
+				own++
+			}
+			continue
+		}
+		if used+bytes > maxHistoryBytes || len(ts.order)-i-len(drop) > 200-maxActiveTurns {
+			drop[id] = true
+			delete(ts.byID, id)
+		} else {
+			used += bytes
+		}
+	}
+	ts.order = slices.DeleteFunc(ts.order, func(id string) bool { return drop[id] })
+	return active < maxActiveTurns && own < maxAppTurns
 }
 
 var errBusy = errors.New("a turn of the app already works in that folder")
@@ -316,6 +387,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		if revision != "" {
 			data["revision"] = revision
 		}
+		t.mu.Lock()
 		if t.session != "" && spec.Folder != "none" {
 			data["session"] = t.session
 		}
@@ -325,18 +397,17 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		if ctx.Err() == context.Canceled {
 			data["cancelled"] = true
 		}
-		t.mu.Lock()
-		t.Ended = time.Now()
-		t.emitLocked("done", data)
-		t.done = true
-		t.failed = !ok
-		t.mu.Unlock()
-		t.cancel()
 		word := "ended"
-		if !ok {
+		if !ok || t.overflow {
 			word = "failed"
 		}
 		ts.s.note(activity{Kind: "turn", App: spec.App, Folder: spec.Folder, Text: "A turn " + word + ": " + clip(firstLine(text+failure), 160)})
+		t.Ended = time.Now()
+		t.emitLocked("done", data)
+		t.done = true
+		t.failed = !ok || t.overflow
+		t.mu.Unlock()
+		t.cancel()
 	}
 	dir := ""
 	var err error
@@ -354,7 +425,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	}
 	if err != nil {
 		t.emit("turn", map[string]any{"turn": t.ID})
-		ended(false, "", err.Error())
+		ended(false, "", "Could not open the working folder.")
 		return
 	}
 	before := "" // a maker's app's newest revision as the turn starts
@@ -368,9 +439,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	own := spec.App == "shell"
 	permissionTool := ""
 	if own {
-		t.spec.Tools = nil
 		if spec.Runtime == "claude-code" {
-			t.spec.Functions = append(t.spec.Functions, permissionFunc)
 			permissionTool = "mcp__webapps__" + permissionFunc.Name
 		}
 	}
@@ -389,8 +458,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	if own {
 		ts.s.addAppTools(srv)
 	}
-	key, stop := ts.serve(srv)
-	defer stop()
+	key, stop := ts.serve(ctx, srv)
 	url := "http://" + ts.s.addr + "/mcp/turn/" + key
 	prompt := spec.Prompt
 	if spec.Session == "" && len(spec.Files) > 0 {
@@ -414,6 +482,8 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 			}
 		},
 		OnActivity: t.say}.Run(ctx)
+	stop() // cancel and drain nested work before committing a maker's changes
+	ts.s.srv.ForgetTurnResults(t.ID)
 	if spec.Make != "" {
 		// What the turn changed in the app, kept as a revision with the person's words.
 		var err error
@@ -446,7 +516,7 @@ func (ts *turns) exposed(t *turn) (map[string]bool, []string) {
 	out := map[string]bool{}
 	var missing []string
 	for _, u := range toolUses(t.spec.Tools) {
-		if ts.s.g.Node(u.node) == nil {
+		if ts.resolveTool(u.node, t.spec.App) == nil {
 			missing = append(missing, u.node)
 		}
 	}
@@ -519,13 +589,24 @@ func toolUses(raw []json.RawMessage) []toolUse {
 func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, ask string) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version}, nil)
 	gs, g := ts.s.srv, ts.s.g
+	generation := ts.s.appHost(origin.App)
+	_, installation, _ := strings.Cut(generation, ".")
+	paging := false
 	for _, u := range toolUses(t.spec.Tools) {
-		n := g.Node(u.node)
+		n := ts.resolveTool(u.node, origin.App)
 		if n == nil || !exposed[u.node] {
 			continue
 		}
-		srv.AddTool(gs.Tool(n), func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			if g.Node(u.node) != n {
+		if !paging {
+			gs.AddTurnResult(srv, t.ID)
+			paging = true
+		}
+		tool := gs.Tool(n)
+		if n.LocalName != "" && g.AppOf(n) == origin.App {
+			tool.Name = n.LocalName
+		}
+		srv.AddTool(tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if ts.resolveTool(u.node, origin.App) != n || ts.s.appHost(origin.App) != generation {
 				return errorResult("%s changed or is no longer in the graph. Start a new turn.", u.node), nil
 			}
 			if ts.othersTool(n, origin.App) {
@@ -537,15 +618,16 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 				by = origin.App + "'s rule for " + n.Name
 			}
 			callOrigin := *origin
+			callOrigin.Installation = installation
 			callOrigin.CanSend = func() bool {
-				return g.Node(u.node) == n && !ts.othersTool(n, origin.App) && ts.s.activeApp(origin.App) && ts.s.activeApp(g.AppOf(n))
+				return ts.s.appHost(origin.App) == generation && ts.resolveTool(u.node, origin.App) == n && !ts.othersTool(n, origin.App) && ts.s.activeApp(origin.App) && ts.s.activeApp(g.AppOf(n))
 			}
 			res, h := gs.Dispatch(req, n, args, &callOrigin, by) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
 			if h != nil {
 				res = ts.awaitHeld(ctx, t, h.ID, u.wait)
 			}
-			out := gs.Deliver(res)
-			t.emit("tool", map[string]any{"name": n.Name, "arguments": args, "result": out})
+			out := gs.DeliverForTurn(res, t.ID)
+			t.emit("tool", map[string]any{"name": tool.Name, "arguments": graph.Redact(args), "result": out})
 			return out, nil
 		})
 	}
@@ -584,6 +666,7 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 // its result, or where it stands.
 func (ts *turns) awaitHeld(ctx context.Context, t *turn, id string, wait time.Duration) *mcp.CallToolResult {
 	deadline := time.Now().Add(wait)
+	lastStage := ""
 	for {
 		h, ok := ts.s.srv.Held(id)
 		if !ok || h.Owner != t.ID {
@@ -599,7 +682,10 @@ func (ts *turns) awaitHeld(ctx context.Context, t *turn, id string, wait time.Du
 			res.StructuredContent = map[string]any{"held": map[string]any{"id": h.Waiting, "call": id, "stage": h.Stage}}
 			return res
 		}
-		t.emit("activity", map[string]any{"text": "Waiting for you: " + h.Stage})
+		if h.Stage != lastStage {
+			t.emit("activity", map[string]any{"text": "Waiting for you: " + h.Stage})
+			lastStage = h.Stage
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(500 * time.Millisecond):
@@ -663,6 +749,15 @@ func (ts *turns) askNode(ctx context.Context, t *turn, origin *graph.Origin, n g
 	case <-ctx.Done():
 		return errorResult("The turn ended.")
 	}
+	select {
+	case ts.askSlots <- struct{}{}:
+		defer func() { <-ts.askSlots }()
+	case <-ctx.Done():
+		return errorResult("The turn ended.")
+	}
+	if ctx.Err() != nil {
+		return errorResult("The turn ended.")
+	}
 	question, _ := args["question"].(string)
 	if question == "" {
 		b, _ := json.Marshal(args)
@@ -677,20 +772,24 @@ func (ts *turns) askNode(ctx context.Context, t *turn, origin *graph.Origin, n g
 	for _, e := range n.Exports {
 		exposed[e] = true
 	}
-	key, stop := ts.serve(ts.server(t, origin, exposed, id))
+	key, stop := ts.serve(ctx, ts.server(t, origin, exposed, id))
 	defer stop()
 	var dir string
 	var err error
-	if t.spec.Folder == "none" {
+	switch {
+	case t.spec.Make != "":
+		dir = appDir(ts.s.data, t.spec.Make)
+	case t.spec.Folder == "none":
 		dir, err = os.MkdirTemp("", "webapps-shell-ask-")
 		if err == nil {
 			defer func() { _ = os.RemoveAll(dir) }()
 		}
-	} else {
+	default:
 		dir, err = ts.s.folder(t.spec.App, t.spec.Folder, true)
 	}
 	if err != nil {
-		return errorResult("could not open the working folder: %s", err)
+		t.emit("ask", map[string]any{"state": "done", "node": n.ID, "ask": id, "ok": false, "error": "Could not open the working folder."})
+		return errorResult("Could not open the working folder.")
 	}
 	runtime := t.spec.Runtime
 	if _, ok := agentruntimes.ForTurn(n.Run.Runtime); ok {
@@ -707,16 +806,38 @@ func (ts *turns) askNode(ctx context.Context, t *turn, origin *graph.Origin, n g
 
 // serve gives an MCP server an address of its own, under a key only the
 // agent it is for is given.
-func (ts *turns) serve(srv *mcp.Server) (string, func()) {
+func (ts *turns) serve(parent context.Context, srv *mcp.Server) (string, func()) {
 	key := randID() + randID()
-	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+	life, cancel := context.WithCancel(parent)
+	var active sync.RWMutex
+	// A runtime can exit without closing an MCP session. Scope every
+	// method to its agent, including nested asks and the person's tools.
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			active.RLock()
+			defer active.RUnlock()
+			if err := life.Err(); err != nil {
+				return nil, err
+			}
+			call, stop := context.WithCancel(ctx)
+			unlink := context.AfterFunc(life, stop)
+			defer func() { unlink(); stop() }()
+			return next(call, method, req)
+		}
+	})
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true})
 	ts.mu.Lock()
 	ts.servers[key] = h
 	ts.mu.Unlock()
 	return key, func() {
+		cancel()
 		ts.mu.Lock()
 		delete(ts.servers, key)
 		ts.mu.Unlock()
+		// New requests fail the check above. Wait for already admitted
+		// methods outside ts.mu so nested servers can finish as well.
+		active.Lock()
+		defer active.Unlock()
 	}
 }
 
@@ -772,6 +893,9 @@ func (ts *turns) Routes(mux *http.ServeMux) {
 		}
 		t, err := ts.Start(spec) //nolint:contextcheck // a turn outlives the request that starts it: the page attaches to it again
 		switch {
+		case errors.Is(err, errTooManyTurns):
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": err.Error()})
+			return
 		case errors.Is(err, errBusy):
 			writeJSON(w, 409, map[string]any{"error": err.Error()})
 			return
@@ -906,8 +1030,9 @@ func (ts *turns) stream(w http.ResponseWriter, r *http.Request, t *turn, after i
 		done := t.done && i+len(batch) >= len(t.events)
 		t.mu.Unlock()
 		for _, e := range batch {
-			b, _ := json.Marshal(e.Data)
-			if _, err := fmt.Fprintf(w, "event: %s\nid: %d\ndata: %s\n\n", e.Name, e.ID, b); err != nil {
+			// The event type is server-defined and its data is JSON, never HTML.
+			// nosemgrep: go.lang.security.audit.xss.no-fprintf-to-responsewriter.no-fprintf-to-responsewriter
+			if _, err := fmt.Fprintf(w, "event: %s\nid: %d\ndata: %s\n\n", e.Name, e.ID, e.Data); err != nil {
 				if stopOnLeave && !done {
 					t.cancel()
 				}
@@ -966,4 +1091,16 @@ func (ts *turns) othersTool(n *graph.Node, app string) bool {
 		return app != "shell"
 	}
 	return owner != app && !ts.s.registry.Lets(client, app)
+}
+
+// Copies retain the names used by their page. Only a node belonging to the
+// copy may shadow a global name. Authorization always checks that actual node.
+func (ts *turns) resolveTool(name, app string) *graph.Node {
+	g := ts.s.g
+	if app != "" && app != "shell" {
+		if local := g.Node(copyNodeName(app, name)); local != nil && local.LocalName != "" && local.LocalName == graph.Canon(name) && g.AppOf(local) == app {
+			return local
+		}
+	}
+	return g.Node(name)
 }

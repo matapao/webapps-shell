@@ -44,7 +44,10 @@ func (s *shell) makingRoutes(mux *http.ServeMux) {
 			Name string `json:"name"`
 		}
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
+		// Serialize choosing a free id with offer checks and publication.
+		s.turns.mu.Lock()
 		app, err := newApp(s.data, body.Name)
+		s.turns.mu.Unlock()
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
@@ -83,7 +86,7 @@ func (s *shell) makingRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"files": files})
 	})))
 	mux.HandleFunc("POST /shell/apps/{id}/restore", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
-		if !s.editableNow(w, r.PathValue("id")) {
+		if !s.editableNow(w, r, r.PathValue("id")) {
 			return
 		}
 		defer s.turns.mu.Unlock()
@@ -95,21 +98,17 @@ func (s *shell) makingRoutes(mux *http.ServeMux) {
 			Hash string `json:"hash"`
 		}
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
-		hash, err := restoreChecked(s.data, app.ID, body.Hash, s.validateAppGraph)
+		hash, err := restoreRevision(s.data, app.ID, body.Hash, s, s.validateAppGraph)
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
 		s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("%s went back to an earlier version", app.Name)})
 		s.storage.changed(app.ID)
-		if err := s.reloadApp(app.ID); err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
 		writeJSON(w, 200, map[string]any{"revision": hash})
 	})))
 	mux.HandleFunc("POST /shell/apps/{id}/copy", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
-		if !s.editableNow(w, r.PathValue("id")) {
+		if !s.editableNow(w, r, r.PathValue("id")) {
 			return
 		}
 		defer s.turns.mu.Unlock()
@@ -121,19 +120,12 @@ func (s *shell) makingRoutes(mux *http.ServeMux) {
 			Name string `json:"name"`
 		}
 		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
-		got, err := copyApp(s.data, app.ID, body.Name)
-		if err == nil {
-			err = setMeta(s.data, got.ID, func(m *appMeta) { m.CopyOf = app.ID })
-		}
+		got, err := s.copyApp(app.ID, body.Name)
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
 		s.note(activity{Kind: "app", App: got.ID, Text: fmt.Sprintf("%s: a copy of %s", got.Name, app.Name)})
-		if err := s.reloadApp(got.ID); err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
 		writeJSON(w, 200, got)
 	})))
 	mux.HandleFunc("PUT /shell/apps/{id}/lock", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +141,7 @@ func (s *shell) makingRoutes(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]any{"error": `the body is {"locked": true | false}`})
 			return
 		}
-		if !s.editableNow(w, app.ID) {
+		if !s.editableNow(w, r, app.ID) {
 			return
 		}
 		defer s.turns.mu.Unlock()
@@ -195,12 +187,14 @@ func (s *shell) reloadApp(id string) error {
 	return err
 }
 
-// Other live reloads also report any failure in the activity list.
-func (s *shell) reinstalled(id string) { _ = s.reloadApp(id) }
-
 // The caller holds admission until the change is finished.
-func (s *shell) editableNow(w http.ResponseWriter, id string) bool {
+func (s *shell) editableNow(w http.ResponseWriter, r *http.Request, id string) bool {
 	s.turns.mu.Lock()
+	if v := r.Header.Values("X-WebApps-Installation"); len(v) > 0 && (len(v) != 1 || v[0] != metaOf(s.data, id).Installation) {
+		s.turns.mu.Unlock()
+		http.Error(w, "the app was replaced, reload it", http.StatusConflict)
+		return false
+	}
 	if s.turns.busyLocked("shell", "make:"+id) {
 		s.turns.mu.Unlock()
 		writeJSON(w, 409, map[string]any{"error": errBusy.Error()})

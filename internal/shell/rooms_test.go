@@ -155,7 +155,7 @@ func TestRooms(t *testing.T) {
 		t.Fatalf("its qr: %v", qr)
 	}
 
-	if res, _ := r.do("PUT", "/shell/remote/devices/"+pairedID, `{"apps":["other"]}`, nil); res.StatusCode != 204 {
+	if res, _ := r.do("PUT", "/shell/remote/devices/"+pairedID, `{"revision":2,"apps":["other"]}`, nil); res.StatusCode != 204 {
 		t.Fatalf("scope: %d", res.StatusCode)
 	}
 	requireRoomClosed(t, pad)
@@ -282,7 +282,7 @@ func TestDeviceSocketShutdown(t *testing.T) {
 				t.Fatalf("open socket: %d", st)
 			}
 			say(t, ws, rooms.TypeTime, nil, rooms.TypeTime)
-			method, path, body := "DELETE", "/shell/remote/devices/"+id, ""
+			method, path, body := "DELETE", "/shell/remote/devices/"+id, `{"revision":2}`
 			if action == "disconnect" {
 				method, path, body = "PUT", "/shell/remote", `{"on":false}`
 			}
@@ -292,4 +292,19 @@ func TestDeviceSocketShutdown(t *testing.T) {
 			requireRoomClosed(t, ws)
 		})
 	}
+}
+
+func TestPublicRoomRelayShutdown(t *testing.T) {
+	r := newRemote(t)
+	visitor := *r.device
+	visitor.Timeout = 0
+	ws, st := roomsAt(t, &visitor, "wss://"+pubName+roomsPath, "https://"+pubName)
+	if st != http.StatusSwitchingProtocols {
+		t.Fatalf("room handshake: %d", st)
+	}
+	say(t, ws, rooms.TypeTime, nil, rooms.TypeTime)
+	if res, _ := r.do("PUT", "/shell/remote", `{"on":false}`, nil); res.StatusCode != 204 {
+		t.Fatalf("relay off: %d", res.StatusCode)
+	}
+	requireRoomClosed(t, ws)
 }

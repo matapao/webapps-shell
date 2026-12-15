@@ -239,37 +239,82 @@ func renameShortcut(programs, dir, name string) error {
 	return os.WriteFile(filepath.Join(dir, nameFile), []byte(name), 0o600)
 }
 
-// renameMenuEntry sets the Name of the menu entry the installer made, when it
-// runs this program.
+// desktopExec matches desktop_quote in the Linux installer. Backslashes
+// escape once in the desktop entry and once in the quoted argument.
+func desktopExec(exe string) string {
+	escape := strings.NewReplacer(`\`, `\\\\`, `"`, `\\"`, "`", "\\\\`", "$", `\\$`, "%", "%%")
+	return `Exec="` + escape.Replace(exe) + `" open`
+}
+
+// Only the installer's single main section may be renamed. Action entries,
+// translated names and launchers for other programs are left alone.
 func renameMenuEntry(file, exe, name string) error {
-	b, err := os.ReadFile(file) //nolint:gosec // the menu entry the shell's installer makes, at its fixed name
+	root, err := confinedRoot(filepath.Dir(file))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil // not installed by its installer
+		return nil
 	}
 	if err != nil {
 		return err
 	}
+	defer func() { _ = root.Close() }()
+	entry := filepath.Base(file)
+	fi, err := root.Lstat(entry)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > 1<<20 {
+		return errors.New("unexpected desktop entry")
+	}
+	b, err := root.ReadFile(entry)
+	if err != nil {
+		return err
+	}
 	lines := strings.Split(string(b), "\n")
-	ours := false
-	for _, l := range lines {
-		if strings.HasPrefix(l, "Exec=") && strings.Contains(l, exe) {
+	want := desktopExec(exe)
+	inMain, found, ours := false, false, false
+	index := -1
+	for i, line := range lines {
+		l := strings.TrimSpace(line)
+		if strings.HasPrefix(l, "[") {
+			inMain = l == "[Desktop Entry]"
+			if inMain && found {
+				return nil
+			}
+			found = found || inMain
+			continue
+		}
+		if !inMain {
+			continue
+		}
+		key, _, ok := strings.Cut(l, "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "Exec":
+			// The original launcher had no %u.
+			if ours || (l != want && l != want+" %u") {
+				return nil
+			}
 			ours = true
+		case "Name":
+			if index >= 0 {
+				return nil
+			}
+			index = i
 		}
 	}
-	if !ours {
+	if !ours || index < 0 || lines[index] == "Name="+name {
 		return nil
 	}
-	changed := false
-	for i, l := range lines {
-		if strings.HasPrefix(l, "Name=") && l != "Name="+name {
-			lines[i] = "Name=" + name
-			changed = true
-		}
+	lines[index] = "Name=" + name
+	if current, err := root.Lstat(entry); err != nil || !os.SameFile(fi, current) {
+		return errors.New("the launcher changed")
 	}
-	if !changed {
-		return nil
-	}
-	return os.WriteFile(file, []byte(strings.Join(lines, "\n")), 0o644) //nolint:gosec // a menu entry is the person's to read, as the installer wrote it
+	return atomicUpload(root, entry, strings.NewReader(strings.Join(lines, "\n")))
 }
 
 func exists(p string) bool {

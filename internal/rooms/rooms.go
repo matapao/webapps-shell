@@ -157,9 +157,39 @@ func (m *Manager) Close() {
 // browser has it. A page of another origin than the request's host is
 // refused: the caller has made a page it lets in look like one of the host's.
 func (m *Manager) Serve(w http.ResponseWriter, r *http.Request, app, origin string) {
+	m.ServeCurrent(w, r, app, origin, nil)
+}
+
+// Forget closes open rooms and sockets, including sockets that have not
+// joined a room yet. A pending upgrade must still belong to the same group.
+func (m *Manager) Forget(app string) {
+	m.mu.Lock()
+	a := m.apps[app]
+	if a == nil {
+		m.mu.Unlock()
+		return
+	}
+	for _, r := range a.rooms {
+		m.endLocked(r, "app replaced")
+	}
+	delete(m.apps, app)
+	var sockets []*websocket.Conn
+	for c := range m.clients {
+		if c.group == a && c.ws != nil {
+			sockets = append(sockets, c.ws)
+		}
+	}
+	m.mu.Unlock()
+	for _, ws := range sockets {
+		_ = ws.CloseNow()
+	}
+}
+
+// ServeCurrent rechecks the page's installation at the point of admission.
+func (m *Manager) ServeCurrent(w http.ResponseWriter, r *http.Request, app, origin string, current func() bool) {
 	m.mu.Lock()
 	a := m.app(app)
-	if m.closed || len(m.clients) >= totalClients || a.clients >= appClients {
+	if m.closed || current != nil && !current() || len(m.clients) >= totalClients || a.clients >= appClients {
 		m.mu.Unlock()
 		http.Error(w, "room sockets unavailable", http.StatusServiceUnavailable)
 		return
@@ -180,7 +210,7 @@ func (m *Manager) Serve(w http.ResponseWriter, r *http.Request, app, origin stri
 		return
 	}
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || m.apps[app] != a {
 		m.mu.Unlock()
 		_ = ws.CloseNow()
 		return
@@ -459,7 +489,7 @@ func (c *client) handle(e event.Event) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed {
+	if m.closed || m.apps[c.app] != c.group {
 		return
 	}
 	switch e.Type() {
@@ -669,7 +699,6 @@ func (c *client) joinLocked(e event.Event) {
 			c.fail(e, "expired", "that link is used or expired")
 			return
 		}
-		delete(r.tickets, d.Ticket)
 		if t.role != "" {
 			rl = t.role
 		}
@@ -696,6 +725,9 @@ func (c *client) joinLocked(e event.Event) {
 	if n > 253 {
 		c.fail(e, "full", "the room is full")
 		return
+	}
+	if d.Ticket != "" {
+		delete(r.tickets, d.Ticket)
 	}
 	me := &member{n: n, name: name, role: rl, observer: observer, resume: newID(24), c: c}
 	r.members[n] = me

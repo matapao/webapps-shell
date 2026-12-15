@@ -161,13 +161,12 @@ func (g *Graph) Find(query string, limit int) ([]Hit, int) {
 	scores := map[string]float64{}
 	for _, t := range q {
 		freq := map[string]float64{}
-		df := 0
 		for term, w := range ix.expand(t) {
 			for name, f := range ix.post[term] {
 				freq[name] += f * w
 			}
-			df += len(ix.post[term])
 		}
+		df := len(freq) // count each document once across overlapping expansions
 		if len(freq) == 0 {
 			continue
 		}

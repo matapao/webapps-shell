@@ -267,7 +267,7 @@ func (r *remoteEnv) approve() string {
 		id = k
 	}
 	r.s.remote.mu.Unlock()
-	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 204 {
+	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"revision":1,"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 204 {
 		r.t.Fatalf("approving: %d", res.StatusCode)
 	}
 	return id
@@ -364,7 +364,7 @@ func TestRemoteDevice(t *testing.T) {
 	if st, _, _ := r.home("GET", openPath+"demo", "", nil); st != 403 {
 		t.Fatalf("opening an app, waiting: %d", st)
 	}
-	if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", `{"code":"`+strings.ReplaceAll(confirm, " ", "")+`"}`, nil); res.StatusCode != 204 {
+	if res, _ := r.do("POST", "/shell/remote/devices/"+dev.ID+"/approve", `{"revision":1,"code":"`+strings.ReplaceAll(confirm, " ", "")+`"}`, nil); res.StatusCode != 204 {
 		t.Fatalf("approving: %d", res.StatusCode)
 	}
 
@@ -468,7 +468,7 @@ func TestRemoteDevice(t *testing.T) {
 
 	// Every app: the one added later too, by a name of its own made as it is
 	// first opened.
-	if res, _ := r.do("PUT", "/shell/remote/devices/"+dev.ID, `{"all":true}`, nil); res.StatusCode != 204 {
+	if res, _ := r.do("PUT", "/shell/remote/devices/"+dev.ID, `{"revision":2,"all":true}`, nil); res.StatusCode != 204 {
 		t.Fatalf("every app: %d", res.StatusCode)
 	}
 	if got := r.seatApps(); !slices.Equal(got, []string{"demo", "other"}) {
@@ -478,7 +478,7 @@ func TestRemoteDevice(t *testing.T) {
 		t.Fatalf("other's name: %q", name)
 	}
 	// demo no longer: not at its name, nor its API.
-	if res, _ := r.do("PUT", "/shell/remote/devices/"+dev.ID, `{"apps":["other"]}`, nil); res.StatusCode != 204 {
+	if res, _ := r.do("PUT", "/shell/remote/devices/"+dev.ID, `{"revision":3,"apps":["other"]}`, nil); res.StatusCode != 204 {
 		t.Fatalf("other alone: %d", res.StatusCode)
 	}
 	if st, _, _ := r.get("GET", "/shell/apps/demo/state", "", token); st != 401 {
@@ -486,7 +486,7 @@ func TestRemoteDevice(t *testing.T) {
 	}
 
 	// Forgotten: nothing, at home or anywhere.
-	if res, _ := r.do("DELETE", "/shell/remote/devices/"+dev.ID, "", nil); res.StatusCode != 204 {
+	if res, _ := r.do("DELETE", "/shell/remote/devices/"+dev.ID, `{"revision":4}`, nil); res.StatusCode != 204 {
 		t.Fatalf("removing: %d", res.StatusCode)
 	}
 	if st, _, _ := r.home("GET", "/", "", nil); st != 401 {
@@ -687,7 +687,7 @@ func TestRemotePush(t *testing.T) {
 
 	// Forgotten: its connection goes with it.
 	until(t, person, `"approved":true,"connected":true`)
-	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 204 {
+	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, `{"revision":2}`, nil); res.StatusCode != 204 {
 		t.Fatal("forgetting")
 	}
 	d := until(t, person, `"devices":[]`)
@@ -731,7 +731,7 @@ func TestRemotePendingExpires(t *testing.T) {
 	if st, _, _ := r.home("GET", "/", "", nil); st != 401 {
 		t.Fatalf("a device past its time to be approved: %d", st)
 	}
-	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 404 {
+	if res, _ := r.do("POST", "/shell/remote/devices/"+id+"/approve", `{"revision":1,"code":"`+r.s.remote.confirmCode(id)+`"}`, nil); res.StatusCode != 404 {
 		t.Fatalf("approving it late: %d", res.StatusCode)
 	}
 	if _, b := r.do("GET", "/shell/remote", "", nil); strings.Contains(b, id) {
@@ -902,7 +902,7 @@ func TestRemoteFailedWrite(t *testing.T) {
 	}
 	id := r.approve()
 	chat, _ := r.addAssistant("test")
-	if res, _ := r.do("POST", "/shell/remote/assistants/"+chat+"/approve", `{"code":"`+r.s.remote.assistantCode(chat)+`","manage":["demo"]}`, nil); res.StatusCode != 204 {
+	if res, _ := r.do("POST", "/shell/remote/assistants/"+chat+"/approve", `{"version":1,"code":"`+r.s.remote.assistantCode(chat)+`","manage":["demo"]}`, nil); res.StatusCode != 204 {
 		t.Fatalf("approve: %d", res.StatusCode)
 	}
 	rm := r.s.remote
@@ -913,7 +913,7 @@ func TestRemoteFailedWrite(t *testing.T) {
 	if err := os.Mkdir(state, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if res, _ := r.do("PUT", "/shell/remote/devices/"+id, `{"all":true,"edit":true}`, nil); res.StatusCode != 500 {
+	if res, _ := r.do("PUT", "/shell/remote/devices/"+id, `{"revision":2,"all":true,"edit":true}`, nil); res.StatusCode != 500 {
 		t.Fatalf("failed grant: %d", res.StatusCode)
 	}
 	rm.mu.Lock()
@@ -925,7 +925,7 @@ func TestRemoteFailedWrite(t *testing.T) {
 	if res, _ := r.do("POST", "/shell/remote/assistants/"+chat+"/apps", `{"version":1,"manage":["other"],"create":true}`, nil); res.StatusCode != 500 {
 		t.Fatalf("failed mixed change: %d", res.StatusCode)
 	}
-	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 500 {
+	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, `{"revision":3}`, nil); res.StatusCode != 500 {
 		t.Fatalf("failed revoke: %d", res.StatusCode)
 	}
 	again, err := openRemote(r.s)
@@ -974,7 +974,7 @@ func TestDeviceRevocationSurvivesViewCleanupFailure(t *testing.T) {
 	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, "", nil); res.StatusCode != 204 {
+	if res, _ := r.do("DELETE", "/shell/remote/devices/"+id, `{"revision":2}`, nil); res.StatusCode != 204 {
 		t.Fatalf("forget: %d", res.StatusCode)
 	}
 	if st, _, _ := r.home("GET", "/", "", nil); st != 401 {
@@ -998,5 +998,230 @@ func TestDeviceRevocationSurvivesViewCleanupFailure(t *testing.T) {
 	}
 	if vs, err := r.s.viewsLocked(); err != nil || len(vs) != 0 {
 		t.Fatal("saved views not cleaned up")
+	}
+}
+
+// A device picker can be open in more than one window. Even an approval
+// must name the permission revision that the person actually reviewed.
+func TestDeviceScopeRevision(t *testing.T) {
+	r := newRemote(t)
+	res, body := r.do("POST", "/shell/remote/code", `{"apps":["other","demo","other"],"edit":true}`, nil)
+	var code struct {
+		Code  string
+		Scope scope
+	}
+	if res.StatusCode != 200 || json.Unmarshal([]byte(body), &code) != nil ||
+		code.Scope.All || !code.Scope.Edit || !slices.Equal(code.Scope.Apps, []string{"demo", "other"}) {
+		t.Fatal("pairing code did not give the precise selected access")
+	}
+	if r.pair(code.Code) != 303 {
+		t.Fatal("pair")
+	}
+	view, _ := r.s.remoteView()
+	devs, _ := view["devices"].([]*Device)
+	if len(devs) != 1 || devs[0].Revision != 1 || devs[0].Approved {
+		t.Fatal("missing pending scope revision")
+	}
+	id := devs[0].ID
+	path := "/shell/remote/devices/" + id
+	confirm := r.s.remote.confirmCode(id)
+	if res, _ := r.do("POST", path+"/approve", `{"code":"`+confirm+`"}`, nil); res.StatusCode != 409 {
+		t.Fatalf("approval with no revision: %d", res.StatusCode)
+	}
+	if res, _ := r.do("PUT", path, `{"apps":["other"],"revision":1}`, nil); res.StatusCode != 204 {
+		t.Fatalf("revoke demo: %d", res.StatusCode)
+	}
+	for _, req := range []struct{ method, sub, body string }{
+		{"PUT", "", `{"apps":["demo","other"],"edit":true,"revision":1}`},
+		{"DELETE", "", `{"revision":1}`},
+		{"POST", "/approve", `{"code":"` + confirm + `","revision":1}`},
+	} {
+		if res, _ := r.do(req.method, path+req.sub, req.body, nil); res.StatusCode != 409 {
+			t.Fatalf("stale %s %s: %d", req.method, req.sub, res.StatusCode)
+		}
+	}
+	if res, _ := r.do("POST", path+"/approve", `{"code":"`+confirm+`","revision":2}`, nil); res.StatusCode != 204 {
+		t.Fatalf("current approval: %d", res.StatusCode)
+	}
+	if got := r.seatApps(); !slices.Equal(got, []string{"other"}) {
+		t.Fatalf("stale changes restored apps: %v", got)
+	}
+}
+
+func TestRemoteForgetInstallation(t *testing.T) {
+	e := newShell(t)
+	rm := e.s.remote
+	rm.mu.Lock()
+	rm.assistants["chat"] = &Assistant{ID: "chat", Hash: "fixture", Approved: true, Version: 1, Manage: []string{"demo", "other"}, Create: true}
+	rm.devices["selected"] = &Device{ID: "selected", Revision: 1, Approved: true, Apps: []string{"demo", "other"}, Added: time.Now()}
+	rm.devices["pending"] = &Device{ID: "pending", Revision: 1, Apps: []string{"demo"}, Added: time.Now()}
+	rm.devices["all"] = &Device{ID: "all", Revision: 1, All: true, Approved: true, Keys: map[string]string{"demo": "old"}, Added: time.Now()}
+	rm.passes["old"] = pass{device: "all", app: "demo"}
+	rm.ports["demo"] = 47888
+	rm.names["demo"] = remoteName
+	err := rm.saveLocked()
+	rm.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := rm.newCode(scope{Apps: []string{"demo"}})
+	if err := rm.forgetApp("demo"); err != nil {
+		t.Fatal(err)
+	}
+	if rm.codeLive(code.code) || len(rm.passes) != 0 {
+		t.Fatal("old pairing or app pass still live")
+	}
+	fresh, err := openRemote(e.s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, actual := range []*remote{rm, fresh} {
+		actual.mu.Lock()
+		chat, all, selected := actual.assistants["chat"], actual.devices["all"], actual.devices["selected"]
+		if chat.Version <= 1 || !chat.Create || !slices.Equal(chat.Manage, []string{"other"}) ||
+			!all.All || all.Keys["demo"] != "" || selected.Revision <= 1 || !slices.Equal(selected.Apps, []string{"other"}) ||
+			actual.devices["pending"] != nil || actual.ports["demo"] != 0 || actual.names["demo"] != "" || !slices.Contains(actual.retired, 47888) {
+			t.Error("old access survived or unrelated access was lost")
+		}
+		actual.mu.Unlock()
+	}
+	if res, _ := e.do("PUT", "/shell/remote/devices/selected", `{"apps":["demo"],"revision":1}`, nil); res.StatusCode != 409 {
+		t.Fatalf("stale form after replacement: %d", res.StatusCode)
+	}
+}
+
+func TestRemoteForgetRetry(t *testing.T) {
+	e := newShell(t)
+	rm := e.s.remote
+	rm.mu.Lock()
+	rm.devices["dev"] = &Device{ID: "dev", Revision: 1, Approved: true, Apps: []string{"demo"}, Added: time.Now()}
+	err := rm.saveLocked()
+	rm.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(rm.dir, "state.json")
+	if err := os.Rename(state, state+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := rm.forgetApp("demo"); err == nil {
+		t.Fatal("published after a write error")
+	}
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(state+".old", state); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := openRemote(e.s)
+	if err != nil || !recovery.persistFailed || recovery.devices["dev"].reaches("demo") {
+		t.Fatalf("fallback didn't preserve revocation: %v", err)
+	}
+	if err := rm.forgetApp("demo"); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := openRemote(e.s)
+	if err != nil || fresh.persistFailed || fresh.devices["dev"].reaches("demo") {
+		t.Fatalf("retry wasn't durable: %v", err)
+	}
+}
+
+func TestRemoteLastSeen(t *testing.T) {
+	for _, chat := range []bool{false, true} {
+		e := newShell(t)
+		rm := e.s.remote
+		now := time.Now()
+		old := now.Add(-2 * time.Hour)
+		d := &Device{ID: "dev", Added: now, Approved: true, Seen: old}
+		a := &Assistant{ID: "chat", Hash: "fixture", Client: "client", Seen: old}
+		rm.mu.Lock()
+		rm.devices[d.ID], rm.assistants[a.ID] = d, a
+		err := rm.saveLocked()
+		d.Seen, a.Seen = now.Add(-30*time.Minute), now.Add(-30*time.Minute)
+		rm.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chat {
+			rm.sawAssistant(a.ID, a.Client)
+		} else {
+			rm.saw(d)
+		}
+		fresh, err := openRemote(e.s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chat && fresh.assistants[a.ID].Seen.Before(now) || !chat && fresh.devices[d.ID].Seen.Before(now) {
+			t.Fatal("frequent requests postponed the hourly save")
+		}
+		rm.saw(d)
+		rm.sawAssistant(a.ID, a.Client)
+		if err := rm.flushSeen(); err != nil {
+			t.Fatal(err)
+		}
+		fresh, err = openRemote(e.s)
+		if err != nil || !fresh.assistants[a.ID].Seen.Equal(a.Seen) || !fresh.devices[d.ID].Seen.Equal(d.Seen) {
+			t.Fatalf("final observations not saved: %v", err)
+		}
+	}
+}
+
+func TestRemoteApprovalAfterReplacement(t *testing.T) {
+	r := newRemote(t)
+	id, _ := r.addAssistant("new chat")
+	rm := r.s.remote
+	if err := rm.forgetApp("demo"); err != nil {
+		t.Fatal(err)
+	}
+	path := "/shell/remote/assistants/" + id + "/approve"
+	body := `{"code":"` + rm.assistantCode(id) + `","manage":["demo"]`
+	for _, version := range []string{"", `,"version":1`} {
+		if res, _ := r.do("POST", path, body+version+"}", nil); res.StatusCode != 409 || rm.canManage(id, "demo", false) {
+			t.Fatalf("stale approval restored management: %d", res.StatusCode)
+		}
+	}
+	if res, _ := r.do("POST", path, body+`,"version":2}`, nil); res.StatusCode != 204 || !rm.canManage(id, "demo", false) {
+		t.Fatalf("current approval: %d", res.StatusCode)
+	}
+}
+
+func replaceFromFile(t *testing.T, e *shellEnv, id string) {
+	t.Helper()
+	pkg := zipOf(t, map[string]string{"app.json": `{"id":"` + id + `","name":"Incoming"}`, "index.html": "updated"})
+	o, err := e.s.stage(found{pkg: pkg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, b := e.do("POST", "/shell/offers/"+o.ID, `{"keep":false,"confirmReplace":true}`, asJSON); res.StatusCode != 200 {
+		t.Fatalf("replace: %d %s", res.StatusCode, b)
+	}
+}
+
+func TestRemotePublicInstallation(t *testing.T) {
+	r := newRemote(t)
+	rm := r.s.remote
+	old := rm.deviceToken("phone", "other", false)
+	if _, _, ok := rm.publicFor(pubName); !ok || len(rm.publicApps()) != 1 {
+		t.Fatal("missing initial public app")
+	}
+	replaceFromFile(t, r.shellEnv, "other")
+	if _, _, ok := rm.publicFor(pubName); ok || len(rm.publicApps()) != 0 || old == rm.deviceToken("phone", "other", false) {
+		t.Fatal("public access or token transferred to replacement")
+	}
+	if st, _, _ := r.at(pubName, "GET", "/apps/other/", "", nil); st != 404 {
+		t.Fatalf("old public address: %d", st)
+	}
+	if st, b, _ := r.at(homeName, "GET", "/shell/public", "", nil); st != 200 || strings.Contains(b, "Incoming") {
+		t.Fatalf("public home: %d %s", st, b)
+	}
+	if res, _ := r.do("POST", "/shell/remote/code", `{"apps":["other"]}`, nil); res.StatusCode != 409 {
+		t.Fatalf("pairing code for a stale picker: %d", res.StatusCode)
+	}
+	current := metaOf(r.data, "other").Installation
+	if res, _ := r.do("POST", "/shell/remote/code", `{"apps":["other"],"installations":{"other":"`+current+`"}}`, nil); res.StatusCode != 200 {
+		t.Fatalf("new pairing code: %d", res.StatusCode)
 	}
 }

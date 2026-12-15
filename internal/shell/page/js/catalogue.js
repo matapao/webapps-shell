@@ -3,9 +3,12 @@
 // where it came from. Whatever brought it, the app is shown with where it came from and what it may reach, and
 // installed only when the person says so. And an app shared: its package, as a file to send.
 import { w } from "./words.js";
-import { api, errorMessage, isRecord, listIn, objectOf, text, token } from "./api.js";
+import { api, errorMessage, errorStatus, isRecord, listIn, objectOf, text, token } from "./api.js";
 import { h, clear } from "./dom.js";
-let dialog = null;
+let dismiss;
+function release(of) {
+    void api("/shell/offers/" + encodeURIComponent(of.id), { method: "DELETE" }).catch(() => undefined);
+}
 /** A letter on a colour, for an app whose icon is elsewhere: the catalogue's icons aren't fetched from its site. */
 function letterArt(name) {
     return h("span", { class: "add-art", "aria-hidden": "true", text: name.trim().charAt(0).toUpperCase() || "?" });
@@ -20,25 +23,38 @@ async function postFile(path, file) {
 }
 /** Opens Add an app. */
 export function openAdd(o, start = {}) {
-    dialog?.remove();
+    dismiss?.();
     const d = h("dialog", { class: "make-dialog storage-dialog add-dialog", "aria-labelledby": "add-title" });
-    dialog = d;
     const body = h("div", { class: "storage-body" });
     const error = h("p", { class: "error-line", role: "alert", hidden: true });
     const close = h("button", { type: "button", class: "button", text: w("close"), onclick: () => d.close() });
     d.append(h("div", { class: "storage-frame" }, h("h2", { id: "add-title", text: w("addTitle") }), error, body, h("div", { class: "dialog-actions" }, close)));
     let shown = null;
-    d.addEventListener("close", () => {
+    let sequence = 0;
+    let installing = false;
+    const discard = () => {
+        sequence++;
         if (shown)
-            void api("/shell/offers/" + encodeURIComponent(shown.id), { method: "DELETE" }).catch(() => undefined);
+            release(shown);
+        shown = null;
+    };
+    const finish = () => {
+        if (dismiss !== finish)
+            return;
+        dismiss = undefined;
+        discard();
+        if (d.open)
+            d.close();
         d.remove();
-    });
+    };
+    dismiss = finish;
+    d.addEventListener("close", finish);
     // A file dropped on it is offered as one picked.
     d.addEventListener("dragover", (e) => e.preventDefault());
     d.addEventListener("drop", (e) => {
         e.preventDefault();
         const f = e.dataTransfer?.files[0];
-        if (f)
+        if (f && !installing)
             void offerFrom(() => postFile("/shell/offers", f));
     });
     document.body.append(d);
@@ -48,22 +64,34 @@ export function openAdd(o, start = {}) {
         error.hidden = !msg;
     };
     /** Asks the shell for an offer, and shows it, or the catalogue it led to. */
-    async function offerFrom(ask) {
-        say("");
+    async function offerFrom(ask, repeatable = true, message = "") {
+        if (!d.open)
+            return;
+        discard();
+        const request = sequence;
+        say(message);
+        close.hidden = false;
         clear(body);
         body.append(h("p", { class: "note", text: w("addLooking") }));
         try {
             const got = await ask();
             const c = isRecord(got) ? objectOf(got.catalogue) : null;
             const of = isRecord(got) ? objectOf(got.offer) : null;
+            if (!d.open || request !== sequence) {
+                if (of)
+                    release(of);
+                return;
+            }
             if (of)
-                showOffer(of);
+                showOffer(of, repeatable ? ask : null);
             else if (c)
                 void showStart(c);
             else
                 void showStart();
         }
         catch (err) {
+            if (!d.open || request !== sequence)
+                return;
             void showStart();
             say(w("addError") + errorMessage(err));
         }
@@ -74,7 +102,7 @@ export function openAdd(o, start = {}) {
         if (!c.apps.length)
             return h("p", { class: "muted small", text: w("addNone") });
         return h("ul", { class: "add-list" }, c.apps.map((l) => {
-            const updates = l.here && l.have !== l.version;
+            const updates = l.here && l.update;
             const done = l.here && !updates;
             return h("li", { class: "add-row" }, l.icon?.startsWith("data:image/") ? h("img", { class: "add-icon", src: l.icon, alt: "", width: 56, height: 56 }) : letterArt(l.name), h("span", { class: "add-names" }, h("b", { text: l.name }), l.description ? h("span", { class: "muted small", text: l.description }) : null, l.version ? h("span", { class: "muted small", text: updates && l.have ? `${l.have} → ${l.version}` : l.version }) : null), h("button", { type: "button", class: "button" + (done ? "" : " primary"), disabled: done,
                 text: w(done ? "addAdded" : updates ? "addUpdate" : "addIt"), onclick: () => void fromAddress(c.from, l.id) }));
@@ -82,7 +110,7 @@ export function openAdd(o, start = {}) {
     }
     /** The start: updates, a catalogue (the shell's own, if it has one, or the one an address led to), an address, and a file. */
     async function showStart(c) {
-        shown = null;
+        discard();
         close.hidden = false;
         clear(body);
         const updates = h("section", { class: "add-section", hidden: true });
@@ -130,7 +158,7 @@ export function openAdd(o, start = {}) {
             listed.append(h("button", { type: "button", class: "button add-back", text: w("addBack"), onclick: () => void showStart() }));
     }
     /** An app to install: what it is, where from, what it may reach, and what it replaces. */
-    function showOffer(of) {
+    function showOffer(of, refresh) {
         shown = of;
         close.hidden = true;
         clear(body);
@@ -141,39 +169,61 @@ export function openAdd(o, start = {}) {
         const choice = has && !has.same
             ? h("fieldset", { class: "storage-places" }, h("legend", { text: w("addHave", has.version ? `${has.name} ${has.version}` : has.name) }), has.locked ? null : h("label", { class: "storage-place" }, h("input", { type: "radio", name: "add-keep", onchange: () => (keep = false) }), h("span", { text: w("addReplace") })), h("label", { class: "storage-place" }, h("input", { type: "radio", name: "add-keep", checked: true, onchange: () => (keep = true) }), h("span", { text: w("addKeepBoth") })))
             : null;
+        const blocked = Boolean(has?.same && has.locked);
         const again = Boolean(has?.same && has.version === a.version);
-        const install = h("button", { type: "button", class: "button primary", text: w(again ? "addReinstall" : has?.same ? "addUpdate" : "addInstall") });
+        const install = h("button", { type: "button", class: "button primary", disabled: blocked,
+            text: w(blocked ? "addLocked" : has?.update ? "addUpdate" : again ? "addReinstall" : "addInstall") });
+        const cancel = h("button", { type: "button", class: "button", text: w("cancel"), onclick: () => {
+                if (!installing && shown === of)
+                    void showStart();
+            } });
         install.addEventListener("click", () => {
+            if (!d.open || shown !== of || installing || blocked)
+                return;
             const confirmReplace = Boolean(has && !has.same && !keep);
             if (confirmReplace && !confirm(w("addReplaceConfirm", has?.name ?? a.id)))
                 return;
-            install.disabled = true;
+            // POST consumes the offer even on a conflict. Never resubmit that ID.
+            shown = null;
+            installing = true;
+            cancel.disabled = install.disabled = true;
             void (async () => {
                 try {
                     const got = await api("/shell/offers/" + encodeURIComponent(of.id), { method: "POST", body: { keep, confirmReplace } });
-                    shown = null;
                     const id = isRecord(got) ? text(got.id) : "";
                     await o.appsChanged();
-                    d.close();
+                    if (!d.open)
+                        return;
+                    finish();
                     if (id)
                         o.open(id);
                 }
                 catch (err) {
-                    install.disabled = false;
-                    say(w("addError") + errorMessage(err));
+                    if (!errorStatus(err))
+                        release(of);
+                    if (!d.open)
+                        return;
+                    if (refresh && [404, 409].includes(errorStatus(err))) {
+                        void offerFrom(refresh, true, w("addReviewAgain"));
+                    }
+                    else {
+                        void showStart();
+                        say(w("addError") + errorMessage(err) + " " + w("addReviewAgain"));
+                    }
+                }
+                finally {
+                    installing = false;
                 }
             })();
         });
         body.replaceChildren(h("div", { class: "storage-body" }, h("div", { class: "add-offer" }, art, h("span", { class: "add-names" }, h("b", { text: (a.version ? `${a.name} ${a.version}` : a.name) + " (" + a.id + ")" }), a.description ? h("span", { class: "muted small", text: a.description }) : null, h("span", { class: "muted small", text: of.site ? w("addFrom", of.site) : w("addFromFile") }))), h("section", { class: "add-section" }, h("h3", { text: w("addReaches") }), of.reaches.length
             ? h("ul", { class: "add-reaches" }, of.reaches.map((r) => h("li", { text: r })))
-            : h("p", { class: "muted small", text: w("addReachesNone") }), h("p", { class: "muted small", text: w("addAsks") })), a.editable === false ? h("p", { class: "note", text: w("addFixed") }) : null, has?.same ? h("p", { class: "note", text: w(again ? "addAgain" : "addSame", has.version ? `${has.name} ${has.version}` : has.name) }) : null, choice, h("div", { class: "dialog-actions" }, h("button", { type: "button", class: "button", text: w("cancel"), onclick: () => {
-                void api("/shell/offers/" + encodeURIComponent(of.id), { method: "DELETE" }).catch(() => undefined);
-                void showStart();
-            } }), install)));
-        install.focus();
+            : h("p", { class: "muted small", text: w("addReachesNone") }), h("p", { class: "muted small", text: w("addAsks") })), a.editable === false ? h("p", { class: "note", text: w("addFixed") }) : null, has?.same ? h("p", { class: "note",
+            text: w(blocked ? "addLockedNote" : has.update ? "addSame" : again ? "addAgain" : "addOtherVersion", has.version ? `${has.name} ${has.version}` : has.name) }) : null, choice, h("div", { class: "dialog-actions" }, cancel, install)));
+        (blocked ? cancel : install).focus();
     }
     if (start.offer)
-        void offerFrom(() => api("/shell/offers/" + encodeURIComponent(start.offer ?? "")));
+        void offerFrom(() => api("/shell/offers/" + encodeURIComponent(start.offer ?? "")), false);
     else if (start.add)
         void fromAddress(start.add);
     else if (start.file) {

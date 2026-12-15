@@ -60,6 +60,7 @@ type listing struct {
 	// newer one here is its update.
 	Installed bool   `json:"installed,omitempty"`
 	Have      string `json:"have,omitempty"`
+	Update    bool   `json:"update,omitempty"`
 	Here      bool   `json:"here,omitempty"`
 }
 
@@ -98,7 +99,8 @@ type installedApp struct {
 	Version string `json:"version,omitempty"`
 	Locked  bool   `json:"locked,omitempty"`
 	// Same: it came from where the offer did, so the offer is what comes after it.
-	Same bool `json:"same,omitempty"`
+	Update bool `json:"update,omitempty"`
+	Same   bool `json:"same,omitempty"`
 }
 
 // offers are the offers waiting, by id, for up to fifteen minutes.
@@ -295,15 +297,51 @@ func fetchUpTo(ctx context.Context, addr string, limit int64) ([]byte, string, e
 func withIcons(ctx context.Context, c *catalogue) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	var wg sync.WaitGroup
+	// Bound both network work and the expanded JSON response. Fetch each
+	// distinct icon once, with at most four outstanding requests.
+	const maxImages = 32
+	indexes := map[string][]int{}
+	var addresses []string
 	for i := range c.Apps {
-		l := &c.Apps[i]
-		at := l.Icon
-		l.Icon = ""
+		at := c.Apps[i].Icon
+		c.Apps[i].Icon = ""
 		if at == "" {
 			continue
 		}
-		wg.Go(func() { l.Icon = iconAt(ctx, at) })
+		if _, seen := indexes[at]; !seen {
+			if len(addresses) >= maxImages {
+				continue
+			}
+			addresses = append(addresses, at)
+		}
+		indexes[at] = append(indexes[at], i)
+	}
+	jobs := make(chan string, len(addresses))
+	for _, at := range addresses {
+		jobs <- at
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	budget := 8 << 20
+	for range min(4, len(addresses)) {
+		wg.Go(func() {
+			for at := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				icon := iconAt(ctx, at)
+				mu.Lock()
+				for _, i := range indexes[at] {
+					if len(icon) > budget {
+						break
+					}
+					budget -= len(icon)
+					c.Apps[i].Icon = icon
+				}
+				mu.Unlock()
+			}
+		})
 	}
 	wg.Wait()
 }
@@ -403,11 +441,20 @@ func readCatalogue(b []byte, addr string) (*catalogue, bool) {
 		return target.String()
 	}
 	apps := []listing{}
+	seen := map[string]bool{}
 	for _, l := range c.Apps {
+		if strings.TrimSpace(l.Package) == "" {
+			continue
+		}
 		l.Package = whole(l.Package)
 		if !appID.MatchString(l.ID) || l.Package == "" {
 			continue
 		}
+		if seen[l.ID] {
+			return nil, false
+		}
+		seen[l.ID] = true
+		l.Update = false
 		if l.Icon != "" {
 			l.Icon = whole(l.Icon)
 		}
@@ -677,14 +724,19 @@ func (s *shell) stage(f found) (*offer, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	of := &offer{fingerprint: fingerprint, installedAt: s.installedFingerprint(app.ID), ID: rand.Text(), App: app, Site: f.site, Reaches: reaches(dir), dir: dir, src: f.src}
+	of := &offer{fingerprint: fingerprint, ID: rand.Text(), App: app, Site: f.site, Reaches: reaches(dir), dir: dir, src: f.src}
 	of.Icon = iconData(dir, app)
 	of.App.Graph, of.App.HTTPS = nil, nil
+	// The replacement decision must describe the exact installation reviewed.
+	revMu.Lock()
+	of.installedAt = s.installedFingerprint(app.ID)
 	if have, ok := s.installed(app.ID); ok {
 		m := metaOf(s.data, app.ID)
-		of.Installed = &installedApp{Name: have.Name, Version: have.Version, Locked: replaceable(s.data, app.ID, f.src) != nil,
-			Same: f.src != nil && m.Source != nil && *m.Source == *f.src}
+		same := sameSource(m.Source, f.src)
+		locked := replaceable(s.data, app.ID, f.src) != nil || m.Maker && !makerUpdate(s.data, app, m)
+		of.Installed = &installedApp{Name: have.Name, Version: have.Version, Locked: locked, Same: same, Update: same && !locked && (newer(app.Version, have.Version) || m.Maker)}
 	}
+	revMu.Unlock()
 	s.offers.put(of)
 	return of, nil
 }
@@ -713,6 +765,7 @@ func servicesIn(dir string) []string {
 	var m struct {
 		Graph struct {
 			Clients map[string]struct {
+				Kind    string `json:"kind"`
 				Title   string `json:"title"`
 				BaseURL string `json:"base_url"`
 				URL     string `json:"url"`
@@ -726,7 +779,7 @@ func servicesIn(dir string) []string {
 	out := []string{}
 	for name, c := range m.Graph.Clients {
 		where := c.BaseURL
-		if where == "" {
+		if c.Kind == "mcp" || where == "" {
 			where = c.URL
 		}
 		if where == "" {
@@ -784,6 +837,7 @@ func (s *shell) mark(c *catalogue) {
 		l.Installed, l.Have = true, a.Version
 		if m := meta[l.ID]; m.Source != nil && *m.Source == (source{From: c.From, ID: l.ID}) {
 			l.Here = true
+			l.Update = (!m.Locked || m.Maker) && (newer(l.Version, a.Version) || m.Maker && !numericVersion(a.Version) && numericVersion(l.Version))
 		}
 	}
 }
@@ -828,18 +882,24 @@ func (s *shell) addApp(folder, where string) (AppInfo, error) {
 	if s.turns.busyLocked("shell", "make:"+have.ID) && !same(folder, appDir(s.data, have.ID)) {
 		return AppInfo{}, errBusy
 	}
-	return s.installWithSource(folder, where, nil)
+	return s.applyInstall(folder, where, installation{kind: "folder", id: have.ID})
 }
 func (s *shell) installWithSource(folder, where string, src *source) (AppInfo, error) {
-	app, err := installChecked(s.data, filepath.Clean(folder), src, s.validateAppGraph)
+	kind := "file"
+	if src != nil {
+		kind = "catalogue"
+	}
+	return s.applyInstall(folder, where, installation{kind: kind, origin: src})
+}
+func (s *shell) applyInstall(folder, where string, plan installation) (AppInfo, error) {
+	plan.live = s
+	plan.check = s.validateAppGraph
+	app, err := plan.install(s.data, filepath.Clean(folder))
 	if err != nil {
 		return app, err
 	}
 	s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("Installed %s %s from %s", app.Name, app.Version, where)})
 	s.storage.changed(app.ID)
-	if err := s.placeApp(app); err != nil {
-		return app, err
-	}
 	return app, nil
 }
 
@@ -847,13 +907,19 @@ func (s *shell) installWithSource(folder, where string, src *source) (AppInfo, e
 // file holds (the person typed it, so nothing waits for their word): an app's
 // folder is Install's. In a catalogue of several apps, id names one.
 func InstallFrom(ctx context.Context, data, what, id string) (AppInfo, error) {
+	return Options{Data: data}.InstallFrom(ctx, what, id)
+}
+
+// InstallFrom checks the app against the same optional graph as Serve.
+func (o Options) InstallFrom(ctx context.Context, what, id string) (AppInfo, error) {
+	data := o.Data
+	base, err := baseGraph(o.Graph)
+	if err != nil {
+		return AppInfo{}, err
+	}
+	check := func(a AppInfo) error { return validateOffline(data, a, base) }
 	if st, err := os.Stat(what); err == nil && st.IsDir() {
-		if app, err := readApp(what); err == nil {
-			if err := fromHere(data, app.ID, nil); err != nil {
-				return app, err
-			}
-		}
-		return Install(data, what)
+		return installFolder(data, what, check)
 	}
 	var f found
 	if file, err := os.Open(what); err == nil { //nolint:gosec // the package selected on the command line
@@ -876,6 +942,11 @@ func InstallFrom(ctx context.Context, data, what, id string) (AppInfo, error) {
 	if err := os.MkdirAll(data, 0o700); err != nil {
 		return AppInfo{}, err
 	}
+	lock, err := lockProfile(data)
+	if err != nil {
+		return AppInfo{}, err
+	}
+	defer func() { _ = lock.Close() }()
 	dir, err := os.MkdirTemp(data, "offer-")
 	if err != nil {
 		return AppInfo{}, err
@@ -885,19 +956,16 @@ func InstallFrom(ctx context.Context, data, what, id string) (AppInfo, error) {
 	if err != nil {
 		return app, err
 	}
-	if err := replaceable(data, app.ID, f.src); err != nil {
-		return app, err
+	kind := "file"
+	if f.src != nil {
+		kind = "catalogue"
 	}
-	if err := fromHere(data, app.ID, f.src); err != nil {
-		return app, err
-	}
-	return installChecked(data, dir, f.src, nil)
+	return (installation{kind: kind, id: app.ID, origin: f.src, check: check}).install(data, dir)
 }
 
 // ------------------------------------------------------------- routes ---
 
 func (s *shell) catalogueRoutes(mux *http.ServeMux) {
-	_ = os.RemoveAll(filepath.Join(s.data, "offers")) // offers last as long as the shell runs
 	// A catalogue, as the person sees it: the shell's own, if it was given one, or the one at ?from=.
 	mux.HandleFunc("GET /shell/catalogue", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
 		from := r.URL.Query().Get("from")
@@ -1000,7 +1068,7 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 			return
 		}
 		defer func() { _ = os.RemoveAll(of.dir) }()
-		if !s.editableNow(w, of.App.ID) {
+		if !s.editableNow(w, r, of.App.ID) {
 			return
 		}
 		defer s.turns.mu.Unlock()
@@ -1016,7 +1084,11 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 		src := of.src
 		_, installed := s.installed(of.App.ID)
 		if installed && *body.Keep {
-			id := freeID(s.data, of.App.ID)
+			id, err := freeID(s.data, of.App.ID)
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
 			if err := rewriteManifest(of.dir, id, of.App.Name); err != nil {
 				writeJSON(w, 500, map[string]any{"error": err.Error()})
 				return
@@ -1025,12 +1097,6 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 		} else if err := replaceable(s.data, of.App.ID, of.src); err != nil {
 			writeJSON(w, 409, map[string]any{"error": err.Error()})
 			return
-		} else if installed && !sameSource(metaOf(s.data, of.App.ID).Source, of.src) {
-			// From elsewhere: the app it replaces starts over (reset.go).
-			if err := s.resetApp(of.App.ID); err != nil {
-				writeJSON(w, 500, map[string]any{"error": err.Error()})
-				return
-			}
 		}
 		where := "a file"
 		if of.Site != "" {
@@ -1085,19 +1151,11 @@ func (s *shell) servePackage(w http.ResponseWriter, r *http.Request, app AppInfo
 		name += "-" + app.Version
 	}
 	filename := name + ".webapp"
-	headers := func() {
+	err := s.exportPackage(app, func(reader io.ReadSeeker, sum string) {
 		h := w.Header()
 		h.Set("Content-Type", "application/octet-stream")
 		h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
 		h.Set("Cache-Control", "no-cache")
-	}
-	if r.Method == http.MethodHead {
-		headers()
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	err := s.exportPackage(app, func(reader io.ReadSeeker, sum string) {
-		headers()
 		w.Header().Set("ETag", `"`+sum+`"`)
 		http.ServeContent(w, r, filename, time.Time{}, reader)
 	})

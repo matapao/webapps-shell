@@ -28,6 +28,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Installer staging and smoke-test safeguards
+        run: python3 -B installers/tests.py
       - name: Windows and Linux installers
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -126,6 +128,19 @@ jobs:
       - name: Started again after the update, on what it kept
         shell: bash
         run: DATA="$RUNNER_TEMP/kept" SHIPPED=demo installers/smoke.sh "$dir/webapps-shell.exe"
+      - name: Refuse an unrecognized folder without removing the carried app
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $extra = Join-Path $env:dir 'apps\extra'
+          New-Item -ItemType Directory -Path $extra
+          $setup = Get-ChildItem dist -Filter "*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
+          $attempt = Start-Process -Wait -PassThru -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          if ($attempt.ExitCode -eq 0) { throw 'accepted an unknown folder' }
+          if (-not (Test-Path (Join-Path $env:dir 'apps\demo\app.json'))) { throw 'lost the carried app' }
+          if (-not (Test-Path (Join-Path $env:dir 'carried-files'))) { throw 'lost the receipt' }
+          Remove-Item -LiteralPath $extra
       - name: One entry, by its name
         shell: pwsh
         run: |
@@ -182,6 +197,28 @@ jobs:
           test ! -e ~/.local/opt/webapps-shell/apps/demo/.env
           test ! -e ~/.local/opt/webapps-shell/apps/demo/.git
           test ! -e ~/.local/share/applications/demo.desktop
+          root="$HOME/.local/opt/webapps-shell"
+          # An indented command or action section cannot prove ownership.
+          menu=~/.local/share/applications/webapps-shell.desktop
+          cp "$menu" "$RUNNER_TEMP/installed.desktop"
+          for extra in '  Exec=another-program' '  [Desktop Action other]'; do
+            awk -v extra="$extra" '/^Exec=/ { print extra } { print }' "$RUNNER_TEMP/installed.desktop" > "$menu"
+            if sh dist/webapps-shell-*-linux-"$ARCH".run --yes; then exit 1; fi
+            grep -Fxq "$extra" "$menu"
+          done
+          cp "$RUNNER_TEMP/installed.desktop" "$menu"
+          mkdir "$root/apps/extra"
+          if sh dist/webapps-shell-*-linux-"$ARCH".run --yes; then exit 1; fi
+          (cd "$root/apps" && sha256sum --check ../carried-files)
+          rmdir "$root/apps/extra"
+          # Simulate a process interruption after the old app was moved aside.
+          tx="$root/.webapps-update"
+          mkdir -p "$tx/old" "$tx/new"
+          printf '%s\n' "$root" > "$tx/path"
+          mv "$root/apps" "$root/carried-files" "$tx/old/"
+          sh carried/demo-*-linux-"$ARCH".run --yes
+          test ! -e "$tx"
+          (cd "$root/apps" && sha256sum --check ../carried-files)
           NAME='Mitt kontor' SHIPPED=demo installers/smoke.sh ~/.local/bin/webapps-shell
           grep -qx 'Name=Mitt kontor' ~/.local/share/applications/webapps-shell.desktop
           sh carried/demo-*-linux-"$ARCH".run --uninstall --yes

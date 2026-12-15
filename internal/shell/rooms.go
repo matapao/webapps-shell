@@ -37,7 +37,10 @@ func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
 	if page == "" {
 		page = "http://" + strings.ToLower(r.Host)
 	}
-	s.rooms.Serve(w, r, app, page)
+	s.rooms.ServeCurrent(w, r, app, page, func() bool {
+		a, ok := s.hostApp(r.Host)
+		return ok && a == app
+	})
 }
 
 // qrImage is a QR code of text, as a PNG data URL.
@@ -62,6 +65,8 @@ func pageModule(file string) http.HandlerFunc {
 		h.Set("Content-Type", "text/javascript; charset=utf-8")
 		h.Set("Cache-Control", "no-cache")
 		h.Set("X-Content-Type-Options", "nosniff")
+		// The response is a fixed, embedded script. The request supplies no bytes.
+		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 		_, _ = w.Write(b)
 	}
 }

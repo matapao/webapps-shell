@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -111,4 +112,83 @@ func TestEnroll(t *testing.T) {
 	if err != nil || string(msg.Data) != `{"error":"send a user's public key"}` {
 		t.Fatalf("refused: %v %s", err, msg.Data)
 	}
+}
+
+func TestJoinKeepsWorkingCredentials(t *testing.T) {
+	data := t.TempDir()
+	account, err := nkeys.CreateAccount()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeCredentials := func(host string) ([]byte, string, []byte) {
+		t.Helper()
+		k, err := nkeys.CreateUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, _ := k.PublicKey()
+		j, err := hostClaims(pub, host).Encode(account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seed, _ := k.Seed()
+		creds, err := jwt.FormatUserConfig(j, seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return creds, j, seed
+	}
+	old, _, oldSeed := makeCredentials("firsthost")
+	next, token, nextSeed := makeCredentials("secondhost")
+	conf := RemoteConf{Hub: "nats://127.0.0.1:1", Zone: "test.example"}
+	initial, err := joinWith(data, conf, old, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want RemoteConf, creds []byte) {
+		t.Helper()
+		rm, err := openRemote(&shell{data: data})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(rm.conf.hubFile(rm.dir, "host.creds"))
+		if err != nil || !rm.joined || rm.conf.Host != want.Host || !bytes.Equal(b, creds) || rm.conf.Pinned != want.Pinned {
+			t.Fatal("loaded an incomplete enrollment")
+		}
+	}
+	for _, bad := range [][]byte{[]byte(token), bytes.Replace(next, nextSeed, oldSeed, 1)} {
+		if _, err := joinWith(data, conf, bad, nil); err == nil {
+			t.Fatal("accepted absent or mismatched private key")
+		}
+		check(initial, old)
+	}
+	blocked := filepath.Join(remoteDir(data), "alternate-"+hubCA)
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := joinWith(data, conf, next, nil); err == nil {
+		t.Fatal("ignored an invalid CA destination")
+	}
+	check(initial, old)
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	// An interruption after staging the next pair cannot activate it.
+	if err := writeAtomic(filepath.Join(remoteDir(data), "alternate-host.creds"), next); err != nil {
+		t.Fatal(err)
+	}
+	check(initial, old)
+	rejoined, err := joinWith(data, conf, next, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(rejoined, next)
+	if rejoined.Host != "secondhost" || !rejoined.Alternate {
+		t.Fatal("new version did not become active")
+	}
+	rejoined, err = joinWith(data, conf, old, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(rejoined, old)
 }

@@ -30,12 +30,13 @@ func (r *registry) restrictOnFailure(key string, old, next *connection, cause er
 		}
 		c.Revision++
 		r.conns[key] = &c
+		if c.sharing != nil {
+			c.sharing.Store(int64(c.Revision))
+		}
+		r.cancelSignIn(key)
 		return r.saveFallback(cause)
 	}
-	if pending := r.signIns[key]; pending != nil {
-		delete(r.signIns, key)
-		_ = pending.srv.Close()
-	}
+	r.cancelSignIn(key)
 	return r.saveFallback(errors.Join(cause, r.g.Replace(key, nil, nil)))
 }
 

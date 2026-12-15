@@ -30,7 +30,7 @@ import (
 )
 
 // revMu keeps one change at a time to any app's folder and repository.
-var revMu sync.Mutex
+var revMu sync.RWMutex
 
 // revision is one commit of an app, as the person reads it.
 type revision struct {
@@ -88,6 +88,27 @@ func commitLocked(data, id, message string) (string, error) {
 	}
 	if err := wt.AddWithOptions(&git.AddOptions{All: true}); err != nil {
 		return "", err
+	}
+	// A page may need generated assets ignored by its own development
+	// repository. Include every served file in WebApps' private history.
+	paths, err := filesOf(appDir(data, id))
+	if err != nil {
+		return "", err
+	}
+	idx, err := repo.Storer.Index()
+	if err != nil {
+		return "", err
+	}
+	tracked := make(map[string]bool, len(idx.Entries))
+	for _, entry := range idx.Entries {
+		tracked[entry.Name] = true
+	}
+	for _, name := range paths {
+		if !tracked[name] {
+			if err := wt.AddWithOptions(&git.AddOptions{Path: name, SkipStatus: true}); err != nil {
+				return "", err
+			}
+		}
 	}
 	sig := &object.Signature{Name: "WebApps", Email: "webapps@localhost", When: time.Now()}
 	h, err := wt.Commit(message, &git.CommitOptions{Author: sig})
@@ -259,7 +280,7 @@ func (p onePatch) Message() string               { return "" }
 
 // restore puts the app's files back as a revision had them, as a revision of
 // its own: nothing after it is lost.
-func restoreChecked(data, id, hash string, check func(AppInfo) error) (string, error) {
+func restoreRevision(data, id, hash string, live *shell, check func(AppInfo) error) (string, error) {
 	revMu.Lock()
 	defer revMu.Unlock()
 	if metaOf(data, id).Locked {
@@ -321,20 +342,24 @@ func restoreChecked(data, id, hash string, check func(AppInfo) error) (string, e
 			return "", err
 		}
 	}
+	if app.Editable != nil && !*app.Editable {
+		return "", errMakerLocked
+	}
 	if err := check(app); err != nil {
 		return "", err
 	}
 	var rev string
-	err = replaceAll(data, id, []string{tmp}, func() error {
+	err = publishApp(data, app, live, []string{tmp}, func() error {
 		var e error
 		rev, e = commitLocked(data, id, "Back to: "+firstLine(c.Message))
 		return e
-	})
+	}, nil)
 	return rev, err
 }
 
 // copyApp copies an app, its history and all, to a new id with name, and says what it is.
-func copyApp(data, id, name string) (AppInfo, error) {
+func (s *shell) copyApp(id, name string) (AppInfo, error) {
+	data := s.data
 	revMu.Lock()
 	defer revMu.Unlock()
 	if metaOf(data, id).Locked {
@@ -350,32 +375,85 @@ func copyApp(data, id, name string) (AppInfo, error) {
 	if name == "" {
 		name = src.Name + " (copy)"
 	}
-	newID := freeID(data, id+"-copy")
-	if err := copyTree(revDir(data, id), revDir(data, newID)); err != nil {
+	newID, err := freeID(data, id+"-copy")
+	if err != nil {
 		return src, err
 	}
-	if err := copyTree(appDir(data, id), appDir(data, newID)); err != nil {
-		_ = os.RemoveAll(revDir(data, newID))
+	work, err := os.MkdirTemp(data, ".copy-")
+	if err != nil {
 		return src, err
 	}
-	if err := rewriteManifest(appDir(data, newID), newID, name); err != nil {
+	defer func() { _ = os.RemoveAll(work) }()
+	if err := copyTree(revDir(data, id), revDir(work, newID)); err != nil {
 		return src, err
 	}
-	if _, err := commitLocked(data, newID, "A copy of "+src.Name); err != nil {
+	// The revision objects are shared history. The identity is never copied.
+	if err := os.Remove(installationFile(work, newID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return src, err
 	}
-	return readApp(appDir(data, newID))
+	dir := appDir(work, newID)
+	if err := copyTree(appDir(data, id), dir); err != nil {
+		return src, err
+	}
+	if err := rewriteManifest(dir, newID, name); err != nil {
+		return src, err
+	}
+	app, err := readApp(dir)
+	if err != nil {
+		return src, err
+	}
+	if err := s.validateAppGraph(app); err != nil {
+		return src, err
+	}
+	if _, err := commitLocked(work, newID, "A copy of "+src.Name); err != nil {
+		return src, err
+	}
+	err = publishApp(data, app, s, []string{dir, "", "", revDir(work, newID)}, func() error {
+		return recordLocalApp(data, newID, id)
+	}, nil)
+	return app, err
+}
+
+func recordLocalApp(data, id, copyOf string) error {
+	if next := metaOf(data, id).Installation; next != "" {
+		if err := writeAtomic(installationFile(data, id), []byte(next)); err != nil {
+			return err
+		}
+	}
+	return setMeta(data, id, func(m *appMeta) { m.Kind, m.CopyOf = "folder", copyOf })
 }
 
 // newApp is a new app named name: its app.json and an empty page, the first revision.
 func newApp(data, name string) (AppInfo, error) {
 	revMu.Lock()
 	defer revMu.Unlock()
+	id, err := freeID(data, slug(name))
+	if err != nil {
+		return AppInfo{}, err
+	}
+	work, err := os.MkdirTemp(data, ".new-")
+	if err != nil {
+		return AppInfo{}, err
+	}
+	defer func() { _ = os.RemoveAll(work) }()
+	app, err := prepareApp(work, id, name)
+	if err != nil {
+		return app, err
+	}
+	err = replaceAll(data, id, []string{appDir(work, id)}, func() error {
+		if _, err := commitLocked(data, id, "Made "+app.Name); err != nil {
+			return err
+		}
+		return recordLocalApp(data, id, "")
+	})
+	return app, err
+}
+
+func prepareApp(data, id, name string) (AppInfo, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 60 {
 		return AppInfo{}, errors.New("an app's name is 1 to 60 characters")
 	}
-	id := freeID(data, slug(name))
 	dir := appDir(data, id)
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // an app's folders hold its page, served as web files
 		return AppInfo{}, err
@@ -387,9 +465,6 @@ func newApp(data, name string) (AppInfo, error) {
 		return AppInfo{}, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(page), 0o644); err != nil { //nolint:gosec // an app's files are its page, served as web files
-		return AppInfo{}, err
-	}
-	if _, err := commitLocked(data, id, "Made "+name); err != nil {
 		return AppInfo{}, err
 	}
 	return readApp(dir)
@@ -440,21 +515,34 @@ func slug(name string) string {
 	return s
 }
 
-// freeID is base, or base-2, base-3 … : the first no app has, nor its revisions.
-func freeID(data, base string) string {
+// Generated apps must never inherit an orphan's data, settings or history.
+// A tombstone contains only the next origin, set after a completed reset.
+func freeID(data, base string) (string, error) {
+	all, err := readMetaChecked(data)
+	if err != nil {
+		return "", err
+	}
 	if len(base) > 56 {
 		base = strings.Trim(base[:56], "-")
 	}
+next:
 	for i := 1; ; i++ {
 		id := base
 		if i > 1 {
 			id = fmt.Sprintf("%s-%d", base, i)
 		}
-		_, errA := os.Stat(appDir(data, id))
-		_, errR := os.Stat(revDir(data, id))
-		if errors.Is(errA, fs.ErrNotExist) && errors.Is(errR, fs.ErrNotExist) && id != "shell" {
-			return id
+		m := all[id]
+		if id == "shell" || m != (appMeta{Installation: m.Installation}) {
+			continue
 		}
+		for _, file := range append(transactionPaths(data, id), sealFile(data, id), journal(data, id)) {
+			if _, err := os.Lstat(file); err == nil {
+				continue next
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+		}
+		return id, nil
 	}
 }
 
@@ -471,23 +559,8 @@ func rewriteManifest(dir, id, name string) error {
 	}
 	// Copies coexist with the source, including when restoring a revision
 	// inherited from it. Move all tool definitions and internal references together.
-	if m["id"] != id {
-		spec, _ := m["graph"].(map[string]any)
-		if nodes, ok := spec["nodes"].(map[string]any); ok {
-			copied := make(map[string]any, len(nodes))
-			for key, value := range nodes {
-				node, _ := value.(map[string]any)
-				behind, _ := node["behind"].(map[string]any)
-				opens, _ := behind["opens"].([]any)
-				for i, ref := range opens {
-					if s, ok := ref.(string); ok {
-						opens[i] = id + "_" + s
-					}
-				}
-				copied[id+"_"+key] = value
-			}
-			spec["nodes"] = copied
-		}
+	if m["id"] != id && m["graph"] != nil {
+		m["localTools"] = true
 	}
 	m["id"], m["name"] = id, name
 	out, err := json.MarshalIndent(m, "", "  ")
@@ -553,6 +626,8 @@ func writeFile(to string, r io.Reader) error {
 // appMeta is what the shell keeps of an app beside its folder: the person's
 // lock, the app it is a copy of, and the folder it is also kept in (storage.go).
 type appMeta struct {
+	Installation  string `json:"installation,omitempty"` // changes only across unrelated installs
+	Kind          string `json:"kind,omitempty"`         // folder, file, catalogue or shipped
 	LockedVersion string `json:"lockedVersion,omitempty"`
 	Locked        bool   `json:"locked,omitempty"`
 	Maker         bool   `json:"maker,omitempty"` // locked by its maker (seal.go)
@@ -585,27 +660,33 @@ func readMeta(data string) map[string]appMeta {
 	return m
 }
 
+func installationFile(data, id string) string {
+	return filepath.Join(revDir(data, id), "webapps-installation")
+}
+
 func metaOf(data, id string) appMeta {
 	metaMu.Lock()
 	defer metaMu.Unlock()
 	all, err := readMetaChecked(data)
-	if err != nil {
-		return appMeta{Locked: true, Maker: true}
-	}
 	m, ok := all[id]
-	if m.Maker && !m.Locked {
-		return appMeta{Locked: true, Maker: true}
+	if err != nil || m.Maker && !m.Locked {
+		return appMeta{Locked: true, Maker: true, Installation: "unavailable"}
+	}
+	marker, e := os.ReadFile(installationFile(data, id))
+	needsMarker := m.Installation != "" && m.Kind != ""
+	if missing := errors.Is(e, fs.ErrNotExist); (missing && needsMarker) || (!missing && (e != nil || m.Installation == "" || string(marker) != m.Installation)) {
+		return appMeta{Locked: true, Maker: true, Installation: "unavailable"}
 	}
 	if !ok {
 		if _, e := os.Stat(sealFile(data, id)); !errors.Is(e, fs.ErrNotExist) {
-			return appMeta{Locked: true, Maker: true}
+			return appMeta{Locked: true, Maker: true, Installation: m.Installation}
 		}
 	}
 	if !m.Locked && !m.Maker {
 		// Losing both records cannot turn a maker-locked manifest into a
 		// locally editable app. It needs a verified source again.
 		if app, err := readApp(appDir(data, id)); err == nil && app.Editable != nil && !*app.Editable {
-			return appMeta{Locked: true, Maker: true}
+			return appMeta{Locked: true, Maker: true, Installation: m.Installation}
 		}
 	}
 	return m

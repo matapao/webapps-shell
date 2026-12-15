@@ -68,6 +68,17 @@ desktop_quote() {
 	printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/`/\\\\`/g; s/\$/\\\\$/g; s/%/%%/g')"
 }
 
+# The managed command must appear once in the main section, never just in a desktop action.
+own_desktop() {
+	[ -f "$DESKTOP" ] && [ ! -L "$DESKTOP" ] || return 1
+	EXPECTED="Exec=$(desktop_quote "$DIR/webapps-shell") $OPEN %u" awk '
+		{ sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+		/^\[/ { main = ($0 == "[Desktop Entry]"); sections += main }
+		main && /^Exec[[:space:]]*=/ { commands++; if ($0 == ENVIRON["EXPECTED"]) matches++ }
+		END { exit !(sections == 1 && commands == 1 && matches == 1) }
+	' "$DESKTOP"
+}
+
 fail() { echo "$*" >&2; exit 1; }
 
 # Installer-owned destinations only. Never follow a launcher to choose the root.
@@ -77,20 +88,25 @@ check_root() {
 '*) fail "Pick a folder without line breaks." ;; esac
 	[ ! -L "$DIR" ] || fail "The installation folder is a link."
 	if [ -d "$DIR" ]; then
+		[ ! -L "$DIR/.webapps-install" ] || fail "The installation receipt is a link."
 		DIR="$(cd "$DIR" && pwd -P)"
 		if [ -n "$(find "$DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
 			[ -f "$DIR/.webapps-install" ] && [ "$(cat "$DIR/.webapps-install")" = "$DIR" ] ||
 				fail "Choose an empty folder or an existing WebApps installation."
 		fi
 	fi
-	for f in "$DIR/webapps-shell" "$DIR/icon.png" "$DIR/uninstall.sh" "$DIR/.webapps-install" "$DIR/carried-files" "$DIR/apps" "$DESKTOP" "$MIME"; do
+	for f in "$DIR/.webapps-update" "$DIR/webapps-shell" "$DIR/icon.png" "$DIR/uninstall.sh" "$DIR/.webapps-install" "$DIR/carried-files" "$DIR/apps" "$DESKTOP" "$MIME"; do
 		[ ! -L "$f" ] || fail "Refusing to follow $f."
 	done
 }
 
-# Only the files in this installation's receipt are removable. Leave other files and nonempty folders alone.
-remove_carried() {
-	[ -d "$DIR/apps" ] || return 0
+# Check both trees before an upgrade. Uninstall may leave unrelated files behind.
+check_carried() (
+	DIR=$1
+	if [ ! -d "$DIR/apps" ]; then
+		[ ! -e "$DIR/apps" ] && [ ! -e "$DIR/carried-files" ] || fail "Incomplete carried app."
+		return 0
+	fi
 	if [ ! -f "$DIR/carried-files" ]; then
 		# A plain WebApps installation owns nothing in a later apps folder.
 		[ "$MODE" = do_uninstall ] && return 0
@@ -100,9 +116,10 @@ remove_carried() {
 	(
 		cd "$DIR/apps"
 		if [ "$MODE" = do_install ]; then
-			# Check for extra or missing files before removing anything on update.
-			[ "$(find . ! -type d -print | wc -l)" -eq "$(wc -l <"$DIR/carried-files")" ] ||
-				fail "Move unrecognized files out of $DIR/apps before updating."
+			# Staging creates a directory only to hold a file, so no empty leaf is ours.
+			unexpected="$(find . \( -type d -empty -o ! -type d ! -type f \) -print -quit)"
+			[ -z "$unexpected" ] && [ "$(find . -type f -print | wc -l)" -eq "$(sort -u "$DIR/carried-files" | wc -l)" ] ||
+				fail "Move unrecognized files or folders out of $DIR/apps before updating."
 		fi
 		while IFS= read -r entry; do
 			file=${entry#*  }
@@ -113,6 +130,14 @@ remove_carried() {
 			fi
 			[ "$(sha256sum -- "$file")" = "$entry" ] || fail "A carried file changed. Move it before continuing."
 		done <"$DIR/carried-files"
+	)
+)
+
+remove_carried() {
+	check_carried "$DIR"
+	[ -f "$DIR/carried-files" ] || return 0
+	(
+		cd "$DIR/apps"
 		while IFS= read -r entry; do
 			file=${entry#*  }
 			rm -f -- "./$file"
@@ -126,13 +151,54 @@ remove_carried() {
 	rm -f "$DIR/carried-files"
 }
 
+# A failed or interrupted update has either saved some old entries, or saved
+# them all and begun publishing. Undo publication before restoring the originals.
+# Restore the executable last, so it never starts against a half-installed tree.
+recover_update() {
+	[ -e "$tx" ] || return 0
+	[ ! -L "$tx" ] && [ ! -L "$tx/old" ] && [ ! -L "$tx/new" ] &&
+		[ -f "$tx/path" ] && [ ! -L "$tx/path" ] && [ "$(cat "$tx/path")" = "$DIR" ] ||
+		fail "Unrecognized upgrade folder at $tx."
+	if [ -f "$tx/publishing" ]; then
+		for item in webapps-shell icon.png uninstall.sh apps carried-files; do
+			if [ -e "$DIR/$item" ]; then
+				[ ! -e "$tx/new/$item" ] || fail "Move the unexpected $DIR/$item before recovering."
+				mv -T "$DIR/$item" "$tx/new/$item"
+			fi
+		done
+		rm "$tx/publishing"
+	fi
+	for item in apps carried-files icon.png uninstall.sh webapps-shell; do
+		if [ -e "$tx/old/$item" ]; then
+			[ ! -e "$DIR/$item" ] && [ ! -L "$tx/old/$item" ] || fail "Cannot restore $DIR/$item."
+			mv -T "$tx/old/$item" "$DIR/$item"
+		fi
+	done
+	finish_update
+}
+
+finish_update() {
+	# A single rename commits the transaction, even if cleanup is interrupted.
+	retired="$(mktemp -d "$DIR/.retired.XXXXXX")"
+	mv -T "$tx" "$retired"
+	rm -rf "$retired"
+}
+
+lock_install() {
+	exec 9<"$DIR"
+	flock -n 9 || fail "Another installation is in progress."
+	tx="$DIR/.webapps-update"
+	recover_update
+}
+
 stop_installed() {
+	[ -f "$1" ] || return 0
 	for exe in /proc/[0-9]*/exe; do
-		[ "$exe" -ef "$DIR/webapps-shell" ] || continue
+		[ "$exe" -ef "$1" ] || continue
 		pid=${exe%/exe}
 		kill -TERM "${pid##*/}" 2>/dev/null || true
 		tries=0
-		while [ "$exe" -ef "$DIR/webapps-shell" ]; do
+		while [ "$exe" -ef "$1" ]; do
 			[ "$tries" -lt 50 ] || fail "Quit this copy of $NAME and try again."
 			sleep 0.1
 			tries=$((tries + 1))
@@ -156,9 +222,10 @@ do_uninstall() {
 	echo "  $DESKTOP"
 	echo "It stops $NAME first if it is running. Your data in $DATA, with its apps, is kept."
 	confirm "Remove $NAME?" || { echo "Nothing removed."; exit 1; }
-	stop_installed
+	lock_install
+	stop_installed "$DIR/webapps-shell"
 	remove_carried
-	if [ -f "$DESKTOP" ] && grep -Fxq "Exec=$(desktop_quote "$DIR/webapps-shell") $OPEN %u" "$DESKTOP"; then rm -f "$DESKTOP"; fi
+	if own_desktop; then rm -f "$DESKTOP"; fi
 	if [ -f "$MIME" ] && grep -Fq 'type="application/x-webapp"' "$MIME"; then rm -f "$MIME"; fi
 	if command -v update-mime-database >/dev/null; then update-mime-database "$MIME_DIR" >/dev/null 2>&1 || true; fi
 	if [ -L "$LINK" ] && [ "$(readlink "$LINK")" = "$DIR/webapps-shell" ]; then rm -f "$LINK"; fi
@@ -191,7 +258,7 @@ do_install() {
 	if [ -e "$LINK" ] || [ -L "$LINK" ]; then
 		[ -L "$LINK" ] && [ "$(readlink "$LINK")" = "$DIR/webapps-shell" ] || fail "Another program already uses $LINK."
 	fi
-	if { [ -e "$DESKTOP" ] && ! grep -Fxq "Exec=$(desktop_quote "$DIR/webapps-shell") $OPEN %u" "$DESKTOP"; } ||
+	if { [ -e "$DESKTOP" ] && ! own_desktop; } ||
 		{ [ -e "$MIME" ] && ! grep -Fq 'type="application/x-webapp"' "$MIME"; }; then
 		fail "A menu entry for WebApps already exists. Update that installation instead."
 	fi
@@ -203,32 +270,35 @@ do_install() {
 	echo "  $MIME"
 	echo "                        .webapp files, which open with it, as webapps: links do"
 
+	if [ -f "$DIR/webapps-shell" ]; then echo "The installed copy of WebApps will stop before the update."; fi
 	step "3. Confirm"
 	confirm "Install $NAME?" || { echo "Nothing installed."; exit 1; }
 
 	step "4. Installing"
-	tmp="$(mktemp -d)"
-	trap 'rm -rf "$tmp"' EXIT
-	line="$(awk '/^__PAYLOAD__$/ { print NR + 1; exit }' "$0")"
-	tail -n +"$line" "$0" | tar -xzf - -C "$tmp"
-	mkdir -p "$DIR" "$APPS_DIR"
+	mkdir -p "$DIR" "$APPS_DIR" "$BIN_DIR" "$MIME_DIR/packages"
 	DIR="$(cd "$DIR" && pwd -P)"
-	remove_carried
-	[ ! -e "$DIR/apps" ] || fail "Move the remaining files in $DIR/apps before updating."
-	printf '%s\n' "$DIR" >"$DIR/.webapps-install"
-	new="$(mktemp "$DIR/.webapps.XXXXXX")"
-	cp "$tmp/webapps-shell" "$new"
-	chmod 755 "$new"
-	mv -f "$new" "$DIR/webapps-shell"
-	cp "$tmp/icon.png" "$DIR/icon.png"
-	if [ -d "$tmp/apps" ]; then cp -R "$tmp/apps" "$tmp/carried-files" "$DIR/"; fi
-	sed '/^__PAYLOAD__$/q' "$0" >"$DIR/uninstall.sh"
-	chmod 755 "$DIR/uninstall.sh"
-	echo "  program  $DIR/webapps-shell"
-	mkdir -p "$BIN_DIR"
-	ln -sfn "$DIR/webapps-shell" "$LINK"
-	echo "  link     $LINK"
-	cat >"$DESKTOP" <<EOF_DESKTOP
+	lock_install
+	check_carried "$DIR"
+	for file in webapps-shell icon.png uninstall.sh; do
+		[ ! -e "$DIR/$file" ] || [ -f "$DIR/$file" ] || fail "Unexpected $DIR/$file."
+	done
+	if [ ! -e "$DIR/.webapps-install" ]; then printf '%s\n' "$DIR" >"$DIR/.webapps-install"; fi
+	tmp="$(mktemp -d "$DIR/.staging.XXXXXX")"
+	menu="" mime=""
+	trap 'recover_update; rm -rf "$tmp"; rm -f "$menu" "$mime"' EXIT
+	trap 'exit 1' HUP INT TERM
+	mkdir "$tmp/old" "$tmp/new"
+	printf '%s\n' "$DIR" >"$tmp/path"
+	line="$(awk '/^__PAYLOAD__$/ { print NR + 1; exit }' "$0")"
+	tail -n +"$line" "$0" | tar -xzf - -C "$tmp/new"
+	check_carried "$tmp/new"
+	[ -f "$tmp/new/icon.png" ] || fail "Missing icon."
+	sed '/^__PAYLOAD__$/q' "$0" >"$tmp/new/uninstall.sh"
+	chmod 755 "$tmp/new/webapps-shell" "$tmp/new/uninstall.sh"
+
+	menu="$(mktemp "$APPS_DIR/.webapps.XXXXXX")"
+	mime="$(mktemp "$MIME_DIR/packages/.webapps.XXXXXX")"
+	cat >"$menu" <<EOF_DESKTOP
 [Desktop Entry]
 Type=Application
 Version=1.0
@@ -240,10 +310,7 @@ Terminal=false
 Categories=Utility;
 MimeType=application/x-webapp;x-scheme-handler/webapps;
 EOF_DESKTOP
-	echo "  menu     $DESKTOP"
-	# A .webapp file (an app's package) and a webapps: link (an app to install, on a site) open with WebApps.
-	mkdir -p "$MIME_DIR/packages"
-	cat >"$MIME" <<'EOF_MIME'
+	cat >"$mime" <<'EOF_MIME'
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-webapp">
@@ -252,6 +319,28 @@ EOF_DESKTOP
   </mime-type>
 </mime-info>
 EOF_MIME
+	chmod 644 "$menu" "$mime"
+	mv -T "$tmp" "$tx"
+	if [ -f "$DIR/webapps-shell" ]; then
+		mv -T "$DIR/webapps-shell" "$tx/old/webapps-shell"
+		stop_installed "$tx/old/webapps-shell"
+	fi
+	for item in icon.png uninstall.sh apps carried-files; do
+		if [ -e "$DIR/$item" ]; then mv -T "$DIR/$item" "$tx/old/$item"; fi
+	done
+	touch "$tx/publishing"
+	for item in icon.png uninstall.sh apps carried-files; do
+		if [ -e "$tx/new/$item" ]; then mv -T "$tx/new/$item" "$DIR/$item"; fi
+	done
+	mv -T "$menu" "$DESKTOP"
+	mv -T "$mime" "$MIME"
+	ln -sfn "$DIR/webapps-shell" "$LINK"
+	mv -T "$tx/new/webapps-shell" "$DIR/webapps-shell"
+	finish_update
+	trap - EXIT HUP INT TERM
+	echo "  program  $DIR/webapps-shell"
+	echo "  link     $LINK"
+	echo "  menu     $DESKTOP"
 	if command -v update-mime-database >/dev/null; then update-mime-database "$MIME_DIR" >/dev/null 2>&1 || true; fi
 	if command -v xdg-mime >/dev/null; then
 		xdg-mime default webapps-shell.desktop application/x-webapp x-scheme-handler/webapps 2>/dev/null || true
@@ -269,6 +358,6 @@ EOF_MIME
 	echo "To uninstall: sh \"$DIR/uninstall.sh\" --uninstall"
 }
 
-"$MODE"
+if [ "$MODE" = do_install ]; then do_install; else do_uninstall; fi
 exit 0
 __PAYLOAD__

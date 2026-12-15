@@ -246,7 +246,7 @@ func TestHeldResultsBelongToTransportPrincipal(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = s.Close() })
-		return &client{s: s}
+		return &client{s: s, boxes: e.app.boxes}
 	}
 	first, other := connect("one"), connect("two")
 	text, _ := first.call(t, "orders_get", map[string]any{"id": "L3"})

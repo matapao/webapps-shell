@@ -14,7 +14,7 @@ import { setupChat } from "./chat.js";
 import { setupBoxes } from "./cards.js";
 import { LAYOUTS, MAX_PANES, hashOf, makeKey, makeOf, sizesFor, viewOf } from "./layout.js";
 import { setupStage } from "./stage.js";
-import { makeMaker } from "./maker.js";
+import { makeMaker, makerKey } from "./maker.js";
 import { setupTour } from "./tour.js";
 import { assistantFunctions } from "./assistant.js";
 import { openStorage } from "./storage.js";
@@ -51,7 +51,7 @@ let publicMode = false;
  */
 let seat = null;
 /** Whether this page may make and change apps, with the person's own agent. */
-// Making and changing apps with the agent: this computer's alone. A device never starts a turn.
+// The device home has no maker agent. Individual apps can run their own tasks there.
 const canEdit = () => !publicMode && seat === null;
 function showNoToken() {
     stopped = true;
@@ -298,22 +298,30 @@ function showStatus() {
     setAppsPending(waiting);
 }
 let statusTimer = 0;
-/** While the home shows, how each app is now: every few seconds. */
+/** Refresh status on the home and retire replaced frames even in an open editor. */
 async function pollStatus() {
     clearTimeout(statusTimer);
     if (stopped || publicMode || document.visibilityState !== "visible")
         return;
-    if (view.kind === "home" && appsLoaded) {
+    if (view.kind !== "settings" && appsLoaded) {
         try {
+            const before = apps;
             const now = listIn(await api("/shell/apps"), "apps");
-            for (const app of apps) {
-                const st = now.find((a) => a.id === app.id)?.status;
-                if (st)
-                    app.status = st;
-                else
-                    delete app.status;
+            if (before === apps) {
+                if (now.length !== apps.length || apps.some((a) => !now.some((b) => sameInstallation(a, b)))) {
+                    await loadApps();
+                }
+                else if (view.kind === "home") {
+                    for (const app of apps) {
+                        const st = now.find((a) => a.id === app.id)?.status;
+                        if (st)
+                            app.status = st;
+                        else
+                            delete app.status;
+                    }
+                    showStatus();
+                }
             }
-            showStatus();
         }
         catch {
             // The next one tries again.
@@ -475,16 +483,19 @@ function renderApps() {
             if (v.kind !== "panes" || !v.panes.every((k) => apps.some((a) => a.id === k)))
                 continue;
             const link = h("a", { class: "app-tile view-tile", href: "#" + s.view, title: s.name }, savedArt(v.panes), h("span", { class: "app-name", text: s.name }), mode === "edit" ? h("span", { class: "edit-mark remove-mark" }, icon(icons.cross), w("viewRemove")) : null);
-            if (mode === "edit") {
-                link.addEventListener("click", (e) => {
-                    e.preventDefault();
-                    void removeView(s.id).catch((err) => {
-                        $("apps-error").textContent = errorMessage(err);
-                        $("apps-error").hidden = false;
-                    });
+            const remove = (e) => {
+                e.preventDefault();
+                void removeView(s.id).catch((err) => {
+                    $("apps-error").textContent = errorMessage(err);
+                    $("apps-error").hidden = false;
                 });
-            }
-            grid.append(h("li", {}, link));
+            };
+            if (mode === "edit")
+                link.addEventListener("click", remove);
+            // A device without Edit still owns the layouts it saved.
+            const button = seat && !seat.edit ? h("button", { class: "button", type: "button",
+                "aria-label": w("viewRemove") + " " + s.name, text: w("viewRemove"), onclick: remove }) : null;
+            grid.append(h("li", {}, link, button));
         }
     }
     // The last tile makes a new app, with the person's own agent: in Edit, or on a home with no app yet. Never on a public
@@ -556,6 +567,7 @@ const makers = new Map();
 function makerFor(id) {
     let m = makers.get(id);
     if (!m) {
+        const installation = apps.find((a) => a.id === id)?.installation ?? "";
         m = makeMaker(id, {
             agent: canEdit(),
             app: () => apps.find((a) => a.id === id),
@@ -567,7 +579,7 @@ function makerFor(id) {
             ...(seat
                 ? {}
                 : {
-                    storage: () => openStorage(id, apps.find((a) => a.id === id)?.name ?? id, () => {
+                    storage: () => openStorage(id, apps.find((a) => a.id === id)?.name ?? id, installation, () => {
                         stage?.reload(id);
                         makers.get(id)?.changed();
                     }),
@@ -578,13 +590,30 @@ function makerFor(id) {
     }
     return m.el;
 }
+function sameInstallation(a, b) {
+    return a.id === b.id && a.installation === b.installation;
+}
+let loading = 0;
 async function loadApps() {
+    const request = ++loading;
     try {
         const [got, views] = await Promise.all([
             api(publicMode ? "/shell/public" : "/shell/apps"),
             publicMode ? null : api("/shell/views").catch(() => null),
         ]);
-        apps = listIn(got, "apps");
+        if (request !== loading)
+            return;
+        const next = listIn(got, "apps");
+        for (const old of apps) {
+            if (next.some((a) => sameInstallation(a, old)))
+                continue;
+            stage?.forget(old.id);
+            makers.get(old.id)?.dispose();
+            makers.delete(old.id);
+            picked = picked.filter((id) => id !== old.id);
+            sessionStorage.removeItem(makerKey(old.id, old.installation));
+        }
+        apps = next;
         if (views)
             saved = listIn(views, "views");
         appsLoaded = true;
@@ -592,7 +621,7 @@ async function loadApps() {
         $("apps-error").hidden = true;
     }
     catch (err) {
-        if (errorStatus(err) === 401)
+        if (request !== loading || errorStatus(err) === 401)
             return;
         $("apps-error").textContent = w("appsError") + errorMessage(err);
         $("apps-error").hidden = false;
@@ -763,7 +792,7 @@ async function start() {
                     throw new Error(error.textContent || "It couldn't be renamed.");
                 return shellName;
             },
-            addDevice: showDeviceCode,
+            addDevice: (scope) => showDeviceCode(scope, apps),
         };
     const chat = canEdit()
         ? setupChat({
@@ -787,7 +816,7 @@ async function start() {
     window.addEventListener("hashchange", route);
     window.addEventListener("popstate", route);
     window.addEventListener("focus", () => {
-        if (view.kind === "home")
+        if (view.kind !== "settings")
             void loadApps();
     });
     const adding = seat ? null : takeAddStart();

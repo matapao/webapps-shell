@@ -287,9 +287,11 @@ func TestInstallFrom(t *testing.T) {
 func TestPublicOffersNoInstall(t *testing.T) {
 	r := newRemote(t)
 	for _, n := range []string{homeName, pubName} {
-		for _, p := range []string{wellKnown, "/.well-known/webapps/other.webapp"} {
-			if st, _, _ := r.fetch("GET", n, p); st != 404 {
-				t.Fatalf("%s%s: %d", n, p, st)
+		for _, method := range []string{"GET", "HEAD"} {
+			for _, p := range []string{wellKnown, "/.well-known/webapps/other.webapp", "/.well-known/webapps/demo.webapp", "/shell/apps/other/package", "/shell/apps/demo/package"} {
+				if st, _, _ := r.fetch(method, n, p); st != 404 {
+					t.Fatalf("%s %s%s: %d", method, n, p, st)
+				}
 			}
 		}
 	}

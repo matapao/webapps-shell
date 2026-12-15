@@ -75,13 +75,18 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 	}
 	tok, err := jwt.ParseDecoratedJWT([]byte(ec.Creds))
 	if err != nil {
-		return fmt.Errorf("enrollment credentials: %w", err)
+		return errors.New("invalid enrollment credentials")
 	}
-	kp, err := jwt.ParseDecoratedNKey([]byte(ec.Creds))
+	kp, err := jwt.ParseDecoratedUserNKey([]byte(ec.Creds))
 	if err != nil {
-		return fmt.Errorf("enrollment credentials: %w", err)
+		return errors.New("invalid enrollment key")
 	}
-	pubSeed, _ := kp.Seed()
+	defer kp.Wipe()
+	pubSeed, err := kp.Seed()
+	if err != nil {
+		return errors.New("missing enrollment key")
+	}
+	defer clear(pubSeed)
 	opts := []nats.Option{nats.UserJWTAndSeed(tok, string(pubSeed)), nats.Name("webapps-shell"), nats.Timeout(15 * time.Second)}
 	if ec.CA != "" {
 		o, err := hubTLS([]byte(ec.CA))
@@ -99,8 +104,16 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 	if err != nil {
 		return err
 	}
-	pub, _ := user.PublicKey()
-	seed, _ := user.Seed()
+	defer user.Wipe()
+	pub, err := user.PublicKey()
+	if err != nil {
+		return errors.New("cannot create enrollment key")
+	}
+	seed, err := user.Seed()
+	if err != nil {
+		return errors.New("cannot create enrollment seed")
+	}
+	defer clear(seed)
 	ask, _ := json.Marshal(map[string]string{"key": pub})
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -113,12 +126,13 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 		Error string `json:"error"`
 	}
 	if err := json.Unmarshal(msg.Data, &got); err != nil || got.Error != "" || got.JWT == "" {
-		return fmt.Errorf("the hub's enrollment refused: %s", cmpOr(got.Error, "no answer it understood"))
+		return errors.New("the hub refused enrollment")
 	}
 	creds, err := jwt.FormatUserConfig(got.JWT, seed)
 	if err != nil {
-		return err
+		return errors.New("the hub returned invalid credentials")
 	}
+	defer clear(creds)
 	var ca []byte
 	if ec.CA != "" {
 		ca = []byte(ec.CA)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -236,6 +237,19 @@ func standIn(t *testing.T) string {
 		t.Skip("the stand-in is a shell script")
 	}
 	bin, out := t.TempDir(), t.TempDir()
+	// Block on an explicit response. Keeping the pipe open makes a failed
+	// or stopped stand-in unable to strand the test while opening its writer.
+	name := filepath.Join(out, "go")
+	cmd := exec.CommandContext(t.Context(), "mkfifo", "go")
+	cmd.Dir = out
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := os.OpenFile(name, os.O_RDWR, 0) //nolint:gosec // private named pipe created above
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pipe.Close() })
 	script := `#!/bin/sh
 out="` + out + `"
 printf '%s\n' "$@" > "$out/args"
@@ -252,8 +266,8 @@ pwd > "$out/cwd"
 echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Working on it"}]}}'
 : > "$out/ready"
-while [ ! -f "$out/go" ]; do sleep 0.05; done
-printf '{"type":"result","subtype":"success","result":"%s"}\n' "$(cat "$out/go")"
+IFS= read -r answer < "$out/go"
+printf '{"type":"result","subtype":"success","result":"%s"}\n' "$answer"
 `
 	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil { //nolint:gosec // the stand-in harness must be executable
 		t.Fatal(err)
@@ -269,7 +283,7 @@ func waitFile(t *testing.T, p string) string {
 		if b, err := os.ReadFile(p); err == nil { //nolint:gosec // a file the test's stand-in writes in its own temporary folder
 			return string(b)
 		}
-		time.Sleep(20 * time.Millisecond)
+		runtime.Gosched()
 	}
 	t.Fatalf("%s never came", p)
 	return ""
@@ -387,7 +401,7 @@ func TestShellTurn(t *testing.T) {
 	}
 	defer func() { _ = c.Close() }()
 	tools, err := c.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 2 {
+	if err != nil || len(tools.Tools) != 3 || !slices.ContainsFunc(tools.Tools, func(t *mcp.Tool) bool { return t.Name == "graph_result" }) {
 		t.Fatalf("tools: %v %v", err, tools)
 	}
 
@@ -424,7 +438,7 @@ func TestShellTurn(t *testing.T) {
 				item = it
 			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		runtime.Gosched()
 	}
 	if item.App != "demo" || item.Folder != "goal-1" || item.Turn != turnID {
 		t.Fatalf("held item's origin: %+v", item)
@@ -440,7 +454,7 @@ func TestShellTurn(t *testing.T) {
 		t.Fatalf("tool event: %v", tool.data)
 	}
 
-	if err := os.WriteFile(filepath.Join(out, "go"), []byte("All done"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(out, "go"), []byte("All done\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	done := next(t, ch, "done")
@@ -683,7 +697,7 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 		t.Fatalf("permission: %q", textOf(r))
 	}
 
-	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Made it"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Made it\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if done := next(t, ch, "done"); done.data["ok"] != true {

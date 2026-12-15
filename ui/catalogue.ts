@@ -4,7 +4,7 @@
 // installed only when the person says so. And an app shared: its package, as a file to send.
 
 import { w } from "./words.js";
-import { api, errorMessage, isRecord, listIn, objectOf, text, token } from "./api.js";
+import { api, errorMessage, errorStatus, isRecord, listIn, objectOf, text, token } from "./api.js";
 import { h, clear } from "./dom.js";
 
 interface Listing {
@@ -17,6 +17,7 @@ interface Listing {
   installed?: boolean;
   have?: string;
   here?: boolean;
+  update?: boolean;
 }
 
 interface Catalogue {
@@ -31,7 +32,7 @@ interface Offer {
   icon?: string;
   site?: string;
   reaches: string[];
-  installed?: { name: string; version?: string; locked?: boolean; same?: boolean };
+  installed?: { name: string; version?: string; locked?: boolean; same?: boolean; update?: boolean };
 }
 
 interface Update {
@@ -57,7 +58,11 @@ export interface AddStart {
   file?: File;
 }
 
-let dialog: HTMLDialogElement | null = null;
+let dismiss: (() => void) | undefined;
+
+function release(of: Offer): void {
+  void api("/shell/offers/" + encodeURIComponent(of.id), { method: "DELETE" }).catch(() => undefined);
+}
 
 /** A letter on a colour, for an app whose icon is elsewhere: the catalogue's icons aren't fetched from its site. */
 function letterArt(name: string): HTMLElement {
@@ -74,24 +79,35 @@ async function postFile(path: string, file: Blob): Promise<unknown> {
 
 /** Opens Add an app. */
 export function openAdd(o: AddOptions, start: AddStart = {}): void {
-  dialog?.remove();
+  dismiss?.();
   const d = h("dialog", { class: "make-dialog storage-dialog add-dialog", "aria-labelledby": "add-title" });
-  dialog = d;
   const body = h("div", { class: "storage-body" });
   const error = h("p", { class: "error-line", role: "alert", hidden: true });
   const close = h("button", { type: "button", class: "button", text: w("close"), onclick: () => d.close() });
   d.append(h("div", { class: "storage-frame" }, h("h2", { id: "add-title", text: w("addTitle") }), error, body, h("div", { class: "dialog-actions" }, close)));
   let shown: Offer | null = null;
-  d.addEventListener("close", () => {
-    if (shown) void api("/shell/offers/" + encodeURIComponent(shown.id), { method: "DELETE" }).catch(() => undefined);
+  let sequence = 0;
+  let installing = false;
+  const discard = (): void => {
+    sequence++;
+    if (shown) release(shown);
+    shown = null;
+  };
+  const finish = (): void => {
+    if (dismiss !== finish) return;
+    dismiss = undefined;
+    discard();
+    if (d.open) d.close();
     d.remove();
-  });
+  };
+  dismiss = finish;
+  d.addEventListener("close", finish);
   // A file dropped on it is offered as one picked.
   d.addEventListener("dragover", (e) => e.preventDefault());
   d.addEventListener("drop", (e) => {
     e.preventDefault();
     const f = e.dataTransfer?.files[0];
-    if (f) void offerFrom(() => postFile("/shell/offers", f));
+    if (f && !installing) void offerFrom(() => postFile("/shell/offers", f));
   });
   document.body.append(d);
   d.showModal();
@@ -102,18 +118,27 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
   };
 
   /** Asks the shell for an offer, and shows it, or the catalogue it led to. */
-  async function offerFrom(ask: () => Promise<unknown>): Promise<void> {
-    say("");
+  async function offerFrom(ask: () => Promise<unknown>, repeatable = true, message = ""): Promise<void> {
+    if (!d.open) return;
+    discard();
+    const request = sequence;
+    say(message);
+    close.hidden = false;
     clear(body);
     body.append(h("p", { class: "note", text: w("addLooking") }));
     try {
       const got = await ask();
       const c = isRecord(got) ? objectOf<Catalogue>(got.catalogue) : null;
       const of = isRecord(got) ? objectOf<Offer>(got.offer) : null;
-      if (of) showOffer(of);
+      if (!d.open || request !== sequence) {
+        if (of) release(of);
+        return;
+      }
+      if (of) showOffer(of, repeatable ? ask : null);
       else if (c) void showStart(c);
       else void showStart();
     } catch (err) {
+      if (!d.open || request !== sequence) return;
       void showStart();
       say(w("addError") + errorMessage(err));
     }
@@ -126,7 +151,7 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
   function listOf(c: Catalogue): HTMLElement {
     if (!c.apps.length) return h("p", { class: "muted small", text: w("addNone") });
     return h("ul", { class: "add-list" }, c.apps.map((l) => {
-      const updates = l.here && l.have !== l.version;
+      const updates = l.here && l.update;
       const done = l.here && !updates;
       return h("li", { class: "add-row" },
         l.icon?.startsWith("data:image/") ? h("img", { class: "add-icon", src: l.icon, alt: "", width: 56, height: 56 }) : letterArt(l.name),
@@ -141,7 +166,7 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
 
   /** The start: updates, a catalogue (the shell's own, if it has one, or the one an address led to), an address, and a file. */
   async function showStart(c?: Catalogue): Promise<void> {
-    shown = null;
+    discard();
     close.hidden = false;
     clear(body);
     const updates = h("section", { class: "add-section", hidden: true });
@@ -196,7 +221,7 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
   }
 
   /** An app to install: what it is, where from, what it may reach, and what it replaces. */
-  function showOffer(of: Offer): void {
+  function showOffer(of: Offer, refresh: (() => Promise<unknown>) | null): void {
     shown = of;
     close.hidden = true;
     clear(body);
@@ -212,23 +237,40 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
           h("label", { class: "storage-place" },
             h("input", { type: "radio", name: "add-keep", checked: true, onchange: () => (keep = true) }), h("span", { text: w("addKeepBoth") })))
       : null;
+    const blocked = Boolean(has?.same && has.locked);
     const again = Boolean(has?.same && has.version === a.version);
-    const install = h("button", { type: "button", class: "button primary", text: w(again ? "addReinstall" : has?.same ? "addUpdate" : "addInstall") });
+    const install = h("button", { type: "button", class: "button primary", disabled: blocked,
+      text: w(blocked ? "addLocked" : has?.update ? "addUpdate" : again ? "addReinstall" : "addInstall") });
+    const cancel = h("button", { type: "button", class: "button", text: w("cancel"), onclick: () => {
+      if (!installing && shown === of) void showStart();
+    } });
     install.addEventListener("click", () => {
+      if (!d.open || shown !== of || installing || blocked) return;
       const confirmReplace = Boolean(has && !has.same && !keep);
       if (confirmReplace && !confirm(w("addReplaceConfirm", has?.name ?? a.id))) return;
-      install.disabled = true;
+      // POST consumes the offer even on a conflict. Never resubmit that ID.
+      shown = null;
+      installing = true;
+      cancel.disabled = install.disabled = true;
       void (async () => {
         try {
           const got = await api("/shell/offers/" + encodeURIComponent(of.id), { method: "POST", body: { keep, confirmReplace } });
-          shown = null;
           const id = isRecord(got) ? text(got.id) : "";
           await o.appsChanged();
-          d.close();
+          if (!d.open) return;
+          finish();
           if (id) o.open(id);
         } catch (err) {
-          install.disabled = false;
-          say(w("addError") + errorMessage(err));
+          if (!errorStatus(err)) release(of);
+          if (!d.open) return;
+          if (refresh && [404, 409].includes(errorStatus(err))) {
+            void offerFrom(refresh, true, w("addReviewAgain"));
+          } else {
+            void showStart();
+            say(w("addError") + errorMessage(err) + " " + w("addReviewAgain"));
+          }
+        } finally {
+          installing = false;
         }
       })();
     });
@@ -245,19 +287,16 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
           : h("p", { class: "muted small", text: w("addReachesNone") }),
         h("p", { class: "muted small", text: w("addAsks") })),
       a.editable === false ? h("p", { class: "note", text: w("addFixed") }) : null,
-      has?.same ? h("p", { class: "note", text: w(again ? "addAgain" : "addSame", has.version ? `${has.name} ${has.version}` : has.name) }) : null,
+      has?.same ? h("p", { class: "note",
+        text: w(blocked ? "addLockedNote" : has.update ? "addSame" : again ? "addAgain" : "addOtherVersion",
+          has.version ? `${has.name} ${has.version}` : has.name) }) : null,
       choice,
-      h("div", { class: "dialog-actions" },
-        h("button", { type: "button", class: "button", text: w("cancel"), onclick: () => {
-          void api("/shell/offers/" + encodeURIComponent(of.id), { method: "DELETE" }).catch(() => undefined);
-          void showStart();
-        } }),
-        install),
+      h("div", { class: "dialog-actions" }, cancel, install),
     ));
-    install.focus();
+    (blocked ? cancel : install).focus();
   }
 
-  if (start.offer) void offerFrom(() => api("/shell/offers/" + encodeURIComponent(start.offer ?? "")));
+  if (start.offer) void offerFrom(() => api("/shell/offers/" + encodeURIComponent(start.offer ?? "")), false);
   else if (start.add) void fromAddress(start.add);
   else if (start.file) {
     const f = start.file;

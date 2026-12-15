@@ -26,7 +26,7 @@ var __rest = (this && this.__rest) || function (s, e) {
         }
     return t;
 };
-var _Rooms_instances, _Rooms_url, _Rooms_WS, _Rooms_ws, _Rooms_pending, _Rooms_handlers, _Rooms_rejoin, _Rooms_ended, _Rooms_reconnect, _Rooms_tries, _Rooms_emit, _Rooms_heard, _Rooms_closed, _Rooms_lost, _Rooms_send, _Rooms_ask;
+var _Rooms_instances, _Rooms_url, _Rooms_WS, _Rooms_ws, _Rooms_pending, _Rooms_handlers, _Rooms_rejoin, _Rooms_ended, _Rooms_reconnect, _Rooms_tries, _Rooms_emit, _Rooms_heard, _Rooms_closed, _Rooms_lost, _Rooms_send, _Rooms_ask, _Rooms_clearRoom;
 const PROTOCOL = "webapps.rooms.v1";
 const PATH = "/.webapps/rooms";
 /** Bytes waiting to go, past which a droppable message isn't sent. */
@@ -116,6 +116,8 @@ export class Rooms {
     /** Joins a room: one a socket. */
     async join(o) {
         const w = await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.join", o);
+        if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
+            throw new RoomsError("closed", "the room closed");
         this.you = w.you;
         this.room = w.room;
         this.leader = w.leader;
@@ -195,13 +197,13 @@ export class Rooms {
     /** Ends a room: its opener's. */
     async close(room, owner) {
         await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.close", { room, owner });
+        if (this.room === room)
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_clearRoom).call(this);
     }
     /** Leaves the room this page is in. */
     async leave() {
-        __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
-        this.you = null;
-        this.room = "";
         await __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_ask).call(this, "webapps.room.leave");
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_clearRoom).call(this);
     }
     /** Closes the socket for good. */
     end() {
@@ -210,7 +212,7 @@ export class Rooms {
             return;
         __classPrivateFieldSet(this, _Rooms_ended, true, "f");
         clearTimeout(__classPrivateFieldGet(this, _Rooms_reconnect, "f"));
-        __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_clearRoom).call(this);
         (_a = __classPrivateFieldGet(this, _Rooms_ws, "f")) === null || _a === void 0 ? void 0 : _a.close(1000);
     }
 }
@@ -219,7 +221,7 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
     for (const fn of (_a = __classPrivateFieldGet(this, _Rooms_handlers, "f").get(type)) !== null && _a !== void 0 ? _a : [])
         fn(e);
 }, _Rooms_heard = function _Rooms_heard(raw) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r;
     if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
         return;
     if (raw instanceof ArrayBuffer) {
@@ -237,7 +239,7 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
     try {
         e = JSON.parse(String(raw));
     }
-    catch (_r) {
+    catch (_s) {
         return;
     }
     const waiting = e.inreplyto === undefined ? undefined : __classPrivateFieldGet(this, _Rooms_pending, "f").get(e.inreplyto);
@@ -268,17 +270,25 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
         case "webapps.room.members":
             this.members = (_l = d["members"]) !== null && _l !== void 0 ? _l : [];
             this.leader = Number((_m = d["leader"]) !== null && _m !== void 0 ? _m : 0);
+            if (this.you)
+                this.you = (_o = this.members.find((m) => { var _a; return m.n === ((_a = this.you) === null || _a === void 0 ? void 0 : _a.n); })) !== null && _o !== void 0 ? _o : this.you;
             __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "members", { members: this.members, leader: this.leader });
             break;
         case "webapps.room.leader":
-            this.leader = Number((_o = d["leader"]) !== null && _o !== void 0 ? _o : 0);
+            this.leader = Number((_p = d["leader"]) !== null && _p !== void 0 ? _p : 0);
             __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "leader", { leader: this.leader });
             break;
-        case "webapps.room.state":
-            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "state", { from: (_p = e.from) !== null && _p !== void 0 ? _p : 0, data: e.data });
+        case "webapps.room.state": {
+            const member = this.members.find((m) => m.n === e.from);
+            if (member)
+                member.state = e.data;
+            if (this.you && this.you.n === e.from)
+                this.you.state = e.data;
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "state", { from: (_q = e.from) !== null && _q !== void 0 ? _q : 0, data: e.data });
             break;
+        }
         case "webapps.room.closed":
-            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_closed).call(this, String((_q = d["reason"]) !== null && _q !== void 0 ? _q : ""));
+            __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_closed).call(this, String((_r = d["reason"]) !== null && _r !== void 0 ? _r : ""));
             break;
     }
 }, _Rooms_closed = function _Rooms_closed(reason) {
@@ -292,6 +302,8 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
     for (const p of __classPrivateFieldGet(this, _Rooms_pending, "f").values())
         p.reject(new RoomsError("disconnected", reason || "the connection went"));
     __classPrivateFieldGet(this, _Rooms_pending, "f").clear();
+    if (code === 4001 || code === 4002 || code === 1008)
+        __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_clearRoom).call(this);
     __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_emit).call(this, "connection", { connected: false, code, reason });
     if (code === 4002)
         __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_closed).call(this, reason || "ended");
@@ -332,6 +344,12 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
             reject(err);
         }
     });
+}, _Rooms_clearRoom = function _Rooms_clearRoom() {
+    __classPrivateFieldSet(this, _Rooms_rejoin, null, "f");
+    this.you = null;
+    this.room = "";
+    this.members = [];
+    this.leader = 0;
 };
 /** Connects this page to its app's rooms: by the page's WebSocket, or WS. */
 export async function connect(o = {}) {

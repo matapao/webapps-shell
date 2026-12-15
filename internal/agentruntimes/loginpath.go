@@ -4,7 +4,7 @@ package agentruntimes
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,19 +33,19 @@ func UseLoginPath(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	// Interactive and login, as a terminal's shell is: that is where nvm and its kind are set up.
+	// Only the owner's absolute login shell and a fixed PATH-reading script.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, sh, "-ilc", script) //nolint:gosec // the person's own shell, from their own SHELL
 	cmd.WaitDelay = time.Second
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	_, rest, ok := strings.Cut(string(out), pathMark)
-	login, _, ok2 := strings.Cut(rest, pathMark)
-	if err != nil {
-		return fmt.Errorf("asking %s for its PATH: %w: %s", sh, err, strings.TrimSpace(stderr.String()))
+	var out strings.Builder
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return errors.New("could not read PATH from the login shell")
 	}
+	_, rest, ok := strings.Cut(out.String(), pathMark)
+	login, _, ok2 := strings.Cut(rest, pathMark)
 	if !ok || !ok2 {
-		return fmt.Errorf("%s printed no PATH", sh)
+		return errors.New("the login shell printed no PATH")
 	}
 	return os.Setenv("PATH", mergePath(login, os.Getenv("PATH")))
 }

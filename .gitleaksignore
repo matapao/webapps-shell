@@ -1,0 +1,7 @@
+# Historical test inputs only. New commits, including changes to these tests, are scanned.
+# Path normalization, a URL with synthetic user info, and a redaction placeholder.
+cad6c48e32650fcabbae5e0365aef8dd379eedb7:internal/shell/seal_test.go:generic-password:146
+0a5040c1f7f5fa1e51aefcd5d9cc973b3b5c7968:internal/graph/safety_test.go:generic-credential-uri:123
+0a5040c1f7f5fa1e51aefcd5d9cc973b3b5c7968:internal/graph/safety_test.go:generic-password:175
+# The literal set of allowed characters in a historical credential check.
+1cc43ffaa9c955d6aa33c8f67ccd87e7ec71fca4:internal/shell/assistants.go:generic-api-key:82

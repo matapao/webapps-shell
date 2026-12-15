@@ -23,9 +23,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // turnRuntimes is the turn API's name for each runtime.
@@ -69,7 +72,7 @@ type Result struct {
 func (h Headless) args(files string) ([]string, error) {
 	for _, v := range []string{h.Model, h.Session} {
 		if v != "" && !plainID.MatchString(v) {
-			return nil, fmt.Errorf("%q isn't a model or session the shell passes on", v)
+			return nil, fmt.Errorf("invalid model or session")
 		}
 	}
 	switch h.Runtime {
@@ -140,13 +143,13 @@ func (h Headless) run(ctx context.Context, maxEvent int) Result {
 	files := ""
 	if h.Runtime != "codex" { // Claude Code reads its MCP config and instructions from files of the run
 		if files, err = os.MkdirTemp("", "webapps-shell-run-"); err != nil {
-			return Result{Err: err.Error()}
+			return Result{Err: "Could not create the runtime's temporary folder"}
 		}
 		defer func() { _ = os.RemoveAll(files) }()
 	}
 	argv, err := h.args(files)
 	if err != nil {
-		return Result{Err: err.Error()}
+		return Result{Err: rt.Name + ": could not prepare the runtime settings"}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -159,15 +162,24 @@ func (h Headless) run(ctx context.Context, maxEvent int) Result {
 	if !h.Own {
 		cmd.Env = appEnvironment(cmd.Env, h.Runtime)
 	}
-	var stderr strings.Builder
-	cmd.Stderr = &limited{&stderr, 8000}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return Result{Err: err.Error()}
-	}
+	return h.events(ctx, cmd, rt.Name, maxEvent, cancel)
+}
+
+func (h Headless) events(ctx context.Context, cmd *exec.Cmd, name string, maxEvent int, cancel context.CancelFunc) Result {
+	// Give os/exec a writer so Wait can observe process exit immediately
+	// and apply WaitDelay if a child inherited stdout. A StdoutPipe would
+	// have to reach EOF before we could safely call Wait.
+	out, writer := io.Pipe()
+	cmd.Stdout = writer
 	if err := cmd.Start(); err != nil {
-		return Result{Err: rt.Name + ": " + err.Error()}
+		return Result{Err: name + ": could not start the runtime"}
 	}
+	wait := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		_ = writer.Close()
+		wait <- err
+	}()
 	var end Result
 	var last string
 	sc := bufio.NewScanner(out)
@@ -188,16 +200,16 @@ func (h Headless) run(ctx context.Context, maxEvent int) Result {
 		cancel()
 		_ = out.Close()
 	}
-	werr := Ended(cmd, cmd.Wait())
+	werr := Ended(cmd, <-wait)
 	switch {
 	case ctx.Err() == context.Canceled:
 		return Result{Text: last, Err: "Stopped"}
 	case ctx.Err() != nil:
-		return Result{Text: last, Err: rt.Name + " didn't end in time"}
+		return Result{Text: last, Err: name + " didn't end in time"}
 	case scanErr != nil:
-		return Result{Text: last, Err: rt.Name + ": incomplete output: " + scanErr.Error()}
+		return Result{Text: last, Err: name + ": incomplete output"}
 	case malformed:
-		return Result{Text: last, Err: rt.Name + ": invalid output event"}
+		return Result{Text: last, Err: name + ": invalid output event"}
 	case end.Err != "" || end.OK && werr == nil:
 		if end.Err != "" {
 			end.OK = false
@@ -207,9 +219,9 @@ func (h Headless) run(ctx context.Context, maxEvent int) Result {
 		}
 		return end
 	case werr != nil:
-		return Result{Text: last, Err: fmt.Sprintf("%s: %v: %s", rt.Name, werr, clip(strings.TrimSpace(stderr.String()), 600))}
+		return Result{Text: last, Err: fmt.Sprintf("%s: exit status %d", name, cmd.ProcessState.ExitCode())}
 	}
-	return Result{Err: rt.Name + ": no completion event", Text: last}
+	return Result{Err: name + ": no completion event", Text: last}
 }
 
 // readEvent reads one line of a runtime's JSON events.
@@ -230,7 +242,7 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 		case "item.started":
 			switch str(item, "type") {
 			case "command_execution":
-				say(str(item, "command"))
+				say("Running a command")
 			case "mcp_tool_call":
 				say(str(item, "tool"))
 			}
@@ -241,16 +253,8 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 			}
 		case "turn.completed":
 			end.OK, end.Text = true, *last
-		case "turn.failed":
-			e, _ := ev["error"].(map[string]any)
-			end.Err = str(e, "message")
-			if end.Err == "" {
-				end.Err = "turn failed"
-			}
-		case "error":
-			if end.Err == "" {
-				end.Err = str(ev, "message")
-			}
+		case "turn.failed", "error":
+			end.Err = "Codex turn failed"
 		}
 		return
 	}
@@ -262,6 +266,10 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 			}
 		}
 	case "assistant":
+		if ev["error"] != nil {
+			end.Err = "Claude Code turn failed"
+			return
+		}
 		msg, _ := ev["message"].(map[string]any)
 		parts, _ := msg["content"].([]any)
 		for _, p := range parts {
@@ -277,39 +285,19 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 	case "result":
 		text := str(ev, "result")
 		if ev["is_error"] == true || (str(ev, "subtype") != "success" && str(ev, "subtype") != "") {
-			end.Err = text
-			if end.Err == "" {
-				end.Err = str(ev, "subtype")
-			}
-			if end.Err == "" {
-				end.Err = "turn failed"
-			}
+			end.Err = "Claude Code turn failed"
 			return
 		}
 		end.OK, end.Text = true, text
 	}
 }
 
-// limited keeps the first n bytes written to b.
-type limited struct {
-	b *strings.Builder
-	n int
-}
-
-func (l *limited) Write(p []byte) (int, error) {
-	if room := l.n - l.b.Len(); room > 0 {
-		if len(p) > room {
-			l.b.Write(p[:room])
-		} else {
-			l.b.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
 	}
 	return s[:n] + "…"
 }

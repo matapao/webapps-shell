@@ -53,27 +53,32 @@ jobs:
           chmod +x osv-scanner
           echo "$tools" >> "$GITHUB_PATH"
 
-      - name: The security checks
+      # A finding still fails the job, but doesn't hide the results of later checks.
+      - name: Betterleaks, including history
+        run: betterleaks git --redact --gitleaks-ignore-path .gitleaksignore .
+      - name: actionlint
+        if: ${{ !cancelled() }}
+        run: actionlint
+      - name: OSV Scanner (live only)
+        if: ${{ !cancelled() && env.MODE == '--live' }}
+        run: osv-scanner scan source -r .
+      - name: Semgrep (live only)
+        if: ${{ !cancelled() && env.MODE == '--live' }}
         env:
           # Semgrep 1.183.0, at its image's digest.
           SEMGREP_IMAGE: semgrep/semgrep@sha256:2e45517a85e13a9cca14a2a00df6bb48affd66b8ebfae1b0991cd57578362fb0
-        run: |
-          betterleaks git .
-          actionlint
-          if [ "$MODE" = '--live' ]; then
-            osv-scanner scan source -r .
-            docker run --rm -v "$PWD:/src:ro" -w /src "$SEMGREP_IMAGE" semgrep scan --error --metrics=off --config p/default --config p/javascript --config p/golang .
-          fi
+        run: docker run --rm -v "$PWD:/src:ro" -w /src "$SEMGREP_IMAGE" semgrep scan --error --metrics=off --config p/default --config p/javascript --config p/golang .
       # zizmor's stricter auditor persona on every workflow, offline.
       - name: zizmor, auditor persona
+        if: ${{ !cancelled() }}
         run: zizmor --offline --persona=auditor .github/workflows
 
       # govulncheck reads the standard library of the Go it runs on, go.mod's, as the Checks workflow builds with.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: env.MODE == '--live'
+        if: ${{ !cancelled() && env.MODE == '--live' }}
         with:
           go-version-file: go.mod
           cache: false
       - name: Go, with govulncheck (live only)
-        if: env.MODE == '--live'
+        if: ${{ !cancelled() && env.MODE == '--live' }}
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...

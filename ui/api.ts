@@ -126,6 +126,12 @@ export function objectOf<T extends object>(got: unknown): T | null {
   return isRecord(got) ? (got as T) : null;
 }
 
+/** Bind a grant to the installations that were shown when the person chose the apps. */
+export function installationsOf(apps: readonly { id: string; installation?: string }[], chosen: readonly string[]): Record<string, string> {
+  const selected = new Set(chosen);
+  return Object.fromEntries(apps.flatMap((a) => selected.has(a.id) && a.installation ? [[a.id, a.installation]] : []));
+}
+
 const unauthorisedListeners = new Set<() => void>();
 export function onUnauthorised(fn: () => void): void {
   unauthorisedListeners.add(fn);
@@ -169,11 +175,14 @@ export interface ApiOptions {
   method?: string;
   body?: unknown;
   signal?: AbortSignal;
+  /** The installation at which the person opened the editor, even for a legacy app (""). */
+  installation?: string;
 }
 
 /** GET or POST JSON; resolves to the parsed body (or null for an empty one). */
-export async function api(path: string, { method = "GET", body, signal }: ApiOptions = {}): Promise<unknown> {
-  const res = await fetch(path, request(method, body, signal));
+export async function api(path: string, { method = "GET", body, signal, installation }: ApiOptions = {}): Promise<unknown> {
+  const check = installation === undefined ? undefined : { "X-WebApps-Installation": installation };
+  const res = await fetch(path, request(method, body, signal, check));
   if (!res.ok) throw await failure(res);
   const answer = await res.text();
   return answer ? (JSON.parse(answer) as unknown) : null;

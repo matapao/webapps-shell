@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -92,6 +93,12 @@ func readAppFile(dir, rel string) ([]byte, error) {
 
 // Locked bytes are checked in memory. Never reopen a checked file by path.
 func (s *shell) serveAppFile(w http.ResponseWriter, r *http.Request, id string) {
+	// A staged revision may still roll back. Hold the publication
+	// barrier until the validated bytes or open file are pinned, never
+	// while streaming the response to a slow reader.
+	revMu.RLock()
+	release := sync.OnceFunc(revMu.RUnlock)
+	defer release()
 	rel := servedPath(r.URL.Path, id)
 	dir := appDir(s.data, id)
 	if rel == "" || strings.HasSuffix(rel, "/") {
@@ -146,6 +153,7 @@ func (s *shell) serveAppFile(w http.ResponseWriter, r *http.Request, id string) 
 		}
 		content = bytes.NewReader(b)
 	}
+	release()
 	http.ServeContent(w, r, rel, time.Time{}, content)
 }
 

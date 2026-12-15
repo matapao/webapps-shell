@@ -3,7 +3,6 @@ package agentruntimes
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -28,14 +27,16 @@ func Command(ctx context.Context, dir, prog string, args ...string) (*exec.Cmd, 
 	switch strings.ToLower(filepath.Ext(prog)) {
 	case ".cmd", ".bat":
 		if strings.HasPrefix(dir, `\\`) || strings.HasPrefix(dir, "//") {
-			return nil, fmt.Errorf("%s runs in cmd.exe, which can't work in the network folder %s", filepath.Base(prog), dir)
+			return nil, errors.New("cmd.exe cannot start a runtime in a network folder")
 		}
 		for _, a := range args {
 			if strings.ContainsAny(a, cmdReads) {
-				return nil, fmt.Errorf("%s runs in cmd.exe, which would read %q as its own", filepath.Base(prog), a)
+				return nil, errors.New("a runtime argument contains characters reserved by cmd.exe")
 			}
 		}
 	}
+	// Runtime.Locate selects the installed program. The prompt goes to stdin.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, prog, args...) //nolint:gosec // an agent runtime's official command, found on PATH or where its installer puts it
 	cmd.Dir = dir
 	ownGroup(cmd)
@@ -48,9 +49,13 @@ func Command(ctx context.Context, dir, prog string, args ...string) (*exec.Cmd, 
 // started kept its output open past WaitDelay, ended well, and what it
 // started is stopped with it.
 func Ended(cmd *exec.Cmd, err error) error {
-	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+	if err != nil && cmd.ProcessState != nil {
+		// An unsuccessful exit masks ErrWaitDelay even when a child
+		// inherited stdout. End the group on either kind of failure.
 		endLeft(cmd)
-		return nil
+		if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() {
+			return nil
+		}
 	}
 	return err
 }

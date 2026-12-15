@@ -3,7 +3,7 @@
 // added with a click where WebApps can call it. Keys go to the shell and are never shown back.
 
 import { w } from "./words.js";
-import { api, errorMessage, listIn, text } from "./api.js";
+import { api, errorMessage, installationsOf, listIn, text } from "./api.js";
 import { h, clear, grantButtons } from "./dom.js";
 
 const YOURS = "_you";
@@ -32,6 +32,7 @@ interface Connector {
 
 interface AppUse {
   id: string;
+  installation?: string;
   name: string;
   own: string[];
   uses: string[];
@@ -70,43 +71,53 @@ const nameOf = (c: Connector): string => c.title || c.id;
 const path = (c: Connector, action: string): string =>
   "/shell/connectors/" + encodeURIComponent(c.app) + "/" + encodeURIComponent(c.id) + "/" + action;
 
+const showing = new WeakMap<HTMLElement, object>();
+const saving = new WeakSet<HTMLElement>();
+
 /** Shows the connectors in root, read now. */
-export async function showConnectors(root: HTMLElement): Promise<void> {
-  const error = h("p", { class: "error-line", role: "alert", hidden: true });
-  const say = (msg: string): void => {
-    error.textContent = msg;
-    error.hidden = !msg;
-  };
+export async function showConnectors(root: HTMLElement, message = ""): Promise<void> {
+  const view = {};
+  showing.set(root, view);
+  const error = h("p", { class: "error-line", role: "alert", text: message, hidden: !message });
   let conns: Connector[] = [];
   let apps: AppUse[] = [];
   try {
     const got = await api("/shell/connectors");
+    if (showing.get(root) !== view) return;
     conns = listIn<Connector>(got, "connectors");
     apps = listIn<AppUse>(got, "apps");
   } catch (err) {
+    if (showing.get(root) !== view) return;
     clear(root);
-    root.append(h("p", { class: "error-line", role: "alert", text: w("connError") + errorMessage(err) }));
+    root.append(error, h("p", { class: "error-line", role: "alert", text: w("connError") + errorMessage(err) }));
     return;
   }
   const appName = (id: string): string => apps.find((a) => a.id === id)?.name ?? id;
-  const again = (): void => void showConnectors(root);
-  /** Runs a change, then shows them all again; its failure said. */
+  /** Keep one change in flight, then replace every control with confirmed state, even on failure. */
   const change = (run: () => Promise<unknown>): void => {
-    say("");
-    void run().then(again, (err: unknown) => say(w("connError") + errorMessage(err)));
+    if (saving.has(root) || showing.get(root) !== view) return;
+    saving.add(root);
+    root.inert = true;
+    error.hidden = true;
+    void run().then(() => showConnectors(root),
+      (err: unknown) => showConnectors(root, w("connError") + errorMessage(err))).finally(() => {
+        root.inert = false;
+        saving.delete(root);
+      });
   };
 
-  function grants(owner: string, path: string, expected: string[], revision?: number): HTMLElement {
-    const others = apps.filter((a) => a.id !== owner);
+  function grants(c: Connector): HTMLElement {
+    const others = apps.filter((a) => a.id !== c.app);
     if (!others.length) return h("span", { class: "muted small", text: w("connNoOtherApps") });
-    const chips = grantButtons(others, expected, (next) => {
-      for (const b of chips.querySelectorAll("button")) b.disabled = true;
-      void api(path, { method: "POST", body: { apps: next, expected, revision } }).then(again, async (err: unknown) => {
-        await showConnectors(root);
-        root.prepend(h("p", { class: "error-line", role: "alert", text: w("connError") + errorMessage(err) }));
-      });
+    const expected = c.apps ?? [];
+    return grantButtons(others, expected, (next) => {
+      const installations = installationsOf(others, next);
+      change(() => post(c, "apps", { apps: next, expected, installations }));
     });
-    return chips;
+  }
+
+  function post(c: Connector, action: string, fields = {}): Promise<unknown> {
+    return api(path(c, action), { method: "POST", body: { ...fields, revision: c.revision } });
   }
 
   /** One connector: what it is, where it came from, on or off, its key or sign-in, and the apps that may use it. */
@@ -116,21 +127,26 @@ export async function showConnectors(root: HTMLElement): Promise<void> {
     let state = w("connOff");
     if (c.enabled) state = c.discovering ? w("connFinding") : w("connTools", String(c.tools.length));
     const on = h("input", { type: "checkbox", role: "switch", checked: c.enabled, "aria-label": nameOf(c) });
-    on.addEventListener("change", () => change(() => api(path(c, on.checked ? "enable" : "disable"), { method: "POST" })));
-    const chips = grants(c.app, path(c, "apps"), c.apps ?? [], c.revision);
+    on.addEventListener("change", () => {
+      const action = on.checked ? "enable" : "disable";
+      on.checked = c.enabled;
+      change(() => post(c, action));
+    });
+    const chips = grants(c);
     const actions = h("div", { class: "conn-actions" });
     if (c.grant === "code" && !c.signedIn) {
       actions.append(h("button", { type: "button", class: "button", text: w("connSignIn"), onclick: () => {
-        void api(path(c, "signin"), { method: "POST" }).then((got) => {
+        change(async () => {
+          const got = await post(c, "signin");
           const u = got && typeof got === "object" ? text((got as Record<string, unknown>).url) : "";
           if (u) window.open(u, "_blank", "noopener");
-        }, (err: unknown) => say(w("connError") + errorMessage(err)));
+        });
       } }));
     }
     if (mine && !c.grant) {
       const key = h("input", { type: "password", class: "conn-key", autocomplete: "off", placeholder: w("connKey"), hidden: true });
       const save = h("button", { type: "button", class: "button", text: w("connSaveKey"), hidden: true,
-        onclick: () => change(() => api(path(c, "key"), { method: "POST", body: { key: key.value } })) });
+        onclick: () => change(() => post(c, "key", { key: key.value })) });
       const open = h("button", { type: "button", class: "button", text: w("connSetKey"), onclick: () => {
         open.hidden = true;
         key.hidden = false;
@@ -141,7 +157,7 @@ export async function showConnectors(root: HTMLElement): Promise<void> {
     }
     if (mine) {
       actions.append(h("button", { type: "button", class: "button", text: w("connRemove"), onclick: () => {
-        if (confirm(w("connRemoveAsk", nameOf(c)))) change(() => api(path(c, "remove"), { method: "POST" }));
+        if (confirm(w("connRemoveAsk", nameOf(c)))) change(() => post(c, "remove"));
       } }));
     }
     return h("li", { class: "conn-row" },

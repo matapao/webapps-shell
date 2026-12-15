@@ -88,11 +88,17 @@ what its maker made it do, as on this computer, its tasks included: what it reac
 device never has the devices or the settings: those stay on this computer. A device reaches the computer one of two
 ways, each with its own switch:
 
-- **Directly**, with nothing else set up: a device on the same Wi-Fi or hotspot as this computer, or on a VPN of the
-  person's own (Tailscale or any other), opens its home at this computer's address. The home and each app have a port
-  of their own. It is plain HTTP, as no certificate names a home network's address: it is for trusted networks (a VPN
-  encrypts it on its own). The computer answers only devices on such networks, and only by its own addresses or a
-  `.local` name.
+- **Directly** over Wi-Fi, a hotspot or a private VPN. The home and each app use separate ports on this
+  computer. Turning this on sets up HTTPS with TLS 1.3, even without internet access. In **Add device**,
+  choose **Download certificate**. Transfer only that public file to the device and compare its full SHA-256
+  fingerprint with the one shown on this computer. If they match, install and trust the certificate on the
+  device, then scan the direct QR code. Never bypass a certificate warning. Trust matters on the computer
+  too, since other HTTPS services at the same address can receive cookies across ports.
+  The direct certificate authority is separate from the relay's. It covers one `.local` name and the current
+  private or shared network addresses. If the addresses change, switch direct access off and on. Check the
+  new fingerprint, remove the old certificate and trust the new one. At a new address, pair again.
+  Older profiles with direct HTTP already on stay on HTTP until you turn it off. Turning it back on retires
+  the old direct pairings. Pair those devices again over HTTPS.
 - **Through the hub**, from anywhere. Turning it on joins the hub by itself the first time, when the shell knows one
   (`serve -enroll FILE`, which an installer can set): the computer makes a key of its own and gets a random name at the
   hub, which may take only what is sent to that name; only the key's public half is sent. The home and each app get a
@@ -240,12 +246,15 @@ records there must stay separate.
 
 Keep the WebApps data folder and backups private. WebApps stores connector keys in the local profile and
 relies on the computer's file permissions and disk encryption. Agents run under the signed-in user's account.
+The shell limits the MCP services it offers an app. An agent's built-in tools retain their own permissions.
 For people who need separate access to files or programs, use separate operating system accounts.
 
 ## Arrange apps
 
-An app opens alone, filling the window, and the browser's Back button returns to the home. Everything else is done on
-the home. **Side by side** picks two to four apps and a layout: **Open** shows them, and **Save together** keeps them as
+An app fills the window. Back follows its pages, then returns to the overview. In an installed WebApps
+window, swipe right on the small handle at the left edge to go back one step. Tap the handle and choose
+**All apps** to return directly to the overview. Exit native fullscreen first if the app is using it.
+From the overview, **Side by side** picks two to four apps and a layout: **Open** shows them, and **Save together** keeps them as
 one tile on the home, with a name. In **Edit**, a tile's **Remove** takes it away again.
 
 The **Assistant** does the same when asked: it shows apps alone or together, saves them together or removes them,
@@ -317,7 +326,9 @@ approval for someone else's connector.
 For a page address, send `{"kind":"https","name":"uploads","target":"feedback","method":"POST"}`
 to the same endpoint. Pass `X-WebApps-Instance: <id>` to `/shell/apps/<id>/https/feedback`.
 The shell consumes this header and checks the exact method and declared address. Without the header each
-request gets a fresh connection pool. An invalid instance always fails the request.
+request gets a fresh connection pool. An invalid instance always fails the request. Each installation
+can have 64 page requests in flight across its declared addresses, including requests without an instance.
+Additional requests get HTTP 429 until capacity becomes available.
 
 `GET /shell/apps/<id>/resources` lists live instances in `resources`. App pages on different devices share
 that installation's list. Names are unique within a kind, start with an ASCII letter or digit and allow

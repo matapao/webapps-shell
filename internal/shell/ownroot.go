@@ -20,8 +20,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
+	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,14 +33,15 @@ import (
 )
 
 type ownRoot struct {
-	scope    string // <host>.<zone>
-	now      func() time.Time
-	root     *x509.Certificate
-	key      *ecdsa.PrivateKey
-	mu       sync.Mutex
-	inter    *x509.Certificate
-	interKey *ecdsa.PrivateKey
-	leaves   map[string]*tls.Certificate
+	scope     string       // <host>.<zone>, or the computer's one .local name
+	addresses []netip.Addr // nonempty only for a separate Wi-Fi root
+	now       func() time.Time
+	root      *x509.Certificate
+	key       *ecdsa.PrivateKey
+	mu        sync.Mutex
+	inter     *x509.Certificate
+	interKey  *ecdsa.PrivateKey
+	leaves    map[string]*tls.Certificate
 }
 
 func randSerial() *big.Int {
@@ -91,12 +95,19 @@ func (o *ownRoot) restore(dir *os.Root, now time.Time) (bool, error) {
 	if k.Curve != elliptic.P256() || !k.PublicKey.Equal(c.PublicKey) || c.CheckSignatureFrom(c) != nil ||
 		!c.IsCA || c.MaxPathLen != 1 || c.KeyUsage&x509.KeyUsageCertSign == 0 || len(c.UnhandledCriticalExtensions) != 0 ||
 		len(c.ExtKeyUsage) != 1 || c.ExtKeyUsage[0] != x509.ExtKeyUsageServerAuth ||
-		!c.PermittedDNSDomainsCritical || len(c.PermittedDNSDomains) != 1 || len(c.ExcludedDNSDomains) != 0 || now.Before(c.NotBefore) {
+		!c.PermittedDNSDomainsCritical || len(c.PermittedDNSDomains) != 1 || now.Before(c.NotBefore) {
 		return false, errors.New("invalid root certificate or key")
 	}
 	domain := c.PermittedDNSDomains[0]
 	host, _, ok := strings.Cut(domain, ".")
-	if !ok || !transport.ValidName(domain) || c.Subject.CommonName != "webapps shell "+host {
+	if !ok || c.Subject.CommonName != "webapps shell "+host {
+		return false, errors.New("invalid root name constraint")
+	}
+	if len(o.addresses) > 0 {
+		if same, err := o.sameDirectScope(c); !same || err != nil {
+			return false, err
+		}
+	} else if !transport.ValidName(domain) || len(c.ExcludedDNSDomains) != 0 {
 		return false, errors.New("invalid root name constraint")
 	}
 	if domain != o.scope || c.NotAfter.Sub(now) <= 30*24*time.Hour {
@@ -117,6 +128,10 @@ func loadOwnRootWithClock(dir, host, zone string, clock func() time.Time) (*ownR
 	if !transport.ValidHost(host) || !transport.ValidName(scope) || strings.Contains(scope, "..") {
 		return nil, errors.New("invalid root scope")
 	}
+	return (&ownRoot{scope: scope, now: clock}).load(dir)
+}
+
+func (o *ownRoot) load(dir string) (*ownRoot, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -125,8 +140,8 @@ func loadOwnRootWithClock(dir, host, zone string, clock func() time.Time) (*ownR
 		return nil, err
 	}
 	defer func() { _ = files.Close() }()
-	o := &ownRoot{scope: scope, now: clock}
-	now := clock().UTC()
+	host, _, _ := strings.Cut(o.scope, ".")
+	now := o.now().UTC()
 	if kept, err := o.restore(files, now); err != nil {
 		return nil, err
 	} else if kept {
@@ -140,10 +155,10 @@ func loadOwnRootWithClock(dir, host, zone string, clock func() time.Time) (*ownR
 		SerialNumber: randSerial(), Subject: pkix.Name{CommonName: "webapps shell " + host, Organization: []string{"Your webapps shell"}},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(10, 0, 0),
 		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 1,
-		KeyUsage:                    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		ExtKeyUsage:                 []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		PermittedDNSDomainsCritical: true, PermittedDNSDomains: []string{scope},
+		KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
+	o.constrain(t)
 	der, err := x509.CreateCertificate(rand.Reader, t, t, &key.PublicKey, key)
 	if err != nil {
 		return nil, err
@@ -178,7 +193,15 @@ func (o *ownRoot) Fingerprint() string {
 // cert is name's certificate, with the intermediate after it.
 func (o *ownRoot) cert(name string) (*tls.Certificate, error) {
 	name = strings.ToLower(name)
-	if !transport.ValidName(name) || strings.Contains(name, "..") || !strings.HasSuffix(name, "."+o.scope) {
+	var ip netip.Addr
+	if len(o.addresses) > 0 {
+		if name != o.scope {
+			ip, _ = netip.ParseAddr(name)
+			if !slices.Contains(o.addresses, ip) {
+				return nil, errors.New("not an address of this computer")
+			}
+		}
+	} else if !transport.ValidName(name) || strings.Contains(name, "..") || !strings.HasSuffix(name, "."+o.scope) {
 		return nil, errors.New("not a name of this shell's root")
 	}
 	o.mu.Lock()
@@ -200,6 +223,10 @@ func (o *ownRoot) cert(name string) (*tls.Certificate, error) {
 			IsCA: true, BasicConstraintsValid: true, MaxPathLen: 0, MaxPathLenZero: true,
 			KeyUsage:    x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 			ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		if len(o.addresses) > 0 {
+			t.Subject.CommonName = o.scope
+			o.constrain(t)
 		}
 		if t.NotAfter.After(o.root.NotAfter) {
 			t.NotAfter = o.root.NotAfter
@@ -226,6 +253,13 @@ func (o *ownRoot) cert(name string) (*tls.Certificate, error) {
 		SerialNumber: randSerial(), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(0, 0, 7),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip.IsValid() {
+		// A numeric common name can be treated as DNS by some verifiers.
+		// An empty subject makes the IP SAN the sole identity.
+		t.Subject.CommonName = ""
+		t.DNSNames = nil
+		t.IPAddresses = []net.IP{ip.AsSlice()}
 	}
 	if t.NotAfter.After(o.inter.NotAfter) {
 		t.NotAfter = o.inter.NotAfter

@@ -1,5 +1,6 @@
 // Loaded in place of the shell module. Run through interface.mjs.
 const [locale, role] = location.search.slice(1).split("&");
+if (role === "pwa") Object.defineProperty(navigator, "standalone", { value: true });
 const rawJSON = JSON.rawJSON;
 if (role === "legacy") {
   const parse = JSON.parse;
@@ -61,6 +62,8 @@ let discovery = {};
 let cards = [];
 let deciding;
 let savingDevice;
+let directCert;
+let directLink;
 let renaming;
 const older = Promise.withResolvers();
 let reaches = ["fixture.invalid"];
@@ -104,8 +107,10 @@ window.fetch = async (path, { method, body, headers } = {}) => {
     case "/shell/remote/devices/d/approve": return json({ error: "refused" }, 409);
     case "/shell/remote/code": {
       const scope = JSON.parse(body);
-      return json({ scope, root: scope.all ? "ab1290ef".repeat(8) : undefined,
-        code: "demo", links: [{ way: "relay", link: "fixture", qr: "/shell/icon.svg" }] });
+      const links = [{ way: "relay", link: "fixture", qr: "/shell/icon.svg" }];
+      if (directLink) links.push({ way: "direct", link: directLink, qr: "/shell/icon.svg" });
+      return json({ scope, root: scope.all ? "ab1290ef".repeat(8) : undefined, code: "demo", links, directCert,
+        directRoot: directCert && "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" });
     }
     case "/shell/remote/assistants": return json({ id: "fallback", url: "https://example.invalid/legacy" });
     case "/shell/connectors": return json({ apps: apps.map((a) => ({ ...a, own: [], uses: [], services: [], reaches: [] })), connectors: [
@@ -168,10 +173,11 @@ async function device() {
   check(pairing.installations.a === "first" && !pairing.installations.b && !pairing.edit, "stale pairing target");
   check(query("#device-dialog").textContent.includes("A (a)"), "selected apps absent at pairing");
   check(!query("#device-dialog").textContent.includes(w("codeRoot")), "no certificate to install");
+  check(query("#device-dialog").textContent.includes(w("deviceRelay")), "missing relay operator warning");
   query("#device-dialog .primary").click();
   await showDeviceCode({ all: true, apps: [] });
   const code = query("#device-dialog").textContent;
-  check([w("scopeAll"), w("deviceRelay"), w("deviceNoEdit")].every((s) => code.includes(s)), "incomplete QR scope");
+  check([w("scopeAll"), w("deviceRelaySealed"), w("deviceNoEdit")].every((s) => code.includes(s)), "incomplete QR scope");
   check(code.includes(w("codeRoot")) && code.includes("AB12 90EF ".repeat(8).trim()), "missing certificate fingerprint");
   query("#device-dialog .primary").click();
   push(state(["b"], 3, false));
@@ -188,6 +194,61 @@ async function device() {
   push(state(["b"], 4, false));
   await until(() => query("#remote-menu .asking input").dataset.device === "d:4", "no device refresh");
   check(query("#remote-error").textContent.includes("refused"), "device refresh cleared the failed decision");
+}
+
+async function directPairing() {
+  const status = () => query("#remote-direct-status").textContent;
+  const dialog = query("#device-dialog");
+  const scope = { all: true, apps: [] };
+  check(status() === w("directLegacy") && query("#remote-on-label").textContent === w("remoteSwitch"), "missing legacy warning");
+  directLink = "http://127.0.0.1/pair";
+  await showDeviceCode(scope);
+  check(dialog.textContent.includes(w("deviceDirect")) && !dialog.querySelector(".remote-code button"), "legacy device needs no certificate");
+  dialog.querySelector(".primary").click();
+  push({ direct: false, directTLS: false, joined: true });
+  await until(() => status().includes(w("directUpgrade")), "missing upgrade warning");
+  const confirm = window.confirm;
+  let prompt;
+  window.confirm = (text) => { prompt = text; return false; };
+  query("#remote-direct").click();
+  check(prompt === w("directUpgrade") && !query("#remote-direct").checked && !body("/shell/remote/direct", "PUT"),
+    "cancelled re-pairing changed direct access");
+  window.confirm = () => true;
+  query('#remote-menu [data-key="direct"]').click();
+  window.confirm = confirm;
+  check(body("/shell/remote/direct", "PUT")?.on, "no HTTPS upgrade");
+  push({ direct: true, directTLS: true, joined: true, sealedRelay: true, on: true, connected: true, ai: true,
+    devices: [{ id: "d", label: "Device", all: true, revision: 1, approved: false }] });
+  await until(() => status() === w("directOn"), "incorrect HTTPS status");
+  check(query("#remote-on-label").textContent === w("remoteSwitchSealed") &&
+    query("#remote-status").textContent === w("remoteConnectedSealed") &&
+    query("#remote-menu .asking").textContent.includes(w("deviceRelaySealed")), "incorrect sealed relay status");
+
+  async function refused(why) {
+    const error = await showDeviceCode(scope).catch((err) => err.message);
+    check(!dialog.open && error === w("directInvalid"), why);
+  }
+  await refused("silently fell back to HTTP");
+  directLink = "https://127.0.0.1/pair";
+  await refused("accepted a missing certificate");
+  directCert = btoa("abc");
+  await showDeviceCode(scope);
+  const [relay, direct] = dialog.querySelectorAll(".remote-code");
+  check(dialog.textContent.includes(w("deviceDirectTLS")) && direct.querySelector("img").alt === directLink &&
+    direct.textContent.includes(w("directTrust")) && direct.textContent.includes("BA78 16BF") &&
+    relay.textContent.includes(w("codeRoot")) && relay.textContent.includes("AB12 90EF") && !relay.querySelector("button"),
+    "mixed up the direct and relay certificates");
+  const click = HTMLAnchorElement.prototype.click;
+  let file;
+  HTMLAnchorElement.prototype.click = function () { file = this; };
+  dialog.querySelector(".remote-code button").click();
+  HTMLAnchorElement.prototype.click = click;
+  check(file?.download === "WebApps.cer" && file.href.startsWith("blob:"), "no local certificate download");
+  dialog.querySelector(".primary").click();
+  directCert = btoa("wrong");
+  await refused("accepted a mismatched certificate");
+  directCert = undefined;
+  directLink = undefined;
 }
 
 async function chatSignIn() {
@@ -531,6 +592,42 @@ async function layoutOrReplacement() {
   }
 }
 
+async function installedWindow() {
+  check(["#home .bar", "#settings .bar", "#chat-drawer"].every((s) =>
+    parseFloat(getComputedStyle(query(s)).paddingTop) >= 48), "header controls under status bar");
+  const edge = query(".stage-edge");
+  const menu = query(".stage-nav");
+  check(edge && !edge.getClientRects().length, "handle visible on overview");
+  const open = async () => {
+    query('[data-app="a"]').click();
+    await until(() => query(".app-frame")?.contentDocument?.title === "fixture", "app did not load");
+    check(query(".app-frame").getBoundingClientRect().top === 0, "stage inset twice");
+    check(edge.getClientRects().length && !menu.open, "edge missing or menu open");
+    return query(".app-frame").contentWindow;
+  };
+  const frame = await open();
+  frame.history.pushState(null, "", "/frame?detail");
+  edge.click();
+  check(menu.open, "no navigation menu");
+  query(".stage-back").click();
+  await until(() => frame.location.search === "?first", "Back missed the app history");
+  check(query("#home").hidden && !menu.open, "Back left the app");
+  edge.click();
+  query(".stage-back").click();
+  await until(() => !query("#home").hidden, "Back missed the overview");
+  const nested = await open();
+  nested.history.pushState(null, "", "/frame?deep");
+  edge.click();
+  query(".stage-home").click();
+  check(!query("#home").hidden && !menu.open && !query(".app-frame"), "All apps did not leave the app");
+  location.hash = "split=rows&p=a,b";
+  await until(() => document.querySelectorAll(".app-frame").length === 2, "no split");
+  check(document.querySelectorAll(".stage-edge").length === 1, "one handle per app");
+  edge.click();
+  location.hash = "";
+  await until(() => !query("#home").hidden && !menu.open, "navigation menu stranded");
+}
+
 async function exercise() {
   check(lang === locale, "wrong language");
   sessionStorage.setItem("webapps-shell-token", "previous");
@@ -549,11 +646,14 @@ async function exercise() {
   }
   await until(() => query('[data-app="a"]'), "home not ready");
   check(requests.find((r) => r.path === "/shell/apps")?.headers.Authorization === "Bearer fixture", "sent another profile's token");
+  if (role === "pwa") return installedWindow();
+  check(!query(".stage-edge"), "browser tab got a second Back button");
   if (!seat) {
     check(channels[0] === prefix + "token", "unscoped token channel");
     check(query("#messages").textContent.includes("current") && !requests.some((r) => r.path.startsWith("/shell/turns")),
       "restored another profile's conversation");
     await device();
+    await directPairing();
     await chatSignIn();
     await connector();
     await catalogue();

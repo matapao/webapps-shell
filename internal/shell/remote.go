@@ -147,9 +147,10 @@ type remoteState struct {
 	Off bool `json:"off,omitempty"` // the relay off: the shell isn't at the hub at all
 	// Direct: devices reach this computer directly: their home and each app
 	// on a port of its own, given as it is first opened and kept.
-	Direct  bool           `json:"direct,omitempty"`
-	Ports   map[string]int `json:"ports,omitempty"`
-	Retired []int          `json:"retired,omitempty"` // old browser origins cannot go to a different installation
+	Direct    bool           `json:"direct,omitempty"`    // legacy HTTP, only if previously on
+	DirectTLS *bool          `json:"directTLS,omitempty"` // separate field so old versions cannot serve HTTPS pairings over HTTP
+	Ports     map[string]int `json:"ports,omitempty"`
+	Retired   []int          `json:"retired,omitempty"` // old browser origins cannot go to a different installation
 	// Names: the devices' home's and each app's random name, made as it is
 	// first needed and kept, so devices find it again; Connector: the AI
 	// chats' (assistants.go).
@@ -200,6 +201,8 @@ type remote struct {
 	mu        sync.Mutex
 	off       bool
 	direct    bool
+	directTLS bool
+	wifi      *ownRoot       // only while direct HTTPS is on, changes under switching and mu
 	ports     map[string]int // app or deviceHome -> its direct port, kept once given
 	retired   []int
 	names     map[string]string // app or deviceHome -> its random name
@@ -373,6 +376,14 @@ func openRemote(s *shell) (*remote, error) {
 	}
 	rm.cleanup, rm.retired = st.Cleanup, st.Retired
 	rm.off, rm.direct = st.Off, st.Direct
+	if st.DirectTLS != nil {
+		if st.Direct {
+			return nil, errors.New("conflicting direct access settings")
+		}
+		rm.direct, rm.directTLS = *st.DirectTLS, true
+	} else if !st.Direct {
+		rm.directTLS = !slices.ContainsFunc(st.Devices, func(d *Device) bool { return d != nil && d.Direct })
+	}
 	for app, p := range st.Ports {
 		if p > 0 && p <= 65535 {
 			rm.ports[app] = p
@@ -518,7 +529,12 @@ func (rm *remote) cleanViewsLocked() {
 }
 
 func (rm *remote) writeStateLocked(file string) error {
-	st := remoteState{Cleanup: rm.cleanup, Off: rm.off, Direct: rm.direct, Ports: rm.ports, Retired: rm.retired, Names: rm.names, Connector: rm.conn, Devices: make([]*Device, 0, len(rm.devices))}
+	st := remoteState{Cleanup: rm.cleanup, Off: rm.off, Ports: rm.ports, Retired: rm.retired, Names: rm.names, Connector: rm.conn, Devices: make([]*Device, 0, len(rm.devices))}
+	if rm.directTLS {
+		st.DirectTLS = &rm.direct
+	} else {
+		st.Direct = rm.direct
+	}
 	for _, d := range rm.devices {
 		st.Devices = append(st.Devices, d)
 	}
@@ -620,7 +636,13 @@ func (rm *remote) start(ctx context.Context, next http.Handler) error {
 	rm.retryLocked()
 	rm.mu.Unlock()
 	context.AfterFunc(ctx, rm.shutdown)
-	rm.syncDirect()
+	if rm.direct {
+		if err := rm.setDirect(true); err != nil {
+			slog.Warn("direct access is off", "err", err)
+		}
+	} else {
+		rm.syncDirect()
+	}
 	rm.mu.Lock()
 	relay := rm.joined && !rm.off
 	rm.mu.Unlock()
@@ -751,24 +773,41 @@ func (rm *remote) deviceToken(id, app string, direct bool) string {
 }
 
 // way is how a device reached this computer: through the relay, at origin
-// https://<a random name>, or directly, at http://<this computer's
+// https://<a random name>, or directly, at https://<this computer's
 // address>:<a port>. A device paired one way is a device that way alone.
 type way struct {
 	origin string
 	direct bool
 }
 
-// cookie is the device's cookie's name at key's address (an app's, or
-// deviceHome's): directly, cookies of every port of an address go together,
-// so it is each one's own; and without TLS no __Host-.
-func (wy way) cookie(key string) string {
-	switch {
-	case !wy.direct:
-		return deviceCookie
-	case key == deviceHome:
-		return "webapps-device"
+func (wy way) secure() bool { return strings.HasPrefix(wy.origin, "https://") }
+
+func (wy way) directOrigin(host string, port int) string {
+	scheme := "http://"
+	if wy.secure() {
+		scheme = "https://"
 	}
-	return "webapps-device-" + key
+	return scheme + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// Cookies are shared across ports, so direct apps need distinct names.
+func (wy way) cookie(key string) string {
+	name := deviceCookie
+	if !wy.secure() {
+		name = "webapps-device"
+	}
+	if wy.direct && key != deviceHome {
+		name += "-" + key
+	}
+	return name
+}
+
+func (wy way) issueCookie(w http.ResponseWriter, r *http.Request, key, id, secret string) {
+	//nolint:gosec // G124: only legacy direct HTTP requires an insecure cookie
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
+	http.SetCookie(w, &http.Cookie{Name: wy.cookie(key), Value: id + "." + secret, Path: "/", MaxAge: int(deviceLife.Seconds()),
+		Secure: wy.secure(), HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 // deviceHeaders are those of every answer to a device.
@@ -832,7 +871,7 @@ func (rm *remote) open(w http.ResponseWriter, r *http.Request, d *Device, asked 
 	if wy.direct {
 		if port := rm.frontFor(app); port != 0 {
 			host, _, _ := net.SplitHostPort(r.Host) // the address it reached this computer at, which directHost checked
-			origin = "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+			origin = wy.directOrigin(host, port)
 		}
 	} else {
 		rm.mu.Lock()
@@ -947,11 +986,7 @@ func (rm *remote) enter(w http.ResponseWriter, r *http.Request, app string, wy w
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	//nolint:gosec // G124: directly is plain HTTP, where a Secure cookie is never sent; it is HttpOnly and SameSite either way
-	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
-	http.SetCookie(w, &http.Cookie{Name: wy.cookie(app), Value: id + "." + secret, Path: "/", MaxAge: int(deviceLife.Seconds()),
-		Secure: !wy.direct, HttpOnly: true, SameSite: http.SameSiteLaxMode})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	wy.issueCookie(w, r, app, id, secret)
 }
 
 // homeOf is the device's home's address, the way wy reached this computer,
@@ -970,7 +1005,7 @@ func (rm *remote) homeOf(host string, wy way) string {
 	if port == 0 || err != nil {
 		return ""
 	}
-	return "http://" + net.JoinHostPort(h, strconv.Itoa(port))
+	return wy.directOrigin(h, port)
 }
 
 // The listener or relay may have selected this app before a replacement
@@ -979,8 +1014,9 @@ func (rm *remote) appHereLocked(app string, wy way) bool {
 	if !wy.direct {
 		return !rm.off && rm.names[app] != "" && wy.origin == "https://"+rm.names[app]
 	}
-	_, port, err := net.SplitHostPort(strings.TrimPrefix(wy.origin, "http://"))
-	return err == nil && rm.direct && rm.ports[app] != 0 && port == strconv.Itoa(rm.ports[app])
+	_, addr, _ := strings.Cut(wy.origin, "://")
+	_, port, err := net.SplitHostPort(addr)
+	return err == nil && rm.direct && rm.directTLS == wy.secure() && rm.ports[app] != 0 && port == strconv.Itoa(rm.ports[app])
 }
 
 // serveApp serves a device at app's own address, reached one way: the pass
@@ -1228,16 +1264,12 @@ func (rm *remote) pair(w http.ResponseWriter, r *http.Request, wy way) {
 			devicePage(w, http.StatusBadRequest, words.needName, pairForm(words, code, ""), false)
 			return
 		}
-		id, secret, err := rm.redeem(code, label, wy.direct)
+		id, secret, err := rm.redeem(code, label, wy)
 		if err != nil {
 			devicePage(w, http.StatusForbidden, words.badCode, "", false)
 			return
 		}
-		//nolint:gosec // G124: directly is plain HTTP, where a Secure cookie is never sent; it is HttpOnly and SameSite either way
-		// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
-		http.SetCookie(w, &http.Cookie{Name: wy.cookie(deviceHome), Value: id + "." + secret, Path: "/", MaxAge: int(deviceLife.Seconds()),
-			Secure: !wy.direct, HttpOnly: true, SameSite: http.SameSiteLaxMode})
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		wy.issueCookie(w, r, deviceHome, id, secret)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
@@ -1320,18 +1352,19 @@ func pairForm(words deviceWords, code, name string) string {
 // redeem uses the code: a new device by the name the person gave it,
 // reaching what the code said, waiting, and its secret at its home. Nothing
 // the browser says of itself is kept.
-func (rm *remote) redeem(code, label string, direct bool) (id, secret string, err error) {
+func (rm *remote) redeem(code, label string, wy way) (id, secret string, err error) {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	pc := rm.code
-	if pc.code == "" || time.Now().After(pc.until) || subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) != 1 {
+	if wy.direct && (!rm.direct || rm.directTLS != wy.secure()) || pc.code == "" ||
+		time.Now().After(pc.until) || subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) != 1 {
 		return "", "", errors.New("no such code")
 	}
 	rm.code = pairCode{}
 	id, secret = randID(), randID()+randID()
 	sum := sha256.Sum256([]byte(secret))
 	rm.devices[id] = &Device{ID: id, Revision: 1, Label: label, All: pc.All, Apps: slices.Clone(pc.Apps), Edit: pc.Edit,
-		Keys: map[string]string{deviceHome: hex.EncodeToString(sum[:])}, Added: time.Now(), Direct: direct}
+		Keys: map[string]string{deviceHome: hex.EncodeToString(sum[:])}, Added: time.Now(), Direct: wy.direct}
 	if err := rm.saveLocked(); err != nil {
 		delete(rm.devices, id)
 		return "", "", err
@@ -1375,7 +1408,7 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 		devices = append(devices, &cp)
 	}
 	sort.Slice(devices, func(i, j int) bool { return devices[i].Added.Before(devices[j].Added) })
-	v := map[string]any{"joined": rm.joined, "on": rm.joined && !rm.off, "canJoin": !rm.joined && s.enroll != nil, "connected": rm.atHubLocked(), "direct": rm.direct,
+	v := map[string]any{"joined": rm.joined, "on": rm.joined && !rm.off, "canJoin": !rm.joined && s.enroll != nil, "connected": rm.atHubLocked(), "direct": rm.direct, "directTLS": rm.directTLS,
 		"apps": apps, "devices": devices, "ai": rm.joined && rm.conf.Zone != "", "assistants": rm.assistantsViewLocked()}
 	if c := rm.connectViewLocked(); c != nil {
 		v["connecting"] = c
@@ -1388,6 +1421,7 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 	}
 	if rm.joined {
 		v["host"] = rm.conf.Host
+		v["sealedRelay"] = rm.conf.Own
 	}
 	return v, rm.ring
 }
@@ -1503,8 +1537,8 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		rm.mu.Lock()
 		before := rm.off
 		rm.off = !on
-		if rm.off && !rm.direct {
-			rm.code = pairCode{} // no way is left to use it
+		if before != rm.off {
+			rm.code = pairCode{} // the routes shown at pairing changed
 		}
 		err := rm.saveLocked()
 		if err != nil {
@@ -1545,24 +1579,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		rm := s.remote
 		rm.switching.Lock()
 		defer rm.switching.Unlock()
-		rm.mu.Lock()
-		before := rm.direct
-		rm.direct = on
-		if !on && (rm.off || !rm.joined) {
-			rm.code = pairCode{} // no way is left to use it
-		}
-		rm.closeLocked(func(d *Device) bool { return d.Direct && !on })
-		err := rm.saveLocked()
-		if err != nil {
-			if on {
-				rm.direct = before
-			} else {
-				rm.revokedLocked()
-			}
-		}
-		rm.mu.Unlock()
-		rm.syncDirect()
-		if err != nil {
+		if err := rm.setDirect(on); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
@@ -1578,15 +1595,15 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			return
 		}
 		rm := s.remote
-		var bases []string
-		if port := rm.frontFor(deviceHome); port != 0 {
-			bases = rm.directLinks(port)
-		}
+		port := rm.frontFor(deviceHome)
+		var relay string
 		rm.mu.Lock()
-		if rm.joined && !rm.off {
+		wifi, conf, own := rm.wifi, rm.conf, rm.own
+		direct := rm.direct && port != 0 && rm.ports[deviceHome] == port
+		if rm.joined && !rm.off && (!conf.Own || own != nil) {
 			rm.nameLocked(deviceHome)
 			if n := rm.names[deviceHome]; n != "" {
-				bases = append([]string{"https://" + n}, bases...)
+				relay = "https://" + n
 			}
 		}
 		err := rm.saveLocked()
@@ -1594,6 +1611,18 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
+		}
+		var bases []string
+		if direct {
+			bases = rm.directLinks(port, wifi)
+			if len(bases) == 0 && wifi != nil && relay == "" {
+				writeJSON(w, 409, map[string]any{"error": "The network changed. Turn direct access off and on to use its new addresses."})
+				return
+			}
+		}
+		direct = len(bases) != 0
+		if relay != "" {
+			bases = append([]string{relay}, bases...)
 		}
 		if len(bases) == 0 {
 			writeJSON(w, 409, map[string]any{"error": "devices reach this computer no way now: turn directly or the relay on"})
@@ -1611,14 +1640,22 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			QR   string `json:"qr"`
 		}
 		links := []link{}
-		conf, _ := rm.confNow()
 		rm.mu.Lock()
-		own := rm.own
+		changed := rm.code.code != pc.code || rm.wifi != wifi ||
+			direct && !rm.direct || relay != "" && (rm.off || rm.own != own)
+		if changed && rm.code.code == pc.code {
+			rm.code = pairCode{}
+			rm.changedLocked()
+		}
 		rm.mu.Unlock()
+		if changed {
+			writeJSON(w, 409, map[string]any{"error": "Device access changed. Make a new code."})
+			return
+		}
 		root := ""
 		for _, base := range bases {
 			l := link{Way: "direct", Link: base + pairPath + "?code=" + pc.code}
-			if strings.HasPrefix(base, "https://") {
+			if base == relay {
 				l.Way = "relay"
 				// Sealed: the device trusts this shell's own root first. The
 				// gateway's page has the root and the link in its fragment.
@@ -1637,6 +1674,10 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			links = append(links, l)
 		}
 		out := map[string]any{"code": pc.code, "until": pc.until, "links": links, "scope": pc.scope}
+		if direct && wifi != nil {
+			out["directRoot"] = wifi.Fingerprint()
+			out["directCert"] = base64.StdEncoding.EncodeToString(wifi.DER())
+		}
 		if root != "" {
 			out["root"] = root // the person compares it with the one the device shows
 		}

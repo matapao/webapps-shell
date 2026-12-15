@@ -8,7 +8,7 @@
 // it changes (one event stream), never asked for again.
 
 import { api, errorMessage, errorStatus, installationsOf, listIn, objectOf, stream } from "./api.js";
-import { byId as $, h, icon, refreshTimes, timeEl, grantButtons, appLabel, type AppIdentity } from "./dom.js";
+import { byId as $, download, h, icon, refreshTimes, timeEl, grantButtons, appLabel, type AppIdentity } from "./dom.js";
 import { icons } from "./icons.js";
 import { w } from "./words.js";
 
@@ -54,8 +54,12 @@ interface Remote {
   canJoin?: boolean;
   /** The relay on. */
   on?: boolean;
+  /** Only paired devices use this relay setting. */
+  sealedRelay?: boolean;
   /** Devices reach this computer directly. Absent: the shell has no devices at all. */
   direct?: boolean;
+  /** False for legacy HTTP profiles until direct access is switched back on. */
+  directTLS?: boolean;
   connected?: boolean;
   apps?: AppIdentity[];
   devices?: Device[];
@@ -68,14 +72,19 @@ interface Remote {
   connecting?: { url: string; code?: string; until: string; signed: boolean };
 }
 
-interface Code {
+type Way = "direct" | "relay";
+
+interface Code<T = Blob> {
   code: string;
   until: string;
   scope: Scope;
   /** SHA-256 fingerprint of this computer's root for a device pairing through the hub. */
   root?: string;
+  /** Direct HTTPS has a separate root. Only its public certificate is sent. */
+  directRoot?: string;
+  directCert?: T;
   /** A link with the code, and its QR, for each way a device reaches this computer now. */
-  links: { way: "direct" | "relay"; link: string; qr: string }[];
+  links: { way: Way; link: string; qr: string }[];
 }
 
 let last: Remote = { joined: false };
@@ -356,6 +365,22 @@ function scopePicker(apps: AppIdentity[], all: boolean, chosen: string[], edit: 
   };
 }
 
+/** Keep each fingerprint together with the QR codes that use it. */
+function pairing(c: Code, way: Way): HTMLElement {
+  const direct = way === "direct";
+  const root = direct ? c.directRoot : c.root;
+  const certificate = direct ? c.directCert : undefined;
+  return h("div", { class: "remote-code" },
+    h("span", { class: "small" },
+      h("strong", { text: w(direct ? "codeDirect" : "codeRelay") }),
+      root && h("span", { text: w(direct ? "directTrust" : "codeRoot") }),
+      root && h("code", { text: "SHA-256 " + root.toUpperCase().replace(/.{4}/g, "$& ").trimEnd() }),
+      certificate && h("button", { type: "button", class: "button", text: w("directDownload"),
+        onclick: () => download(certificate, "WebApps.cer") }),
+      c.links.filter((l) => l.way === way).map((l) =>
+        h("figure", { class: "remote-qr" }, h("img", { src: l.qr, alt: l.link, width: 200, height: 200 })))));
+}
+
 function showStep(next: Step | null, changed = false): void {
   step = next;
   const dialog = $("device-dialog", HTMLDialogElement);
@@ -372,19 +397,14 @@ function showStep(next: Step | null, changed = false): void {
   let body: HTMLElement[];
   if (next.kind === "code") {
     const c = next.code;
+    const ways = [...new Set(c.links.map((link) => link.way))];
     body = [
       h("h2", { id: "device-dialog-title", text: w("scopeAddTitle") }),
-      h("p", { text: scopeSummary(c.scope, c.links.map((link) => link.way)) }),
+      h("p", { text: scopeSummary(c.scope, ways, c) }),
       h("p", { class: "muted small", text: w("scopeEditHelp") }),
-      h("div", { class: "remote-code" },
-        c.links.map((l) =>
-          h("figure", { class: "remote-qr" },
-            h("img", { src: l.qr, alt: l.link, width: 200, height: 200 }),
-            c.links.length > 1 ? h("figcaption", { class: "muted small", text: w(l.way === "direct" ? "codeDirect" : "codeRelay") }) : null))),
+      ...ways.map((way) => pairing(c, way)),
       h("code", { class: "remote-letters", text: c.code }),
       h("p", { class: "muted small" }, w("remoteScan"), " ", timeEl(c.until), "."),
-      ...(c.root ? [h("p", { class: "small" }, w("codeRoot"), " ",
-        h("code", { text: c.root.toUpperCase().replace(/.{4}/g, "$& ").trimEnd() }))] : []),
       h("div", { class: "dialog-actions" }, h("button", { type: "button", class: "button primary", text: w("done"), onclick: () => showStep(null) })),
     ];
   } else {
@@ -426,7 +446,23 @@ function showStep(next: Step | null, changed = false): void {
 
 async function requestCode(scope: Scope, apps: AppIdentity[]): Promise<Code | null> {
   const body = { ...scope, installations: installationsOf(apps, scope.apps) };
-  return objectOf<Code>(await api("/shell/remote/code", { method: "POST", body }));
+  const got = objectOf<Code<string>>(await api("/shell/remote/code", { method: "POST", body }));
+  if (!got) return null;
+  const { directCert, ...code } = got;
+  const direct = code.links.filter((l) => l.way === "direct");
+  if (!direct.length) return code;
+  if (!last.directTLS && !directCert && !code.directRoot && direct.every((l) => l.link.startsWith("http://"))) return code;
+  // A direct HTTPS code must have only HTTPS links and the matching certificate.
+  if (!direct.every((l) => l.link.startsWith("https://"))) throw new Error(w("directInvalid"));
+  try {
+    const bytes = Uint8Array.from(atob(directCert ?? ""), (c) => c.charCodeAt(0));
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const hex = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+    if (bytes.length && hex === code.directRoot?.toLowerCase()) {
+      return { ...code, directCert: new Blob([bytes], { type: "application/pkix-cert" }) };
+    }
+  } catch { /* malformed or unverifiable certificate */ }
+  throw new Error(w("directInvalid"));
 }
 
 /** A code for a device that opens the apps given: one that may change them is the person's own choice, in the dialog. */
@@ -455,10 +491,13 @@ function decide(d: Device): HTMLElement {
 }
 
 /** The same access is shown at pairing, quick approval and in Settings. */
-function scopeSummary(d: Partial<Scope>, ways: ("direct" | "relay")[]): string {
+function scopeSummary(d: Partial<Scope>, ways: Way[], code?: Code): string {
   const names = new Map((last.apps ?? []).map((a) => [a.id, appLabel(a)]));
   const apps = d.all ? w("scopeAll") : (d.apps ?? []).map((id) => names.get(id) ?? id).join(", ");
-  const routes = [...new Set(ways)].map((way) => w(way === "direct" ? "deviceDirect" : "deviceRelay"));
+  const directTLS = code ? !!code.directCert : last.directTLS;
+  const routes = ways.map((way) => way === "direct"
+    ? w(directTLS ? "deviceDirectTLS" : "deviceDirect")
+    : w(code?.root || last.sealedRelay ? "deviceRelaySealed" : "deviceRelay"));
   return [...routes, apps || w("deviceNoApps"), w(d.edit ? "deviceEdits" : "deviceNoEdit")].join(" · ");
 }
 
@@ -512,6 +551,19 @@ function present(r: Remote): boolean {
   return r.direct !== undefined || r.joined;
 }
 
+function directStatus(r: Remote): string {
+  if (r.direct) return w(r.directTLS ? "directOn" : "directLegacy");
+  return w("directOff") + " " + w(r.directTLS === false ? "directUpgrade" : "directOn");
+}
+
+function switchDirect(on: boolean): void {
+  if (on && last.directTLS === false && !confirm(w("directUpgrade"))) {
+    render(last);
+    return;
+  }
+  void act("/shell/remote/direct", "PUT", { on });
+}
+
 /** A switch of the menu's: its words, checked or not, and what flipping it does. */
 function menuSwitch(key: string, label: string, sub: string, checked: boolean, flip: (on: boolean) => void): HTMLElement {
   return h(
@@ -535,9 +587,9 @@ function renderMenu(r: Remote): void {
   const live = devices.filter((d) => d.approved && d.connected);
   const error = errors.stream || errors.change;
   const parts: (HTMLElement | null)[] = [
-    menuSwitch("direct", w("directSwitch"), w("directOn"), r.direct === true, (on) => void act("/shell/remote/direct", "PUT", { on })),
+    menuSwitch("direct", w("directSwitch"), directStatus(r), r.direct === true, switchDirect),
     r.joined
-      ? menuSwitch("on", w("remoteSwitch"), relay.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on }))
+      ? menuSwitch("on", w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch"), relay.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on }))
       : null,
     asking.length
       ? h("section", null, h("h3", { text: w("remoteAsking") }),
@@ -614,14 +666,17 @@ function render(r: Remote): void {
   $("remote-direct-row").hidden = r.direct === undefined;
   renderAssistants(r);
   $("remote-direct", HTMLInputElement).checked = r.direct === true;
-  $("remote-direct-status").textContent = (r.direct ? "" : w("directOff") + " ") + w("directOn");
+  $("remote-direct-status").textContent = directStatus(r);
   // The hub's switch, there to see either way: greyed until it is set up.
   const usable = r.joined || r.canJoin === true;
   $("remote-master").hidden = r.direct === undefined && !usable;
   $("remote-master").classList.toggle("disabled", !usable);
   $("remote-on", HTMLInputElement).disabled = !usable;
   $("remote-on", HTMLInputElement).checked = r.on === true;
-  $("remote-status").textContent = !r.joined ? w(r.canJoin ? "remoteCanJoin" : "remoteNotJoined") : !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteConnected") : w("remoteOffline");
+  $("remote-on-label").textContent = w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch");
+  $("remote-status").textContent = !r.joined ? w(r.canJoin ? "remoteCanJoin" : "remoteNotJoined")
+    : !r.on ? w("remoteSwitchedOff") : !r.connected ? w("remoteOffline")
+    : w(r.sealedRelay ? "remoteConnectedSealed" : "remoteConnected");
   const devices = r.devices ?? [];
   $("remote-devices-card").hidden = !present(r);
   $("remote-add", HTMLButtonElement).disabled = !anyWay(r);
@@ -687,7 +742,6 @@ async function listen(): Promise<void> {
 /** Its words, its switch, and hearing it while the page shows. */
 export function setupRemote(): void {
   $("remote-title").textContent = w("remoteTitle");
-  $("remote-on-label").textContent = w("remoteSwitch");
   $("remote-direct-label").textContent = w("directSwitch");
   $("remote-devices-title").textContent = w("devicesTitle");
   $("remote-add").textContent = w("remoteAdd");
@@ -701,7 +755,7 @@ export function setupRemote(): void {
     if (on && !last.joined) $("remote-status").textContent = w("remoteJoining");
     void act("/shell/remote", "PUT", { on });
   });
-  $("remote-direct").addEventListener("change", (e) => void act("/shell/remote/direct", "PUT", { on: (e.target as HTMLInputElement).checked }));
+  $("remote-direct").addEventListener("change", (e) => switchDirect((e.target as HTMLInputElement).checked));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void listen();
     else {

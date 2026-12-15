@@ -2,9 +2,8 @@
 // the assistant over them when it is open; one app or an app's maker filling
 // the page, or apps side by side; and
 // the settings, each at an address of its own (layout.ts), so the browser's
-// history, tabs, windows and bookmarks do the rest. An app shows alone, with
-// nothing of the shell over it: what to show, and how, is chosen on the home,
-// and the browser's Back returns there.
+// history, tabs, windows and bookmarks do the rest. Installed windows have
+// their own navigation handle because the browser toolbar is absent.
 
 import { w, lang } from "./words.js";
 import { setupRemote, showDeviceCode } from "./remote.js";
@@ -16,7 +15,7 @@ import { setupActivity } from "./activity.js";
 import { savedArt, statusOf, tileFor, type App } from "./home.js";
 import { setupBoxes } from "./cards.js";
 import { LAYOUTS, MAX_PANES, hashOf, makeKey, makeOf, sizesFor, viewOf, type Layout, type View } from "./layout.js";
-import { setupStage, type Stage } from "./stage.js";
+import { setupStage, standalone, type Stage } from "./stage.js";
 import { makeMaker, makerKey, type Maker } from "./maker.js";
 import { setupTour, type Tour } from "./tour.js";
 import { assistantFunctions, type SavedView } from "./assistant.js";
@@ -91,7 +90,7 @@ function address(v: View, replace: boolean): void {
   const hash = hashOf(v);
   const url = location.pathname + location.search + (hash ? "#" + hash : "");
   if (url !== location.pathname + location.search + location.hash) {
-    if (replace) history.replaceState(null, "", url);
+    if (replace) history.replaceState(history.state, "", url);
     else history.pushState(null, "", url);
   }
 }
@@ -749,7 +748,7 @@ async function start(): Promise<void> {
     void saveName();
   });
 
-  stage = setupStage({ app: appOf, resized, maker: makerFor });
+  stage = setupStage({ app: appOf, resized, home: () => go({ kind: "home" }), maker: makerFor });
   const chatVisible = (): boolean => !stopped && view.kind === "home" && view.chat === true && document.visibilityState === "visible";
   // The shell's own held calls are the computer's to decide: a device has none to show.
   const boxes = seat ? null : setupBoxes({ visible: chatVisible, onPending: setPendingTotal, isStopped: () => stopped });
@@ -875,8 +874,6 @@ function renderDock(installers: readonly Installer[]): void {
     return;
   }
   const here = systemHere();
-  const standalone = matchMedia("(display-mode: standalone)").matches ||
-    (navigator as Navigator & { standalone?: boolean }).standalone === true;
   if (here === "ios" || here === "android") {
     if (!standalone) {
       dock.append(h("button", { class: "dock-item", type: "button", onclick: () => openAddSheet(here) },
@@ -1007,7 +1004,7 @@ async function startPublic(): Promise<boolean> {
   renderTopLine();
   $("apps-title").textContent = w("apps");
   $("apps-none").textContent = w("appsNone");
-  stage = setupStage({ app: appOf, resized, maker: () => h("div", {}) });
+  stage = setupStage({ app: appOf, resized, home: () => go({ kind: "home" }), maker: () => h("div", {}) });
   apps = listIn<App>(got, "apps");
   byID = indexApps(apps);
   appsLoaded = true;

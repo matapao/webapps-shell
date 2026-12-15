@@ -2,12 +2,20 @@ package shell
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,22 +31,24 @@ type directEnv struct {
 	stop   context.CancelFunc
 }
 
-func newDirect(t *testing.T) *directEnv {
+func newDirect(t *testing.T) *directEnv { return startDirect(t, false) }
+
+func startDirect(t *testing.T, legacy bool) *directEnv {
 	t.Helper()
 	e := newShell(t)
+	if legacy {
+		if err := os.MkdirAll(remoteDir(e.data), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteDir(e.data), "state.json"), []byte(`{"direct":true}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var err error
 	if e.s.remote, err = openRemote(e.s); err != nil {
 		t.Fatal(err)
 	}
-	e.s.remote.directIP = "127.0.0.1"
-	// Ports from one free now, not from directFirstPort, where a shell of the
-	// computer's own may listen.
-	free, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.s.remote.directFirst = free.Addr().(*net.TCPAddr).Port //nolint:forcetypeassert // a TCP listener's address
-	_ = free.Close()
+	localDirect(t, e.s.remote)
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(func() { cancel(); <-e.s.remote.done })
 	if err := e.s.remote.start(ctx, e.h); err != nil {
@@ -50,6 +60,19 @@ func newDirect(t *testing.T) *directEnv {
 	}}
 	t.Cleanup(device.CloseIdleConnections)
 	return &directEnv{shellEnv: e, device: device, stop: cancel}
+}
+
+func localDirect(t *testing.T, rm *remote) {
+	t.Helper()
+	rm.directIP = "127.0.0.1"
+	// Ports from one free now, not from directFirstPort, where a shell of the
+	// computer's own may listen.
+	free, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rm.directFirst = free.Addr().(*net.TCPAddr).Port //nolint:forcetypeassert // a TCP listener's address
+	_ = free.Close()
 }
 
 // fronts is how many direct listeners listen.
@@ -68,8 +91,8 @@ func (d *directEnv) port(key string) int {
 
 // view is the person's view of devices.
 func (d *directEnv) view() (v struct {
-	Joined, On, Direct bool
-	Devices            []*Device
+	Joined, On, Direct, DirectTLS bool
+	Devices                       []*Device
 },
 ) {
 	d.t.Helper()
@@ -112,7 +135,7 @@ func (d *directEnv) get(method, base, path, body string, header map[string]strin
 }
 
 // With no hub at all, a device on this computer's network reaches this
-// computer directly: its home by a port of its own, over plain HTTP, paired
+// computer directly: its home by a port of its own, over HTTPS, paired
 // and approved as through the relay, and by this computer's own names alone;
 // and from there each app it may open, on the app's own port.
 func TestDirectDevice(t *testing.T) {
@@ -134,10 +157,10 @@ func TestDirectDevice(t *testing.T) {
 		t.Fatalf("direct on: %d", res.StatusCode)
 	}
 	homePort := d.port(deviceHome)
-	if !d.view().Direct || homePort < d.s.remote.directFirst || d.port("demo") != 0 || d.fronts() != 1 {
+	if !d.view().Direct || !d.view().DirectTLS || homePort < d.s.remote.directFirst || d.port("demo") != 0 || d.fronts() != 1 {
 		t.Fatalf("the home's port %d, demo's %d, %d listening", homePort, d.port("demo"), d.fronts())
 	}
-	home, host := "http://127.0.0.1:"+strconv.Itoa(homePort), "127.0.0.1:"+strconv.Itoa(homePort)
+	home, host := "https://127.0.0.1:"+strconv.Itoa(homePort), "127.0.0.1:"+strconv.Itoa(homePort)
 
 	for _, bad := range []string{`{}`, `{"apps":[]}`, `{"apps":["nope"]}`, `{"apps":["../x"]}`} {
 		if res, _ := d.do("POST", "/shell/remote/code", bad, nil); res.StatusCode != 400 && res.StatusCode != 404 {
@@ -146,25 +169,45 @@ func TestDirectDevice(t *testing.T) {
 	}
 	res, b := d.do("POST", "/shell/remote/code", `{"apps":["demo"]}`, nil)
 	var c struct {
-		Code  string
-		Links []struct{ Way, Link, QR string }
+		Code, DirectRoot, DirectCert string
+		Links                        []struct{ Way, Link, QR string }
 	}
 	if res.StatusCode != 200 || json.Unmarshal([]byte(b), &c) != nil || len(c.Links) != 1 || c.Links[0].Way != "direct" ||
 		c.Links[0].Link != home+pairPath+"?code="+c.Code || !strings.HasPrefix(c.Links[0].QR, "data:image/png;base64,") {
 		t.Fatalf("a code: %d %s", res.StatusCode, b)
 	}
 
+	// Only the certificate downloaded on the computer can establish trust.
+	der, err := base64.StdEncoding.DecodeString(c.DirectCert)
+	hash := sha256.Sum256(der)
+	root, parseErr := x509.ParseCertificate(der)
+	if err != nil || parseErr != nil || hex.EncodeToString(hash[:]) != c.DirectRoot {
+		t.Fatal("missing or incorrect Wi-Fi certificate")
+	}
+	pool := x509.NewCertPool()
+	d.device.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}
+	if _, err := d.get("GET", home, "/", "", nil); err == nil {
+		t.Fatal("untrusted certificate accepted")
+	}
+	pool.AddCert(root)
+	//nolint:gosec // G402: a TLS 1.2 client verifies the Wi-Fi listener rejects older protocols.
+	d.device.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}}
+	if _, err := d.get("GET", home, "/", "", nil); err == nil {
+		t.Fatal("accepted a TLS version below 1.3")
+	}
+	d.device.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}
+	if res, err := d.get("GET", "http://"+host, "/", "", nil); err == nil && res.StatusCode != 400 {
+		t.Fatal("accepted cleartext")
+	}
 	// Only by this computer's own names: a page elsewhere, by a name of its
 	// own that points here, is answered nothing.
-	for _, h := range []string{"evil.example:" + strconv.Itoa(homePort), "a.b.local:" + strconv.Itoa(homePort), "127.0.0.1:1", "8.8.8.8:" + strconv.Itoa(homePort), "127.0.0.1"} {
+	for _, h := range []string{"my-computer.local:" + strconv.Itoa(homePort), "localhost:" + strconv.Itoa(homePort), "evil.example:" + strconv.Itoa(homePort), "a.b.local:" + strconv.Itoa(homePort), "127.0.0.1:1", "8.8.8.8:" + strconv.Itoa(homePort), "127.0.0.1"} {
 		if res, err := d.get("GET", home, "/", "", map[string]string{"Host": h}); err != nil || res.StatusCode != 403 {
 			t.Fatalf("by %s: %v %v", h, res, err)
 		}
 	}
-	for _, h := range []string{"localhost:" + strconv.Itoa(homePort), "my-computer.local:" + strconv.Itoa(homePort), host} {
-		if res, err := d.get("GET", home, "/", "", map[string]string{"Host": h}); err != nil || res.StatusCode != 401 {
-			t.Fatalf("by %s, no device yet: %v %v", h, res, err)
-		}
+	if res, err := d.get("GET", home, "/", "", nil); err != nil || res.StatusCode != 401 {
+		t.Fatalf("no device yet: %v %v", res, err)
 	}
 
 	// No name, no device: the person names it, and the code is still good.
@@ -185,11 +228,11 @@ func TestDirectDevice(t *testing.T) {
 	}
 	var cookie *http.Cookie
 	for _, k := range paired.Cookies() {
-		if k.Name == "webapps-device" {
+		if k.Name == "__Host-webapps-device" {
 			cookie = k
 		}
 	}
-	if cookie == nil || cookie.Secure || !cookie.HttpOnly || paired.Header.Get("Strict-Transport-Security") != "" {
+	if cookie == nil || !cookie.Secure || !cookie.HttpOnly {
 		t.Fatalf("the device's cookie: %v, HSTS %q", paired.Cookies(), paired.Header.Get("Strict-Transport-Security"))
 	}
 	devs := d.view().Devices
@@ -210,7 +253,7 @@ func TestDirectDevice(t *testing.T) {
 	}
 	opened, err := d.get("GET", home, openPath+"demo", "", nil)
 	port := d.port("demo")
-	base := "http://127.0.0.1:" + strconv.Itoa(port)
+	base := "https://127.0.0.1:" + strconv.Itoa(port)
 	pass, ok := strings.CutPrefix(opened.Header.Get("Location"), base+enterPath+"?pass=")
 	if err != nil || opened.StatusCode != 303 || !ok || port == homePort || port == 0 {
 		t.Fatalf("opening demo: %v %v, its port %d", opened, err, port)
@@ -228,11 +271,11 @@ func TestDirectDevice(t *testing.T) {
 	}
 	var appCookie *http.Cookie
 	for _, k := range entered.Cookies() {
-		if k.Name == "webapps-device-demo" {
+		if k.Name == "__Host-webapps-device-demo" {
 			appCookie = k
 		}
 	}
-	if appCookie == nil || appCookie.Secure || !appCookie.HttpOnly {
+	if appCookie == nil || !appCookie.Secure || !appCookie.HttpOnly {
 		t.Fatalf("its cookie at demo: %v", entered.Cookies())
 	}
 	approved, err := d.get("GET", base, "/", "", nil)
@@ -408,4 +451,179 @@ func TestRemoteShutdownJoinsRequests(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// A legacy profile keeps serving its original devices until switched off.
+// Its plaintext pairing secrets must not authorize the new encrypted service.
+func TestDirectUpgrade(t *testing.T) {
+	d := startDirect(t, true)
+	rm := d.s.remote
+	if v := d.view(); v.DirectTLS || !v.Direct {
+		t.Fatal("legacy profile changed before the person opted in")
+	}
+	addr := "http://127.0.0.1:" + strconv.Itoa(d.port(deviceHome))
+	code := rm.newCode(scope{All: true})
+	form := url.Values{"code": {code.code}, "name": {"Phone"}}.Encode()
+	res, err := d.get("POST", addr, pairPath, form, map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": addr})
+	if err != nil || res.StatusCode != 303 || len(res.cookies) != 1 || res.cookies[0].Name != "webapps-device" || res.cookies[0].Secure {
+		t.Fatal("existing HTTP pairing unavailable")
+	}
+	rm.mu.Lock()
+	rm.devices["relay"] = &Device{ID: "relay", Revision: 1, Added: time.Now(), Approved: true}
+	rm.mu.Unlock()
+	if res, _ := d.do("PUT", "/shell/remote/direct", `{"on":false}`, nil); res.StatusCode != 204 || d.fronts() != 0 {
+		t.Fatal("legacy service did not stop")
+	}
+	off, err := openRemote(d.s)
+	if err != nil || off.direct || off.directTLS || len(off.devices) != 2 {
+		t.Fatal("lost upgrade warning or device while disabled")
+	}
+	if res, _ := d.do("PUT", "/shell/remote/direct", `{"on":true}`, nil); res.StatusCode != 204 {
+		t.Fatal("upgrade failed")
+	}
+	on, err := openRemote(d.s)
+	if err != nil || !on.direct || !on.directTLS || len(on.devices) != 1 || on.devices["relay"] == nil {
+		t.Fatal("upgrade did not retire exactly the HTTP devices")
+	}
+	fresh := rm.newCode(scope{All: true})
+	if _, _, err := rm.redeem(fresh.code, "Late request", way{origin: addr, direct: true}); err == nil || !rm.codeLive(fresh.code) {
+		t.Fatal("a request on the retired transport consumed a new code")
+	}
+	if got, err := d.get("GET", addr, "/", "", nil); err == nil && got.StatusCode != 400 {
+		t.Fatal("HTTP service still available")
+	}
+}
+
+func TestDirectPortUnavailable(t *testing.T) {
+	d := newDirect(t)
+	d.s.remote.directFirst = 65536 // exhaust the port range without binding a real port
+	if res, _ := d.do("PUT", "/shell/remote/direct", `{"on":true}`, nil); res.StatusCode != 500 || d.fronts() != 0 || d.view().Direct {
+		t.Fatal("reported direct access without a listener")
+	}
+}
+
+// A corrupt identity must never lead to a plaintext listener.
+func TestDirectRootDamaged(t *testing.T) {
+	d := newDirect(t)
+	dir := filepath.Join(remoteDir(d.data), "direct-root")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "root-key.pem"), []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := d.do("PUT", "/shell/remote/direct", `{"on":true}`, nil); res.StatusCode != 500 || d.fronts() != 0 || d.view().Direct {
+		t.Fatal("enabled Wi-Fi with damaged credentials")
+	}
+}
+
+// The two roots and their links have different scopes even when both use TLS.
+func TestDirectAndSealedRelay(t *testing.T) {
+	r := newRemoteOn(t, newOperatorHub(t), "h1testhost", RemoteConf{Own: true})
+	rm := r.s.remote
+	r.pairSealed(t, map[string]string{})
+	localDirect(t, rm)
+	if res, _ := r.do("PUT", "/shell/remote/direct", `{"on":true}`, nil); res.StatusCode != 204 {
+		t.Fatal("direct access failed")
+	}
+	v, _ := r.s.remoteView()
+	if v["sealedRelay"] != true || v["directTLS"] != true {
+		t.Fatal("incorrect device transport status")
+	}
+	res, body := r.do("POST", "/shell/remote/code", `{"apps":["demo"]}`, nil)
+	var c struct {
+		Root, DirectRoot string
+		Links            []struct{ Way, Link string }
+	}
+	if res.StatusCode != 200 || json.Unmarshal([]byte(body), &c) != nil || len(c.Links) != 2 ||
+		c.Root != rm.own.Fingerprint() || c.DirectRoot != rm.wifi.Fingerprint() || c.Root == c.DirectRoot ||
+		c.Links[0].Way != "relay" || !strings.HasPrefix(c.Links[0].Link, "https://pair."+zone+"/#r=") ||
+		c.Links[1].Way != "direct" || !strings.HasPrefix(c.Links[1].Link, "https://127.0.0.1:") {
+		t.Fatal("direct and relay identities crossed")
+	}
+	if status, _, _ := r.home("GET", "/", "", nil); status != 200 {
+		t.Fatal("enabling direct access invalidated a relay pairing")
+	}
+	// Losing a local address must not prevent a device using the relay.
+	rm.directIP = "unavailable"
+	code, link := r.code()
+	if !strings.HasPrefix(link, "https://pair."+zone+"/#r=") {
+		t.Fatal("lost the sealed relay when the network changed")
+	}
+	if res, _ := r.do("PUT", "/shell/remote/direct", `{"on":false}`, nil); res.StatusCode != 204 || rm.codeLive(code) {
+		t.Fatal("a code survived the transport change")
+	}
+}
+
+func TestDirectRootScope(t *testing.T) {
+	dir := t.TempDir()
+	name := "computer.local"
+	ip := netip.MustParseAddr("192.168.1.15")
+	ip6 := netip.MustParseAddr("fd01::2")
+	load := func(ips ...netip.Addr) *ownRoot {
+		t.Helper()
+		o, err := loadWiFiRoot(dir, name, ips)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	o := load(ip, ip6)
+	if load(ip, ip6).Fingerprint() != o.Fingerprint() {
+		t.Fatal("a restart changed the direct identity")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(o.root)
+	verify := func(name string) error {
+		t.Helper()
+		leaf, err := o.cert(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(leaf.Leaf.IPAddresses) != 0 && (leaf.Leaf.Subject.CommonName != "" || len(leaf.Leaf.DNSNames) != 0) {
+			t.Fatal("an IP identity must not be interpreted as a DNS name by OpenSSL")
+		}
+		chain := x509.NewCertPool()
+		chain.AddCert(o.inter)
+		_, err = leaf.Leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: chain, DNSName: name})
+		return err
+	}
+	for _, host := range []string{name, ip.String(), ip6.String()} {
+		if err := verify(host); err != nil {
+			t.Fatalf("%s: %v", host, err)
+		}
+	}
+	local := net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, 1))
+	if o.directName(local, "") != ip.String() || o.directName(local, name) != name || o.directName(local, "other.local") != "" {
+		t.Fatal("incorrect socket name or SNI binding")
+	}
+	// Even a leaf issued in violation of the signing policy must fail
+	// verification by the device. The actual CA constraints stay unchanged.
+	for _, host := range []string{"other.local", "app.computer.local", "example.test", "192.168.1.16", "fd01::3", "192.0.2.5", "2001:db8::1"} {
+		if _, err := o.cert(host); err == nil {
+			t.Fatalf("issued for %s", host)
+		}
+		if a, err := netip.ParseAddr(host); err == nil {
+			o.addresses = append(o.addresses, a)
+		} else {
+			o.scope = host
+		}
+		if err := verify(host); err == nil {
+			t.Fatalf("verified outside the direct scope: %s", host)
+		}
+	}
+	next := load(ip)
+	if next.Fingerprint() == o.Fingerprint() || len(next.root.ExcludedIPRanges) != 1 || next.root.ExcludedIPRanges[0].String() != "::/0" {
+		t.Fatal("address changes did not constrain the new root")
+	}
+	for _, invalid := range []struct {
+		name string
+		ips  []netip.Addr
+	}{
+		{"a.b.local", []netip.Addr{ip}}, {"outside.test", []netip.Addr{ip}}, {name, nil}, {name, []netip.Addr{netip.MustParseAddr("203.0.113.1")}},
+	} {
+		if _, err := loadWiFiRoot(dir, invalid.name, invalid.ips); err == nil {
+			t.Fatalf("accepted %s %v", invalid.name, invalid.ips)
+		}
+	}
 }

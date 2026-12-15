@@ -1,15 +1,64 @@
 // The stage: one app (or an app's maker) filling the page, or apps side by
-// side with thin lines between, which drag. Nothing of the shell shows over an
-// app: what to show, and how, is chosen on the home, and the browser's Back
-// returns there.
-import { byId as $, h, reloadFrame } from "./dom.js";
-import { arrange, makeOf } from "./layout.js";
+// side with thin lines between, which drag. Browser tabs keep their own
+// navigation. Installed windows share one small handle across all panes.
+import { byId as $, h, icon, reloadFrame } from "./dom.js";
+import { icons } from "./icons.js";
+import { arrange, makeOf, viewOf } from "./layout.js";
 import { w } from "./words.js";
 /** A narrow screen, as a phone's held upright: apps side by side there stack, each the screen's width. */
 const narrow = matchMedia("(max-width: 640px)");
 const shapeOf = (v) => (narrow.matches && v.layout === "cols" ? "rows" : v.layout);
+// Capture the launch mode before an app enters native fullscreen.
+export const standalone = matchMedia("(display-mode: standalone)").matches ||
+    navigator.standalone === true;
+/** Back steps through the browser's joint history, including cross-origin frames.
+ *  All apps always goes directly to the overview. No child message grants navigation. */
+function navigation(stage, home) {
+    // A standalone deep link may have no earlier entry. Add the overview once.
+    if (viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
+        const target = location.href;
+        history.replaceState(null, "", location.pathname + location.search);
+        history.pushState({ fromHome: true }, "", target);
+    }
+    const label = w("stageNavigation");
+    const edge = h("button", { type: "button", class: "stage-edge", title: label,
+        "aria-label": label, "aria-haspopup": "dialog" });
+    const menu = h("dialog", { class: "stage-nav", "aria-label": label }, h("button", { type: "button", class: "stage-back", text: w("stageBack"),
+        onclick: () => { menu.close(); history.back(); } }), h("button", { type: "button", class: "stage-home",
+        onclick: () => { menu.close(); home(); } }, icon(icons.grid), w("stageHome")), h("button", { type: "button", "aria-label": w("close"), onclick: () => menu.close() }, icon(icons.cross)));
+    menu.onclick = (e) => { if (e.target === menu)
+        menu.close(); };
+    stage.append(edge, menu);
+    // Listen only on this small target. The app keeps its gestures everywhere else.
+    let start;
+    let dragged = false;
+    edge.onpointerdown = (e) => {
+        if (!e.isPrimary || e.button !== 0)
+            return;
+        start = e;
+        dragged = false;
+        edge.setPointerCapture(e.pointerId);
+    };
+    edge.onpointerup = (e) => {
+        if (start?.pointerId !== e.pointerId)
+            return;
+        const dx = e.clientX - start.clientX;
+        const dy = Math.abs(e.clientY - start.clientY);
+        start = undefined;
+        dragged = Math.abs(dx) > 10 || dy > 10;
+        if (dx >= 60 && dx > dy * 2)
+            history.back();
+    };
+    edge.onlostpointercapture = () => { start = undefined; };
+    edge.onclick = (e) => {
+        if (!dragged || e.detail === 0)
+            menu.showModal();
+    };
+    return menu;
+}
 export function setupStage(o) {
     const stage = $("stage");
+    const menu = standalone ? navigation(stage, o.home) : null;
     const slots = new Map();
     let lineEls = [];
     let lines = [];
@@ -140,6 +189,8 @@ export function setupStage(o) {
     const shown = {
         show(v) {
             cancelDrag?.();
+            if (menu && !history.state?.fromHome)
+                history.replaceState({ fromHome: true }, "");
             view = v;
             stage.hidden = false;
             for (const [key, slot] of slots) {
@@ -154,6 +205,7 @@ export function setupStage(o) {
         },
         hide() {
             cancelDrag?.();
+            menu?.close();
             view = null;
             stage.hidden = true;
             for (const slot of slots.values())
@@ -164,6 +216,7 @@ export function setupStage(o) {
             lineEls = [];
         },
         forget(app) {
+            menu?.close();
             for (const [key, slot] of slots) {
                 if ((makeOf(key) || key) !== app)
                     continue;

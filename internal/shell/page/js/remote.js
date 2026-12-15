@@ -7,7 +7,7 @@
 // one-time code (as a QR and as letters). What the shell has is pushed here as
 // it changes (one event stream), never asked for again.
 import { api, errorMessage, errorStatus, installationsOf, listIn, objectOf, stream } from "./api.js";
-import { byId as $, h, icon, refreshTimes, timeEl, grantButtons, appLabel } from "./dom.js";
+import { byId as $, download, h, icon, refreshTimes, timeEl, grantButtons, appLabel } from "./dom.js";
 import { icons } from "./icons.js";
 import { w } from "./words.js";
 let last = { joined: false };
@@ -232,6 +232,14 @@ function scopePicker(apps, all, chosen, edit) {
         },
     };
 }
+/** Keep each fingerprint together with the QR codes that use it. */
+function pairing(c, way) {
+    const direct = way === "direct";
+    const root = direct ? c.directRoot : c.root;
+    const certificate = direct ? c.directCert : undefined;
+    return h("div", { class: "remote-code" }, h("span", { class: "small" }, h("strong", { text: w(direct ? "codeDirect" : "codeRelay") }), root && h("span", { text: w(direct ? "directTrust" : "codeRoot") }), root && h("code", { text: "SHA-256 " + root.toUpperCase().replace(/.{4}/g, "$& ").trimEnd() }), certificate && h("button", { type: "button", class: "button", text: w("directDownload"),
+        onclick: () => download(certificate, "WebApps.cer") }), c.links.filter((l) => l.way === way).map((l) => h("figure", { class: "remote-qr" }, h("img", { src: l.qr, alt: l.link, width: 200, height: 200 })))));
+}
 function showStep(next, changed = false) {
     step = next;
     const dialog = $("device-dialog", HTMLDialogElement);
@@ -249,14 +257,14 @@ function showStep(next, changed = false) {
     let body;
     if (next.kind === "code") {
         const c = next.code;
+        const ways = [...new Set(c.links.map((link) => link.way))];
         body = [
             h("h2", { id: "device-dialog-title", text: w("scopeAddTitle") }),
-            h("p", { text: scopeSummary(c.scope, c.links.map((link) => link.way)) }),
+            h("p", { text: scopeSummary(c.scope, ways, c) }),
             h("p", { class: "muted small", text: w("scopeEditHelp") }),
-            h("div", { class: "remote-code" }, c.links.map((l) => h("figure", { class: "remote-qr" }, h("img", { src: l.qr, alt: l.link, width: 200, height: 200 }), c.links.length > 1 ? h("figcaption", { class: "muted small", text: w(l.way === "direct" ? "codeDirect" : "codeRelay") }) : null))),
+            ...ways.map((way) => pairing(c, way)),
             h("code", { class: "remote-letters", text: c.code }),
             h("p", { class: "muted small" }, w("remoteScan"), " ", timeEl(c.until), "."),
-            ...(c.root ? [h("p", { class: "small" }, w("codeRoot"), " ", h("code", { text: c.root.toUpperCase().replace(/.{4}/g, "$& ").trimEnd() }))] : []),
             h("div", { class: "dialog-actions" }, h("button", { type: "button", class: "button primary", text: w("done"), onclick: () => showStep(null) })),
         ];
     }
@@ -306,7 +314,28 @@ function showStep(next, changed = false) {
 }
 async function requestCode(scope, apps) {
     const body = { ...scope, installations: installationsOf(apps, scope.apps) };
-    return objectOf(await api("/shell/remote/code", { method: "POST", body }));
+    const got = objectOf(await api("/shell/remote/code", { method: "POST", body }));
+    if (!got)
+        return null;
+    const { directCert, ...code } = got;
+    const direct = code.links.filter((l) => l.way === "direct");
+    if (!direct.length)
+        return code;
+    if (!last.directTLS && !directCert && !code.directRoot && direct.every((l) => l.link.startsWith("http://")))
+        return code;
+    // A direct HTTPS code must have only HTTPS links and the matching certificate.
+    if (!direct.every((l) => l.link.startsWith("https://")))
+        throw new Error(w("directInvalid"));
+    try {
+        const bytes = Uint8Array.from(atob(directCert ?? ""), (c) => c.charCodeAt(0));
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+        const hex = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+        if (bytes.length && hex === code.directRoot?.toLowerCase()) {
+            return { ...code, directCert: new Blob([bytes], { type: "application/pkix-cert" }) };
+        }
+    }
+    catch { /* malformed or unverifiable certificate */ }
+    throw new Error(w("directInvalid"));
 }
 /** A code for a device that opens the apps given: one that may change them is the person's own choice, in the dialog. */
 export async function showDeviceCode(scope, apps = last.apps ?? []) {
@@ -329,10 +358,13 @@ function decide(d) {
     return confirmation("remoteCodeLabel", { device: d.id + ":" + d.revision }, (code) => void act(path + "/approve", "POST", { code, revision: d.revision }), () => void act(path, "DELETE", { revision: d.revision }));
 }
 /** The same access is shown at pairing, quick approval and in Settings. */
-function scopeSummary(d, ways) {
+function scopeSummary(d, ways, code) {
     const names = new Map((last.apps ?? []).map((a) => [a.id, appLabel(a)]));
     const apps = d.all ? w("scopeAll") : (d.apps ?? []).map((id) => names.get(id) ?? id).join(", ");
-    const routes = [...new Set(ways)].map((way) => w(way === "direct" ? "deviceDirect" : "deviceRelay"));
+    const directTLS = code ? !!code.directCert : last.directTLS;
+    const routes = ways.map((way) => way === "direct"
+        ? w(directTLS ? "deviceDirectTLS" : "deviceDirect")
+        : w(code?.root || last.sealedRelay ? "deviceRelaySealed" : "deviceRelay"));
     return [...routes, apps || w("deviceNoApps"), w(d.edit ? "deviceEdits" : "deviceNoEdit")].join(" · ");
 }
 function deviceSummary(d) {
@@ -371,6 +403,18 @@ function stateWords(r) {
 function present(r) {
     return r.direct !== undefined || r.joined;
 }
+function directStatus(r) {
+    if (r.direct)
+        return w(r.directTLS ? "directOn" : "directLegacy");
+    return w("directOff") + " " + w(r.directTLS === false ? "directUpgrade" : "directOn");
+}
+function switchDirect(on) {
+    if (on && last.directTLS === false && !confirm(w("directUpgrade"))) {
+        render(last);
+        return;
+    }
+    void act("/shell/remote/direct", "PUT", { on });
+}
 /** A switch of the menu's: its words, checked or not, and what flipping it does. */
 function menuSwitch(key, label, sub, checked, flip) {
     return h("label", { class: "remote-menu-switch" }, h("span", null, h("strong", { text: label }), sub ? h("span", { class: "muted small", text: sub }) : null), h("input", { type: "checkbox", role: "switch", checked, "data-key": key, onchange: (e) => flip(e.target.checked) }));
@@ -388,9 +432,9 @@ function renderMenu(r) {
     const live = devices.filter((d) => d.approved && d.connected);
     const error = errors.stream || errors.change;
     const parts = [
-        menuSwitch("direct", w("directSwitch"), w("directOn"), r.direct === true, (on) => void act("/shell/remote/direct", "PUT", { on })),
+        menuSwitch("direct", w("directSwitch"), directStatus(r), r.direct === true, switchDirect),
         r.joined
-            ? menuSwitch("on", w("remoteSwitch"), relay.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on }))
+            ? menuSwitch("on", w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch"), relay.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on }))
             : null,
         asking.length
             ? h("section", null, h("h3", { text: w("remoteAsking") }), asking.map((d) => h("div", { class: "remote-menu-device asking" }, h("span", null, h("strong", { text: nameOf(d) }), h("span", { class: "muted small", text: deviceSummary(d) }), h("span", { class: "muted small", text: w("remoteEnterCode") })), decide(d))))
@@ -456,14 +500,17 @@ function render(r) {
     $("remote-direct-row").hidden = r.direct === undefined;
     renderAssistants(r);
     $("remote-direct", HTMLInputElement).checked = r.direct === true;
-    $("remote-direct-status").textContent = (r.direct ? "" : w("directOff") + " ") + w("directOn");
+    $("remote-direct-status").textContent = directStatus(r);
     // The hub's switch, there to see either way: greyed until it is set up.
     const usable = r.joined || r.canJoin === true;
     $("remote-master").hidden = r.direct === undefined && !usable;
     $("remote-master").classList.toggle("disabled", !usable);
     $("remote-on", HTMLInputElement).disabled = !usable;
     $("remote-on", HTMLInputElement).checked = r.on === true;
-    $("remote-status").textContent = !r.joined ? w(r.canJoin ? "remoteCanJoin" : "remoteNotJoined") : !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteConnected") : w("remoteOffline");
+    $("remote-on-label").textContent = w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch");
+    $("remote-status").textContent = !r.joined ? w(r.canJoin ? "remoteCanJoin" : "remoteNotJoined")
+        : !r.on ? w("remoteSwitchedOff") : !r.connected ? w("remoteOffline")
+            : w(r.sealedRelay ? "remoteConnectedSealed" : "remoteConnected");
     const devices = r.devices ?? [];
     $("remote-devices-card").hidden = !present(r);
     $("remote-add", HTMLButtonElement).disabled = !anyWay(r);
@@ -539,7 +586,6 @@ async function listen() {
 /** Its words, its switch, and hearing it while the page shows. */
 export function setupRemote() {
     $("remote-title").textContent = w("remoteTitle");
-    $("remote-on-label").textContent = w("remoteSwitch");
     $("remote-direct-label").textContent = w("directSwitch");
     $("remote-devices-title").textContent = w("devicesTitle");
     $("remote-add").textContent = w("remoteAdd");
@@ -555,7 +601,7 @@ export function setupRemote() {
             $("remote-status").textContent = w("remoteJoining");
         void act("/shell/remote", "PUT", { on });
     });
-    $("remote-direct").addEventListener("change", (e) => void act("/shell/remote/direct", "PUT", { on: e.target.checked }));
+    $("remote-direct").addEventListener("change", (e) => switchDirect(e.target.checked));
     document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible")
             void listen();

@@ -4,7 +4,7 @@
 // installed only when the person says so. And an app shared: its package, as a file to send.
 import { w } from "./words.js";
 import { api, apiResponse, errorMessage, errorStatus, isRecord, listIn, objectOf, text } from "./api.js";
-import { h, hostOf, initial } from "./dom.js";
+import { download, h, hostOf, initial } from "./dom.js";
 let dismiss;
 function release(of) {
     void api("/shell/offers/" + encodeURIComponent(of.id), { method: "DELETE" }).catch(() => undefined);
@@ -232,10 +232,5 @@ export function openAdd(o, start = {}) {
 export async function sharePackage(id) {
     const res = await apiResponse("/shell/apps/" + encodeURIComponent(id) + "/package");
     const name = /filename="?([^";]+)"?/.exec(res.headers.get("Content-Disposition") ?? "")?.[1] ?? id + ".webapp";
-    const url = URL.createObjectURL(await res.blob());
-    const a = h("a", { href: url, download: name });
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    download(await res.blob(), name);
 }

@@ -41,6 +41,15 @@ export function icon(svg, cls = "icon") {
     span.innerHTML = svg;
     return span;
 }
+/** Save a local file without asking the server to host it. */
+export function download(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = h("a", { href: url, download: name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
 /** A sentence with one command in it. */
 export function withCode(sentence, code) {
     const [before = "", after = ""] = sentence.split("{code}");

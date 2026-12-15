@@ -5,7 +5,7 @@
 
 import { w } from "./words.js";
 import { api, apiResponse, errorMessage, errorStatus, isRecord, listIn, objectOf, text } from "./api.js";
-import { h, hostOf, initial } from "./dom.js";
+import { download, h, hostOf, initial } from "./dom.js";
 
 interface Listing {
   id: string;
@@ -305,10 +305,5 @@ export function openAdd(o: AddOptions, start: AddStart = {}): void {
 export async function sharePackage(id: string): Promise<void> {
   const res = await apiResponse("/shell/apps/" + encodeURIComponent(id) + "/package");
   const name = /filename="?([^";]+)"?/.exec(res.headers.get("Content-Disposition") ?? "")?.[1] ?? id + ".webapp";
-  const url = URL.createObjectURL(await res.blob());
-  const a = h("a", { href: url, download: name });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  download(await res.blob(), name);
 }

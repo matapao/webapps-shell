@@ -16,17 +16,14 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 
-	"github.com/matapao/webapps-shell/internal/agentruntimes"
+	"github.com/matapao/indre"
+	"github.com/matapao/indre/agentruntimes"
 	"github.com/matapao/webapps-shell/internal/shell"
-	"github.com/matapao/webapps-shell/internal/tunnel"
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nkeys"
 )
 
 // fatal says why the command can't go on, and ends it.
@@ -82,7 +79,7 @@ func main() {
 		if fs.NArg() != 1 {
 			fatal("usage: webapps-shell install [-data D] [-graph FILE] [-id APP] <app folder | package file | address>")
 		}
-		app, err := (shell.Options{Data: *data, Graph: *graph}).InstallFrom(context.Background(), fs.Arg(0), *id)
+		app, err := (indre.Options{Data: *data, Graph: *graph}).InstallFrom(context.Background(), fs.Arg(0), *id)
 		if err != nil {
 			fatal(cmd+" failed", "err", err)
 		}
@@ -114,7 +111,7 @@ func main() {
 		fatal("unknown command: serve, open, install, runtimes, remote, gateway or enroll-service", "command", cmd)
 	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	var o shell.Options
+	var o indre.Options
 	fs.StringVar(&o.Graph, "graph", "", "graph JSON file; without one the graph starts empty, and apps and their connections add to it")
 	fs.StringVar(&o.Addr, "addr", "127.0.0.1:8099", "HTTP address: the shell at /, Streamable HTTP MCP at /mcp, the approvals API at /boxes and /rules")
 	fs.StringVar(&o.Data, "data", shell.DefaultData(), "the shell's data folder: its token, apps, their state, folders and connections, rules and log")
@@ -124,7 +121,7 @@ func main() {
 	fs.StringVar(&o.AskIn, "ask-in-client", "none", "also ask clients that declare elicitation, in their own UI: none (approvers only), outbox, or both. Only for clients that show the question to a person: some answer on their own in unattended modes")
 	fs.StringVar(&o.Rules, "rules", "", "file that keeps rules added by approvers across restarts (default: rules.json in the data folder)")
 	fs.StringVar(&o.Log, "log", "", "file the decision log is appended to, JSON lines (default: log.jsonl in the data folder)")
-	fs.StringVar(&o.Catalogue, "catalogue", shell.DefaultCatalogue, "the catalogue of apps to add that the shell shows first (webapps.json)")
+	fs.StringVar(&o.Catalogue, "catalogue", indre.DefaultCatalogue, "the catalogue of apps to add that the shell shows first (webapps.json)")
 	fs.StringVar(&o.Enroll, "enroll", "", "a file saying where the shell enrolls at a hub as its hub switch is turned on: {hub, zone, creds, ca}")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
@@ -183,79 +180,42 @@ func pairs(fs *flag.FlagSet, flag, usage string, m map[string]string) {
 // the name says, over the hub's subjects. Nothing of a connection is logged.
 func gateway(args []string) error {
 	fs := flag.NewFlagSet("gateway", flag.ExitOnError)
-	listen := fs.String("listen", ":443", "the public address devices connect to")
-	hub := fs.String("hub", "", "the NATS hub's URL")
-	creds := fs.String("creds", "", "the gateway's NATS credentials file")
-	ca := fs.String("ca", "", "the hub's own CA (PEM): trusted alone for the hub's TLS")
-	conf := tunnel.GatewayConf{Routes: map[string]string{}}
+	var hub indre.HubConfig
+	conf := indre.GatewayOptions{Routes: map[string]string{}}
+	fs.StringVar(&conf.Listen, "listen", ":443", "the public address devices connect to")
+	fs.StringVar(&hub.URL, "hub", "", "the NATS hub's URL")
+	fs.StringVar(&hub.CredentialsFile, "creds", "", "the gateway's NATS credentials file")
+	fs.StringVar(&hub.CAFile, "ca", "", "the hub's own CA (PEM): trusted alone for the hub's TLS")
 	pairs(fs, "route", "NAME=HOST: a fixed name and the host it routes to, its TLS unread (again for more)", conf.Routes)
 	fs.StringVar(&conf.Zone, "zone", "", "the domain random names are under, whose TLS ends here")
-	cert := fs.String("cert", "", "the zone's certificate (PEM), for *.ZONE: read again as it is renewed")
-	key := fs.String("key", "", "its private key (PEM)")
+	fs.StringVar(&conf.CertFile, "cert", "", "the zone's certificate (PEM), for *.ZONE: read again as it is renewed")
+	fs.StringVar(&conf.KeyFile, "key", "", "its private key (PEM)")
 	_ = fs.Parse(reorder(args))
-	conf.Zone = strings.ToLower(conf.Zone)
-	if fs.NArg() != 0 || *hub == "" || *creds == "" || len(conf.Routes) == 0 && conf.Zone == "" || (conf.Zone == "") != (*cert == "") || (conf.Zone == "") != (*key == "") {
+	if fs.NArg() != 0 || hub.URL == "" || hub.CredentialsFile == "" || conf.Validate() != nil {
 		return fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE [-route NAME=HOST] [-zone DOMAIN -cert FILE -key FILE] [-ca FILE] [-listen :443]")
 	}
-	if conf.Zone != "" {
-		conf.Cert = tunnel.CertFiles(*cert, *key)
-		if _, err := conf.Cert(nil); err != nil {
-			return fmt.Errorf("the zone's certificate: %w", err)
-		}
-	}
-	opts := []nats.Option{nats.UserCredentials(*creds), nats.CustomInboxPrefix("_INBOX.gateway"),
-		nats.MaxReconnects(-1), nats.Name("gateway"), nats.RetryOnFailedConnect(true)}
-	if *ca != "" {
-		opts = append(opts, nats.RootCAs(*ca))
-	}
-	nc, err := tunnel.ConnectHub(*hub, opts...)
-	if err != nil {
-		return err
-	}
-	defer nc.Close()
+	conf.OnListen = func() { slog.Info("gateway", "listen", conf.Listen) }
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", *listen)
-	if err != nil {
-		return err
-	}
-	slog.Info("gateway", "listen", *listen)
-	return tunnel.Gateway(ctx, ln, nc, conf)
+	return hub.RunGateway(ctx, conf)
 }
 
-// enrollService is the hub's enrollment service: each shell turned on with
-// nothing set up gets credentials of its own here (internal/shell/enroll.go).
+// enrollService starts the hub's enrollment service for new hosts.
 func enrollService(args []string) error {
 	fs := flag.NewFlagSet("enroll-service", flag.ExitOnError)
-	hub := fs.String("hub", "", "the NATS hub's URL")
-	creds := fs.String("creds", "", "the service's own NATS credentials: it hears on webapps.enroll")
+	var hub indre.HubConfig
+	fs.StringVar(&hub.URL, "hub", "", "the NATS hub's URL")
+	fs.StringVar(&hub.CredentialsFile, "creds", "", "the service's own NATS credentials: it hears on webapps.enroll")
 	signer := fs.String("signer", "", "the file with the account's key, or one of its signing keys, that signs each host's credentials")
 	account := fs.String("account", "", "the account's public key, when -signer is a signing key")
-	ca := fs.String("ca", "", "the hub's own CA (PEM)")
+	fs.StringVar(&hub.CAFile, "ca", "", "the hub's own CA (PEM)")
 	_ = fs.Parse(reorder(args))
-	if fs.NArg() != 0 || *hub == "" || *creds == "" || *signer == "" {
+	if fs.NArg() != 0 || hub.URL == "" || hub.CredentialsFile == "" || *signer == "" {
 		return fmt.Errorf("usage: webapps-shell enroll-service -hub URL -creds FILE -signer FILE [-account KEY] [-ca FILE]")
 	}
-	seed, err := os.ReadFile(*signer)
-	if err != nil {
-		return err
-	}
-	kp, err := nkeys.FromSeed([]byte(strings.TrimSpace(string(seed))))
-	if err != nil {
-		return fmt.Errorf("the signer: %w", err)
-	}
-	opts := []nats.Option{nats.UserCredentials(*creds), nats.MaxReconnects(-1), nats.Name("enroll"), nats.RetryOnFailedConnect(true)}
-	if *ca != "" {
-		opts = append(opts, nats.RootCAs(*ca))
-	}
-	nc, err := tunnel.ConnectHub(*hub, opts...)
-	if err != nil {
-		return err
-	}
-	defer nc.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return shell.ServeEnroll(ctx, nc, kp, *account)
+	return hub.RunEnrollmentService(ctx, *signer, *account)
 }
 
 // remoteJoin keeps the hub and this shell's credentials, for remote devices.
@@ -264,7 +224,7 @@ func remoteJoin(args []string) error {
 	data := fs.String("data", shell.DefaultData(), "the shell's data folder")
 	creds := fs.String("creds", "", "this shell's NATS credentials file (its user is its name at the hub)")
 	ca := fs.String("ca", "", "the hub's own CA (PEM): trusted alone for the hub's TLS")
-	var conf shell.RemoteConf
+	var conf indre.RemoteConf
 	fs.StringVar(&conf.Hub, "hub", "", "the NATS hub's URL")
 	fs.StringVar(&conf.Zone, "zone", "", "the gateway's domain for random names: each app turned on gets one, and the AI chats' connector")
 	conf.Public = map[string]string{}
@@ -275,7 +235,7 @@ func remoteJoin(args []string) error {
 	if fs.NArg() != 0 || conf.Hub == "" || *creds == "" || len(conf.Public) == 0 && conf.Home == "" && conf.Zone == "" {
 		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE [-zone DOMAIN] [-public NAME=APP] [-home NAME] [-ca FILE] [-data D]")
 	}
-	got, err := shell.RemoteJoin(*data, conf, *creds, *ca)
+	got, err := indre.RemoteJoin(*data, conf, *creds, *ca)
 	if err != nil {
 		return err
 	}

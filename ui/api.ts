@@ -133,8 +133,8 @@ export function text(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
-// The shell's API sends the shapes its Go types declare (internal/shell,
-// internal/gates and internal/graph). Once an answer is known to be the object
+// The shell's API sends the shapes its Go types declare (indre,
+// indre/gates and indre/graph). Once an answer is known to be the object
 // or the list it should be, listIn and objectOf read it as that type.
 
 /** The list at got[key] (got itself, with no key), or [] when there is none. */

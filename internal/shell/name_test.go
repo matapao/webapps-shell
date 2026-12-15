@@ -5,23 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
-
-// A name is what a file's name may be on each system, on one line.
-func TestCheckName(t *testing.T) {
-	for in, want := range map[string]string{"  Kontoret på Sogn ": "Kontoret på Sogn", "WebApps": "WebApps", "Robot 2": "Robot 2"} {
-		if got, err := checkName(in); err != nil || got != want {
-			t.Errorf("%q: %q %v", in, got, err)
-		}
-	}
-	for _, in := range []string{"", "   ", "a/b", `a\b`, "a:b", "a\nb", ".hidden", "end.", "a|b", strings.Repeat("x", 61)} {
-		if _, err := checkName(in); err == nil {
-			t.Errorf("%q was taken", in)
-		}
-	}
-}
 
 // The macOS app is renamed beside where it is, never over another app.
 func TestRenameApp(t *testing.T) {
@@ -51,6 +38,25 @@ func TestRenameApp(t *testing.T) {
 	}
 	if same, err := renameApp(to, "Kontoret"); err != nil || same != to {
 		t.Fatalf("the same name: %q %v", same, err)
+	}
+}
+
+func TestDesktopTracksMovedBundle(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the macOS desktop moves the bundle")
+	}
+	dir := t.TempDir()
+	d := &desktop{app: filepath.Join(dir, "WebApps.app")}
+	if err := os.Mkdir(d.app, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"Kontoret", "Robot"} {
+		if err := d.apply(name); err != nil {
+			t.Fatal(err)
+		}
+		if d.app != filepath.Join(dir, name+".app") {
+			t.Fatalf("renamed to %q, still tracking %q", name, d.app)
+		}
 	}
 }
 
@@ -115,7 +121,10 @@ func TestRenameShortcut(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, nameFile), []byte("Other"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := renameShortcut(programs, dir, "New"); err != nil || exists(filepath.Join(programs, "New.lnk")) {
+	if err := renameShortcut(programs, dir, "New"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(programs, "New.lnk")); !os.IsNotExist(err) {
 		t.Fatal("trusted the recorded name without checking the shortcut")
 	}
 }
@@ -139,51 +148,6 @@ func TestRenameMenuEntry(t *testing.T) {
 	want := strings.Replace(entry, "Name=WebApps", "Name=Kontoret", 1)
 	if b, _ := os.ReadFile(file); string(b) != want { //nolint:gosec // the test's own folder
 		t.Fatalf("entry: %s", b)
-	}
-}
-
-// The person names the shell; an app can't, nor read its name.
-func TestShellName(t *testing.T) {
-	e := newShell(t)
-	e.s.namer.exe, e.s.namer.app = "", "" // the test's program is installed nowhere
-	if res, b := e.do("GET", "/shell/name", "", nil); res.StatusCode != 200 || b != `{"name":"WebApps","named":false}`+"\n" {
-		t.Fatalf("name: %d %q", res.StatusCode, b)
-	}
-	if res, b := e.do("PUT", "/shell/name", `{"name":"a/b"}`, nil); res.StatusCode != 422 || !strings.Contains(b, "can't have") {
-		t.Fatalf("a name with a slash: %d %s", res.StatusCode, b)
-	}
-	if res, b := e.do("PUT", "/shell/name", `{"name":" Kontoret "}`, nil); res.StatusCode != 200 || !strings.Contains(b, `"Kontoret"`) {
-		t.Fatalf("named: %d %s", res.StatusCode, b)
-	}
-	if e.s.namer.Name() != "Kontoret" || !e.s.namer.Named() {
-		t.Fatal("the name isn't kept")
-	}
-	app := map[string]string{"Authorization": "Bearer " + e.s.appToken("demo"), "Host": strings.TrimPrefix(e.s.appOrigin("demo"), "http://")}
-	for _, m := range []string{"GET", "PUT"} {
-		if res, _ := e.do(m, "/shell/name", `{"name":"Mine"}`, app); res.StatusCode != 404 {
-			t.Fatalf("an app's %s: %d", m, res.StatusCode)
-		}
-	}
-	if e.s.namer.Name() != "Kontoret" {
-		t.Fatal("an app named it")
-	}
-}
-
-// An app's folder is one plain name, never a path.
-func TestFolderNames(t *testing.T) {
-	s := &shell{data: t.TempDir()}
-	for _, name := range []string{"goal-1", "Mappe på Sogn", "a.b"} {
-		if _, err := s.folder("demo", name, true); err != nil {
-			t.Errorf("%q: %v", name, err)
-		}
-	}
-	for _, name := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b", strings.Repeat("x", 129)} {
-		if _, err := s.folder("demo", name, false); err == nil {
-			t.Errorf("%q was taken", name)
-		}
-	}
-	if _, err := s.folder("../x", "goal-1", false); err == nil {
-		t.Error("an app that isn't one")
 	}
 }
 
@@ -231,5 +195,25 @@ func TestMenuEntryOwnership(t *testing.T) {
 	}
 	if b, err := os.ReadFile(target); err != nil || string(b) != header+line { //nolint:gosec // target in this test's temporary directory
 		t.Fatalf("renamed link target: %v", err)
+	}
+}
+
+func TestMenuEntryDirectorySymlink(t *testing.T) {
+	dir := t.TempDir()
+	linked := filepath.Join(t.TempDir(), "applications")
+	if err := os.Symlink(dir, linked); err != nil {
+		t.Skip("cannot create a symlink here")
+	}
+	const exe = "/opt/webapps-shell"
+	const entry = "[Desktop Entry]\nName=WebApps\nExec=\"/opt/webapps-shell\" open %u\n"
+	const file = "webapps-shell.desktop"
+	if err := os.WriteFile(filepath.Join(dir, file), []byte(entry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := renameMenuEntry(filepath.Join(linked, file), exe, "New"); err == nil {
+		t.Fatal("accepted a symlinked menu directory")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, file)); err != nil || string(b) != entry { //nolint:gosec // fixture in this test's temporary directory
+		t.Fatalf("changed a launcher via a symlinked directory: %q %v", b, err)
 	}
 }

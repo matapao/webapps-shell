@@ -31,3 +31,20 @@ func TestGatewayRejectsIncompleteZone(t *testing.T) {
 		}
 	}
 }
+
+func TestHubServiceUsage(t *testing.T) {
+	for _, tc := range []struct {
+		run  func([]string) error
+		args []string
+	}{
+		{gateway, []string{"-hub", "invalid", "-creds", "missing"}},
+		{gateway, []string{"-hub", "invalid", "-route", "example.test=somehost"}},
+		{enrollService, []string{"-hub", "invalid", "-creds", "missing"}},
+		{enrollService, []string{"-hub", "invalid", "-signer", "missing"}},
+		{enrollService, []string{"-hub", "invalid", "-creds", "missing", "-signer", "missing", "extra"}},
+	} {
+		if err := tc.run(tc.args); err == nil || !strings.HasPrefix(err.Error(), "usage:") {
+			t.Errorf("expected usage for %v, got %v", tc.args, err)
+		}
+	}
+}

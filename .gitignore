@@ -3,3 +3,5 @@
 /webapps-shell.exe
 /dist/
 /node_modules/
+/go.work
+/go.work.sum

@@ -48,7 +48,11 @@ installed for the signed-in user alone. The first time it opens, it asks for a n
 
 ### Updating an existing installation
 
-- Open WebApps again from its launcher. The address it opens works once and expires after a minute.
+- Open WebApps again from its launcher. A WebApps still running steps down for the program that replaced it, or
+  for the apps an installer brought, and the new one starts in its place; while a turn works, the update waits
+  for the next start. An older WebApps still running can't be asked to step down: restart the computer, then open
+  WebApps again. On macOS the launcher says why when WebApps can't open.
+- The address the launcher opens works once and expires after a minute.
   Older logs may contain an owner token. Keep them private. If they were shared, replace the owner token
   while WebApps is stopped and reopen the apps. Reconnect affected clients and devices.
 - A saved approval needs a known caller, tool and service. WebApps asks again for older rules that lack
@@ -184,7 +188,9 @@ A download is limited to 128 MiB, and a pending offer expires after 15 minutes.
   one app of a catalogue). It is for a data folder no running WebApps serves. Where `serve` runs with `-graph FILE`,
   `install` takes the same `-graph FILE` to check for conflicts. A second file with the same app id goes through
   **Add an app**, which shows what it replaces. WebApps also asks for review when it has no record of where the
-  installed app came from. Bundled updates apply at startup to apps recorded as bundled.
+  installed app came from. Bundled updates apply at startup to apps recorded as bundled. An app kept from before
+  WebApps recorded where apps come from starts over as a newer bundled app with the same id: its document, folders
+  and history go, and from then on it updates as bundled.
 
 ## Connectors
 

@@ -82,6 +82,11 @@ type shell struct {
 
 	storage *storage
 
+	// The program it runs as, kept as it started, and how it steps down for
+	// a newer one (launch.go). stepDown is nil where nothing serves it.
+	exe, program string
+	stepDown     func()
+
 	catalogue string      // the catalogue shown first (catalogue.go)
 	agents    agentSetups // where the person's agents keep their MCP servers (connectors.go)
 	offers    offers      // packages unpacked aside, waiting for the person's word
@@ -488,7 +493,9 @@ func scanShipped(data, shipped string, apply bool, base []byte) ([]AppInfo, erro
 		}
 		if have, err := readApp(appDir(data, app.ID)); err == nil {
 			m := metaOf(data, app.ID)
-			if m.Kind != "shipped" || m.Source != nil || m.Locked && !m.Maker || !newer(app.Version, have.Version) {
+			// One kept before WebApps recorded where apps come from starts over (install.go).
+			kept := m == (appMeta{})
+			if !newer(app.Version, have.Version) || !kept && (m.Kind != "shipped" || m.Source != nil || m.Locked && !m.Maker) {
 				continue
 			}
 		}

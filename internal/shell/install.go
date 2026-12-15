@@ -163,10 +163,14 @@ func (p installation) install(data, src string) (AppInfo, error) {
 	}
 	inPlace := same(src, dest)
 	reset := exists && !inPlace && !p.continuous(m)
-	if reset && (p.live == nil || (p.kind == "folder" && m.Kind == "" && m.Source == nil)) {
+	// An app kept before WebApps recorded where its apps came from: the one
+	// shipped with the program starts it over, as the shell starts and
+	// nothing of it runs yet.
+	startOver := reset && p.kind == "shipped" && p.live == nil && m == (appMeta{})
+	if reset && !startOver && (p.live == nil || (p.kind == "folder" && m.Kind == "" && m.Source == nil)) {
 		return app, errElsewhere
 	}
-	if reset {
+	if reset && p.live != nil {
 		if p.live.turns.inUseLocked(id) {
 			return app, errBusy
 		}
@@ -223,14 +227,12 @@ func (p installation) install(data, src string) (AppInfo, error) {
 	m.Source, m.Kind = p.origin, p.kind
 	var old *appState
 	var nodes map[string]bool
-	if reset {
+	var retire func() error
+	if reset && p.live != nil {
 		nodes = p.live.appNodes(id)
 		old = p.live.state(id)
 		old.mu.Lock()
 		defer old.mu.Unlock()
-	}
-	var retire func() error
-	if reset {
 		retire = func() error { return p.live.retire(id, nodes) }
 	}
 	err = publishApp(data, app, p.live, files, func() error {

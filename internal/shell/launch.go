@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -73,6 +74,13 @@ func (s *shell) launch(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		if s.handsOver(r) {
+			// The launcher starts its own program once this one has let the profile go.
+			writeJSON(w, http.StatusConflict, map[string]string{"handover": launchMAC(s.token, s.data, "handover", nonce)})
+			_ = http.NewResponseController(w).Flush()
+			s.stepDown()
+			return
+		}
 		if s.launches.tickets == nil {
 			s.launches.tickets = make(map[string]time.Time)
 		}
@@ -90,7 +98,83 @@ func (s *shell) launch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"token": s.token})
 }
 
-var errWrongShell = errors.New("the address is in use by a different program or WebApps profile")
+// handsOver says whether this shell steps down for the launcher asking: one
+// that carries app updates for this data folder, or the program that has
+// since replaced the file this shell started from. Not while a turn works:
+// then the launcher opens this shell, and the update waits for its next start.
+func (s *shell) handsOver(r *http.Request) bool {
+	program := r.Header.Get("X-WebApps-Program")
+	replaced := program != "" && program != s.program && s.exe != "" && programPrint(s.exe) == program
+	if s.stepDown == nil || !replaced && r.Header.Get("X-WebApps-Update") != "1" {
+		return false
+	}
+	ts := s.turns
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.stopping {
+		return false
+	}
+	for _, t := range ts.byID {
+		if !t.ended() {
+			return false
+		}
+	}
+	ts.stopping = true // and no turn starts after
+	return true
+}
+
+// programPrint is a fingerprint of the program file at path, empty when it
+// can't be read.
+func programPrint(path string) string {
+	f, err := os.Open(path) //nolint:gosec // this process's own program file
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// thisProgram is the file this process runs from, and its fingerprint.
+func thisProgram() (string, string) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", ""
+	}
+	return exe, programPrint(exe)
+}
+
+// awaitProfile waits until no shell holds the data folder, as one that
+// stepped down lets it go once its work is saved.
+func awaitProfile(ctx context.Context, data string) error {
+	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		if f, err := lockProfile(data); err == nil {
+			return f.Close()
+		}
+		if wait.Err() != nil {
+			return errors.New("the WebApps that was running didn't close: open WebApps again in a moment")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+var (
+	errWrongShell  = errors.New("the address is in use by a different program or WebApps profile")
+	errHandedOver  = errors.New("the WebApps that was running steps down for this one")
+	errOlderWebApp = errors.New("another WebApps is already running, perhaps an older one: restart the computer, then open WebApps again")
+)
+
+// launcher is what the launcher tells the shell it asks: its own program,
+// and whether it carries app updates for the data folder.
+type launcher struct {
+	program string
+	update  bool
+}
 
 // Keep the verified connection for the optional upload. Never retry an
 // upload on a different connection, including after an HTTP redirect.
@@ -105,7 +189,7 @@ func launcherClient() *http.Client {
 	return &http.Client{Transport: t, Timeout: time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-func launchTicket(ctx context.Context, c *http.Client, addr, token, data string) (string, error) {
+func launchTicket(ctx context.Context, c *http.Client, addr, token, data string, me launcher) (string, error) {
 	if !localAddr(addr) {
 		return "", errWrongShell
 	}
@@ -118,13 +202,23 @@ func launchTicket(ctx context.Context, c *http.Client, addr, token, data string)
 	nonce := randID() + randID()
 	req.Header.Set("X-WebApps-Nonce", nonce)
 	req.Header.Set("X-WebApps-Proof", launchMAC(token, data, "request", nonce))
+	if me.program != "" {
+		req.Header.Set("X-WebApps-Program", me.program)
+	}
+	if me.update {
+		req.Header.Set("X-WebApps-Update", "1")
+	}
 	res, err := c.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = res.Body.Close() }()
-	var got struct{ Ticket, Proof string }
+	var got struct{ Ticket, Proof, Handover string }
 	body, err := readLimit(res.Body, 2048)
+	if res.StatusCode == http.StatusConflict && err == nil && json.Unmarshal(body, &got) == nil && got.Handover != "" &&
+		hmac.Equal([]byte(got.Handover), []byte(launchMAC(token, data, "handover", nonce))) {
+		return "", errHandedOver
+	}
 	if res.StatusCode != 200 || err != nil || json.Unmarshal(body, &got) != nil || got.Ticket == "" || got.Proof == "" ||
 		!hmac.Equal([]byte(got.Proof), []byte(launchMAC(token, data, "response", nonce+":"+got.Ticket))) {
 		return "", errWrongShell

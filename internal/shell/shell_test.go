@@ -772,6 +772,68 @@ func TestShippedApps(t *testing.T) {
 	}
 }
 
+// An app kept before WebApps recorded where its apps came from is started over
+// by a newer one shipped with the program: the old one's document and folders
+// go, and it is kept as shipped from then on. One with a record of its own
+// stays the person's.
+func TestShippedStartsOverAppKeptBeforeRecords(t *testing.T) {
+	shipped, data, src := t.TempDir(), t.TempDir(), t.TempDir()
+	write := func(dir, id, version, page string) {
+		backupWrite(t, filepath.Join(dir, id, "app.json"), `{"id":"`+id+`","name":"`+id+`","version":"`+version+`"}`)
+		backupWrite(t, filepath.Join(dir, id, "index.html"), page)
+	}
+	write(src, "desk", "1.0.0", "kept")
+	write(src, "notes", "1.0.0", "the person's")
+	for _, id := range []string{"desk", "notes"} {
+		if _, err := Install(data, filepath.Join(src, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// As an older WebApps kept desk: no record of it in apps.json.
+	all, err := readMetaChecked(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(all, "desk")
+	b, _ := json.Marshal(all)
+	if err := writeAtomic(filepath.Join(data, "apps.json"), b); err != nil {
+		t.Fatal(err)
+	}
+	backupWrite(t, filepath.Join(data, "state", "desk.json"), `{"doc":"old"}`)
+	backupWrite(t, filepath.Join(data, "folders", "desk", "old.txt"), "old")
+
+	write(shipped, "desk", "1.0.0", "same version")
+	if pending, err := scanShipped(data, shipped, false, nil); err != nil || len(pending) != 0 {
+		t.Fatalf("same version pending: %v %v", pending, err)
+	}
+	write(shipped, "desk", "2.0.0", "shipped")
+	write(shipped, "notes", "2.0.0", "shipped notes")
+	if pending, err := scanShipped(data, shipped, false, nil); err != nil || len(pending) != 1 || pending[0].ID != "desk" {
+		t.Fatalf("pending: %v %v", pending, err)
+	}
+	if got, err := installFrom(data, shipped); err != nil || len(got) != 1 || got[0].ID != "desk" {
+		t.Fatalf("installed: %v %v", got, err)
+	}
+	backupCheck(t, filepath.Join(appDir(data, "desk"), "index.html"), "shipped")
+	for _, gone := range []string{filepath.Join(data, "state", "desk.json"), filepath.Join(data, "folders", "desk")} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("%s stayed: %v", gone, err)
+		}
+	}
+	if m := metaOf(data, "desk"); m.Kind != "shipped" || m.Installation == "" {
+		t.Fatalf("desk is kept as %+v", m)
+	}
+	backupCheck(t, filepath.Join(appDir(data, "notes"), "index.html"), "the person's")
+	// From then on it updates as shipped: in place, keeping what it has.
+	backupWrite(t, filepath.Join(data, "state", "desk.json"), `{"doc":"new"}`)
+	write(shipped, "desk", "2.1.0", "shipped again")
+	if got, err := installFrom(data, shipped); err != nil || len(got) != 1 {
+		t.Fatalf("update: %v %v", got, err)
+	}
+	backupCheck(t, filepath.Join(appDir(data, "desk"), "index.html"), "shipped again")
+	backupCheck(t, filepath.Join(data, "state", "desk.json"), `{"doc":"new"}`)
+}
+
 func (e *shellEnv) mcpTransport() *mcp.StreamableClientTransport {
 	e.t.Helper()
 	tok, err := os.ReadFile(filepath.Join(e.data, "mcp-tokens"))

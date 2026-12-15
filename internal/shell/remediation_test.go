@@ -25,12 +25,12 @@ func TestLaunchAndMCPCredentials(t *testing.T) {
 	}
 	wrong := launcherClient()
 	defer wrong.CloseIdleConnections()
-	if _, err := launchTicket(t.Context(), wrong, e.s.addr, e.token, t.TempDir()); !errors.Is(err, errWrongShell) {
+	if _, err := launchTicket(t.Context(), wrong, e.s.addr, e.token, t.TempDir(), launcher{}); !errors.Is(err, errWrongShell) {
 		t.Fatalf("mismatch: %v", err)
 	}
 	client := launcherClient()
 	defer client.CloseIdleConnections()
-	ticket, err := launchTicket(t.Context(), client, e.s.addr, e.token, e.data)
+	ticket, err := launchTicket(t.Context(), client, e.s.addr, e.token, e.data, launcher{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +70,102 @@ func TestLaunchAndMCPCredentials(t *testing.T) {
 	if _, ok := e.s.mcpAuth(r); ok {
 		t.Fatal("removed credential accepted")
 	}
+}
+
+// A shell steps down for the program that replaced the file it started
+// from, and for a launcher that carries app updates, while no turn works.
+// Any other launcher is given a ticket, as before.
+func TestLaunchHandsOverToNewerProgram(t *testing.T) {
+	e := newShell(t)
+	stepped := make(chan struct{}, 1)
+	e.s.stepDown = func() { stepped <- struct{}{} }
+	printOf := func(body string) string {
+		p := filepath.Join(t.TempDir(), "webapps-shell")
+		backupWrite(t, p, body)
+		return programPrint(p)
+	}
+	exe := filepath.Join(t.TempDir(), "webapps-shell")
+	backupWrite(t, exe, "the program as it started")
+	e.s.exe, e.s.program = exe, programPrint(exe)
+	ask := func(token string, me launcher) error {
+		c := launcherClient()
+		defer c.CloseIdleConnections()
+		_, err := launchTicket(t.Context(), c, e.s.addr, token, e.data, me)
+		return err
+	}
+	opened := func(me launcher) {
+		t.Helper()
+		if err := ask(e.token, me); err != nil {
+			t.Fatalf("%+v: %v, want a ticket", me, err)
+		}
+	}
+	handedOver := func(me launcher) {
+		t.Helper()
+		if err := ask(e.token, me); !errors.Is(err, errHandedOver) {
+			t.Fatalf("%+v: %v, want it to step down", me, err)
+		}
+		<-stepped
+		e.s.turns.mu.Lock()
+		closing := e.s.turns.stopping
+		e.s.turns.stopping = false // for the next launcher
+		e.s.turns.mu.Unlock()
+		if !closing {
+			t.Fatal("turns still start in a shell stepping down")
+		}
+	}
+
+	newer := printOf("the program that replaced it")
+	opened(launcher{})
+	opened(launcher{program: e.s.program})
+	opened(launcher{program: newer}) // another copy of WebApps: this one's own file is as it was
+	backupWrite(t, exe, "the program that replaced it")
+	handedOver(launcher{program: newer})
+	opened(launcher{program: printOf("the program as it started")}) // the older copy doesn't take over
+	handedOver(launcher{update: true})
+	if err := ask("not the token", launcher{update: true, program: newer}); !errors.Is(err, errWrongShell) {
+		t.Fatalf("without the token: %v", err)
+	}
+	// Not while a turn works: the update waits for the shell's next start.
+	e.s.turns.mu.Lock()
+	e.s.turns.byID["turn-working"] = &turn{ID: "turn-working"}
+	e.s.turns.mu.Unlock()
+	opened(launcher{update: true, program: newer})
+	e.s.turns.mu.Lock()
+	delete(e.s.turns.byID, "turn-working")
+	e.s.turns.mu.Unlock()
+	select {
+	case <-stepped:
+		t.Fatal("stepped down without saying so")
+	default:
+	}
+}
+
+// The launcher starts its own shell only once the one that stepped down has
+// let the data folder go.
+func TestAwaitProfileWaitsForTheShellToClose(t *testing.T) {
+	data := t.TempDir()
+	held, err := lockProfile(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- awaitProfile(t.Context(), data) }()
+	select {
+	case err := <-done:
+		t.Fatalf("went on while the profile was held: %v", err)
+	default:
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	again, err := lockProfile(data)
+	if err != nil {
+		t.Fatalf("left held: %v", err)
+	}
+	_ = again.Close()
 }
 
 func TestConnectionChangesAreScopedAndDurable(t *testing.T) {

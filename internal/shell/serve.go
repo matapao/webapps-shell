@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/matapao/webapps-shell/internal/gates"
@@ -104,6 +106,8 @@ func Serve(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	s.exe, s.program = thisProgram()
+	s.stepDown = stop
 	if o.Catalogue != "" {
 		s.catalogue = o.Catalogue
 	}
@@ -189,6 +193,13 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 	client := launcherClient()
 	defer func() { client.CloseIdleConnections() }()
 	var tok string
+	// Only the serving process installs bundled updates, before it loads
+	// tools: a shell already running steps down for them (launch.go), and
+	// for the program that replaced its own.
+	var me launcher
+	_, me.program = thisProgram()
+	pending, _ := shippedApps(data, false, nil) // what can't be read is the shell's to say as it starts
+	me.update = len(pending) > 0
 	launch := func(ctx context.Context) (string, error) {
 		tok = fromEnv
 		if tok == "" {
@@ -198,23 +209,22 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 				return "", err
 			}
 		}
-		return launchTicket(ctx, client, addr, tok, data)
+		return launchTicket(ctx, client, addr, tok, data, me)
 	}
 	ticket, err := launch(ctx)
+	me.update = false // the shell this one starts installs them
 	if tok == "" && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if errors.Is(err, errWrongShell) {
+		if webAppsAt(ctx, addr) {
+			return errOlderWebApp
+		}
 		return err
 	}
-	if err == nil {
-		// Only the serving process installs bundled updates, before it loads tools.
-		pending, e := shippedApps(data, false, nil)
-		if e != nil {
-			return e
-		}
-		if len(pending) > 0 {
-			return errors.New("quit WebApps and reopen it to finish the app update")
+	if errors.Is(err, errHandedOver) {
+		if err := awaitProfile(ctx, data); err != nil {
+			return err
 		}
 	}
 	if err != nil {
@@ -274,6 +284,23 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 		page += "&add=" + url.QueryEscape(what)
 	}
 	return browse(ctx, page)
+}
+
+// webAppsAt says whether a WebApps page answers at addr: one of another data
+// folder, or an older one, from before the launcher proved which one it is.
+func webAppsAt(ctx context.Context, addr string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/shell/", nil)
+	if err != nil {
+		return false
+	}
+	c := http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := c.Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = res.Body.Close() }()
+	head, err := io.ReadAll(io.LimitReader(res.Body, 4096)) // its stylesheet is linked in the page's head
+	return err == nil && res.StatusCode == http.StatusOK && strings.Contains(string(head), `href="/shell/shell.css"`)
 }
 
 // offerFile gives the running shell a package file, as an offer.

@@ -51,7 +51,9 @@ Stop it afterwards.
 - `ui/`: the page's TypeScript, built into `internal/shell/page/js/` (committed).
 - `installers/`: every installer installs WebApps, or updates the one there; an app's carries the app. Each makes
   `.webapp` files and `webapps:` links open with WebApps (`webapps-shell open <file or link>`): on macOS its executable
-  is an AppleScript droplet (`launcher.applescript`), as only such a launcher is given what is opened with it.
+  is an AppleScript droplet (`launcher.applescript`), as only such a launcher is given what is opened with it. No
+  installer script stops a running WebApps: the next `open` has it step down for the new program or the apps it
+  brought (`internal/shell/launch.go`).
 
 ## Rules
 

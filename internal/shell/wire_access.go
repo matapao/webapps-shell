@@ -52,38 +52,47 @@ func validApprovals(list []mount.Approval) bool {
 	return true
 }
 
-// Load once, before admission starts. Missing or invalid state gives no
-// import rights. The full installation identities survive a restart.
-func (a *wireAccess) load(s *shell) error {
-	const name = "wire-approvals.json"
-	a.file = filepath.Join(s.data, name)
-	root, err := confinedRoot(s.data)
+// Close the file before load replaces stale grants. Windows refuses to
+// rename over a file that is still open for reading.
+func readWireApprovals(file string) ([]mount.Approval, error) {
+	root, err := confinedRoot(filepath.Dir(file))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	f, err := treeFile(root, name)
+	f, err := treeFile(root, filepath.Base(file))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return mount.ErrDenied
+		return nil, mount.ErrDenied
 	}
 	b, err := readLimit(f, 1<<20)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var list []mount.Approval
 	if json.Unmarshal(b, &list, json.RejectUnknownMembers(true)) != nil || !validApprovals(list) {
-		return mount.ErrDenied
+		return nil, mount.ErrDenied
+	}
+	return list, nil
+}
+
+// Load once, before admission starts. Missing or invalid state gives no
+// import rights. The full installation identities survive a restart.
+func (a *wireAccess) load(s *shell) error {
+	a.file = filepath.Join(s.data, "wire-approvals.json")
+	list, err := readWireApprovals(a.file)
+	if err != nil {
+		return err
 	}
 	// A stale bare id must not become a grant on a future first install.
 	active := map[string]string{}

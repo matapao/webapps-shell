@@ -312,7 +312,8 @@ func TestWireGrantFile(t *testing.T) {
 	}
 	future := e.s.browserHost("future", appMeta{})
 	other := e.s.wireHost("other")
-	raw, _ := json.Marshal([]mount.Approval{{From: future, Resource: "score", To: other}})
+	current := mount.Approval{From: e.s.wireHost("demo"), Resource: "score", To: other}
+	raw, _ := json.Marshal([]mount.Approval{{From: future, Resource: "score", To: other}, current})
 	if err := writeAtomic(file, raw); err != nil {
 		t.Fatal(err)
 	}
@@ -321,6 +322,10 @@ func TestWireGrantFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer early.Close()
+	saved, err := readWireApprovals(file)
+	if err != nil || len(saved) != 1 || saved[0] != current {
+		t.Fatalf("expected only the current grant on disk after cleanup: %v", err)
+	}
 	installAnother(t, e, `{"id":"future","name":"Future"}`)
 	var late wireAccess
 	if err := late.load(e.s); err != nil {

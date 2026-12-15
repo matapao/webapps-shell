@@ -1,5 +1,5 @@
-// indre/spec/wires-v1.txt. The owner authenticates the session and agrees
-// on the bindings before handing this client an open, dedicated socket.
+// The owner authenticates the session and agrees on the bindings
+// before handing this client an open, dedicated socket.
 export const protocol = "indre.wires.v1";
 export const Data = 0, Droppable = 1, End = 2, WireError = 4;
 const Credit = 8, Window = 65536;

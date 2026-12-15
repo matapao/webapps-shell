@@ -1,11 +1,9 @@
 package shell
 
-// The shell's own root: the CA its sealed names' certificates come from, made
-// here as the shell first joins with them, and installed once on each device
-// as it pairs. It is limited to <host>.<zone> by a critical name constraint:
-// stolen, it speaks for this shell's names alone. It signs an intermediate,
-// renewed monthly, which signs each name's certificate for 7 days. Nothing of
-// it leaves this computer but the root's certificate.
+// Paired devices trust the shell's root. The root signs a monthly
+// intermediate, which issues seven-day certificates. Relay names must
+// be under <host>.<zone>. New roots and all new intermediates also exclude
+// IP addresses. Retain existing roots so paired devices keep working.
 
 import (
 	"bytes"
@@ -226,8 +224,8 @@ func (o *ownRoot) cert(name string) (*tls.Certificate, error) {
 		}
 		if len(o.addresses) > 0 {
 			t.Subject.CommonName = o.scope
-			o.constrain(t)
 		}
+		o.constrain(t)
 		if t.NotAfter.After(o.root.NotAfter) {
 			t.NotAfter = o.root.NotAfter
 		}

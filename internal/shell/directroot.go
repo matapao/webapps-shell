@@ -2,7 +2,7 @@ package shell
 
 // The Wi-Fi root belongs to this profile alone. It names exactly one local
 // hostname and the private addresses in use when direct access is enabled.
-// The relay root keeps its own identity and its existing constraints.
+// The relay root has a separate identity and never needs IP addresses.
 
 import (
 	"bytes"
@@ -73,14 +73,15 @@ func loadWiFiRoot(dir, name string, ips []netip.Addr) (*ownRoot, error) {
 func (o *ownRoot) constrain(c *x509.Certificate) {
 	c.PermittedDNSDomainsCritical = true
 	c.PermittedDNSDomains = []string{o.scope}
-	if len(o.addresses) == 0 {
-		return
+	if len(o.addresses) > 0 {
+		c.ExcludedDNSDomains = []string{"." + o.scope}
 	}
-	c.ExcludedDNSDomains = []string{"." + o.scope}
 	for _, ip := range o.addresses {
 		n := ip.BitLen()
 		c.PermittedIPRanges = append(c.PermittedIPRanges, &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(n, n)})
 	}
+	// A missing address family must be excluded explicitly, including both
+	// families for a relay. DNS limits do not constrain IP addresses.
 	for _, bits := range []int{32, 128} {
 		if !slices.ContainsFunc(o.addresses, func(ip netip.Addr) bool { return ip.BitLen() == bits }) {
 			c.ExcludedIPRanges = append(c.ExcludedIPRanges, &net.IPNet{IP: make(net.IP, bits/8), Mask: net.CIDRMask(0, bits)})

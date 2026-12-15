@@ -6,9 +6,11 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 )
@@ -32,6 +34,29 @@ func TestOwnRoot(t *testing.T) {
 	}
 	if _, err := c.Leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, DNSName: c.Leaf.DNSNames[0]}); err != nil {
 		t.Fatalf("its own name: %v", err)
+	}
+	// Each issuer must also exclude IP addresses. A DNS constraint alone
+	// would allow an otherwise valid certificate to add a numeric address.
+	for _, address := range []string{"192.0.2.1", "2001:db8::1"} {
+		ip := net.ParseIP(address)
+		for _, ca := range []*x509.Certificate{o.root, o.inter} {
+			if !slices.ContainsFunc(ca.ExcludedIPRanges, func(block *net.IPNet) bool { return block.Contains(ip) }) {
+				t.Fatalf("%s permits %s", ca.Subject.CommonName, address)
+			}
+		}
+		leaf := *c.Leaf
+		leaf.IPAddresses = []net.IP{ip}
+		der, err := x509.CreateCertificate(rand.Reader, &leaf, o.inter, leaf.PublicKey, o.interKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cert.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, DNSName: address}); err == nil {
+			t.Fatalf("verified a relay certificate for %s", address)
+		}
 	}
 	if _, err := o.cert("abc.h2otherhost.d.example"); err == nil {
 		t.Fatal("issued for another host")

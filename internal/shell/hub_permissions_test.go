@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 	"github.com/matapao/webapps-shell/internal/hubconfig"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/server"
@@ -137,7 +137,7 @@ func (h *operatorHub) connect(t *testing.T, role string) *nats.Conn {
 		t.Fatalf("no user for %s", role)
 	}
 	inbox := "_INBOX." + strings.TrimSuffix(role, "-gateway")
-	nc, err := tunnel.ConnectHub(h.url, h.users[role], nats.NoReconnect(), nats.RootCAs(h.caFile), nats.CustomInboxPrefix(inbox))
+	nc, err := transport.ConnectHub(h.url, h.users[role], nats.NoReconnect(), nats.RootCAs(h.caFile), nats.CustomInboxPrefix(inbox))
 	checkHubOperation(t, err)
 	t.Cleanup(nc.Close)
 	return nc
@@ -147,8 +147,8 @@ func TestHubPermissions(t *testing.T) {
 	h := newOperatorHub(t)
 	name, credentials := enrollAtHub(t, h.account, h.connect(t, "enroll-service"), h.connect(t, "enroll-public"))
 	h.users["host"] = credentials
-	checkHubStream(t, name, h.connect(t, "host"), h.connect(t, "gateway"), "tunnel", tunnel.Listen)
-	checkHubStream(t, name, h.connect(t, "host"), h.connect(t, "control-gateway"), "control", tunnel.ListenControl)
+	checkHubStream(t, name, h.connect(t, "host"), h.connect(t, "gateway"), "tunnel", transport.Listen)
+	checkHubStream(t, name, h.connect(t, "host"), h.connect(t, "control-gateway"), "control", transport.ListenControl)
 
 	// The expectations here are independent of the policies used to issue credentials.
 	data, control := "tunnel."+name+".", "control."+name+"."
@@ -226,7 +226,7 @@ func enrollAtHub(t *testing.T, account nkeys.KeyPair, service, public *nats.Conn
 	return claim.Name, nats.UserJWT(func() (string, error) { return issued.JWT, nil }, key.Sign)
 }
 
-func checkHubStream(t *testing.T, name string, host, gateway *nats.Conn, channel string, listen func(*nats.Conn, string) (*tunnel.Listener, error)) {
+func checkHubStream(t *testing.T, name string, host, gateway *nats.Conn, channel string, listen func(*nats.Conn, string) (*transport.Listener, error)) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

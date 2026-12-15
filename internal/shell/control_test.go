@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -38,7 +38,7 @@ func TestControlConnector(t *testing.T) {
 		t.Fatalf("the address %q", got.URL)
 	}
 	name := u.Host
-	if host, ok := tunnel.HostOf(name, controlZone); !ok || host != "h1testhost" {
+	if host, ok := transport.HostOf(name, controlZone); !ok || host != "h1testhost" {
 		t.Fatalf("the connector %q isn't one label under the control zone", name)
 	}
 	keyFile := filepath.Join(r.s.remote.dir, connectorKeyFile)
@@ -73,7 +73,7 @@ func TestControlConnector(t *testing.T) {
 
 	// A data edge set up with the control zone by mistake opens a data stream
 	// for it: the shell serves its connector on none.
-	wrong := r.dataEdge(tunnel.GatewayConf{Zone: zone, ConnZone: controlZone})
+	wrong := r.dataEdge(transport.GatewayConf{Zone: zone, ConnZone: controlZone})
 	req, _ = http.NewRequestWithContext(t.Context(), "GET", issuer+"/.well-known/oauth-protected-resource", nil)
 	onData, err := wrong.Do(req)
 	if err != nil {

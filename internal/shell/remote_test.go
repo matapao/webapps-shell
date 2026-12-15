@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 	"github.com/matapao/webapps-shell/internal/graph"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
@@ -226,7 +226,7 @@ type remoteEnv struct {
 	control *http.Client
 	// dataEdge opens a data edge with conf on the hub, as its NATS user, and
 	// is a device's client of it.
-	dataEdge func(conf tunnel.GatewayConf) *http.Client
+	dataEdge func(conf transport.GatewayConf) *http.Client
 }
 
 // controlZone is the control edge's, for the connector (newRemoteControl).
@@ -306,14 +306,14 @@ func newRemoteOn(t *testing.T, h *operatorHub, host string, rc RemoteConf) *remo
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := tunnel.GatewayConf{Routes: map[string]string{homeName: host, pubName: host},
+	data := transport.GatewayConf{Routes: map[string]string{homeName: host, pubName: host},
 		Zone: rc.Zone, Pair: rc.Pair, Cert: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert, nil }}
 	if rc.Own {
 		delete(data.Routes, pubName)
 		data.Edge = map[string]string{pubName: host}
 		data.ConnZone = zone
 	}
-	go func() { _ = tunnel.Gateway(ctx, pub, gw, data) }()
+	go func() { _ = transport.Gateway(ctx, pub, gw, data) }()
 
 	var chat *http.Client
 	if rc.Control {
@@ -323,7 +323,7 @@ func newRemoteOn(t *testing.T, h *operatorHub, host string, rc RemoteConf) *remo
 			t.Fatal(err)
 		}
 		go func() {
-			_ = tunnel.Gateway(ctx, edge, cgw, tunnel.GatewayConf{Control: true, ConnZone: controlZone,
+			_ = transport.Gateway(ctx, edge, cgw, transport.GatewayConf{Control: true, ConnZone: controlZone,
 				Cert: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert, nil }})
 		}()
 		chat = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -347,14 +347,14 @@ func newRemoteOn(t *testing.T, h *operatorHub, host string, rc RemoteConf) *remo
 		},
 	}}
 	t.Cleanup(device.CloseIdleConnections)
-	dataEdge := func(conf tunnel.GatewayConf) *http.Client {
+	dataEdge := func(conf transport.GatewayConf) *http.Client {
 		nc := h.connect(t, "gateway")
 		l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		conf.Cert = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return cert, nil }
-		go func() { _ = tunnel.Gateway(ctx, l, nc, conf) }()
+		go func() { _ = transport.Gateway(ctx, l, nc, conf) }()
 		c := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -1045,7 +1045,7 @@ func TestRemoteRandomName(t *testing.T) {
 	}
 	u, _ := url.Parse(c.Links[0].Link)
 	home := u.Host
-	if host, ok := tunnel.HostOf(home, zone); !ok || host != "h1testhost" || home == deviceName {
+	if host, ok := transport.HostOf(home, zone); !ok || host != "h1testhost" || home == deviceName {
 		t.Fatalf("not a random name of this shell: %q", home)
 	}
 	if st, _, _ := r.at(home, "POST", pairPath, url.Values{"code": {c.Code}, "name": {"Tablet"}}.Encode(),
@@ -1056,7 +1056,7 @@ func TestRemoteRandomName(t *testing.T) {
 	st, _, h := r.at(home, "GET", openPath+"other", "", nil)
 	loc, _ := url.Parse(h.Get("Location"))
 	name := loc.Host
-	if host, ok := tunnel.HostOf(name, zone); st != 303 || !ok || host != "h1testhost" || strings.Contains(name, "other") || name == home {
+	if host, ok := transport.HostOf(name, zone); st != 303 || !ok || host != "h1testhost" || strings.Contains(name, "other") || name == home {
 		t.Fatalf("not a random name of this shell: %d %q", st, name)
 	}
 	if st, _, _ := r.at(name, "GET", loc.RequestURI(), "", nil); st != 303 {
@@ -1071,7 +1071,7 @@ func TestRemoteRandomName(t *testing.T) {
 
 	// Kept as another host's (a join as another): not this shell's, dropped.
 	r.s.remote.mu.Lock()
-	r.s.remote.names["other"] = tunnel.NewName("h2otherhost", zone)
+	r.s.remote.names["other"] = transport.NewName("h2otherhost", zone)
 	err := r.s.remote.saveLocked()
 	r.s.remote.mu.Unlock()
 	if err != nil {

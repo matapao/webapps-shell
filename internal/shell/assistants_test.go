@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -228,7 +228,7 @@ func TestAssistantConnectorName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if host, ok := tunnel.HostOf(u.Host, zone); !ok || host != "h1testhost" || u.Host == aiName {
+	if host, ok := transport.HostOf(u.Host, zone); !ok || host != "h1testhost" || u.Host == aiName {
 		t.Fatalf("the connector's name: %q", u.Host)
 	}
 	if again := add(); !strings.HasPrefix(again, "https://"+u.Host+assistantPath) {
@@ -261,7 +261,7 @@ func TestAssistantConnectorOwnRoot(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(rm.dir, "remote.json"), saved, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		rm.conn = tunnel.NewName("h1testhost", "d."+zone) // under the sealed zone: no public certificate names it
+		rm.conn = transport.NewName("h1testhost", "d."+zone) // under the sealed zone: no public certificate names it
 		rm.mu.Unlock()
 		res, b := r.do("POST", "/shell/remote/assistants", `{}`, nil)
 		var got struct{ URL string }
@@ -272,12 +272,12 @@ func TestAssistantConnectorOwnRoot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		host, ok := tunnel.HostOf(u.Host, c.want)
+		host, ok := transport.HostOf(u.Host, c.want)
 		label := strings.TrimSuffix(u.Host, "."+c.want)
 		if !ok || host != "h1testhost" || strings.Contains(label, ".") {
 			t.Fatalf("%+v: the connector %q isn't one label under %s, which a public wildcard covers", c, u.Host, c.want)
 		}
-		if _, sealed := tunnel.SealedHostOf(u.Host, c.zone); sealed || c.zone != zone && strings.HasSuffix(u.Host, "."+c.zone) {
+		if _, sealed := transport.SealedHostOf(u.Host, c.zone); sealed || c.zone != zone && strings.HasSuffix(u.Host, "."+c.zone) {
 			t.Fatalf("%+v: the connector %q is under the sealed zone", c, u.Host)
 		}
 		if reopened, err := openRemote(r.s); err != nil || reopened.conn != u.Host {

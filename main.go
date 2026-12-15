@@ -23,7 +23,7 @@ import (
 	"strings"
 	"syscall"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 	"github.com/matapao/webapps-shell/internal/agentruntimes"
 	"github.com/matapao/webapps-shell/internal/shell"
 	"github.com/nats-io/nats.go"
@@ -190,7 +190,7 @@ func gateway(args []string) error {
 	hub := fs.String("hub", "", "the NATS hub's URL")
 	creds := fs.String("creds", "", "the gateway's NATS credentials file")
 	ca := fs.String("ca", "", "the hub's own CA (PEM): trusted alone for the hub's TLS")
-	conf := tunnel.GatewayConf{Routes: map[string]string{}}
+	conf := transport.GatewayConf{Routes: map[string]string{}}
 	pairs(fs, "route", "NAME=HOST: a fixed name and the host it routes to, its TLS unread (again for more)", conf.Routes)
 	conf.Edge = map[string]string{}
 	pairs(fs, "edge", "NAME=HOST: a fixed name whose TLS ends here, with -cert, for pages anyone opens (again for more)", conf.Edge)
@@ -218,7 +218,7 @@ func gateway(args []string) error {
 	}
 	conf.Pair = strings.ToLower(conf.Pair)
 	if *cert != "" {
-		conf.Cert = tunnel.CertFiles(*cert, *key)
+		conf.Cert = transport.CertFiles(*cert, *key)
 		if _, err := conf.Cert(nil); err != nil {
 			return fmt.Errorf("the zone's certificate: %w", err)
 		}
@@ -232,7 +232,7 @@ func gateway(args []string) error {
 	if *ca != "" {
 		opts = append(opts, nats.RootCAs(*ca))
 	}
-	nc, err := tunnel.ConnectHub(*hub, opts...)
+	nc, err := transport.ConnectHub(*hub, opts...)
 	if err != nil {
 		return err
 	}
@@ -244,7 +244,7 @@ func gateway(args []string) error {
 		return err
 	}
 	slog.Info("gateway", "listen", *listen)
-	return tunnel.Gateway(ctx, ln, nc, conf)
+	return transport.Gateway(ctx, ln, nc, conf)
 }
 
 // enrollService is the hub's enrollment service: each shell turned on with
@@ -272,7 +272,7 @@ func enrollService(args []string) error {
 	if *ca != "" {
 		opts = append(opts, nats.RootCAs(*ca))
 	}
-	nc, err := tunnel.ConnectHub(*hub, opts...)
+	nc, err := transport.ConnectHub(*hub, opts...)
 	if err != nil {
 		return err
 	}

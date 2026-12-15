@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 	"github.com/matapao/webapps-shell/internal/shell"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/server"
@@ -76,7 +76,7 @@ func TestOfflineFiles(t *testing.T) {
 	check(t, err)
 	check(t, root.WriteFile("edge-bundle.pem", append(chain, key...), 0o600))
 	bundle := filepath.Join(out, "edge-bundle.pem")
-	cert, err := tunnel.CertFiles(bundle, bundle)(nil)
+	cert, err := transport.CertFiles(bundle, bundle)(nil)
 	check(t, err)
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
 	check(t, err)
@@ -112,7 +112,7 @@ func TestLabHub(t *testing.T) {
 	}
 	connect := func(auth nats.Option, inbox string) *nats.Conn {
 		t.Helper()
-		nc, err := tunnel.ConnectHub(strings.Replace(ns.ClientURL(), "nats:", "tls:", 1), auth,
+		nc, err := transport.ConnectHub(strings.Replace(ns.ClientURL(), "nats:", "tls:", 1), auth,
 			nats.RootCAs(filepath.Join(out, "offline", "hub-ca.pem")), nats.NoReconnect(), nats.CustomInboxPrefix("_INBOX."+inbox))
 		check(t, err)
 		t.Cleanup(nc.Close)
@@ -166,10 +166,10 @@ func TestLabHub(t *testing.T) {
 	host := connect(nats.UserJWT(func() (string, error) { return issued.JWT, nil }, key.Sign), "host")
 	for _, edge := range []struct {
 		role, inbox, channel string
-		listen               func(*nats.Conn, string) (*tunnel.Listener, error)
+		listen               func(*nats.Conn, string) (*transport.Listener, error)
 	}{
-		{"gateway", "gateway", "tunnel", tunnel.Listen},
-		{"control-gateway", "control", "control", tunnel.ListenControl},
+		{"gateway", "gateway", "tunnel", transport.Listen},
+		{"control-gateway", "control", "control", transport.ListenControl},
 	} {
 		ln, err := edge.listen(host, claim.Name)
 		check(t, err)

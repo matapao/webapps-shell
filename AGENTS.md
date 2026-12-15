@@ -48,7 +48,7 @@ Stop it afterwards.
   one), and enrolling at a hub (`enroll.go`, and the hub's enrollment service).
 - `internal/resources` scopes grants and connector instances to an installation. The shell verifies the page's
   origin and token before opening its wires. Service and graph calls still pass through turns and both gates.
-- `github.com/matapao/indre/capsule` provides NATS streams and gateway routing. The shell chooses which names
+- `github.com/matapao/indre/transport` provides NATS streams and gateway routing. The shell chooses which names
   use device TLS, public TLS or the pinned control channel. Indre's optional local broker is separate.
 - `internal/rooms`: an app's pages' rooms, live messaging as CloudEvents; it knows no app.
 - `ui/`: the page's TypeScript, built into `internal/shell/page/js/` (committed).

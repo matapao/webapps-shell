@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 )
 
 // A hub administrator can read every subject, including enrollment replies.
@@ -129,7 +129,7 @@ func (r *remoteEnv) pairSealed(t *testing.T, secrets map[string]string) {
 	r.approve()
 	app := r.open("demo")
 	conf, _ := r.s.remote.confNow()
-	if host, ok := tunnel.SealedHostOf(app, conf.Zone); !ok || host != conf.Host {
+	if host, ok := transport.SealedHostOf(app, conf.Zone); !ok || host != conf.Host {
 		t.Fatal("app did not open on its own sealed name")
 	}
 	if status, _, _ := r.at(app, "GET", "/apps/demo/", "", nil); status != 200 {
@@ -215,7 +215,7 @@ func (r *remoteEnv) privateChat(t *testing.T, h *operatorHub, secrets map[string
 	defer func() { rm.mu.Lock(); rm.connPin.cert = original; rm.mu.Unlock() }()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	c, err := tunnel.DialControl(ctx, h.connect(t, "control-gateway"), conf.Host, name, "")
+	c, err := transport.DialControl(ctx, h.connect(t, "control-gateway"), conf.Host, name, "")
 	if err == nil {
 		_ = c.Close()
 		t.Fatal("control edge accepted the wrong key")

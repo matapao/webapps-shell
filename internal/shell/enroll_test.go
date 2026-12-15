@@ -14,7 +14,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 )
 
 // A shell never at a hub joins one as its hub switch is turned on: a name of
@@ -84,7 +84,7 @@ func TestEnroll(t *testing.T) {
 	rm.mu.Lock()
 	conf, joined, off := rm.conf, rm.joined, rm.off
 	rm.mu.Unlock()
-	if !joined || off || conf.Hub != ns.ClientURL() || conf.Zone != "w.example" || !tunnel.ValidHost(conf.Host) {
+	if !joined || off || conf.Hub != ns.ClientURL() || conf.Zone != "w.example" || !transport.ValidHost(conf.Host) {
 		t.Fatalf("joined %v off %v conf %+v", joined, off, conf)
 	}
 

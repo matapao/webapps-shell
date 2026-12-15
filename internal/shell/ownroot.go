@@ -26,7 +26,7 @@ import (
 	"sync"
 	"time"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 )
 
 type ownRoot struct {
@@ -96,7 +96,7 @@ func (o *ownRoot) restore(dir *os.Root, now time.Time) (bool, error) {
 	}
 	domain := c.PermittedDNSDomains[0]
 	host, _, ok := strings.Cut(domain, ".")
-	if !ok || !tunnel.ValidName(domain) || c.Subject.CommonName != "webapps shell "+host {
+	if !ok || !transport.ValidName(domain) || c.Subject.CommonName != "webapps shell "+host {
 		return false, errors.New("invalid root name constraint")
 	}
 	if domain != o.scope || c.NotAfter.Sub(now) <= 30*24*time.Hour {
@@ -114,7 +114,7 @@ func loadOwnRoot(dir, host, zone string) (*ownRoot, error) {
 
 func loadOwnRootWithClock(dir, host, zone string, clock func() time.Time) (*ownRoot, error) {
 	scope := strings.ToLower(host + "." + zone)
-	if !tunnel.ValidHost(host) || !tunnel.ValidName(scope) || strings.Contains(scope, "..") {
+	if !transport.ValidHost(host) || !transport.ValidName(scope) || strings.Contains(scope, "..") {
 		return nil, errors.New("invalid root scope")
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -178,7 +178,7 @@ func (o *ownRoot) Fingerprint() string {
 // cert is name's certificate, with the intermediate after it.
 func (o *ownRoot) cert(name string) (*tls.Certificate, error) {
 	name = strings.ToLower(name)
-	if !tunnel.ValidName(name) || strings.Contains(name, "..") || !strings.HasSuffix(name, "."+o.scope) {
+	if !transport.ValidName(name) || strings.Contains(name, "..") || !strings.HasSuffix(name, "."+o.scope) {
 		return nil, errors.New("not a name of this shell's root")
 	}
 	o.mu.Lock()

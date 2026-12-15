@@ -1,7 +1,7 @@
 package shell
 
 // The relay: another device's browser reaches an app of this shell from
-// anywhere, through a public gateway and the hub's subjects (indre/capsule),
+// anywhere, through a public gateway and the hub's subjects (indre/transport),
 // once `remote join` ran. The devices' home, and each app as a device first
 // opens it, gets a random name under the gateway's zone, which says nothing of the app, the shell or the person: the
 // gateway ends the device's TLS with the zone's certificate and passes what
@@ -27,7 +27,7 @@ import (
 	"sync"
 	"time"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 	"golang.org/x/crypto/acme/autocert"
@@ -70,7 +70,7 @@ func RemoteJoin(data string, conf RemoteConf, credsFile, caFile string) (RemoteC
 
 // joinWith is RemoteJoin with the credentials and the CA as they are.
 func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error) {
-	if err := tunnel.CheckHub(conf.Hub); err != nil {
+	if err := transport.CheckHub(conf.Hub); err != nil {
 		return conf, err
 	}
 	conf.Zone = strings.ToLower(conf.Zone)
@@ -108,7 +108,7 @@ func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error
 		return conf, errors.New("the key does not match the credentials")
 	}
 	defer clear(creds)
-	if !tunnel.ValidHost(uc.Name) {
+	if !transport.ValidHost(uc.Name) {
 		return conf, errors.New("credentials: the user is no host's name (8 to 32 of a-z and 0-9)")
 	}
 	conf.Host = uc.Name
@@ -183,7 +183,7 @@ func (conf RemoteConf) hubFile(dir, name string) string {
 // From then on, losing the file cannot silently change the trust roots.
 func (rm *remote) checkHub() error {
 	rm.conf.Zone = strings.ToLower(rm.conf.Zone)
-	if err := tunnel.CheckHub(rm.conf.Hub); err != nil {
+	if err := transport.CheckHub(rm.conf.Hub); err != nil {
 		return err
 	}
 	if rm.conf.Pinned {
@@ -208,9 +208,9 @@ func (rm *remote) checkHub() error {
 // a join to another zone or as another host is none.
 func (rm *remote) ours(n string) bool {
 	conf, _ := rm.confNow()
-	parse := tunnel.HostOf
+	parse := transport.HostOf
 	if conf.Own {
-		parse = tunnel.SealedHostOf
+		parse = transport.SealedHostOf
 	}
 	host, ok := parse(n, conf.Zone)
 	return ok && host == conf.Host
@@ -231,7 +231,7 @@ func (rm *remote) connectorOurs(n string) bool {
 // connectorOursLocked is connectorOurs, with mu held (and so the settings,
 // which change only with it too).
 func (rm *remote) connectorOursLocked(n string) bool {
-	host, ok := tunnel.HostOf(n, rm.conf.connectorZone())
+	host, ok := transport.HostOf(n, rm.conf.connectorZone())
 	if !ok || host != rm.conf.Host || n != strings.ToLower(n) {
 		return false
 	}
@@ -260,9 +260,9 @@ func (rm *remote) confNow() (RemoteConf, bool) {
 func (rm *remote) nameLocked(key string) {
 	if rm.names[key] == "" && rm.conf.Zone != "" {
 		if rm.conf.Own {
-			rm.names[key] = tunnel.NewSealedName(rm.conf.Host, rm.conf.Zone)
+			rm.names[key] = transport.NewSealedName(rm.conf.Host, rm.conf.Zone)
 		} else {
-			rm.names[key] = tunnel.NewName(rm.conf.Host, rm.conf.Zone)
+			rm.names[key] = transport.NewName(rm.conf.Host, rm.conf.Zone)
 		}
 	}
 }
@@ -328,7 +328,7 @@ func (rm *remote) connect(ctx context.Context) error {
 	} else if conf.Pinned || !errors.Is(err, os.ErrNotExist) {
 		return errors.New("cannot read the hub's CA")
 	}
-	nc, err := tunnel.ConnectHub(conf.Hub, opts...)
+	nc, err := transport.ConnectHub(conf.Hub, opts...)
 	if err != nil {
 		return err
 	}
@@ -336,7 +336,7 @@ func (rm *remote) connect(ctx context.Context) error {
 		nc.Close()
 		return err
 	}
-	ln, err := tunnel.Listen(nc, conf.Host)
+	ln, err := transport.Listen(nc, conf.Host)
 	if err != nil {
 		nc.Close()
 		return err
@@ -344,7 +344,7 @@ func (rm *remote) connect(ctx context.Context) error {
 	var cl net.Listener
 	var ctl *http.Server
 	if conf.Control {
-		if cl, err = rm.listenControl(conf, func(host string) (net.Listener, error) { return tunnel.ListenControl(nc, host) }); err != nil {
+		if cl, err = rm.listenControl(conf, func(host string) (net.Listener, error) { return transport.ListenControl(nc, host) }); err != nil {
 			_ = ln.Close()
 			nc.Close()
 			return err
@@ -428,7 +428,7 @@ func (rm *remote) connect(ctx context.Context) error {
 				return
 			}
 			q := sealed
-			if tunnel.NameOf(c) != "" {
+			if transport.NameOf(c) != "" {
 				q = plain
 			}
 			if !q.put(c) {
@@ -547,7 +547,7 @@ func (rm *remote) relayHandler(next http.Handler) http.Handler {
 		if sealed {
 			name = strings.ToLower(r.TLS.ServerName)
 		} else if c, _ := r.Context().Value(connKey{}).(net.Conn); c != nil {
-			name = tunnel.NameOf(c)
+			name = transport.NameOf(c)
 		}
 		if name == "" {
 			http.NotFound(w, r)

@@ -3,7 +3,7 @@ package shell
 // The control channel, the shell's end (tunnel/control.go has the hub's and
 // the gateway's): with RemoteConf.Control, AI chats' connector is served on
 // control streams alone, in TLS this shell ends with a key of the connector's
-// own, which its name is made from (tunnel.PinnedName). A new connector, as
+// own, which its name is made from (transport.PinnedName). A new connector, as
 // when the one it had is no longer under its zone, has a new key, and so a
 // new name: a new random link to add to a chat.
 
@@ -24,7 +24,7 @@ import (
 	"strings"
 	"time"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 	"github.com/nats-io/jwt/v2"
 )
 
@@ -45,7 +45,7 @@ type connectorKey struct {
 func (rm *remote) newConnectorLocked() (string, error) {
 	zone := rm.conf.connectorZone()
 	if !rm.conf.Control {
-		return tunnel.NewName(rm.conf.Host, zone), nil
+		return transport.NewName(rm.conf.Host, zone), nil
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -73,7 +73,7 @@ func connectorKeyFor(key *ecdsa.PrivateKey, host, zone string) (*connectorKey, e
 	if err != nil {
 		return nil, err
 	}
-	name := tunnel.PinnedName(spki, host, zone)
+	name := transport.PinnedName(spki, host, zone)
 	t := &x509.Certificate{
 		SerialNumber: randSerial(), Subject: pkix.Name{CommonName: name},
 		DNSNames: []string{name}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().AddDate(1, 0, 0),
@@ -122,7 +122,7 @@ func controlAllowed(file, host string) error {
 	if err != nil {
 		return err
 	}
-	open, up, down := tunnel.ControlSubjects(host)
+	open, up, down := transport.ControlSubjects(host)
 	if !uc.Sub.Allow.Contains(open) || !uc.Sub.Allow.Contains(up) || !uc.Pub.Allow.Contains(down) {
 		return errors.New("the hub's credentials for this shell have no control channel: join the hub again")
 	}
@@ -138,7 +138,7 @@ func (rm *remote) controlTLS() *tls.Config {
 			rm.mu.Lock()
 			defer rm.mu.Unlock()
 			ck := rm.connPin
-			if ck == nil || name != rm.conn || name != ck.name || name != tunnel.NameOf(h.Conn) {
+			if ck == nil || name != rm.conn || name != ck.name || name != transport.NameOf(h.Conn) {
 				return nil, errors.New("not this shell's connector")
 			}
 			return ck.cert, nil

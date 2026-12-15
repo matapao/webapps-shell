@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	tunnel "github.com/matapao/indre/capsule"
+	"github.com/matapao/indre/transport"
 	"github.com/matapao/webapps-shell/internal/rooms"
 )
 
@@ -20,7 +20,7 @@ func TestMixedRelayMigration(t *testing.T) {
 	h := newOperatorHub(t)
 	legacy := newRemoteOn(t, h, legacyHost, RemoteConf{})
 	private := newRemoteOn(t, h, privateHost, RemoteConf{Own: true, Control: true, Public: map[string]string{otherPublic: "other"}})
-	common := legacy.dataEdge(tunnel.GatewayConf{
+	common := legacy.dataEdge(transport.GatewayConf{
 		Zone: "d." + zone, ConnZone: zone, Pair: "pair." + zone,
 		Routes: map[string]string{pubName: legacyHost},
 		Edge:   map[string]string{otherPublic: privateHost},
@@ -124,7 +124,7 @@ func TestSealedDeviceRequiresTLS(t *testing.T) {
 	r := newRemoteOn(t, h, host, RemoteConf{Own: true, Control: true})
 	gw := h.connect(t, "gateway")
 	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return tunnel.DialName(ctx, gw, host, r.homeHost)
+		return transport.DialName(ctx, gw, host, r.homeHost)
 	}}}
 	defer c.CloseIdleConnections()
 	req, _ := http.NewRequestWithContext(t.Context(), "GET", "http://"+r.homeHost+"/", nil)
@@ -142,7 +142,7 @@ func TestSealedDeviceRequiresAssignedName(t *testing.T) {
 	r.pairSealed(t, map[string]string{})
 	rm := r.s.remote
 	conf, _ := rm.confNow()
-	unknown := tunnel.NewSealedName(conf.Host, conf.Zone)
+	unknown := transport.NewSealedName(conf.Host, conf.Zone)
 	req, err := http.NewRequestWithContext(t.Context(), "GET", "https://"+unknown+"/", nil)
 	checkHubOperation(t, err)
 	if res, err := r.device.Do(req); err == nil {

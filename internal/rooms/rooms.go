@@ -495,9 +495,8 @@ func (c *client) joinLocked(e event.Event) {
 	a := c.group
 	var r *room
 	if d.Code != "" {
-		r = a.codes[readCode(d.Code)]
+		r = c.roomByCodeLocked(e, d.Code)
 		if r == nil {
-			c.wrongLocked(e, a)
 			return
 		}
 		if d.Room != "" && string(d.Room) != r.id {
@@ -578,18 +577,26 @@ func (c *client) joinLocked(e event.Event) {
 	c.m.members++
 }
 
-func (c *client) wrongLocked(e event.Event, a *appRooms) {
-	c.wrong++
-	if time.Since(a.wrongAt) > time.Minute {
-		a.wrong, a.wrongAt = 0, time.Now()
-	}
-	a.wrong++
-	if c.wrong > wrongPerConn || a.wrong > wrongPerApp {
+// Check before looking up the code, even on a fresh socket. Other ways
+// of joining, including resuming a member, need no code.
+func (c *client) roomByCodeLocked(e event.Event, code string) *room {
+	a := c.group
+	now := time.Now()
+	if c.wrong >= wrongPerConn || a.wrong >= wrongPerApp && now.Sub(a.wrongAt) < time.Minute {
 		c.fail(e, "rate", "too many wrong codes: wait a minute")
 		c.closeAfter(ClosePolicy, "too many wrong codes")
-		return
+		return nil
 	}
+	if r := a.codes[readCode(code)]; r != nil {
+		return r
+	}
+	if now.Sub(a.wrongAt) >= time.Minute {
+		a.wrong, a.wrongAt = 0, now
+	}
+	c.wrong++
+	a.wrong++
 	c.fail(e, "forbidden", "no room has that code")
+	return nil
 }
 
 func (r *room) counts() (players, watchers int) {

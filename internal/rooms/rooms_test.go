@@ -455,7 +455,7 @@ func TestTickets(t *testing.T) {
 }
 
 func TestWrongCodes(t *testing.T) {
-	_, addr := serve(t)
+	m, addr := serve(t)
 	p := dial(t, addr)
 	p.send(TypeSend, 1)
 	if _, d := p.next(TypeError); d.Code != "not-joined" {
@@ -463,18 +463,41 @@ func TestWrongCodes(t *testing.T) {
 	}
 
 	// Wrong codes: a socket gets a few.
+	p.send(TypeOpen, map[string]bool{"code": true})
+	_, opened := p.next(TypeOpened)
 	q := dial(t, addr)
 	for range wrongPerConn {
-		q.send(TypeJoin, map[string]any{"code": "QQQQQ"})
+		q.send(TypeJoin, map[string]string{"code": "unknown"})
 		q.next(TypeError)
 	}
-	q.send(TypeJoin, map[string]any{"code": "QQQQQ"})
+	byCode := map[string]string{"code": opened.Code}
+	q.send(TypeJoin, byCode)
 	if _, d := q.next(TypeError); d.Code != "rate" {
 		t.Fatalf("rate: %v", d)
 	}
 	if code := q.closed(); code != ClosePolicy {
 		t.Fatalf("closed: %d", code)
 	}
+
+	// At the app limit even a new socket waits, but invites still work.
+	m.mu.Lock()
+	a := m.app("games")
+	a.wrong, a.wrongAt = wrongPerApp, time.Now()
+	m.mu.Unlock()
+	fresh := dial(t, addr)
+	fresh.send(TypeJoin, byCode)
+	if _, d := fresh.next(TypeError); d.Code != "rate" {
+		t.Fatalf("app limit: %v", d)
+	}
+	p.send(TypeJoin, map[string]string{"room": opened.Room, "invite": opened.Invite})
+	p.next(TypeWelcome)
+
+	m.mu.Lock()
+	a.wrongAt = time.Now().Add(-time.Minute)
+	m.mu.Unlock()
+	after := dial(t, addr)
+	after.send(TypeJoin, byCode)
+	after.next(TypeWelcome)
 }
 
 // TestDroppable: a droppable binary message skips a reader already behind,

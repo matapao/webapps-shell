@@ -41,15 +41,17 @@ type Runtime struct {
 	Headless []string
 }
 
+var installDirs = []string{"~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/AppData/Roaming/npm"}
+
 var runtimes = map[string]Runtime{
 	"claude": {Name: "Claude Code", Program: "claude",
-		Places:  []string{"~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/AppData/Roaming/npm"},
+		Places:  installDirs,
 		Install: map[string]string{"windows": `powershell -c "irm https://claude.ai/install.ps1 | iex"`, "": "curl -fsSL https://claude.ai/install.sh | bash"},
 		Auth:    []string{"auth", "status"}, Login: "claude auth login",
 		AddMCP:   "claude mcp add --transport http webapps %s",
 		Headless: []string{"-p", "--output-format", "text"}},
 	"codex": {Name: "Codex", Program: "codex",
-		Places:  []string{"~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/AppData/Roaming/npm"},
+		Places:  installDirs,
 		Install: map[string]string{"darwin": "brew install --cask codex", "": "npm install -g @openai/codex"},
 		Auth:    []string{"login", "status"}, Login: "codex login",
 		AddMCP:   "codex mcp add webapps --url %s",
@@ -82,13 +84,16 @@ func (r Runtime) Locate() (string, error) {
 		names = []string{r.Program + ".exe", r.Program + ".cmd"}
 	}
 	for _, dir := range r.Places {
-		if strings.HasPrefix(dir, "~") {
-			dir = filepath.Join(home, dir[1:])
+		if rest, ok := strings.CutPrefix(dir, "~/"); ok {
+			dir = filepath.Join(home, rest)
 		}
 		for _, n := range names {
 			p := filepath.Join(filepath.FromSlash(dir), n)
-			if st, err := os.Stat(p); err == nil && !st.IsDir() {
-				return p, nil
+			if !filepath.IsAbs(p) {
+				continue
+			}
+			if executable, err := exec.LookPath(p); err == nil {
+				return executable, nil
 			}
 		}
 	}

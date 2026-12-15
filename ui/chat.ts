@@ -4,8 +4,8 @@
 // person's word; the page's own functions (what the assistant may do in this window) are answered by the page.
 
 import { w } from "./words.js";
-import { api, errorMessage, errorStatus, isRecord, listIn, stream, text, type StreamEvent } from "./api.js";
-import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
+import { api, errorMessage, errorStatus, exactReviewNumbers, isRecord, listIn, parseReview, profileKey, stream, text, type StreamEvent } from "./api.js";
+import { byId as $, h, icon, timeEl, refreshTimes, withCode } from "./dom.js";
 import { icons } from "./icons.js";
 
 /** An agent the shell runs turns on, as it is here now (shell.runtimeStatus). */
@@ -62,7 +62,7 @@ interface ConvState {
 }
 
 /** How a turn ended: its done event, or the page's own word for why it stopped. */
-export interface TurnEnd {
+interface TurnEnd {
   ok?: boolean;
   cancelled?: boolean;
   text?: string;
@@ -76,7 +76,7 @@ type OnEvent = (ev: StreamEvent) => void;
 type Open = (onEvent: OnEvent, signal: AbortSignal) => Promise<void>;
 
 /** A conversation's elements: the chat's own in the page, or a maker's (conversationDom). */
-export interface ConvEls {
+interface ConvEls {
   picker: HTMLElement;
   newButton: HTMLButtonElement;
   note: HTMLElement;
@@ -97,7 +97,7 @@ export interface PageFunction {
   run: (args: Record<string, unknown>) => Promise<string>;
 }
 
-export interface ConvOptions {
+interface ConvOptions {
   /** Where it is kept in sessionStorage. */
   key: string;
   /** What its turns carry besides the runtime, the prompt and the session: the chat's folder, or the app a maker makes. */
@@ -117,12 +117,15 @@ export interface ConvOptions {
 let runtimes: Runtime[] = []; // from GET /shell/runtimes
 let runtimesError = "";
 let runtimesAt = 0;
+let loadingRuntimes = false;
 const conversations = new Set<Conversation>();
 
 const nameOf = (id: string | undefined): string => runtimes.find((r) => r.runtime === id)?.name || (id === "codex" ? "Codex" : "Claude Code");
-const ready = (r: Runtime | undefined): boolean => Boolean(r && r.installed && r.signedIn);
+const ready = (r: Runtime | undefined): boolean => Boolean(r?.runtime && r.installed && r.signedIn);
 
 async function loadRuntimes(): Promise<void> {
+  if (loadingRuntimes) return;
+  loadingRuntimes = true;
   try {
     const got = await api("/shell/runtimes");
     runtimes = listIn<Runtime>(got, "runtimes");
@@ -130,15 +133,11 @@ async function loadRuntimes(): Promise<void> {
   } catch (err) {
     if (errorStatus(err) === 401) return;
     runtimesError = errorMessage(err);
+  } finally {
+    loadingRuntimes = false;
   }
   runtimesAt = Date.now();
   for (const c of conversations) c.runtimesChanged();
-}
-
-/** A sentence with {code} in it, the code set as code. */
-function withCode(sentence: string, code: string): (string | HTMLElement)[] {
-  const [before = "", after = ""] = sentence.split("{code}");
-  return [before, h("code", { text: code }), after];
 }
 
 /** How a turn's done event says it ended. */
@@ -153,6 +152,19 @@ function reattach(turn: string, after: string): Open {
 
 // -------------------------------------------------------- conversation ---
 
+function forget(key: string): void {
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    // Browser storage is unavailable.
+  }
+}
+
+export function forgetConversation(key: string): void {
+  forget(key);
+  forget(key + "/messages");
+}
+
 export class Conversation {
   private state: ConvState;
   private readonly answering = new Set<string>();
@@ -162,6 +174,8 @@ export class Conversation {
   private reader?: AbortController;
   private readonly els: ConvEls;
   private readonly o: ConvOptions;
+  private painted = 0;
+  private savedMessages = 0;
 
   constructor(els: ConvEls, o: ConvOptions) {
     this.els = els;
@@ -212,6 +226,7 @@ export class Conversation {
   /** Shows what it has, and attaches again to a turn that ran when the page reloaded. */
   start(): void {
     this.renderMessages();
+    this.updateComposer();
     if (runtimes.length) this.runtimesChanged();
     else void loadRuntimes();
     const r = this.state.running;
@@ -231,37 +246,52 @@ export class Conversation {
     this.updateComposer();
   }
 
-  /** Whether a turn of it runs. */
-  running(): boolean {
-    return this.busy;
-  }
-
   /** A maker for a retired installation must never resume or save another message. */
   dispose(): void {
     conversations.delete(this);
     this.reader?.abort();
     this.state.running = null;
-    sessionStorage.removeItem(this.o.key);
+    forgetConversation(this.o.key);
   }
 
   private load(): ConvState {
     try {
-      const s: unknown = JSON.parse(sessionStorage.getItem(this.o.key) || "null");
-      // The page's own conversation, as save() wrote it.
-      if (isRecord(s) && Array.isArray(s.messages)) return { runtime: "", sessions: {}, running: null, asks: [], ...s } as unknown as ConvState;
+      const key = this.o.key;
+      const stored = parseReview(sessionStorage.getItem(key) || "null");
+      const s = isRecord(stored) ? stored : {};
+      // Older versions saved the message history with the turn. Migrate it on the next save.
+      const messages: unknown = s.messages ?? JSON.parse(sessionStorage.getItem(key + "/messages") || "[]");
+      if (Array.isArray(messages)) {
+        this.savedMessages = s.messages ? -1 : messages.length;
+        return { runtime: "", sessions: {}, running: null, asks: [], ...s, messages } as ConvState;
+      }
     } catch {
       // start afresh
     }
     return { runtime: "", sessions: {}, messages: [], running: null, asks: [] };
   }
 
-  private save(): void {
-    if (!conversations.has(this)) return;
+  /** The replay cursor and any pending replies must fit together even in a long conversation. */
+  private save(): boolean {
+    if (!conversations.has(this)) return false;
+    const { messages, ...checkpoint } = this.state;
+    const key = this.o.key;
     try {
-      sessionStorage.setItem(this.o.key, JSON.stringify(this.state));
+      sessionStorage.setItem(key, JSON.stringify(checkpoint));
     } catch {
-      // storage full: the conversation lasts as long as the page
+      // Never resume an older cursor after a call we couldn't record.
+      forget(key);
+      return false;
     }
+    if (messages.length !== this.savedMessages) {
+      try {
+        sessionStorage.setItem(key + "/messages", JSON.stringify(messages));
+      } catch {
+        // The rest of this history lasts as long as the page.
+      }
+      this.savedMessages = messages.length;
+    }
+    return true;
   }
 
   runtimesChanged(): void {
@@ -274,7 +304,7 @@ export class Conversation {
 
   private renderPicker(): void {
     const { picker, note } = this.els;
-    clear(picker);
+    picker.replaceChildren();
     for (const r of runtimes) {
       const id = `rt-${this.o.key}-${r.runtime}`;
       const input = h("input", {
@@ -295,7 +325,7 @@ export class Conversation {
       else if (!r.signedIn) mark = h("span", { class: "rt-mark warn", text: w("signInMark") });
       picker.append(input, h("label", { for: id, title: r.version ? `${r.name} ${r.version}` : r.name }, r.name, mark));
     }
-    clear(note);
+    note.replaceChildren();
     const cur = runtimes.find((r) => r.runtime === this.state.runtime);
     note.className = "runtime-note";
     const blocked = this.o.blocked?.() ?? "";
@@ -335,9 +365,11 @@ export class Conversation {
   private renderMessages(): void {
     const list = this.els.messages;
     const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
-    clear(list);
-    if (!this.state.messages.length) list.append(this.o.empty());
-    for (const m of this.state.messages) {
+    const { messages } = this.state;
+    if (!messages.length) list.replaceChildren(this.o.empty());
+    else if (!this.painted) list.replaceChildren();
+    else for (const item of list.querySelectorAll(".ask-card")) item.remove();
+    for (const m of messages.slice(this.painted)) {
       const names: Record<Role, string> = { user: w("you"), agent: nameOf(m.runtime), error: w("didntFinish"), note: "" };
       const who = names[m.role] ?? "";
       list.append(
@@ -349,6 +381,7 @@ export class Conversation {
         ),
       );
     }
+    this.painted = messages.length;
     for (const a of this.state.asks) list.append(this.askCard(a));
     if (atBottom || this.busy || this.state.asks.length) list.scrollTop = list.scrollHeight;
   }
@@ -364,6 +397,7 @@ export class Conversation {
       "div",
       { class: "ask-card", role: "group", "aria-labelledby": title.id },
       title,
+      !exactReviewNumbers && detail ? h("p", { class: "error-line", role: "alert", text: w("reviewNumbers") }) : null,
       detail ? h("pre", { class: "ask-detail", text: detail }) : null,
       h(
         "div",
@@ -375,22 +409,26 @@ export class Conversation {
   }
 
   private async answerAsk(a: Ask, allow: boolean): Promise<void> {
-    if (this.answering.has(a.id)) return;
+    const running = this.state.running;
+    if (!running || this.answering.has(a.id) || !this.state.asks.includes(a) || this.o.isStopped()) return;
     this.answering.add(a.id);
     this.renderMessages();
     const result = allow ? { behavior: "allow" } : { behavior: "deny", message: "The person said no." };
+    let gone = false;
+    let problem: string | undefined;
     try {
       await api("/shell/turns/answer", { method: "POST", body: { id: a.id, result } });
-      this.state.asks = this.state.asks.filter((x) => x.id !== a.id);
-      this.add("note", w(allow ? "allowed" : "denied", a.tool), { runtime: a.runtime });
     } catch (err) {
-      if (errorStatus(err) !== 404) this.add("error", errorMessage(err), { runtime: a.runtime });
-      else this.state.asks = this.state.asks.filter((x) => x.id !== a.id);
-    } finally {
-      this.answering.delete(a.id);
-      this.renderMessages();
-      this.save();
+      if (errorStatus(err) === 404) gone = true;
+      else problem = errorMessage(err);
     }
+    this.answering.delete(a.id);
+    if (this.state.running !== running || this.o.isStopped()) return;
+    if (problem !== undefined) return this.add("error", problem, { runtime: a.runtime });
+    this.state.asks = this.state.asks.filter((x) => x !== a);
+    if (!gone) return this.add("note", w(allow ? "allowed" : "denied", a.tool), { runtime: a.runtime });
+    this.renderMessages();
+    this.save();
   }
 
   /** Keep one answer per call across disconnects. Never repeat a handler's side effects. */
@@ -399,7 +437,10 @@ export class Conversation {
     if (replies.some((r) => r.id === id)) return;
     const reply: PageReply = { id, error: "The page reloaded while handling this call." };
     replies.push(reply);
-    this.save();
+    if (!this.save()) {
+      reply.error = "The browser couldn't save this call. No action was taken.";
+      return this.deliver(running, reply);
+    }
     try {
       const fn = this.o.functions?.find((f) => f.name === name);
       if (!fn) throw new Error("This window has no function " + name);
@@ -419,6 +460,7 @@ export class Conversation {
         await api("/shell/turns/answer", { method: "POST", body: reply });
         break;
       } catch (err) {
+        if (this.state.running !== running || this.o.isStopped()) return;
         if (errorStatus(err) === 404) break; // already answered or the call ended
         if (errorStatus(err) > 0 && errorStatus(err) < 500 && errorStatus(err) !== 429) {
           this.add("error", errorMessage(err));
@@ -428,6 +470,7 @@ export class Conversation {
         delay = Math.min(delay * 2, 10000);
       }
     }
+    if (this.state.running !== running) return;
     running.replies = (running.replies ?? []).filter((r) => r !== reply);
     this.save();
   }
@@ -437,17 +480,21 @@ export class Conversation {
     this.els.statusText.textContent = msg || "";
   }
 
+  private canSend(): boolean {
+    return !this.busy && !this.o.isStopped() && !this.o.blocked?.() && !runtimesError &&
+      ready(runtimes.find((r) => r.runtime === this.state.runtime)) && !!this.els.input.value.trim();
+  }
+
   private updateComposer(): void {
     const { send, stop, input, newButton, picker } = this.els;
     const cur = runtimes.find((r) => r.runtime === this.state.runtime);
-    const blocked = Boolean(this.o.blocked?.()) || (runtimes.length > 0 && !ready(cur));
     send.hidden = this.busy;
     stop.hidden = !this.busy;
     this.retryButton.hidden = !this.disconnected;
     stop.disabled = Boolean(this.state.running?.stopping);
-    send.disabled = blocked || !input.value.trim();
+    send.disabled = !this.canSend();
     input.disabled = Boolean(this.o.blocked?.());
-    input.placeholder = runtimes.length > 0 && !ready(cur) ? w("pickReady") : w("askAgent", nameOf(this.state.runtime));
+    input.placeholder = !ready(cur) ? w("pickReady") : w("askAgent", nameOf(this.state.runtime));
     newButton.disabled = this.busy;
     for (const radio of picker.querySelectorAll("input")) radio.disabled = this.busy;
   }
@@ -461,9 +508,9 @@ export class Conversation {
   // ------------------------------------------------------------- turns ---
 
   private async send(): Promise<void> {
+    if (!this.canSend()) return;
     const input = this.els.input;
     const prompt = input.value.trim();
-    if (!prompt || this.busy || this.o.blocked?.()) return;
     const runtime = this.state.runtime;
     input.value = "";
     this.autosize();
@@ -492,11 +539,18 @@ export class Conversation {
     this.setBusy(true);
     this.status(w(active.turn ? "reconnecting" : "starting"));
     let finished = false;
+    let attempts = 0;
     const onEvent: OnEvent = (ev) => {
       const running = this.state.running;
       if (finished || running !== active) return;
-      if (ev.id) running.lastId = ev.id;
-      const d = isRecord(ev.data) ? ev.data : {};
+      if (ev.id && (!/^[1-9]\d*$/.test(ev.id) || !Number.isSafeInteger(Number(ev.id)))) throw new Error("Invalid turn event ID");
+      if (ev.id && Number(ev.id) <= Number(running.lastId)) return;
+      const d = ev.data;
+      if (!isRecord(d)) throw new Error("Invalid turn event");
+      if (ev.id) {
+        running.lastId = ev.id;
+        attempts = 0;
+      }
       switch (ev.event) {
         case "turn":
           running.turn = text(d.turn) || running.turn;
@@ -526,18 +580,18 @@ export class Conversation {
             this.renderMessages();
           } else if (id) {
             void this.answerPage(running, id, text(d.name), args);
+            return; // answerPage records this event together with its pending reply.
           }
           break;
         }
         case "done":
           finished = true;
           this.finish(endOf(d));
-          break;
+          return;
       }
       this.save();
     };
 
-    let attempts = 0;
     let current = open;
     while (!finished && this.state.running === active && !signal.aborted) {
       try {
@@ -583,7 +637,6 @@ export class Conversation {
     if (d.cancelled) this.add("note", d.text ? w("stopped") + " " + d.text : w("stopped"), { runtime });
     else if (d.ok) this.add("agent", d.text || w("noAnswer"), { runtime });
     else this.add("error", d.error || d.text || w("didntFinish"), { runtime });
-    this.save();
     this.setBusy(false);
     this.o.onDone?.(d);
   }
@@ -650,7 +703,7 @@ function chatEmpty(): HTMLElement {
     h("p", { class: "muted small", text: w("chatEmptyOwnMore") }));
 }
 
-export interface ChatOptions {
+interface ChatOptions {
   isStopped: () => boolean;
   /** What the assistant may do in the window. */
   functions: readonly PageFunction[];
@@ -673,6 +726,6 @@ export function setupChat(opts: ChatOptions): Conversation {
       send: $("chat-send", HTMLButtonElement),
       stop: $("chat-stop", HTMLButtonElement),
     },
-    { key: "webapps-shell-chat", body: { folder: "chat" }, empty: () => chatEmpty(), isStopped: opts.isStopped, functions: opts.functions },
+    { key: profileKey("chat"), body: { folder: "chat" }, empty: () => chatEmpty(), isStopped: opts.isStopped, functions: opts.functions },
   );
 }

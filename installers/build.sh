@@ -87,25 +87,27 @@ if command -v sips >/dev/null; then
 	sips -c 824 824 "$WORK/icon-1024.png" --out "$WORK/icon-square.png" >/dev/null
 fi
 
-# make_ico OUT PNG...: an .ico of PNG images (Windows Vista and later read PNG entries).
+# Windows Vista and later read PNG images in the icon directory.
 make_ico() {
-	local out="$1"
-	shift
-	le16() { printf "\\x$(printf %02x $(($1 & 255)))\\x$(printf %02x $(($1 >> 8 & 255)))"; }
-	le32() { le16 $(($1 & 65535)); le16 $(($1 >> 16 & 65535)); }
-	local offset=$((6 + 16 * $#)) f size w
-	{
-		le16 0; le16 1; le16 $#
-		for f in "$@"; do
-			size=$(wc -c <"$f" | tr -d ' ')
-			w=$(sips -g pixelWidth "$f" | awk '/pixelWidth/ { print $2 }')
-			[ "$w" -ge 256 ] && w=0
-			printf "\\x$(printf %02x "$w")\\x$(printf %02x "$w")\\x00\\x00"
-			le16 1; le16 32; le32 "$size"; le32 "$offset"
-			offset=$((offset + size))
-		done
-		cat "$@"
-	} >"$out"
+	local s sizes=(16 24 32 48 64 256)
+	for s in "${sizes[@]}"; do png "$WORK/icon-square.png" "$s" "$WORK/ico-$s.png"; done
+	python3 - "$1" "$WORK" "${sizes[@]}" <<'EOF'
+from pathlib import Path
+from struct import pack
+import sys
+
+target, folder = map(Path, sys.argv[1:3])
+sizes = list(map(int, sys.argv[3:]))
+images = [(folder / f"ico-{s}.png").read_bytes() for s in sizes]
+offset = 6 + 16 * len(images)
+with target.open("wb") as out:
+    out.write(pack("<HHH", 0, 1, len(images)))
+    for size, image in zip(sizes, images):
+        width = size % 256  # 0 means 256
+        out.write(pack("<BBBBHHII", width, width, 0, 0, 1, 32, len(image), offset))
+        offset += len(image)
+    out.writelines(images)
+EOF
 }
 
 build_macos() {
@@ -164,12 +166,11 @@ build_macos() {
 }
 
 build_windows() {
-	local stage="$WORK/win" arch goarch
+	local stage="$WORK/win" arch goarch file
 	mkdir -p "$stage/out"
 	chmod a+rwx "$stage/out" # the image runs Inno Setup as a user of its own, which writes the setups here
 	if [ -f "$WORK/icon-square.png" ]; then
-		for s in 16 24 32 48 64 256; do png "$WORK/icon-square.png" "$s" "$WORK/ico-$s.png"; done
-		make_ico "$stage/icon.ico" "$WORK"/ico-{16,24,32,48,64,256}.png
+		make_ico "$stage/icon.ico"
 	else
 		cp "$ICONS/icon.ico" "$stage/"
 	fi
@@ -185,8 +186,10 @@ build_windows() {
 			/Qp "/DArch=$arch" "/DVersion=$VERSION" "/DFileVersion=$FILE_VERSION" "/DStage=$arch" "/DStem=$FILE" \
 			"/DFirstArgs=$FIRST" "/DFirstTitle=$APP_NAME" webapps-shell.iss
 	done
-	cp "$stage"/out/*.exe "$DIST/"
-	ls "$stage/out" | sed "s|^|$DIST/|"
+	for file in "$stage"/out/*.exe; do
+		cp "$file" "$DIST/"
+		echo "$DIST/${file##*/}"
+	done
 }
 
 build_linux() {
@@ -211,8 +214,7 @@ build_linux() {
 # The Windows and Linux icons, kept in ICONS for a build without sips.
 build_icons() {
 	mkdir -p "$ICONS"
-	for s in 16 24 32 48 64 256; do png "$WORK/icon-square.png" "$s" "$WORK/ico-$s.png"; done
-	make_ico "$ICONS/icon.ico" "$WORK"/ico-{16,24,32,48,64,256}.png
+	make_ico "$ICONS/icon.ico"
 	png "$WORK/icon-square.png" 256 "$ICONS/icon-256.png"
 	echo "$ICONS/icon.ico $ICONS/icon-256.png"
 }

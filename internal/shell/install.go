@@ -1,58 +1,55 @@
 package shell
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 
+	"github.com/matapao/webapps-shell/internal/gates"
 	"github.com/matapao/webapps-shell/internal/graph"
 )
 
-// Encoding/json accepts case variants and repeated fields. The installer,
-// review and runtime must all select exactly the same identity.
-func manifestIdentity(b []byte) error {
-	d := json.NewDecoder(bytes.NewReader(b))
-	token, err := d.Token()
-	if err != nil || token != json.Delim('{') {
-		return errors.New("app.json must be an object")
-	}
-	seen := map[string]bool{}
-	for d.More() {
-		token, err := d.Token()
-		if err != nil {
-			return err
-		}
-		name, ok := token.(string)
-		if !ok {
-			return errors.New("invalid manifest field")
-		}
-		for _, key := range []string{"id", "version"} {
-			if strings.EqualFold(name, key) {
-				if seen[key] || name != key {
-					return fmt.Errorf("ambiguous app.json field %q", key)
-				}
-				seen[key] = true
-			}
-		}
-		var raw json.RawMessage
-		if err := d.Decode(&raw); err != nil {
-			return err
-		}
-	}
-	return nil
+type installation struct {
+	live         *shell // with the turns lock held
+	kind         string
+	origin       *source
+	id           string
+	check        func(AppInfo) error
+	retireLegacy func() error
 }
 
-type installation struct {
-	live   *shell // with the turns lock held
-	kind   string
-	origin *source
-	id     string
-	check  func(AppInfo) error
+// At startup no app graph is live yet. Retire the old installation's
+// persisted permissions without opening any connector or starting devices.
+func retireLegacy(data string, old AppInfo, srv *gates.Server) error {
+	r, _, err := readRegistry(filepath.Join(data, "registry.json"))
+	if err != nil {
+		return err
+	}
+	r.g = srv.Graph()
+	s := &shell{data: data, srv: srv, registry: r}
+	if s.remote, err = openRemote(s); err != nil {
+		return err
+	}
+	nodes := make(map[string]bool)
+	if old.Graph != nil {
+		for name := range old.Graph.Nodes {
+			nodes[graph.Canon(old.nodeName(name))] = true
+		}
+	}
+	for _, c := range r.conns {
+		if c.App != old.ID {
+			continue
+		}
+		if c.Kind == "mcp" {
+			nodes[c.prefix()] = true
+			continue
+		}
+		for name := range c.Nodes {
+			nodes[graph.Canon(c.prefix()+"_"+name)] = true
+		}
+	}
+	return s.retire(old.ID, nodes)
 }
 
 func (p installation) continuous(m appMeta) bool {
@@ -71,24 +68,13 @@ func baseGraph(file string) ([]byte, error) {
 	return os.ReadFile(file) //nolint:gosec // the graph file explicitly selected on the command line
 }
 
-// Install installs a local folder while the profile is offline.
-func Install(data, src string) (AppInfo, error) { return installFolder(data, src, nil) }
-
 func installFolder(data, src string, check func(AppInfo) error) (AppInfo, error) {
 	lock, err := lockProfile(data)
 	if err != nil {
 		return AppInfo{}, err
 	}
 	defer func() { _ = lock.Close() }()
-	return installChecked(data, src, nil, check)
-}
-
-func installChecked(data, src string, origin *source, check func(AppInfo) error) (AppInfo, error) {
-	kind := "folder"
-	if origin != nil {
-		kind = "catalogue"
-	}
-	return (installation{kind: kind, origin: origin, check: check}).install(data, src)
+	return (installation{kind: "folder", check: check}).install(data, src)
 }
 
 // Build a temporary graph from this profile. No discovery runs and no
@@ -107,7 +93,7 @@ func validateOffline(data string, app AppInfo, base []byte) error {
 	}
 	s := &shell{g: g, data: data}
 	for _, other := range s.Apps() {
-		if other.ID != app.ID && other.Graph != nil && !s.changed(other.ID, "") {
+		if other.ID != app.ID && other.Graph != nil && !s.changed(other.ID) {
 			if err := s.placeApp(other); err != nil {
 				return err
 			}
@@ -143,39 +129,13 @@ func (p installation) install(data, src string) (AppInfo, error) {
 		return app, err
 	}
 	m := metaOf(data, id)
-	shippedUpdate := p.kind == "shipped" && m.Kind == "shipped" && m.Maker && m.Source == nil
-	if err := replaceable(data, id, p.origin); err != nil && !shippedUpdate {
-		return app, err
-	}
-	if m.Maker && !makerUpdate(data, app, m) {
-		return app, errMakerLocked
-	}
-	exists, err := existsForSwap(dest)
+	mode, err := p.target(data, src, app, m)
 	if err != nil {
 		return app, err
 	}
-	if !exists {
-		if err := unusedApp(data, id, m); err != nil {
-			return app, err
-		}
-	} else if have, e := readApp(dest); e != nil || have.ID != id {
-		return app, errElsewhere
-	}
-	inPlace := same(src, dest)
-	reset := exists && !inPlace && !p.continuous(m)
-	// An app kept before WebApps recorded where its apps came from: the one
-	// shipped with the program starts it over, as the shell starts and
-	// nothing of it runs yet.
-	startOver := reset && p.kind == "shipped" && p.live == nil && m == (appMeta{})
-	if reset && !startOver && (p.live == nil || (p.kind == "folder" && m.Kind == "" && m.Source == nil)) {
-		return app, errElsewhere
-	}
-	if reset && p.live != nil {
-		if p.live.turns.inUseLocked(id) {
-			return app, errBusy
-		}
+	if mode == installReset && p.live != nil {
 		access := p.live.appAccess(id)
-		if !access.TryLock() {
+		if p.live.turns.inUseLocked(id) || !access.TryLock() {
 			return app, errBusy
 		}
 		defer access.Unlock()
@@ -187,7 +147,7 @@ func (p installation) install(data, src string) (AppInfo, error) {
 	if err := check(app); err != nil {
 		return app, err
 	}
-	if inPlace {
+	if mode == installHere {
 		if _, err := commitLocked(data, id, "Installed "+app.Name+" "+app.Version); err != nil {
 			return app, err
 		}
@@ -214,32 +174,86 @@ func (p installation) install(data, src string) (AppInfo, error) {
 	if err != nil || stage.manifestSum != app.manifestSum {
 		return app, errors.New("the app changed while it was being installed")
 	}
+	if mode != installNew {
+		if err := entryPage(tmp); err != nil {
+			return app, err
+		}
+	}
+	return app, p.publish(data, tmp, app, m, mode)
+}
+
+// One decision governs both the files to replace and permissions to retire.
+type installMode uint8
+
+const (
+	installNew    installMode = iota
+	installHere               // already in the live folder
+	installUpdate             // same source, preserve history and data
+	installReset              // unrelated source, replace the entire installation
+)
+
+func (p installation) target(data, src string, app AppInfo, m appMeta) (installMode, error) {
+	shippedUpdate := p.kind == "shipped" && m.Kind == "shipped" && m.Maker && m.Source == nil
+	if err := m.replaceable(p.origin); err != nil && !shippedUpdate {
+		return 0, err
+	}
+	if m.Maker && !makerUpdate(data, app, m) {
+		return 0, errMakerLocked
+	}
+	dest := appDir(data, app.ID)
+	exists, err := existsForSwap(dest)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
+		return installNew, unusedApp(data, app.ID, m)
+	}
+	if have, err := readApp(dest); err != nil || have.ID != app.ID {
+		return 0, errElsewhere
+	}
+	switch {
+	case same(src, dest):
+		return installHere, nil
+	case p.continuous(m):
+		return installUpdate, nil
+	case p.retireLegacy != nil && m == (appMeta{}):
+		// A bundled app predating source records starts over on startup.
+		return installReset, nil
+	case p.live == nil || p.kind == "folder" && m.Kind == "" && m.Source == nil:
+		return 0, errElsewhere
+	}
+	return installReset, nil
+}
+
+func (p installation) publish(data, tmp string, app AppInfo, m appMeta, mode installMode) error {
+	id := app.ID
 	files := []string{tmp}
-	if reset {
+	var retire func() error
+	switch mode {
+	case installReset:
 		// Move the old app, folders, state and entire repository aside together.
 		files = append(files, "", "", "")
 		m = appMeta{Installation: randID()}
-	} else if exists {
+		retire = p.retireLegacy
+	case installUpdate:
 		if _, err := commitLocked(data, id, "As it was"); err != nil {
-			return app, err
+			return err
 		}
 	}
 	m.Source, m.Kind = p.origin, p.kind
 	var old *appState
-	var nodes map[string]bool
-	var retire func() error
-	if reset && p.live != nil {
-		nodes = p.live.appNodes(id)
+	if mode == installReset && p.live != nil {
+		nodes := p.live.appNodes(id)
 		old = p.live.state(id)
 		old.mu.Lock()
 		defer old.mu.Unlock()
 		retire = func() error { return p.live.retire(id, nodes) }
 	}
-	err = publishApp(data, app, p.live, files, func() error {
-		if _, err := commitLocked(data, id, fmt.Sprintf("Installed %s %s", app.Name, app.Version)); err != nil {
+	err := publishApp(data, app, p.live, files, func() error {
+		if _, err := commitLocked(data, id, "Installed "+app.Name+" "+app.Version); err != nil {
 			return err
 		}
-		if reset {
+		if mode == installReset {
 			// The identity moves with the repository. Losing apps.json must
 			// never restore the original browser origin.
 			if err := writeAtomic(installationFile(data, id), []byte(m.Installation)); err != nil {
@@ -257,7 +271,7 @@ func (p installation) install(data, src string) (AppInfo, error) {
 	if err == nil && old != nil {
 		p.live.clearInstallation(id, old)
 	}
-	return app, err
+	return err
 }
 
 // Publish the files and live graph as part of the same journaled operation.
@@ -269,13 +283,12 @@ func publishApp(data string, app AppInfo, live *shell, files []string, finish, r
 		if err := finish(); err != nil {
 			return err
 		}
-		if live == nil {
-			return nil
+		if live != nil {
+			if err := live.updateGraph(app, true); err != nil {
+				return err
+			}
+			published = true
 		}
-		if err := live.updateGraph(app, true); err != nil {
-			return err
-		}
-		published = true
 		if retire != nil {
 			return retire()
 		}

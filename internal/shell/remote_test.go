@@ -6,8 +6,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"html"
@@ -16,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matapao/webapps-shell/internal/graph"
 	"github.com/matapao/webapps-shell/internal/tunnel"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/server"
@@ -39,6 +43,178 @@ const (
 	homeName   = "home.example.test"                                      // the public home, a fixed name
 	pubName    = "pub.example.test"                                       // the public app "other"
 )
+
+func grantDemoDevice(rm *remote) way {
+	rm.names["demo"] = remoteName
+	digest := sha256.Sum256([]byte("fixture"))
+	rm.devices["phone"] = &Device{ID: "phone", Keys: map[string]string{"demo": hex.EncodeToString(digest[:])},
+		Approved: true, Added: time.Now(), savedSeen: time.Now(), Apps: []string{"demo", "other"}, Revision: 1}
+	return way{origin: "https://" + remoteName}
+}
+
+func TestDeviceAppDispatch(t *testing.T) {
+	s := &shell{data: t.TempDir(), addr: "127.0.0.1:1", token: "fixture"}
+	rm, err := openRemote(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wy := grantDemoDevice(rm)
+	const api = "/shell/apps/demo/state"
+	for _, test := range []struct {
+		path, token, origin, forwarded string
+		status                         int
+	}{
+		{"/apps/%64emo/", "", "", "/apps/demo/", 204},
+		{roomsModule, "other", wy.origin, roomsModule, 204},
+		{roomsPath, "", wy.origin, roomsPath, 204},
+		{roomsPath, "", "https://" + pubName, "", 403},
+		{api, "", wy.origin, "", 401},
+		{api, "other", wy.origin, "", 401},
+		{api, "demo", wy.origin, api, 204},
+	} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, wy.origin+test.path, nil)
+		r.Header.Set("Cookie", deviceCookie+"=phone.fixture")
+		r.Header.Set("Origin", test.origin)
+		if test.token != "" {
+			r.Header.Set("Authorization", "Bearer "+rm.deviceToken("phone", test.token, false))
+		}
+		if test.forwarded == roomsPath {
+			c, peer := net.Pipe()
+			t.Cleanup(func() {
+				_ = c.Close()
+				_ = peer.Close()
+			})
+			r = r.WithContext(context.WithValue(r.Context(), connKey{}, c))
+			r.Header.Set("Upgrade", "example, websocket")
+		}
+		w := httptest.NewRecorder()
+		rm.serveApp(w, r, http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+			var auth string
+			if test.path == api {
+				auth = "Bearer " + s.appToken("demo")
+			}
+			if q.URL.EscapedPath() != test.forwarded || q.Header.Get("Authorization") != auth || q.Header.Get("Cookie") != "" {
+				t.Errorf("%s: wrong path or credentials at the local handler", test.path)
+			}
+			if test.forwarded == roomsPath && rm.live["phone"] != 1 {
+				t.Error("room lost its device before the socket closed")
+			}
+			w.WriteHeader(204)
+		}), "demo", wy)
+		if w.Code != test.status || len(rm.conns) != 0 {
+			t.Errorf("%s: status %d, want %d, tracked sockets %d", test.path, w.Code, test.status, len(rm.conns))
+		}
+	}
+}
+
+func (e *shellEnv) writeOnDevice(method, path, body string, withdraw bool, want int) string {
+	e.t.Helper()
+	rm := e.s.remote
+	wy := way{origin: "https://" + remoteName}
+	input := revokeBody{strings.NewReader(body), func() {
+		if withdraw {
+			rm.mu.Lock()
+			rm.devices["phone"].Revision++
+			rm.mu.Unlock()
+			withdraw = false
+		}
+	}}
+	r := httptest.NewRequestWithContext(e.t.Context(), method, wy.origin+path, input)
+	r.Header.Set("Cookie", deviceCookie+"=phone.fixture")
+	r.Header.Set("Origin", wy.origin)
+	r.Header.Set("Authorization", "Bearer "+rm.deviceToken("phone", "demo", false))
+	if method == "PUT" {
+		r.Header.Set("If-Match", documentETag([]byte("null")))
+	}
+	w := httptest.NewRecorder()
+	rm.serveApp(w, r, e.h, "demo", wy)
+	if w.Code != want {
+		e.t.Errorf("%s returned %d, want %d", path, w.Code, want)
+	}
+	return w.Body.String()
+}
+
+func TestDeviceWritesRequireCurrentGrant(t *testing.T) {
+	e := newShell(t)
+	grantDemoDevice(e.s.remote)
+	const state = "/shell/apps/demo/state"
+	e.writeOnDevice("PUT", state, `{"value":1}`, true, 404)
+	e.writeOnDevice("PUT", state, `{"value":2}`, false, 204)
+
+	const file = "/shell/folders/demo/work?op=write&path=note"
+	e.writeOnDevice("POST", file, "original", false, 204)
+	e.writeOnDevice("POST", file, "replacement", true, 404)
+	if _, body := e.do("GET", "/shell/folders/demo/work?op=read&path=note", "", nil); body != "original" {
+		t.Error("a withdrawn device replaced a file")
+	}
+
+	const path = "/shell/connections"
+	const spec = `{"app":"demo","id":"test","kind":"http","base_url":"http://127.0.0.1:9"}`
+	e.writeOnDevice("POST", path, spec, true, 404)
+	if own, _ := e.s.registry.forApp("demo"); len(own) != 0 {
+		t.Error("a withdrawn device registered a connection")
+	}
+	e.writeOnDevice("POST", path, spec, false, 200)
+	before, _ := e.s.registry.forApp("demo")
+	for _, action := range []string{"meta", "headers", "inputs"} {
+		e.writeOnDevice("POST", path+"/demo/test/"+action, `{"`+action+`":{"key":"value"}}`, true, 404)
+	}
+	if own, _ := e.s.registry.forApp("demo"); len(before) != 1 || len(own) != 1 || own[0].Revision != before[0].Revision {
+		t.Error("a withdrawn device changed its app's connection")
+	}
+}
+
+func TestDeviceAppGrantChangesDuringRead(t *testing.T) {
+	e := newShell(t)
+	grantDemoDevice(e.s.remote)
+	post := func(path, body string, withdraw bool, want int) string {
+		t.Helper()
+		return e.writeOnDevice("POST", path, body, withdraw, want)
+	}
+	const path = "/shell/apps/demo/resources"
+	var allocation struct{ ID string }
+	b := post(path, `{"kind":"connector","name":"work","target":"demo_send"}`, false, 201)
+	if json.Unmarshal([]byte(b), &allocation) != nil || allocation.ID == "" {
+		t.Fatal("approved device could not allocate a connector")
+	}
+	post(path, `{"kind":"connector","name":"other","target":"demo_send"}`, true, 404)
+	scope := e.s.resourceScope("demo")
+	if len(e.s.resources.List(scope)) != 1 {
+		t.Error("changed grant allocated a second instance")
+	}
+	// An empty prompt and an absent address must never reach a runtime or service.
+	post("/shell/turns", `{"app":"demo","prompt":""}`, true, 404)
+	post("/shell/apps/demo/https/absent", "body", true, 404)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tr := &turn{ID: "turn-test", spec: turnSpec{App: "demo"}, cancel: cancel,
+		calls: map[string]chan funcAnswer{"turn-test-c1": make(chan funcAnswer, 1)}}
+	e.s.turns.mu.Lock()
+	e.s.turns.byID[tr.ID] = tr
+	e.s.turns.mu.Unlock()
+	post("/shell/turns/answer", `{"id":"turn-test-c1","result":"yes"}`, true, 404)
+	post("/shell/turns/stop", `{"turn":"turn-test"}`, true, 404)
+	if tr.calls["turn-test-c1"] == nil || ctx.Err() != nil {
+		t.Fatal("changed grant affected a running turn")
+	}
+
+	n := e.s.g.Node("demo_send")
+	req, err := e.s.g.Plan(n, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Origin = &graph.Origin{App: "demo", Turn: tr.ID, Installation: scope.Installation, Instance: allocation.ID}
+	h, ok := e.s.srv.Held(e.s.srv.Start(n, req, "").ID)
+	if !ok || h.Waiting == "" {
+		t.Fatal("instance call was not held")
+	}
+	post("/boxes/"+h.Waiting+"/approve", "{}", true, 401)
+	if it, ok := e.s.srv.ItemOf(h.Waiting, "demo"); !ok || it.Status != "pending" {
+		t.Fatal("an expired grant decided a pending call")
+	}
+	post("/boxes/"+h.Waiting+"/reject", "{}", false, 200)
+}
 
 // remoteEnv is a shell joined to a hub on 127.0.0.1, with a gateway in front,
 // and a device's browser that reaches the gateway by any name.
@@ -116,8 +292,8 @@ func newRemote(t *testing.T) *remoteEnv {
 	e.s.remote.names["demo"], e.s.remote.names[deviceHome], e.s.remote.conn = remoteName, deviceName, aiName
 	cert := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 	e.s.remote.tls = &tls.Config{Certificates: []tls.Certificate{*cert}, MinVersion: tls.VersionTLS12}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); <-e.s.remote.done })
 	if err := e.s.remote.start(ctx, e.h); err != nil {
 		t.Fatal(err)
 	}
@@ -764,8 +940,10 @@ func TestRemotePublic(t *testing.T) {
 		h.Get("Content-Security-Policy") != "frame-ancestors 'none'" {
 		t.Fatalf("the home: %d %v", st, h)
 	}
-	if st, _, _ := r.fetch("GET", homeName, "/shell/shell.css"); st != 200 {
-		t.Fatalf("its style: %d", st)
+	for _, file := range []string{"shell.css", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png"} {
+		if st, body, _ := r.fetch("GET", homeName, "/shell/"+file); st != 200 || body == "" {
+			t.Errorf("home asset %s: %d", file, st)
+		}
 	}
 	st, b, _ := r.fetch("GET", homeName, "/shell/public")
 	if st != 200 || !strings.Contains(b, `"url":"https://`+pubName+`/apps/other/"`) || strings.Contains(b, `"demo"`) {
@@ -1025,6 +1203,14 @@ func TestDeviceScopeRevision(t *testing.T) {
 	id := devs[0].ID
 	path := "/shell/remote/devices/" + id
 	confirm := r.s.remote.confirmCode(id)
+	for _, target := range []string{"/shell/remote", "/shell/remote/direct"} {
+		if res, _ := r.do("PUT", target, `{"on":null}`, nil); res.StatusCode != 400 {
+			t.Errorf("invalid switch %s: %d", target, res.StatusCode)
+		}
+	}
+	if res, _ := r.do("DELETE", path, `{"revision":1} {}`, nil); res.StatusCode != 400 {
+		t.Fatalf("trailing DELETE data: %d", res.StatusCode)
+	}
 	if res, _ := r.do("POST", path+"/approve", `{"code":"`+confirm+`"}`, nil); res.StatusCode != 409 {
 		t.Fatalf("approval with no revision: %d", res.StatusCode)
 	}

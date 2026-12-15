@@ -3,23 +3,21 @@
 // where it came from. Whatever brought it, the app is shown with where it came from and what it may reach, and
 // installed only when the person says so. And an app shared: its package, as a file to send.
 import { w } from "./words.js";
-import { api, errorMessage, errorStatus, isRecord, listIn, objectOf, text, token } from "./api.js";
-import { h, clear } from "./dom.js";
+import { api, apiResponse, errorMessage, errorStatus, isRecord, listIn, objectOf, text } from "./api.js";
+import { h, hostOf, initial } from "./dom.js";
 let dismiss;
 function release(of) {
     void api("/shell/offers/" + encodeURIComponent(of.id), { method: "DELETE" }).catch(() => undefined);
 }
 /** A letter on a colour, for an app whose icon is elsewhere: the catalogue's icons aren't fetched from its site. */
 function letterArt(name) {
-    return h("span", { class: "add-art", "aria-hidden": "true", text: name.trim().charAt(0).toUpperCase() || "?" });
+    return h("span", { class: "add-art", "aria-hidden": "true", text: initial(name) });
 }
-/** POSTs a file to the shell, as the body. */
-async function postFile(path, file) {
-    const res = await fetch(path, { method: "POST", redirect: "error", headers: { Authorization: "Bearer " + token(), "Content-Type": "application/octet-stream" }, body: file });
-    const got = await res.json().catch(() => null);
-    if (!res.ok)
-        throw new Error(isRecord(got) && text(got.error) ? text(got.error) : res.statusText);
-    return got;
+/** Show the same service list before installing a package or importing a backup. */
+export function declaredServices(reaches) {
+    return h("section", { class: "add-section" }, h("h3", { text: w("addReaches") }), reaches.length
+        ? h("ul", { class: "add-reaches" }, reaches.map((r) => h("li", { text: r })))
+        : h("p", { class: "muted small", text: w("addReachesNone") }), h("p", { class: "muted small", text: w("addAsks") }));
 }
 /** Opens Add an app. */
 export function openAdd(o, start = {}) {
@@ -55,7 +53,7 @@ export function openAdd(o, start = {}) {
         e.preventDefault();
         const f = e.dataTransfer?.files[0];
         if (f && !installing)
-            void offerFrom(() => postFile("/shell/offers", f));
+            void fromFile(f);
     });
     document.body.append(d);
     d.showModal();
@@ -71,7 +69,7 @@ export function openAdd(o, start = {}) {
         const request = sequence;
         say(message);
         close.hidden = false;
-        clear(body);
+        body.replaceChildren();
         body.append(h("p", { class: "note", text: w("addLooking") }));
         try {
             const got = await ask();
@@ -96,6 +94,7 @@ export function openAdd(o, start = {}) {
             say(w("addError") + errorMessage(err));
         }
     }
+    const fromFile = (file) => offerFrom(() => api("/shell/offers", { method: "POST", body: file }));
     const fromAddress = (from, id = "") => offerFrom(() => api("/shell/offers", { method: "POST", body: id ? { from, id } : { from } }));
     /** A catalogue's apps, each to add, or update where it came from here. */
     function listOf(c) {
@@ -112,7 +111,7 @@ export function openAdd(o, start = {}) {
     async function showStart(c) {
         discard();
         close.hidden = false;
-        clear(body);
+        body.replaceChildren();
         const updates = h("section", { class: "add-section", hidden: true });
         const listed = h("section", { class: "add-section" }, h("p", { class: "note", text: w("addLooking") }));
         const address = h("input", { type: "text", id: "add-address", autocomplete: "off", spellcheck: "false", placeholder: w("addAddressHint") });
@@ -126,7 +125,7 @@ export function openAdd(o, start = {}) {
         picker.addEventListener("change", () => {
             const f = picker.files?.[0];
             if (f)
-                void offerFrom(() => postFile("/shell/offers", f));
+                void fromFile(f);
         });
         const file = h("section", { class: "add-section add-file" }, h("span", { class: "add-label", text: w("addFile") }), h("span", { class: "add-address-row" }, h("button", { type: "button", class: "button", text: w("addChoose"), onclick: () => picker.click() }), picker, h("span", { class: "muted small", text: w("addDrop") })));
         body.append(updates, listed, look, file);
@@ -143,7 +142,7 @@ export function openAdd(o, start = {}) {
                 cat = objectOf(await api("/shell/catalogue")) ?? undefined;
             }
             catch (err) {
-                clear(listed);
+                listed.replaceChildren();
                 listed.append(h("h3", { text: w("addCatalogue") }), h("p", { class: "muted small", text: w("addCatalogueOff") + errorMessage(err) }));
                 return;
             }
@@ -152,8 +151,8 @@ export function openAdd(o, start = {}) {
             listed.remove();
             return;
         }
-        clear(listed);
-        listed.append(h("h3", { text: c ? w("addFrom", siteOf(cat.from)) : w("addCatalogue") }), listOf(cat));
+        listed.replaceChildren();
+        listed.append(h("h3", { text: c ? w("addFrom", hostOf(cat.from)) : w("addCatalogue") }), listOf(cat));
         if (c)
             listed.append(h("button", { type: "button", class: "button add-back", text: w("addBack"), onclick: () => void showStart() }));
     }
@@ -161,7 +160,7 @@ export function openAdd(o, start = {}) {
     function showOffer(of, refresh) {
         shown = of;
         close.hidden = true;
-        clear(body);
+        body.replaceChildren();
         const a = of.app;
         const art = of.icon ? h("img", { class: "add-icon", src: of.icon, alt: "", width: 56, height: 56 }) : letterArt(a.name);
         const has = of.installed;
@@ -216,9 +215,7 @@ export function openAdd(o, start = {}) {
                 }
             })();
         });
-        body.replaceChildren(h("div", { class: "storage-body" }, h("div", { class: "add-offer" }, art, h("span", { class: "add-names" }, h("b", { text: (a.version ? `${a.name} ${a.version}` : a.name) + " (" + a.id + ")" }), a.description ? h("span", { class: "muted small", text: a.description }) : null, h("span", { class: "muted small", text: of.site ? w("addFrom", of.site) : w("addFromFile") }))), h("section", { class: "add-section" }, h("h3", { text: w("addReaches") }), of.reaches.length
-            ? h("ul", { class: "add-reaches" }, of.reaches.map((r) => h("li", { text: r })))
-            : h("p", { class: "muted small", text: w("addReachesNone") }), h("p", { class: "muted small", text: w("addAsks") })), a.editable === false ? h("p", { class: "note", text: w("addFixed") }) : null, has?.same ? h("p", { class: "note",
+        body.replaceChildren(h("div", { class: "storage-body" }, h("div", { class: "add-offer" }, art, h("span", { class: "add-names" }, h("b", { text: (a.version ? `${a.name} ${a.version}` : a.name) + " (" + a.id + ")" }), a.description ? h("span", { class: "muted small", text: a.description }) : null, h("span", { class: "muted small", text: of.site ? w("addFrom", of.site) : w("addFromFile") }))), declaredServices(of.reaches), a.editable === false ? h("p", { class: "note", text: w("addFixed") }) : null, has?.same ? h("p", { class: "note",
             text: w(blocked ? "addLockedNote" : has.update ? "addSame" : again ? "addAgain" : "addOtherVersion", has.version ? `${has.name} ${has.version}` : has.name) }) : null, choice, h("div", { class: "dialog-actions" }, cancel, install)));
         (blocked ? cancel : install).focus();
     }
@@ -226,26 +223,14 @@ export function openAdd(o, start = {}) {
         void offerFrom(() => api("/shell/offers/" + encodeURIComponent(start.offer ?? "")), false);
     else if (start.add)
         void fromAddress(start.add);
-    else if (start.file) {
-        const f = start.file;
-        void offerFrom(() => postFile("/shell/offers", f));
-    }
+    else if (start.file)
+        void fromFile(start.file);
     else
         void showStart();
 }
-function siteOf(addr) {
-    try {
-        return new URL(addr).host;
-    }
-    catch {
-        return addr;
-    }
-}
 /** Saves the app id as its package, a file to send: whoever has WebApps adds it from Add an app. */
 export async function sharePackage(id) {
-    const res = await fetch("/shell/apps/" + encodeURIComponent(id) + "/package", { headers: { Authorization: "Bearer " + token() } });
-    if (!res.ok)
-        throw new Error(res.statusText);
+    const res = await apiResponse("/shell/apps/" + encodeURIComponent(id) + "/package");
     const name = /filename="?([^";]+)"?/.exec(res.headers.get("Content-Disposition") ?? "")?.[1] ?? id + ".webapp";
     const url = URL.createObjectURL(await res.blob());
     const a = h("a", { href: url, download: name });

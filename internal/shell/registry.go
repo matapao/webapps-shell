@@ -36,6 +36,7 @@ import (
 
 	"github.com/matapao/webapps-shell/internal/gates"
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 // connection is one connection an app registered.
@@ -53,7 +54,8 @@ type connection struct {
 	Revision   int                    `json:"revision"`
 	// Shared with the live graph client across edits that keep its tools.
 	// A borrowed call can check its grant without taking the registry lock.
-	sharing *atomic.Int64
+	sharing   *atomic.Pointer[grants]
+	discovery string // live discovery call ID, never persisted
 	// Inputs: an API's values, each filled in where its headers and
 	// addresses say {name}; secrets, never shown.
 	Inputs map[string]string `json:"inputs,omitempty"`
@@ -66,10 +68,42 @@ type connection struct {
 	// Names: what its tools' names begin with, chosen once (named).
 	Names string `json:"names,omitempty"`
 	// Apps: the other apps the person lets use it on their behalf.
-	Apps []string `json:"apps,omitempty"`
+	Apps   []string `json:"apps,omitempty"`
+	Grants grants   `json:"grants,omitempty"`
 	// From: where one of the person's own came from: "" added in Settings,
 	// assistant, claude-code or codex.
 	From string `json:"from,omitempty"`
+}
+
+// A grant lasts until this app loses access. Keep it through unrelated edits
+// and restarts so another app's pending calls remain valid. Only Apps confers
+// access, including when reading a registry written before per-app grants.
+type grants map[string]string
+
+func (c *connection) setGrants(previous grants) {
+	c.Grants = make(grants, len(c.Apps))
+	for _, app := range c.Apps {
+		if id := previous[app]; id != "" {
+			c.Grants[app] = id
+		} else {
+			c.Grants[app] = strconv.Itoa(c.Revision)
+		}
+	}
+}
+
+// Publish an immutable snapshot before cancelling withdrawn calls. The graph
+// checks the snapshot while holding its own lock and must never take r.mu.
+func (r *registry) publish(c, old *connection) {
+	if c.sharing == nil {
+		return
+	}
+	current := c.Grants
+	c.sharing.Store(&current)
+	for app := range old.Grants {
+		if current[app] == "" {
+			r.g.Revoke(c.client(), app)
+		}
+	}
 }
 
 // yours owns the person's own connections: no app's id begins with "_".
@@ -128,46 +162,68 @@ func (c *connection) moved(given map[string]string) {
 func (c *connection) client() string { return c.App + "." + c.ID }
 func (c *connection) prefix() string { return cmp.Or(c.Names, graph.Canon(c.ID)) }
 
-// named chooses, once, what a new connection's tools' names begin with: its
-// id, or, where another app's connection has that id, its app and its id,
-// so neither takes the other's names. The caller holds the lock.
+// Reserve tool prefixes even for disabled connectors. Graph lookup ignores
+// word order, so the app prefix itself can collide (e.g. north-east and
+// east-north). Keep the chosen prefix for the life of the connection.
 func (r *registry) named(c *connection) string {
-	plain := graph.Canon(c.ID)
-	n := r.g.Node(plain)
-	taken := n != nil && r.g.AppOf(n) != c.App
-	for _, o := range r.conns {
-		taken = taken || (o.App != c.App && o.prefix() == plain)
+	used := make(map[string]bool, len(r.conns))
+	for _, other := range r.conns {
+		prefix := other.prefix()
+		used[graph.TermKey(prefix)] = true
+		if other.Kind == "http" {
+			for name := range other.Nodes {
+				used[graph.TermKey(prefix+"_"+name)] = true
+			}
+		}
 	}
-	if taken {
-		return graph.Canon(c.App + " " + c.ID)
+	taken := func(name string) bool { return used[graph.TermKey(name)] || r.g.Node(name) != nil }
+	available := func(prefix string) bool {
+		if taken(prefix) {
+			return false
+		}
+		for name := range c.Nodes {
+			if taken(prefix + "_" + name) {
+				return false
+			}
+		}
+		return true
 	}
-	return plain
+	if plain := graph.Canon(c.ID); available(plain) {
+		return plain
+	}
+	base := graph.Canon(c.App + " " + c.ID)
+	for prefix, i := base, 2; ; i++ {
+		if available(prefix) {
+			return prefix
+		}
+		prefix = base + "_" + strconv.Itoa(i)
+	}
 }
 
 // startDiscovery sends node n's discovery for app, asked by askedBy: its
 // outbox decided by by, or by the person when by is ""; with autoInbox what
 // it finds comes in unasked, unless the shell finds something in it to ask
 // about. Whoever placed n runs its discovery, not the startup pass.
-func startDiscovery(srv *gates.Server, g *graph.Graph, n *graph.Node, app, askedBy, by string, autoInbox bool) {
-	srv.ClaimDiscovery(n.Name)
+func startDiscovery(srv *gates.Server, g *graph.Graph, n *graph.Node, origin *graph.Origin, askedBy, by string, autoInbox bool) string {
 	if req, err := g.Plan(n, nil); err == nil && req != nil {
-		req.AskedBy, req.Origin, req.AutoInbox = askedBy, &graph.Origin{App: app}, autoInbox
-		srv.Start(n, req, by)
+		req.AskedBy, req.Origin, req.AutoInbox = askedBy, origin, autoInbox
+		return srv.Start(n, req, by).ID
 	}
+	return ""
 }
 
 type registry struct {
-	mu       sync.Mutex
-	active   func(string) bool
-	authMu   sync.Mutex // one token got at a time
-	signIns  map[string]*signIn
-	file     string
-	fallback string
-	ctx      context.Context
-	retrying bool
-	conns    map[string]*connection // by client name
-	srv      *gates.Server
-	g        *graph.Graph
+	mu         sync.Mutex
+	active     func(string) bool
+	refreshing map[string]chan struct{} // one token request per connection
+	signIns    map[string]*signIn
+	file       string
+	fallback   string
+	ctx        context.Context
+	retrying   bool
+	conns      map[string]*connection // by client name
+	srv        *gates.Server
+	g          *graph.Graph
 }
 
 // openRegistry reads the connections kept in file and places those that are
@@ -195,18 +251,18 @@ func openRegistry(ctx context.Context, srv *gates.Server, file string, active fu
 
 func readRegistry(file string) (*registry, bool, error) {
 	r := &registry{file: file, fallback: file + ".revoked", conns: map[string]*connection{}, signIns: map[string]*signIn{}}
-	b, err := os.ReadFile(r.fallback)
+	b, err := readProfileFile(r.fallback)
 	recovering := err == nil
 	if errors.Is(err, os.ErrNotExist) {
-		b, err = os.ReadFile(file) //nolint:gosec // the connections file the shell keeps in its data folder
+		b, err = readProfileFile(file)
 	}
 	if err == nil {
 		var list []*connection
-		if err := json.Unmarshal(b, &list); err != nil {
+		if err := jsonutil.Decode(b, &list); err != nil {
 			return nil, false, fmt.Errorf("%s: %w", file, err)
 		}
 		for _, c := range list {
-			if c == nil || !c.validID() {
+			if c == nil || !c.validID() || r.conns[c.client()] != nil {
 				return nil, false, errors.New("invalid connection entry")
 			}
 			if c.Generation == "" {
@@ -215,6 +271,7 @@ func readRegistry(file string) (*registry, bool, error) {
 			if c.Revision <= 0 {
 				c.Revision = 1
 			}
+			c.setGrants(c.Grants)
 			r.conns[c.client()] = c
 		}
 	} else if !os.IsNotExist(err) {
@@ -243,10 +300,7 @@ func validateOfflineConnections(data string, g *graph.Graph) error {
 }
 
 func (r *registry) sorted() []*connection {
-	out := make([]*connection, 0, len(r.conns))
-	for _, c := range r.conns {
-		out = append(out, c)
-	}
+	out := slices.AppendSeq(make([]*connection, 0, len(r.conns)), maps.Values(r.conns))
 	sort.Slice(out, func(i, j int) bool { return out[i].client() < out[j].client() })
 	return out
 }
@@ -315,15 +369,18 @@ func (r *registry) place(c *connection) error {
 		return err
 	}
 	cl.Name, cl.Literal, cl.Revision = c.client(), true, c.Generation
-	cl.CanSend = func() bool { return r.active(c.App) }
-	revision := new(atomic.Int64)
-	revision.Store(int64(c.Revision))
-	c.sharing = revision
-	cl.SharingRevision = func() string { return strconv.FormatInt(revision.Load(), 10) }
+	owner := c.App
+	cl.CanSend = func() bool { return r.active(owner) }
+	sharing := new(atomic.Pointer[grants])
+	current := c.Grants
+	sharing.Store(&current)
+	c.sharing = sharing
+	cl.SharingRevision = func(app string) string { return (*sharing.Load())[app] }
 	if c.Auth != nil && c.Kind == "http" {
 		key, gen := c.client(), c.Generation
-		cl.SetAuth(func(ctx context.Context) (map[string]string, error) { return r.authHeaders(ctx, key, gen) },
-			func() { r.authFailed(key, gen) })
+		cl.SetAuth(func(ctx context.Context) (map[string]string, func(), error) {
+			return r.authHeaders(ctx, key, gen)
+		})
 	}
 	nodes := map[string]*graph.Node{}
 	if c.Kind == "http" {
@@ -350,9 +407,9 @@ func (r *registry) place(c *connection) error {
 	if c.Kind == "mcp" && r.srv != nil {
 		n := g.Node(c.prefix())
 		if c.App == yours {
-			startDiscovery(r.srv, g, n, "", "you (your connector "+c.ID+")", "you", true)
+			c.discovery = startDiscovery(r.srv, g, n, &graph.Origin{}, "you (your connector "+c.ID+")", "you", true)
 		} else {
-			startDiscovery(r.srv, g, n, c.App, c.App+" (its connection "+c.ID+")", c.App, true)
+			c.discovery = startDiscovery(r.srv, g, n, &graph.Origin{App: c.App, Installation: metaOf(filepath.Dir(r.file), c.App).Installation}, c.App+" (its connection "+c.ID+")", c.App, true)
 		}
 	}
 	return nil
@@ -386,30 +443,31 @@ type connTool struct {
 
 // connView is a connection as an app sees it: everything but its secrets.
 type connView struct {
-	App         string          `json:"app"`
-	ID          string          `json:"id"`
-	Kind        string          `json:"kind"`
-	Title       string          `json:"title,omitempty"`
-	URL         string          `json:"url,omitempty"`
-	BaseURL     string          `json:"base_url,omitempty"`
-	Headers     []string        `json:"headers"` // the names of those it holds
-	Enabled     bool            `json:"enabled"`
-	Revision    int             `json:"revision"`
-	Discovering bool            `json:"discovering,omitempty"` // its tools wait in the inbox, or haven't come
-	Tools       []connTool      `json:"tools"`
-	Filled      []string        `json:"filled"`          // the inputs given a value
-	Grant       string          `json:"grant,omitempty"` // how it signs in, where it does
-	SignedIn    bool            `json:"signedIn"`
-	SigningIn   bool            `json:"signingIn,omitempty"`
-	SignInError string          `json:"signInError,omitempty"`
-	Meta        json.RawMessage `json:"meta,omitempty"`
-	From        string          `json:"from,omitempty"`
-	Apps        []string        `json:"apps,omitempty"` // the person's view: the other apps that may use it
+	App             string          `json:"app"`
+	ID              string          `json:"id"`
+	Kind            string          `json:"kind"`
+	Title           string          `json:"title,omitempty"`
+	URL             string          `json:"url,omitempty"`
+	BaseURL         string          `json:"base_url,omitempty"`
+	Headers         []string        `json:"headers"` // the names of those it holds
+	Enabled         bool            `json:"enabled"`
+	Revision        int             `json:"revision"`
+	Discovering     bool            `json:"discovering,omitempty"`
+	DiscoveryFailed bool            `json:"discoveryFailed,omitempty"`
+	Tools           []connTool      `json:"tools"`
+	Filled          []string        `json:"filled"`          // the inputs given a value
+	Grant           string          `json:"grant,omitempty"` // how it signs in, where it does
+	SignedIn        bool            `json:"signedIn"`
+	SigningIn       bool            `json:"signingIn,omitempty"`
+	SignInError     string          `json:"signInError,omitempty"`
+	Meta            json.RawMessage `json:"meta,omitempty"`
+	From            string          `json:"from,omitempty"`
+	Apps            []string        `json:"apps,omitempty"` // the person's view: the other apps that may use it
 }
 
 // view is a connection as its owner sees it: the app, or the person for their
 // own, who gave its address. Anyone else sees it shortened (seenByOthers).
-func (r *registry) view(c *connection) connView {
+func (r *registry) view(c *connection, tools map[string][]*graph.Node) connView {
 	v := connView{App: c.App, ID: c.ID, Kind: c.Kind, Title: c.Title, URL: c.URL, BaseURL: c.BaseURL, Headers: []string{},
 		Enabled: c.Enabled, Revision: c.Revision, Tools: []connTool{}, Filled: []string{}, Meta: c.Meta, From: c.From}
 	// The person supplied a manual address. An agent's import, including its
@@ -431,10 +489,14 @@ func (r *registry) view(c *connection) connView {
 		v.Headers = append(v.Headers, h)
 	}
 	sort.Strings(v.Headers)
-	if c.Enabled && c.Kind == "mcp" {
-		v.Discovering = !r.g.Revealed(c.prefix())
+	if c.Enabled && c.Kind == "mcp" && r.srv != nil {
+		h, ok := r.srv.Held(c.discovery)
+		if !r.g.Revealed(c.prefix()) {
+			v.Discovering = ok && !h.Done
+			v.DiscoveryFailed = !v.Discovering
+		}
 	}
-	for _, n := range r.g.ClientNodes(c.client()) {
+	for _, n := range tools[c.client()] {
 		own := strings.TrimPrefix(n.Name, c.prefix()+"_")
 		if tool := n.MCPTool(); c.Kind == "mcp" && tool != "" {
 			own = tool
@@ -448,39 +510,30 @@ func (r *registry) view(c *connection) connView {
 // seenByOthers is a connection as an app or agent other than its owner sees
 // it, or the person among every app's: its address without the path or query
 // that may hold a key.
-func (r *registry) seenByOthers(c *connection) connView {
-	v := r.view(c)
+func (r *registry) seenByOthers(c *connection, tools map[string][]*graph.Node) connView {
+	v := r.view(c, tools)
 	v.URL, v.BaseURL = displayAddress(c.URL), displayAddress(c.BaseURL)
 	return v
 }
 
-// List is an app's connections.
-func (r *registry) List(app string) []connView {
+// Return both lists from one snapshot. A borrower sees neither its
+// connector owner's notes nor which other apps also have access.
+func (r *registry) forApp(app string) (own, shared []connView) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := []connView{}
+	tools := r.g.ClientNodes()
+	own, shared = []connView{}, []connView{}
 	for _, c := range r.sorted() {
-		if c.App == app {
-			out = append(out, r.view(c))
-		}
-	}
-	return out
-}
-
-// Shared is what the person lets app use of others' connections: each as an
-// app sees it, without its owner's notes.
-func (r *registry) Shared(app string) []connView {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := []connView{}
-	for _, c := range r.sorted() {
-		if c.App != app && slices.Contains(c.Apps, app) {
-			v := r.seenByOthers(c)
+		switch {
+		case c.App == app:
+			own = append(own, r.view(c, tools))
+		case c.Grants[app] != "":
+			v := r.seenByOthers(c, tools)
 			v.Meta = nil
-			out = append(out, v)
+			shared = append(shared, v)
 		}
 	}
-	return out
+	return own, shared
 }
 
 // All is every connection, as the person sees them: which other apps may
@@ -489,21 +542,24 @@ func (r *registry) All() []connView {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := []connView{}
+	tools := r.g.ClientNodes()
 	for _, c := range r.sorted() {
-		v := r.seenByOthers(c)
+		v := r.seenByOthers(c, tools)
 		v.Apps = append([]string{}, c.Apps...)
 		out = append(out, v)
 	}
 	return out
 }
 
-// Lets says whether the connection of graph client name lets app use it on
-// the person's behalf.
-func (r *registry) Lets(client, app string) bool {
+// An empty grant means this app may not borrow the connector.
+func (r *registry) grant(client, app string) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	c := r.conns[client]
-	return c != nil && c.Enabled && app != "" && slices.Contains(c.Apps, app)
+	if c == nil || !c.Enabled || app == "" {
+		return ""
+	}
+	return c.Grants[app]
 }
 
 var errChanged = errors.New("the connection changed, reload its settings")
@@ -522,6 +578,15 @@ func (r *registry) commit(key string, next *connection, place bool) error {
 		} else {
 			r.conns[key] = c
 		}
+	}
+	changed := old != nil && next != nil && !slices.Equal(old.Apps, next.Apps)
+	switch {
+	case old == nil && next != nil:
+		next.Grants = nil // new connections have no sharing, regardless of input
+	case changed:
+		next.setGrants(old.Grants)
+	case next != nil:
+		next.Grants = old.Grants
 	}
 	set(next)
 	if err := r.save(); err != nil {
@@ -542,8 +607,8 @@ func (r *registry) commit(key string, next *connection, place bool) error {
 			}
 			return err
 		}
-	} else if next != nil && next.sharing != nil {
-		next.sharing.Store(int64(next.Revision))
+	} else if changed {
+		r.publish(next, old)
 	}
 	if place || old != nil && next != nil && next.Revision != old.Revision {
 		r.cancelSignIn(key)
@@ -565,23 +630,24 @@ func (r *registry) SetApps(owner, id string, apps, expected []string, revision i
 	if old == nil {
 		return connView{}, errNotFound
 	}
-	visible := slices.DeleteFunc(slices.Clone(old.Apps), func(a string) bool { return !r.active(a) })
-	if old.Revision != revision || !slices.Equal(old.Apps, expected) && !slices.Equal(visible, expected) {
+	if old.Revision != revision {
 		return connView{}, errChanged
 	}
-	c := *old
-	c.Apps = nil
-	for _, a := range apps {
-		if a != owner && !slices.Contains(c.Apps, a) {
-			c.Apps = append(c.Apps, a)
+	if !slices.Equal(old.Apps, expected) {
+		visible := slices.DeleteFunc(slices.Clone(old.Apps), func(a string) bool { return !r.active(a) })
+		if !slices.Equal(visible, expected) {
+			return connView{}, errChanged
 		}
 	}
-	sort.Strings(c.Apps)
+	c := *old
+	c.Apps = slices.DeleteFunc(slices.Clone(apps), func(a string) bool { return a == owner })
+	slices.Sort(c.Apps)
+	c.Apps = slices.Compact(c.Apps)
 	c.Revision++
 	if err := r.commit(c.client(), &c, false); err != nil {
 		return connView{}, err
 	}
-	v := r.seenByOthers(&c)
+	v := r.seenByOthers(&c, r.g.ClientNodes())
 	v.Apps = slices.Clone(c.Apps)
 	return v, nil
 }
@@ -664,7 +730,7 @@ func (r *registry) putLocked(c *connection) (connView, error) {
 	if err := r.commit(c.client(), c, true); err != nil {
 		return connView{}, err
 	}
-	return r.view(c), nil
+	return r.view(c, r.g.ClientNodes()), nil
 }
 
 func (r *registry) Change(app, id, action string, values map[string]string, meta json.RawMessage) (connView, error) {
@@ -731,9 +797,9 @@ func (r *registry) change(app, id, action string, values map[string]string, meta
 	if expected != nil {
 		// Settings also changes connections registered by an app. Its
 		// response must hide the same address details as the list.
-		return r.seenByOthers(&c), nil
+		return r.seenByOthers(&c, r.g.ClientNodes()), nil
 	}
-	return r.view(&c), nil
+	return r.view(&c, r.g.ClientNodes()), nil
 }
 
 var errNotFound = fmt.Errorf("no such connection")
@@ -745,16 +811,16 @@ func (s *shell) registryRoutes(mux *http.ServeMux) {
 	r := s.registry
 	mux.HandleFunc("GET /shell/connections", s.guard(func(w http.ResponseWriter, req *http.Request) {
 		if app := req.URL.Query().Get("app"); mine(w, req, app) {
-			writeJSON(w, 200, map[string]any{"connections": r.List(app), "shared": r.Shared(app)})
+			own, shared := r.forApp(app)
+			writeJSON(w, 200, map[string]any{"connections": own, "shared": shared})
 		}
 	}))
 	mux.HandleFunc("POST /shell/connections", s.guard(func(w http.ResponseWriter, req *http.Request) {
 		var c connection
-		if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 8<<20)).Decode(&c); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		if !readObject(w, req, 8<<20, &c) {
 			return
 		}
-		if !mine(w, req, c.App) {
+		if !mine(w, req, c.App) || !s.mayWrite(w, req) {
 			return
 		}
 		if callerOf(req) != "" {
@@ -770,36 +836,65 @@ func (s *shell) registryRoutes(mux *http.ServeMux) {
 		writeJSON(w, 200, v)
 	}))
 	mux.HandleFunc("POST /shell/connections/{app}/{id}/{action}", s.guard(forApp("app", func(w http.ResponseWriter, req *http.Request) {
-		var body struct {
-			Headers map[string]string `json:"headers"`
-			Inputs  map[string]string `json:"inputs"`
-			Meta    json.RawMessage   `json:"meta"`
-		}
-		_ = json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&body)
-		if req.PathValue("action") == "signin" {
-			u, err := r.SignIn(req.Context(), req.PathValue("app"), req.PathValue("id"))
-			switch {
-			case errors.Is(err, errNotFound):
-				writeJSON(w, 404, map[string]any{"error": err.Error()})
-			case err != nil:
-				writeJSON(w, 400, map[string]any{"error": err.Error()})
-			default:
-				writeJSON(w, 200, map[string]any{"url": u})
+		action := req.PathValue("action")
+		var values map[string]string
+		var meta json.RawMessage
+		switch action {
+		case "headers", "inputs", "meta":
+			var body map[string]json.RawMessage
+			if !readObject(w, req, 1<<20, &body) {
+				return
 			}
+			if action == "meta" {
+				if body["meta"] == nil {
+					writeJSON(w, 400, map[string]any{"error": "missing connection metadata"})
+					return
+				}
+				meta = body["meta"]
+				break
+			}
+			var edits map[string]*string
+			if json.Unmarshal(body[action], &edits) != nil || edits == nil {
+				writeJSON(w, 400, map[string]any{"error": "missing or invalid connection values"})
+				return
+			}
+			values = make(map[string]string, len(edits))
+			for k, v := range edits {
+				if v == nil {
+					writeJSON(w, 400, map[string]any{"error": "connection values must be strings"})
+					return
+				}
+				values[k] = *v
+			}
+		}
+		if !s.mayWrite(w, req) {
 			return
 		}
-		values := body.Headers
-		if req.PathValue("action") == "inputs" {
-			values = body.Inputs
+		if action == "signin" {
+			u, err := r.SignIn(req.Context(), req.PathValue("app"), req.PathValue("id"))
+			connectionReply(w, map[string]string{"url": u}, err)
+			return
 		}
-		v, err := r.Change(req.PathValue("app"), req.PathValue("id"), req.PathValue("action"), values, body.Meta) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
-		switch {
-		case errors.Is(err, errNotFound):
-			writeJSON(w, 404, map[string]any{"error": err.Error()})
-		case err != nil:
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
-		default:
-			writeJSON(w, 200, v)
-		}
+		v, err := r.Change(req.PathValue("app"), req.PathValue("id"), action, values, meta) //nolint:contextcheck // held calls outlive the HTTP request and have independent timeouts
+		connectionReply(w, v, err)
 	})))
+}
+
+// App and Settings edits use the same statuses for stale and missing connections.
+func connectionReply(w http.ResponseWriter, v any, err error) {
+	if err == nil {
+		writeJSON(w, 200, v)
+		return
+	}
+	writeJSON(w, connectionStatus(err, http.StatusBadRequest), map[string]any{"error": err.Error()})
+}
+
+func connectionStatus(err error, fallback int) int {
+	switch {
+	case errors.Is(err, errChanged):
+		return http.StatusConflict
+	case errors.Is(err, errNotFound):
+		return http.StatusNotFound
+	}
+	return fallback
 }

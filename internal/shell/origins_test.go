@@ -18,7 +18,7 @@ func installAnother(t *testing.T, e *shellEnv, appJSON string) {
 	if err := os.WriteFile(filepath.Join(src, "app.json"), []byte(appJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Install(e.data, src); err != nil {
+	if _, err := installFolder(e.data, src, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -233,14 +233,12 @@ func TestAlwaysIsTheApps(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"kind":"http","base_url":"http://127.0.0.1:1"}`), &c); err != nil {
 		t.Fatal(err)
 	}
-	c.Name = "svc"
-	if err := e.s.g.PutClient(&c); err != nil {
+	if err := e.s.g.Replace("fixture", map[string]*graph.Client{"svc": &c}, map[string]*graph.Node{
+		"svc_get": {Behind: &graph.Behind{Client: "svc", Call: json.RawMessage(`{"method":"GET","path":"/"}`)}},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	n, err := e.s.g.PutNode("svc_get", &graph.Node{Behind: &graph.Behind{Client: "svc", Call: json.RawMessage(`{"method":"GET","path":"/"}`)}}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	n := e.s.g.Node("svc_get")
 	held := func() string {
 		req, err := e.s.g.Plan(n, nil)
 		if err != nil {
@@ -284,5 +282,33 @@ func TestConnectionAddressAndNames(t *testing.T) {
 	}
 	if n := e.s.g.Node("api_get"); n == nil || e.s.g.AppOf(n) != "demo" {
 		t.Fatal("the first app's names were taken")
+	}
+}
+
+func TestTurnAdmissionRejectsAmbiguousTools(t *testing.T) {
+	e := newShell(t)
+	for _, spec := range []turnSpec{
+		{Tools: raws(`{"name":"demo_send","mode":"ask","mode":"on"}`)},
+		{Tools: raws(`{"name":"demo_send","wait":-1}`)},
+		{Tools: raws(`{"name":"demo_send","wait":null}`)},
+		{Tools: raws(`{"name":"demo_send","mdoe":"ask"}`)},
+		{Tools: raws(`"demo_send"`), Functions: []funcSpec{{Name: "demo_send"}}},
+		{Tools: raws(`{"name":"demo_send","mode":"Ask"}`)},
+		{Tools: raws(`{"name":"demo_send","mode":null}`)},
+		{Tools: raws(`{"mode":"ask"}`)}, {Tools: raws(`null`)},
+		{Tools: raws(`"demo_send"`, `{"name":"demo_send","mode":"ask"}`)},
+		{Functions: []funcSpec{{Name: "save"}, {Name: "save"}}},
+		{App: "shell", Functions: []funcSpec{{Name: "install_app"}}},
+	} {
+		if err := e.s.turns.validateTurnTools(&spec); err == nil {
+			t.Errorf("accepted ambiguous tool set %s / %v", spec.Tools, spec.Functions)
+		}
+	}
+}
+func TestLaunchRootHosts(t *testing.T) {
+	for addr, want := range map[string]bool{"127.0.0.1:4721": true, "127.0.0.2:4721": false, "[::1]:4721": true, "localhost:4721": true, "demo.localhost:4721": false, "127.0.0.1:0": false} {
+		if localAddr(addr) != want {
+			t.Errorf("launcher address %q", addr)
+		}
 	}
 }

@@ -3,8 +3,8 @@
 // added with a click where WebApps can call it. Keys go to the shell and are never shown back.
 
 import { w } from "./words.js";
-import { api, errorMessage, installationsOf, listIn, text } from "./api.js";
-import { h, clear, grantButtons } from "./dom.js";
+import { api, errorMessage, installationsOf, isRecord, listIn, text } from "./api.js";
+import { h, grantButtons, hostOf, type AppIdentity } from "./dom.js";
 
 const YOURS = "_you";
 
@@ -23,6 +23,7 @@ interface Connector {
   headers: string[];
   enabled: boolean;
   discovering?: boolean;
+  discoveryFailed?: boolean;
   tools: Tool[];
   grant?: string;
   signedIn: boolean;
@@ -30,10 +31,7 @@ interface Connector {
   apps?: string[];
 }
 
-interface AppUse {
-  id: string;
-  installation?: string;
-  name: string;
+interface AppUse extends AppIdentity {
   own: string[];
   uses: string[];
   reaches: string[];
@@ -59,14 +57,6 @@ const FROM: Record<string, Parameters<typeof w>[0]> = {
 
 const WHY: Record<string, Parameters<typeof w>[0]> = { command: "connWhyCommand", sse: "connWhySse", address: "connWhyAddress" };
 
-function hostOf(addr = ""): string {
-  try {
-    return new URL(addr).host;
-  } catch {
-    return addr;
-  }
-}
-
 const nameOf = (c: Connector): string => c.title || c.id;
 const path = (c: Connector, action: string): string =>
   "/shell/connectors/" + encodeURIComponent(c.app) + "/" + encodeURIComponent(c.id) + "/" + action;
@@ -88,18 +78,18 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
     apps = listIn<AppUse>(got, "apps");
   } catch (err) {
     if (showing.get(root) !== view) return;
-    clear(root);
+    root.replaceChildren();
     root.append(error, h("p", { class: "error-line", role: "alert", text: w("connError") + errorMessage(err) }));
     return;
   }
   const appName = (id: string): string => apps.find((a) => a.id === id)?.name ?? id;
   /** Keep one change in flight, then replace every control with confirmed state, even on failure. */
-  const change = (run: () => Promise<unknown>): void => {
+  const change = (run: () => Promise<unknown>, refresh = true): void => {
     if (saving.has(root) || showing.get(root) !== view) return;
     saving.add(root);
     root.inert = true;
     error.hidden = true;
-    void run().then(() => showConnectors(root),
+    void run().then(() => refresh ? showConnectors(root) : undefined,
       (err: unknown) => showConnectors(root, w("connError") + errorMessage(err))).finally(() => {
         root.inert = false;
         saving.delete(root);
@@ -134,14 +124,23 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
     });
     const chips = grants(c);
     const actions = h("div", { class: "conn-actions" });
+    if (c.enabled && c.discoveryFailed && !c.discovering) {
+      actions.append(h("button", { type: "button", class: "button", text: w("retry"),
+        onclick: () => change(() => post(c, "rediscover")) }));
+    }
     if (c.grant === "code" && !c.signedIn) {
-      actions.append(h("button", { type: "button", class: "button", text: w("connSignIn"), onclick: () => {
+      const signIn = h("button", { type: "button", class: "button", text: w("connSignIn"), onclick: () => {
         change(async () => {
           const got = await post(c, "signin");
-          const u = got && typeof got === "object" ? text((got as Record<string, unknown>).url) : "";
-          if (u) window.open(u, "_blank", "noopener");
-        });
-      } }));
+          const url = isRecord(got) ? text(got.url) : "";
+          if (!/^https?:\/\//i.test(url)) throw new Error(w("connWhyAddress"));
+          if (showing.get(root) !== view) return;
+          // A delayed popup can be blocked. Keep the same sign-in available without starting a second one.
+          signIn.replaceWith(h("a", { class: "button", href: url, target: "_blank", rel: "noopener noreferrer", text: w("connSignIn") }));
+          window.open(url, "_blank", "noopener,noreferrer");
+        }, false);
+      } });
+      actions.append(signIn);
     }
     if (mine && !c.grant) {
       const key = h("input", { type: "password", class: "conn-key", autocomplete: "off", placeholder: w("connKey"), hidden: true });
@@ -195,7 +194,7 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
   const agents = h("ul", { class: "conn-list" }, h("li", { class: "muted small", text: w("connAgentsLooking") }));
   void api("/shell/connectors/found").then((got) => {
     const list = listIn<Found>(got, "found");
-    clear(agents);
+    agents.replaceChildren();
     if (!list.length) agents.append(h("li", { class: "muted small", text: w("connAgentsNone") }));
     for (const f of list) {
       const where = f.where ? w("connInFolder", f.where.split(/[\\/]/).pop() ?? f.where) : "";
@@ -210,7 +209,7 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
           : null));
     }
   }, (err: unknown) => {
-    clear(agents);
+    agents.replaceChildren();
     agents.append(h("li", { class: "error-line", text: w("connError") + errorMessage(err) }));
   });
 

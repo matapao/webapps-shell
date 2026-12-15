@@ -17,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -347,5 +348,176 @@ func TestStreamLifetime(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("stream with no EOF lived past its limit")
+	}
+}
+
+// Hold the second dial open while the other endpoint sends to an absent
+// subscriber. The server processes that publish before the reconnect.
+type pausedDialer struct {
+	ctx            context.Context
+	attempts       atomic.Int32
+	paused, resume chan struct{}
+}
+
+func (d *pausedDialer) Dial(network, address string) (net.Conn, error) {
+	if d.attempts.Add(1) == 2 {
+		close(d.paused)
+		select {
+		case <-d.resume:
+		case <-d.ctx.Done():
+			return nil, d.ctx.Err()
+		}
+	}
+	return (&net.Dialer{}).DialContext(d.ctx, network, address)
+}
+
+func TestReconnectEndsStream(t *testing.T) {
+	for _, lost := range []string{"chunk", "EOF"} {
+		t.Run(lost, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			peer := hub(t)()
+			d := &pausedDialer{ctx: ctx, paused: make(chan struct{}), resume: make(chan struct{})}
+			nc, err := ConnectHub(peer.ConnectedUrl(), nats.SetCustomDialer(d))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer nc.Close()
+			host, gw := nc, peer
+			if lost == "EOF" {
+				host, gw = peer, nc
+			}
+			ln, err := Listen(host, "testhost")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+			open := func() (net.Conn, net.Conn) {
+				t.Helper()
+				a, err := Dial(ctx, gw, "testhost", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := ln.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+				if host == nc {
+					return a, b
+				}
+				return b, a
+			}
+			send, recv := open()
+			roundtrip := func(send, recv net.Conn) {
+				t.Helper()
+				deadline, _ := ctx.Deadline()
+				if err := recv.SetReadDeadline(deadline); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := send.Write([]byte("A")); err != nil {
+					t.Fatal(err)
+				}
+				var b [1]byte
+				if _, err := io.ReadFull(recv, b[:]); err != nil || b[0] != 'A' {
+					t.Fatalf("read %q: %v", b, err)
+				}
+			}
+			roundtrip(send, recv)
+			connected := nc.StatusChanged(nats.CONNECTED)
+			defer nc.RemoveStatusListener(connected)
+			if err := nc.ForceReconnect(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-d.paused:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if lost == "EOF" {
+				err = send.Close()
+			} else {
+				_, err = send.Write([]byte("B"))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := peer.FlushWithContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+			close(d.resume)
+			select {
+			case <-connected:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if err := nc.FlushWithContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if lost == "chunk" {
+				if _, err := send.Write([]byte("C")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var b [1]byte
+			if _, err := recv.Read(b[:]); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("read %q after a lost %s: %v", b, lost, err)
+			}
+			if _, err := recv.Write([]byte("stale")); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("write on stale stream: %v", err)
+			}
+			roundtrip(open())
+		})
+	}
+}
+
+func TestSlowSubscriptionEndsStream(t *testing.T) {
+	nc := hub(t)()
+	nc.SetErrorHandler(func(*nats.Conn, *nats.Subscription, error) {})
+	sub, err := nc.SubscribeSync("test.in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newConn(nc, "test.out", sub, nil)
+	defer func() { _ = c.Close() }()
+	if err := sub.SetPendingLimits(1, 64); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"first", "second"} {
+		if err := nc.Publish("test.in", []byte(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := sub.Dropped(); err != nil || n != 1 {
+		t.Fatalf("expected one dropped message, got %d, %v", n, err)
+	}
+	for range 2 {
+		if n, err := c.Read(make([]byte, 8)); n != 0 || !errors.Is(err, net.ErrClosed) {
+			t.Errorf("read after loss: %d,%v", n, err)
+		}
+	}
+	if _, err := c.Write([]byte("more")); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("stream still writable: %v", err)
+	}
+}
+
+func TestCancelGatewayHello(t *testing.T) {
+	dev, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { pass(ctx, dev, nil, GatewayConf{}, nil); close(done) }()
+	if _, err := peer.Write([]byte{22}); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("gateway still waiting for a TLS hello after cancellation")
 	}
 }

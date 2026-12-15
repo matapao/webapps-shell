@@ -266,10 +266,10 @@ func TestInstallFrom(t *testing.T) {
 	s := newSite(t)
 	s.offer(t, "1.0.0", "3.0.0")
 	data := t.TempDir()
-	if _, err := InstallFrom(t.Context(), data, s.URL+wellKnown, ""); err == nil || !strings.Contains(err.Error(), "-id") {
+	if _, err := (Options{Data: data}).InstallFrom(t.Context(), s.URL+wellKnown, ""); err == nil || !strings.Contains(err.Error(), "-id") {
 		t.Fatalf("a catalogue of two, none named: %v", err)
 	}
-	app, err := InstallFrom(t.Context(), data, s.URL+wellKnown, "timer")
+	app, err := (Options{Data: data}).InstallFrom(t.Context(), s.URL+wellKnown, "timer")
 	if err != nil || app.ID != "timer" || app.Version != "3.0.0" || metaOf(data, "timer").Source == nil {
 		t.Fatalf("from the catalogue: %+v %v", app, err)
 	}
@@ -277,7 +277,7 @@ func TestInstallFrom(t *testing.T) {
 	if err := os.WriteFile(file, s.pkgs["/pkg/notes.webapp"], 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if app, err := InstallFrom(t.Context(), data, file, ""); err != nil || app.ID != "notes" {
+	if app, err := (Options{Data: data}).InstallFrom(t.Context(), file, ""); err != nil || app.ID != "notes" {
 		t.Fatalf("a package file: %+v %v", app, err)
 	}
 }

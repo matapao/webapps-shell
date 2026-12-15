@@ -31,6 +31,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 const (
@@ -47,18 +49,6 @@ var (
 
 	errNotHere = errors.New("not all of it is in the folder yet: if it's in a cloud, let it finish syncing and try again")
 )
-
-// place is where an app can be kept: a folder now; a bucket or an account later.
-type place interface {
-	has(name string) bool
-	put(dir string, r io.Reader) (string, error) // stores under its content's hash, below dir
-	write(name string, b []byte) error           // whole or not at all
-	read(name string) ([]byte, error)
-	open(name string) (io.ReadCloser, error)
-	list(dir string) ([]fs.DirEntry, error)
-	remove(name string) error
-	close() error
-}
 
 // folderPlace is a folder on this computer, which nothing outside it is reached through.
 type folderPlace struct{ root *os.Root }
@@ -102,7 +92,7 @@ func (f *folderPlace) put(dir string, r io.Reader) (string, error) {
 	if err == nil && f.has(name) {
 		// A content-addressed file can have been damaged after it was stored.
 		// Preserve healthy shared blobs and replace only a verified mismatch.
-		prev, openErr := f.root.Open(name)
+		prev, openErr := treeFile(f.root, path.Clean(name))
 		if openErr != nil {
 			_ = f.root.Remove(tmp)
 			return "", openErr
@@ -128,15 +118,13 @@ func (f *folderPlace) put(dir string, r io.Reader) (string, error) {
 }
 
 func (f *folderPlace) read(name string) ([]byte, error) {
-	file, err := f.root.Open(name)
+	file, err := treeFile(f.root, path.Clean(name))
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
 	return readLimit(file, maxBackupIndex)
 }
-
-func (f *folderPlace) open(name string) (io.ReadCloser, error) { return f.root.Open(name) }
 
 func (f *folderPlace) list(dir string) ([]fs.DirEntry, error) {
 	list, err := fs.ReadDir(f.root.FS(), strings.TrimPrefix(dir, "./"))
@@ -166,6 +154,7 @@ func (f *folderPlace) write(name string, b []byte) error {
 
 // keptApp is one time an app was kept: what each of its files was.
 type keptApp struct {
+	Lineage  string            `json:"lineage,omitempty"`
 	App      string            `json:"app"`
 	Name     string            `json:"name"`
 	Version  string            `json:"version,omitempty"`
@@ -179,11 +168,17 @@ type keptApp struct {
 }
 
 func (k keptApp) same(o keptApp) bool {
-	return k.App == o.App && k.Owner == o.Owner && k.Computer == o.Computer && k.Document == o.Document && maps.Equal(k.Files, o.Files) && maps.Equal(k.Folders, o.Folders)
+	return k.App == o.App && k.belongs(o.Owner, o.Lineage) && k.Computer == o.Computer && k.Document == o.Document && maps.Equal(k.Files, o.Files) && maps.Equal(k.Folders, o.Folders)
+}
+
+func (k keptApp) belongs(owner, lineage string) bool {
+	return k.Owner == owner && k.Lineage == lineage
 }
 
 // keptView is a time an app was kept, as the person sees it.
 type keptView struct {
+	Foreign  bool      `json:"foreign,omitempty"`
+	AppName  string    `json:"appName,omitempty"`
 	Name     string    `json:"name"`
 	At       time.Time `json:"at"`
 	Computer string    `json:"computer"`
@@ -214,7 +209,11 @@ type storage struct {
 func newStorage(s *shell) *storage {
 	// A profile can share a host name with another machine. Keep old backups
 	// safe when the data folder moves or its credentials are rotated.
-	key := sha256.Sum256([]byte("snapshot owner\x00" + s.data + "\x00" + s.token))
+	identity := s.data + "\x00" + s.token
+	if s.profile != "" {
+		identity = s.profile
+	}
+	key := sha256.Sum256([]byte("snapshot owner\x00" + identity))
 	return &storage{s: s, computer: computerName(), owner: hex.EncodeToString(key[:16]), now: time.Now, delay: keepAfter,
 		timers: map[string]*time.Timer{}, last: map[string]keepStatus{}}
 }
@@ -248,7 +247,20 @@ func (st *storage) changed(id string) {
 	if t := st.timers[id]; t != nil {
 		t.Stop()
 	}
-	st.timers[id] = time.AfterFunc(st.delay, func() { _ = st.keep(id, "") })
+	var timer *time.Timer
+	timer = time.AfterFunc(st.delay, func() {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		st.tmu.Lock()
+		if st.timers[id] != timer {
+			st.tmu.Unlock()
+			return
+		}
+		delete(st.timers, id)
+		st.tmu.Unlock()
+		_ = st.keepLocked(id, "")
+	})
+	st.timers[id] = timer
 }
 
 func (st *storage) status(id string) keepStatus {
@@ -262,6 +274,10 @@ func (st *storage) status(id string) keepStatus {
 func (st *storage) keep(id, folder string) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	return st.keepLocked(id, folder)
+}
+
+func (st *storage) keepLocked(id, folder string) error {
 	if folder == "" {
 		folder = metaOf(st.s.data, id).Storage
 	}
@@ -282,7 +298,24 @@ func errText(err error) string {
 	return err.Error()
 }
 
+// Older catalogues kept the profile only in Owner. Preserve their hash on
+// the original installation. A replacement always has its own generation.
+func (st *storage) lineage(id string) string {
+	m := metaOf(st.s.data, id)
+	identity := []string{st.owner, id, m.Kind, m.Installation}
+	if m.Source != nil {
+		if st.s.profile == "" && m.Installation == "" {
+			identity = []string{"catalogue", id}
+		}
+		identity = append(identity, m.Source.From, m.Source.ID)
+	}
+	b, _ := json.Marshal(identity)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
 func (st *storage) keepIn(id, folder string) error {
+	lineage := st.lineage(id)
 	app, ok := st.s.verifiedApp(id)
 	if !ok {
 		return errors.New("no such app")
@@ -293,7 +326,7 @@ func (st *storage) keepIn(id, folder string) error {
 	}
 	defer func() { _ = p.close() }()
 	base := "."
-	k := keptApp{App: id, Name: app.Name, Version: app.Version, Revision: head(st.s.data, id),
+	k := keptApp{Lineage: lineage, App: id, Name: app.Name, Version: app.Version, Revision: head(st.s.data, id),
 		At: st.now().UTC(), Owner: st.owner, Computer: st.computer, Files: map[string]string{}}
 	budget := snapshotLimit{bytes: maxBackupBytes, entries: maxAppEntries}
 	if err := budget.add(p, base, appDir(st.s.data, id), k.Files); err != nil {
@@ -308,19 +341,8 @@ func (st *storage) keepIn(id, folder string) error {
 	}
 	k.Folders = folders
 	doc := filepath.Join(st.s.data, "state", id+".json")
-	if _, err := os.Lstat(doc); err == nil {
-		parent, err := confinedRoot(filepath.Dir(doc))
-		if err != nil {
-			return err
-		}
-		defer func() { _ = parent.Close() }()
-		f, err := treeFile(parent, filepath.Base(doc))
-		if err != nil {
-			return err
-		}
-		defer func() { _ = f.Close() }()
-		b, err := readLimit(f, maxState)
-		if err != nil || !json.Valid(b) {
+	if b, err := readStored(doc, min(budget.bytes, int64(maxState))); err == nil {
+		if !json.Valid(b) {
 			return errors.New("the document cannot be restored")
 		}
 		k.Document, err = p.put(base+"/files", bytes.NewReader(b))
@@ -338,7 +360,7 @@ func (st *storage) keepIn(id, folder string) error {
 	// Duplicates must not push distinct recovery points out of retention.
 	for _, entry := range list {
 		newest, err := readKept(p, base, entry.Name())
-		if err != nil || newest.Owner != k.Owner || newest.Computer != k.Computer {
+		if err != nil || !newest.belongs(k.Owner, lineage) || newest.Computer != k.Computer {
 			continue
 		}
 		if newest.same(k) {
@@ -353,10 +375,13 @@ func (st *storage) keepIn(id, folder string) error {
 	if len(b) > maxBackupIndex {
 		return errors.New("the backup index is too large to restore")
 	}
+	if st.lineage(id) != lineage || head(st.s.data, id) != k.Revision {
+		return errChanged
+	}
 	if err := p.write(base+"/kept/"+k.At.Format("20060102T150405Z")+fmt.Sprintf("-%09d-%s-%s.json", k.At.Nanosecond(), randID(), st.computer), b); err != nil {
 		return err
 	}
-	return st.tidy(p, base, list)
+	return st.tidy(p, base, list, lineage)
 }
 
 // add stores every file below dir, by its path below dir, but .git, which says
@@ -366,7 +391,7 @@ type snapshotLimit struct {
 	entries int
 }
 
-func (st *snapshotLimit) add(p place, base, dir string, into map[string]string) error {
+func (st *snapshotLimit) add(p *folderPlace, base, dir string, into map[string]string) error {
 	root, err := confinedRoot(dir)
 	if errors.Is(err, fs.ErrNotExist) && filepath.Base(filepath.Dir(dir)) == "folders" {
 		return nil
@@ -391,11 +416,11 @@ func (st *snapshotLimit) add(p place, base, dir string, into map[string]string) 
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("not a regular file: %s", rel)
 		}
-		return st.addFile(p, base, root, rel, rel, into)
+		return st.addFile(p, base, root, rel, into)
 	})
 }
 
-func (st *snapshotLimit) addFile(p place, base string, root *os.Root, rel, name string, into map[string]string) error {
+func (st *snapshotLimit) addFile(p *folderPlace, base string, root *os.Root, rel string, into map[string]string) error {
 	f, err := treeFile(root, rel)
 	if err != nil {
 		return err
@@ -405,7 +430,7 @@ func (st *snapshotLimit) addFile(p place, base string, root *os.Root, rel, name 
 	if err != nil {
 		return err
 	}
-	if st.entries <= 0 || info.Size() > st.bytes || !validSnapshotPath(name) {
+	if st.entries <= 0 || info.Size() > st.bytes || !validSnapshotPath(rel) {
 		return errors.New("the file cannot be restored within the backup limits")
 	}
 	st.bytes -= info.Size()
@@ -419,14 +444,14 @@ func (st *snapshotLimit) addFile(p place, base string, root *os.Root, rel, name 
 	if err != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
 		return errors.New("file changed while saving")
 	}
-	into[name] = sum
+	into[rel] = sum
 	return nil
 }
 
 // tidy removes what this computer kept beyond the newest, and then the files
 // nothing lists any more that are old enough not to be another computer's,
 // still on its way.
-func (st *storage) tidy(p place, base string, list []fs.DirEntry) error {
+func (st *storage) tidy(p *folderPlace, base string, list []fs.DirEntry, lineage string) error {
 	mine := 1 // the one just kept
 	removed := false
 	for _, e := range list {
@@ -434,7 +459,7 @@ func (st *storage) tidy(p place, base string, list []fs.DirEntry) error {
 		if err != nil {
 			return err
 		}
-		if snapshot.Computer != st.computer || snapshot.Owner != st.owner {
+		if snapshot.Computer != st.computer || !snapshot.belongs(st.owner, lineage) {
 			continue
 		}
 		if mine++; mine > keepNewest {
@@ -455,7 +480,7 @@ func (st *storage) tidy(p place, base string, list []fs.DirEntry) error {
 	for _, e := range list {
 		k, err := readKept(p, base, e.Name())
 		if err != nil {
-			used = nil // one that can't be read now may list anything: remove nothing
+			used = nil // An unreadable snapshot could reference any blob.
 			break
 		}
 		for _, sum := range k.Files {
@@ -493,7 +518,7 @@ func (st *storage) tidy(p place, base string, list []fs.DirEntry) error {
 }
 
 // keptList is every time the app was kept in the place, the newest first.
-func keptList(p place, base string) ([]fs.DirEntry, error) {
+func keptList(p *folderPlace, base string) ([]fs.DirEntry, error) {
 	all, err := p.list(base + "/kept")
 	if err != nil {
 		return nil, err
@@ -503,11 +528,11 @@ func keptList(p place, base string) ([]fs.DirEntry, error) {
 	return list, nil
 }
 
-func readKept(p place, base, name string) (keptApp, error) {
+func readKept(p *folderPlace, base, name string) (keptApp, error) {
 	var k keptApp
 	b, err := p.read(base + "/kept/" + name)
 	if err == nil {
-		err = json.Unmarshal(b, &k)
+		err = jsonutil.DecodeObject(b, &k)
 	}
 	return k, err
 }
@@ -528,165 +553,15 @@ func (st *storage) kept(id string) ([]keptView, error) {
 	if err != nil {
 		return nil, err
 	}
+	lineage := st.lineage(id)
 	out := []keptView{}
 	for _, e := range list {
 		if k, err := readKept(p, base, e.Name()); err == nil {
-			out = append(out, keptView{Name: e.Name(), At: k.At, Computer: k.Computer, Files: len(k.Files) + len(k.Folders),
+			out = append(out, keptView{Foreign: !k.belongs(st.owner, lineage), AppName: k.Name, Name: e.Name(), At: k.At, Computer: k.Computer, Files: len(k.Files) + len(k.Folders),
 				Here: k.Computer == st.computer && k.Owner == st.owner})
 		}
 	}
 	return out, nil
-}
-
-// bringBack puts the app back as it was kept at name: its files (as a revision
-// of its own, so going back from it is one step), its document and its
-// folders. The app as it is now is kept first.
-func (st *storage) bringBack(id, name string) (string, error) {
-	folder := metaOf(st.s.data, id).Storage
-	if folder == "" || !keptName.MatchString(name) {
-		return "", errors.New("no such time it was kept")
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	p, err := st.destination(folder, id)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = p.close() }()
-	base := "."
-	k, err := readKept(p, base, name)
-	if err != nil {
-		return "", errors.New("no such time it was kept")
-	}
-	all := slices.Concat(slices.Collect(maps.Values(k.Files)), slices.Collect(maps.Values(k.Folders)))
-	if k.Document != "" {
-		all = append(all, k.Document)
-	}
-	for _, sum := range all {
-		if !sumName.MatchString(sum) || !p.has(base+"/files/"+sum[:2]+"/"+sum) {
-			return "", errNotHere
-		}
-	}
-	if err := validateKeptFolders(k.Folders); err != nil {
-		return "", err
-	}
-	for rel := range maps.Keys(k.Files) {
-		if !filepath.IsLocal(filepath.FromSlash(rel)) {
-			return "", fmt.Errorf("a file outside the app: %s", rel)
-		}
-	}
-
-	if k.App != id || len(k.Files) == 0 || len(k.Files)+len(k.Folders) > maxAppEntries {
-		return "", errors.New("the snapshot does not belong to this app or is too large")
-	}
-	doc := st.s.state(id)
-	if doc == nil {
-		return "", errors.New("invalid app")
-	}
-	work, err := os.MkdirTemp(st.s.data, ".restore-")
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = os.RemoveAll(work) }()
-	files, folders, document := filepath.Join(work, "app"), filepath.Join(work, "folders"), ""
-	budget := maxBackupBytes
-	if err := unpack(p, base, k.Files, files, &budget); err != nil {
-		return "", err
-	}
-	if err := unpack(p, base, k.Folders, folders, &budget); err != nil {
-		return "", err
-	}
-	if k.Document != "" {
-		budget = maxState
-		if err := unpack(p, base, map[string]string{"doc": k.Document}, filepath.Join(work, "state"), &budget); err != nil {
-			return "", err
-		}
-		document = filepath.Join(work, "state", "doc")
-		b, err := os.ReadFile(document) //nolint:gosec // fixed file inside this private restore staging directory
-		if err != nil || !json.Valid(b) {
-			return "", errors.New("the saved document is incomplete")
-		}
-	}
-	app, err := readApp(files)
-	if err != nil || app.ID != id {
-		return "", errors.New("the saved app has the wrong identity")
-	}
-	if app.Editable != nil && !*app.Editable {
-		return "", errMakerLocked
-	}
-	if err := st.s.validateAppGraph(app); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Join(st.s.data, "folders"), 0700); err != nil {
-		return "", err
-	}
-	// Protect the current document until it has been saved and swapped.
-	doc.mu.Lock()
-	defer doc.mu.Unlock()
-	// Stage the selected snapshot before retention can prune it.
-	if err := st.keepIn(id, folder); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(filepath.Join(st.s.data, "state"), 0700); err != nil {
-		return "", err
-	}
-	revMu.Lock()
-	defer revMu.Unlock()
-	if metaOf(st.s.data, id).Locked {
-		return "", errLocked
-	}
-	if _, err := commitLocked(st.s.data, id, "Before going back"); err != nil {
-		return "", err
-	}
-	var rev string
-	err = publishApp(st.s.data, app, st.s, []string{files, folders, document}, func() error {
-		var e error
-		rev, e = commitLocked(st.s.data, id, "From the folder: "+k.At.Format(time.RFC3339))
-		return e
-	}, nil)
-	return rev, err
-}
-
-// unpack writes the files listed, from the place, into a new folder at to.
-func unpack(p place, base string, files map[string]string, to string, budget *int64) error {
-	_ = os.RemoveAll(to)
-	if err := os.MkdirAll(to, 0o700); err != nil {
-		return err
-	}
-	for rel, sum := range files {
-		if !validSnapshotPath(rel) {
-			return fs.ErrInvalid
-		}
-		dest := filepath.Join(to, filepath.FromSlash(rel))
-		if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
-			return fs.ErrExist
-		}
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil { //nolint:gosec // an app's folders hold its page, served as web files
-			_ = os.RemoveAll(to)
-			return err
-		}
-		r, err := p.open(base + "/files/" + sum[:2] + "/" + sum)
-		if err == nil {
-			h := sha256.New()
-			limited := &io.LimitedReader{R: r, N: *budget + 1}
-			err = writeFile(dest, io.TeeReader(limited, h))
-			*budget = limited.N - 1
-			if err == nil && (*budget < 0 || hex.EncodeToString(h.Sum(nil)) != sum) {
-				err = errors.New("damaged or oversized backup file")
-			}
-			_ = r.Close()
-		}
-		if err != nil {
-			_ = os.RemoveAll(to)
-			return err
-		}
-	}
-	return nil
-}
-
-func fileExists(file string) bool {
-	_, err := os.Stat(file)
-	return err == nil
 }
 
 // ------------------------------------------------------------ places ---
@@ -804,64 +679,35 @@ func (s *shell) storageRoutes(mux *http.ServeMux) {
 		var body struct {
 			Folder *string `json:"folder"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil || body.Folder == nil {
+		if !readObject(w, r, 1<<16, &body) {
+			return
+		}
+		if body.Folder == nil {
 			writeJSON(w, 400, map[string]any{"error": `the body is {"folder": "<a folder>" | ""}`})
 			return
 		}
-		if !s.editableNow(w, r, app.ID) {
-			return
-		}
-		defer s.turns.mu.Unlock()
-		folder := strings.TrimSpace(*body.Folder)
-		if folder != "" {
-			folder = filepath.Clean(folder)
-			// It is kept there once before it is the app's storage: a folder it can't be kept in isn't one.
-			if err := s.storage.keep(app.ID, folder); err != nil {
-				writeJSON(w, 400, map[string]any{"error": err.Error()})
-				return
+		s.edit(w, r, app.ID, func() (int, any) {
+			folder := strings.TrimSpace(*body.Folder)
+			if folder != "" {
+				folder = filepath.Clean(folder)
+				// It is kept there once before it is the app's storage: a folder it can't be kept in isn't one.
+				if err := s.storage.keep(app.ID, folder); err != nil {
+					return 400, err
+				}
 			}
-		}
-		if err := setMeta(s.data, app.ID, func(m *appMeta) { m.Storage = folder }); err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"folder": folder})
+			if err := setMeta(s.data, app.ID, func(m *appMeta) { m.Storage = folder }); err != nil {
+				return 500, err
+			}
+			return 200, map[string]any{"folder": folder}
+		})
 	})))
-	mux.HandleFunc("POST /shell/apps/{id}/storage/back", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
-		if !s.editableNow(w, r, r.PathValue("id")) {
-			return
-		}
-		defer s.turns.mu.Unlock()
-		app, ok := s.changeable(w, r)
-		if !ok {
-			return
-		}
-		var body struct {
-			Name string `json:"name"`
-		}
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
-		access := s.appAccess(app.ID)
-		if s.turns.inUseLocked(app.ID) || !access.TryLock() {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": errBusy.Error()})
-			return
-		}
-		defer access.Unlock()
-		hash, err := s.storage.bringBack(app.ID, body.Name)
-		switch {
-		case errors.Is(err, errNotHere):
-			writeJSON(w, 409, map[string]any{"error": err.Error()})
-			return
-		case err != nil:
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
-			return
-		}
-		s.note(activity{Kind: "app", App: app.ID, Text: "Brought " + app.Name + " back from its folder"})
-		s.storage.changed(app.ID)
-		writeJSON(w, 200, map[string]any{"revision": hash})
-	})))
+	mux.HandleFunc("POST /shell/apps/{id}/storage/review", s.guard(personOnly(s.restoreBackup(true))))
+	mux.HandleFunc("POST /shell/apps/{id}/storage/back", s.guard(personOnly(s.restoreBackup(false))))
 }
 
 func (st *storage) flush() error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	st.tmu.Lock()
 	var ids []string
 	for id, t := range st.timers {
@@ -872,7 +718,7 @@ func (st *storage) flush() error {
 	st.tmu.Unlock()
 	var err error
 	for _, id := range ids {
-		err = errors.Join(err, st.keep(id, ""))
+		err = errors.Join(err, st.keepLocked(id, ""))
 	}
 	return err
 }
@@ -880,7 +726,7 @@ func (st *storage) flush() error {
 func validateKeptFolders(folders map[string]string) error {
 	for rel := range folders {
 		name, _, _ := strings.Cut(rel, "/")
-		if !validSnapshotPath(rel) || !filepath.IsLocal(filepath.FromSlash(rel)) || !folderName.MatchString(name) {
+		if !validSnapshotPath(rel) || !folderName.MatchString(name) {
 			return fmt.Errorf("a file outside the app: %s", rel)
 		}
 	}
@@ -888,7 +734,7 @@ func validateKeptFolders(folders map[string]string) error {
 }
 
 func validSnapshotPath(rel string) bool {
-	return fs.ValidPath(rel) && rel != "." && !strings.ContainsAny(rel, "\\:") && !slices.ContainsFunc(strings.Split(rel, "/"), func(part string) bool { return strings.EqualFold(part, ".git") })
+	return fs.ValidPath(rel) && rel != "." && filepath.IsLocal(filepath.FromSlash(rel)) && !strings.ContainsAny(rel, "\\:") && !slices.ContainsFunc(strings.Split(rel, "/"), func(part string) bool { return strings.EqualFold(part, ".git") })
 }
 
 // Compare real directories including aliases through symbolic links.

@@ -15,14 +15,57 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
+	"io/fs"
 	"net"
 	"net/http"
+	"os"
 	"path"
 	"strings"
 	"sync"
 
 	"github.com/matapao/webapps-shell/internal/gates"
 )
+
+// Keep the original URLs of profiles already opened in a browser. New
+// profiles get a stable namespace even if they use the same port and owner
+// token. Moving the data folder or rotating the token leaves URLs intact.
+func browserProfile(data string) (string, error) {
+	root, err := os.OpenRoot(data)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+	const marker = "profile-origin"
+	f, err := treeFile(root, marker)
+	if errors.Is(err, fs.ErrNotExist) {
+		for _, name := range []string{"token", "mcp-tokens"} {
+			if _, err := root.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+		}
+		label := randID()
+		return label, atomicUpload(root, marker, strings.NewReader(label))
+	}
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := readLimit(f, 32)
+	if err != nil || len(b) != 32 {
+		return "", errors.New("invalid browser profile identifier")
+	}
+	return string(b), nil
+}
+
+func (s *shell) browserHost(id string, m appMeta) string {
+	host := m.host(id)
+	if s.profile == "" || host == id+".unavailable" {
+		return host
+	}
+	sum := sha256.Sum256([]byte(s.profile + "\x00" + host))
+	return id + "." + hex.EncodeToString(sum[:16])
+}
 
 // hostApp is the app whose origin a request's host is, "" for the shell's
 // own; known is false for a name that is neither.
@@ -36,9 +79,11 @@ func (s *shell) hostApp(host string) (app string, known bool) {
 		return "", ok
 	}
 	id, _, _ = strings.Cut(id, ".")
-	_, ok = s.installed(id)
-	hostID := s.appHost(id)
-	return id, ok && hostID != id+".unavailable" && strings.EqualFold(name, hostID+".localhost")
+	if _, ok := s.installed(id); !ok {
+		return id, false
+	}
+	hostID := s.browserHost(id, metaOf(s.data, id))
+	return id, hostID != id+".unavailable" && strings.EqualFold(name, hostID+".localhost")
 }
 
 type originKey struct{}
@@ -56,18 +101,23 @@ func (s *shell) origin(r *http.Request) (app string, known bool) {
 	return s.hostApp(r.Host)
 }
 
-// appToken is the app's own token: made from the shell's, so it is the same
-// every time and is never kept.
-func (s *shell) appToken(app string) string {
+// Derive the app address and credential from the same installation.
+func (s *shell) appAddress(id string, settings appMeta) (origin, token string) {
+	host := s.browserHost(id, settings)
 	m := hmac.New(sha256.New, []byte(s.token))
-	m.Write([]byte("app:" + s.appHost(app)))
-	return hex.EncodeToString(m.Sum(nil))
+	m.Write([]byte("app:" + host))
+	_, port, _ := net.SplitHostPort(s.addr)
+	return "http://" + host + ".localhost:" + port, hex.EncodeToString(m.Sum(nil))
 }
 
-// appOrigin is the app's own origin.
-func (s *shell) appOrigin(app string) string {
-	_, port, _ := net.SplitHostPort(s.addr)
-	return "http://" + s.appHost(app) + ".localhost:" + port
+func (s *shell) appToken(id string) string {
+	_, token := s.appAddress(id, metaOf(s.data, id))
+	return token
+}
+
+func (s *shell) appOrigin(id string) string {
+	origin, _ := s.appAddress(id, metaOf(s.data, id))
+	return origin
 }
 
 // caller is who a request of the API is from: "" for the person, on the
@@ -88,7 +138,7 @@ func (s *shell) caller(r *http.Request) (string, bool) {
 	if o := r.Header.Get("Origin"); o != "" && !strings.EqualFold(o, "http://"+r.Host) {
 		return "", false
 	}
-	if app != "" && !s.activeApp(app) {
+	if app != "" && (!s.deviceCurrent(r, app) || !s.activeApp(app)) {
 		return "", false
 	}
 	return app, true
@@ -174,8 +224,12 @@ func (s *shell) hosts(next http.Handler) http.Handler {
 }
 
 func (s *shell) appHost(id string) string {
-	if generation := metaOf(s.data, id).Installation; generation != "" {
-		return id + "." + generation
+	return metaOf(s.data, id).host(id)
+}
+
+func (m appMeta) host(id string) string {
+	if m.Installation != "" {
+		return id + "." + m.Installation
 	}
 	return id
 }

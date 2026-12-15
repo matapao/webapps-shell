@@ -1,0 +1,14 @@
+{
+  "name": "WebApps",
+  "short_name": "WebApps",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f3f2f7",
+  "theme_color": "#f3f2f7",
+  "icons": [
+    { "src": "/shell/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/shell/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/shell/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

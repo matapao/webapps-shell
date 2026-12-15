@@ -6,13 +6,14 @@
 package rooms
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,8 @@ import (
 
 	"github.com/cloudevents/sdk-go/v2/event"
 	"github.com/coder/websocket"
+
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 // Close codes: RFC 6455's, and the rooms' own.
@@ -140,24 +143,8 @@ func (m *Manager) Close() {
 				m.endLocked(r, "stopping")
 			}
 		}
-		var sockets []*websocket.Conn
-		for c := range m.clients {
-			if c.ws != nil {
-				sockets = append(sockets, c.ws)
-			}
-		}
-		m.mu.Unlock()
-		for _, ws := range sockets {
-			_ = ws.CloseNow()
-		}
+		m.disconnectLocked(nil)
 	})
-}
-
-// Serve takes a page of app as a socket; origin is the page's, as its
-// browser has it. A page of another origin than the request's host is
-// refused: the caller has made a page it lets in look like one of the host's.
-func (m *Manager) Serve(w http.ResponseWriter, r *http.Request, app, origin string) {
-	m.ServeCurrent(w, r, app, origin, nil)
 }
 
 // Forget closes open rooms and sockets, including sockets that have not
@@ -173,9 +160,15 @@ func (m *Manager) Forget(app string) {
 		m.endLocked(r, "app replaced")
 	}
 	delete(m.apps, app)
+	m.disconnectLocked(a)
+}
+
+// disconnectLocked releases the manager lock before closing sockets. A nil
+// group means the whole manager is stopping.
+func (m *Manager) disconnectLocked(group *appRooms) {
 	var sockets []*websocket.Conn
 	for c := range m.clients {
-		if c.group == a && c.ws != nil {
+		if (group == nil || c.group == group) && c.ws != nil {
 			sockets = append(sockets, c.ws)
 		}
 	}
@@ -185,7 +178,8 @@ func (m *Manager) Forget(app string) {
 	}
 }
 
-// ServeCurrent rechecks the page's installation at the point of admission.
+// ServeCurrent takes a socket from a page of app, rechecking its installation
+// at admission. origin is the page's origin as the browser sees it.
 func (m *Manager) ServeCurrent(w http.ResponseWriter, r *http.Request, app, origin string, current func() bool) {
 	m.mu.Lock()
 	a := m.app(app)
@@ -239,193 +233,6 @@ func (m *Manager) app(id string) *appRooms {
 	return a
 }
 
-// --------------------------------------------------------------- sockets ---
-
-// frame is a message to send: text, binary, or the socket's close.
-type frame struct {
-	typ   websocket.MessageType
-	b     []byte
-	close websocket.StatusCode
-}
-
-type client struct {
-	m        *Manager
-	app      string
-	origin   string
-	source   string
-	ws       *websocket.Conn
-	out      chan frame
-	done     chan struct{}
-	gone     sync.Once
-	group    *appRooms
-	traffic  traffic
-	stopping bool // guarded by flowMu
-
-	// The manager's lock guards these.
-	room  *room
-	me    *member
-	wrong int
-}
-
-// traffic counts both directions, including each copy in a broadcast. A
-// separate limit on queued bytes prevents a slow reader retaining a burst.
-type traffic struct {
-	since                time.Time
-	count, bytes, queued int
-}
-
-func (t *traffic) fits(now time.Time, n, queued int, limit int) bool {
-	if now.Sub(t.since) >= time.Second {
-		t.since, t.count, t.bytes = now, 0, 0
-	}
-	return t.count < 2048*limit && t.bytes+n <= 16<<20*limit && t.queued+queued <= 8<<20*limit
-}
-
-func (c *client) charge(n, queued int) bool {
-	now := time.Now()
-	if !c.traffic.fits(now, n, queued, 1) || !c.group.traffic.fits(now, n, queued, 4) || !c.m.traffic.fits(now, n, queued, 16) {
-		return false
-	}
-	for _, t := range []*traffic{&c.traffic, &c.group.traffic, &c.m.traffic} {
-		t.count++
-		t.bytes += n
-		t.queued += queued
-	}
-	return true
-}
-
-func (c *client) accept(n int) bool {
-	c.m.flowMu.Lock()
-	defer c.m.flowMu.Unlock()
-	return !c.stopping && c.charge(n, 0)
-}
-
-func (c *client) release(n int) {
-	c.m.flowMu.Lock()
-	defer c.m.flowMu.Unlock()
-	c.releaseLocked(n)
-}
-
-func (c *client) releaseLocked(n int) {
-	n = min(n, c.traffic.queued) // end may already have released the whole queue
-	c.traffic.queued -= n
-	c.group.traffic.queued -= n
-	c.m.traffic.queued -= n
-}
-
-// send queues a frame: a reader too slow to take it goes.
-func (c *client) send(f frame) {
-	c.m.flowMu.Lock()
-	defer c.m.flowMu.Unlock()
-	if c.stopping {
-		return
-	}
-	if len(c.out) < cap(c.out) && c.charge(len(f.b), len(f.b)) {
-		c.out <- f
-		if f.close != 0 {
-			c.stopping = true
-		}
-		return
-	}
-	c.stopping = true
-	go c.end(ClosePolicy, "room traffic limit")
-}
-
-func (c *client) sendEvent(e event.Event) {
-	b, _ := json.Marshal(e)
-	c.send(frame{typ: websocket.MessageText, b: b})
-}
-
-// closeAfter closes the socket once what is queued before it is sent.
-func (c *client) closeAfter(code websocket.StatusCode, reason string) {
-	c.send(frame{close: code, b: []byte(reason)})
-}
-
-// end closes the socket, saying why.
-func (c *client) end(code websocket.StatusCode, reason string) {
-	c.gone.Do(func() {
-		c.m.flowMu.Lock()
-		c.stopping = true
-		c.releaseLocked(c.traffic.queued)
-		close(c.done)
-		c.m.flowMu.Unlock()
-		_ = c.ws.Close(code, reason)
-	})
-}
-
-func (c *client) writer(ctx context.Context) {
-	t := time.NewTicker(keepAlive)
-	defer t.Stop()
-	for {
-		var err error
-		select {
-		case f := <-c.out:
-			c.release(len(f.b))
-			if f.close != 0 {
-				c.end(f.close, string(f.b))
-				return
-			}
-			ctx, cancel := context.WithTimeout(ctx, writeWait)
-			err = c.ws.Write(ctx, f.typ, f.b)
-			cancel()
-		case <-t.C:
-			ctx, cancel := context.WithTimeout(ctx, writeWait)
-			err = c.ws.Ping(ctx)
-			cancel()
-		case <-c.done:
-			return
-		}
-		if err != nil {
-			c.end(websocket.StatusGoingAway, "")
-			return
-		}
-	}
-}
-
-// reader handles the page's messages until the socket ends, and says how
-// to close it.
-func (c *client) reader(ctx context.Context) (websocket.StatusCode, string) {
-	for {
-		typ, msg, err := c.ws.Read(ctx)
-		if err != nil {
-			return CloseNormal, "" // what the peer did wrong, the library has answered
-		}
-		if typ == websocket.MessageText && len(msg) > maxText {
-			return CloseTooBig, "text message too large"
-		}
-		if !c.accept(len(msg)) {
-			return ClosePolicy, "room traffic limit"
-		}
-		if typ == websocket.MessageBinary {
-			if err := c.binary(msg); err != nil {
-				return ClosePolicy, err.Error()
-			}
-			continue
-		}
-		e, err := readEvent(msg)
-		if errors.Is(err, errNotJSON) {
-			return CloseData, err.Error()
-		}
-		if err != nil {
-			c.sendEvent(c.answer(e, TypeError, map[string]string{"code": "invalid", "message": err.Error()}))
-			continue
-		}
-		c.handle(e)
-	}
-}
-
-func (c *client) answer(to event.Event, typ string, data any) event.Event {
-	e := newEvent(c.source, typ, data)
-	if to.ID() != "" {
-		e.SetExtension(extReplyTo, to.ID())
-	}
-	return e
-}
-
-func (c *client) fail(to event.Event, code, message string) {
-	c.sendEvent(c.answer(to, TypeError, map[string]string{"code": code, "message": message}))
-}
-
 // left: the socket closed. A member is away until its grace ends.
 func (c *client) left() {
 	c.m.mu.Lock()
@@ -456,8 +263,18 @@ type openData struct {
 	Grace        int             `json:"grace"` // seconds
 }
 
+// Only omission allows a code or the current leader's room to select the target.
+type roomID string
+
+func (id *roomID) UnmarshalJSON(b []byte) error {
+	if err := json.Unmarshal(b, (*string)(id)); err != nil || *id == "" {
+		return errors.New("expected a room id")
+	}
+	return nil
+}
+
 type joinData struct {
-	Room     string `json:"room"`
+	Room     roomID `json:"room"`
 	Invite   string `json:"invite"`
 	Ticket   string `json:"ticket"`
 	Resume   string `json:"resume"`
@@ -468,13 +285,28 @@ type joinData struct {
 	Observer bool   `json:"observer"`
 }
 
+// command decodes the whole options object before using any of its fields.
+// Opening a room and making a link also work without options.
+func (c *client) command(e event.Event, dst any) bool {
+	b := bytes.TrimSpace(e.Data())
+	if len(b) == 0 && (e.Type() == TypeOpen || e.Type() == TypeLink) {
+		return true
+	}
+	if e.DataBase64 || jsonutil.DecodeObject(b, dst) != nil {
+		c.fail(e, "invalid", "room options must be a valid JSON object")
+		return false
+	}
+	return true
+}
+
 func (c *client) handle(e event.Event) {
 	m := c.m
 	// Rendering a QR code does not need the manager lock.
 	if e.Type() == TypeQR {
-
 		var d struct{ Text string }
-		_ = json.Unmarshal(e.Data(), &d)
+		if !c.command(e, &d) {
+			return
+		}
 		if !strings.HasPrefix(d.Text, c.origin+"/") || len(d.Text) > 1024 || m.qr == nil {
 			c.fail(e, "invalid", "a QR code of a link of this app's own")
 			return
@@ -515,21 +347,29 @@ func (c *client) handle(e event.Event) {
 			c.fail(e, "limit", "member state too large")
 			return
 		}
-		c.me.state = state
 		out := newEvent(c.roomSource(), TypeState, nil)
 		if state != nil {
 			_ = out.SetData(event.ApplicationJSON, state)
 		}
 		out.SetExtension(extFrom, c.me.n)
-		m.broadcastLocked(c.room, out)
+		if !m.fanout(c.room.connectedExcept(0), eventFrame(out), false) {
+			c.fail(e, "limit", "room traffic limit")
+			return
+		}
+		c.me.state = state
 	case TypeLink:
 		c.linkLocked(e)
 	case TypeMeta:
 		c.metaLocked(e)
 	case TypeClose:
-		var d struct{ Room, Owner string }
-		_ = json.Unmarshal(e.Data(), &d)
-		r := m.app(c.app).rooms[d.Room]
+		var d struct {
+			Room  roomID
+			Owner string
+		}
+		if !c.command(e, &d) {
+			return
+		}
+		r := c.group.rooms[string(d.Room)]
 		if r == nil || !same(d.Owner, r.owner) {
 			c.fail(e, "forbidden", "only its opener ends a room")
 			return
@@ -554,18 +394,14 @@ func (c *client) roomSource() string { return c.source + "/" + c.room.id }
 
 func (c *client) openLocked(e event.Event) {
 	var d openData
-	if len(e.Data()) > 0 {
-		if err := json.Unmarshal(e.Data(), &d); err != nil {
-			c.fail(e, "invalid", err.Error())
-			return
-		}
+	if !c.command(e, &d) {
+		return
 	}
-	a := c.m.app(c.app)
+	a := c.group
 	if len(d.Meta) > maxMeta || len(a.rooms) >= appRoomLimit || c.m.rooms >= totalRoomLimit {
 		c.fail(e, "limit", "room or metadata limit reached")
 		return
 	}
-	c.m.rooms++
 	r := &room{id: newID(6), app: c.app, owner: newID(24), invite: newID(24), participants: 8, observers: 4,
 		listed: d.Listed, open: d.Open, meta: d.Meta, grace: defaultGrace, members: map[int]*member{},
 		tickets: map[string]ticket{}, created: time.Now(), empty: time.Now()}
@@ -585,10 +421,14 @@ func (c *client) openLocked(e event.Event) {
 				break
 			}
 		}
-		a.codes[r.code] = r
 	}
-	a.rooms[r.id] = r
-	c.sendEvent(c.answer(e, TypeOpened, map[string]string{"room": r.id, "owner": r.owner, "invite": r.invite, "code": r.code}))
+	if c.sendEvent(c.answer(e, TypeOpened, map[string]string{"room": r.id, "owner": r.owner, "invite": r.invite, "code": r.code})) {
+		c.m.rooms++
+		a.rooms[r.id] = r
+		if r.code != "" {
+			a.codes[r.code] = r
+		}
+	}
 }
 
 // newCode is a short code a person can type: 32 letters and digits, none
@@ -634,15 +474,14 @@ func role(s string) (string, bool) {
 
 func (c *client) joinLocked(e event.Event) {
 	var d joinData
-	if err := json.Unmarshal(e.Data(), &d); err != nil {
-		c.fail(e, "invalid", err.Error())
+	if !c.command(e, &d) {
 		return
 	}
 	if c.me != nil {
 		c.fail(e, "joined", "a socket is in one room; open another for another")
 		return
 	}
-	a := c.m.app(c.app)
+	a := c.group
 	var r *room
 	if d.Code != "" {
 		r = a.codes[readCode(d.Code)]
@@ -650,8 +489,12 @@ func (c *client) joinLocked(e event.Event) {
 			c.wrongLocked(e, a)
 			return
 		}
+		if d.Room != "" && string(d.Room) != r.id {
+			c.fail(e, "invalid", "room and code do not match")
+			return
+		}
 	} else {
-		r = a.rooms[d.Room]
+		r = a.rooms[string(d.Room)]
 	}
 	if r == nil || r.closed {
 		c.fail(e, "gone", "no such room")
@@ -661,21 +504,7 @@ func (c *client) joinLocked(e event.Event) {
 	if d.Resume != "" {
 		for _, me := range r.members {
 			if same(d.Resume, me.resume) {
-				if me.c != nil {
-					old := me.c
-					old.room, old.me = nil, nil
-					old.closeAfter(CloseReplaced, "connected again")
-				}
-				me.c, me.away = c, time.Time{}
-				c.room, c.me = r, me
-				r.empty = time.Time{}
-				if r.leader == me.n {
-					r.leaderAway = time.Time{}
-				} else if r.leader == 0 && !me.observer {
-					r.leader = me.n
-				}
-				c.welcomeLocked(e)
-				c.m.membersLocked(r)
+				c.welcomeLocked(e, r, me)
 				return
 			}
 		}
@@ -726,20 +555,15 @@ func (c *client) joinLocked(e event.Event) {
 		c.fail(e, "full", "the room is full")
 		return
 	}
-	if d.Ticket != "" {
-		delete(r.tickets, d.Ticket)
-	}
-	me := &member{n: n, name: name, role: rl, observer: observer, resume: newID(24), c: c}
+	me := &member{n: n, name: name, role: rl, observer: observer, resume: newID(24)}
 	r.members[n] = me
+	if !c.welcomeLocked(e, r, me) {
+		delete(r.members, n)
+		return
+	}
+	delete(r.tickets, d.Ticket)
 	a.members++
 	c.m.members++
-	r.empty = time.Time{}
-	c.room, c.me = r, me
-	if r.leader == 0 && !observer {
-		r.leader = n
-	}
-	c.welcomeLocked(e)
-	c.m.membersLocked(r)
 }
 
 func (c *client) wrongLocked(e event.Event, a *appRooms) {
@@ -791,57 +615,87 @@ func (r *room) view() []memberView {
 	for _, me := range r.members {
 		out = append(out, memberView{N: me.n, Name: me.name, Role: me.role, Observer: me.observer, Connected: me.c != nil, State: me.state})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].N < out[j].N })
+	slices.SortFunc(out, func(a, b memberView) int { return a.N - b.N })
 	return out
 }
 
-func (c *client) welcomeLocked(e event.Event) {
-	r, me := c.room, c.me
-	c.sendEvent(c.answer(e, TypeWelcome, map[string]any{
+// Commit a join or resume only once its welcome fits. On a full queue,
+// leave the ticket or previous connection available for another attempt.
+func (c *client) welcomeLocked(e event.Event, r *room, me *member) bool {
+	old, leader := me.c, r.leader
+	me.c = c
+	if r.leader == 0 && !me.observer {
+		r.leader = me.n
+	}
+	if !c.sendEvent(c.answer(e, TypeWelcome, map[string]any{
 		"room": r.id, "code": r.code, "meta": r.meta, "leader": r.leader, "resume": me.resume,
-		"you":     memberView{N: me.n, Name: me.name, Role: me.role, Observer: me.observer, Connected: true},
+		"you":     memberView{N: me.n, Name: me.name, Role: me.role, Observer: me.observer, Connected: true, State: me.state},
 		"members": r.view(),
-	}))
+	})) {
+		me.c, r.leader = old, leader
+		return false
+	}
+	if old != nil {
+		old.room, old.me = nil, nil
+		old.closeAfter(CloseReplaced, "connected again")
+	}
+	c.room, c.me = r, me
+	r.empty, me.away = time.Time{}, time.Time{}
+	if r.leader == me.n {
+		r.leaderAway = time.Time{}
+	}
+	c.m.membersLocked(r)
+	return true
 }
 
 // membersLocked tells everyone connected who is in the room now.
 func (m *Manager) membersLocked(r *room) {
-	m.broadcastLocked(r, newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeMembers, map[string]any{"members": r.view(), "leader": r.leader}))
+	m.notifyLocked(r.connectedExcept(0), r.snapshot())
 }
 
-// broadcastLocked sends e to every connected member.
-func (m *Manager) broadcastLocked(r *room, e event.Event) {
-	b, _ := json.Marshal(e)
-	for _, me := range r.members {
-		if me.c != nil {
-			me.c.send(frame{typ: websocket.MessageText, b: b})
+func (r *room) snapshot() event.Event {
+	return newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeMembers, map[string]any{"members": r.view(), "leader": r.leader})
+}
+
+// Membership snapshots can be large. Retry only the clients whose copies
+// did not fit the shared budget, coalescing changes into the next snapshot.
+func (m *Manager) notifyLocked(targets []*client, e event.Event) {
+	f := eventFrame(e)
+	for _, c := range targets {
+		if !m.fanout([]*client{c}, f, false) {
+			c.refresh = true
+		} else if e.Type() == TypeMembers {
+			c.refresh = false
 		}
 	}
 }
 
-// targets are the members a message to `to` reaches, the sender left out.
-func (r *room) targets(to string, from int) ([]*member, error) {
+func (r *room) connectedExcept(from int) []*client {
+	out := make([]*client, 0, len(r.members))
+	for _, me := range r.members {
+		if me.n != from && me.c != nil {
+			out = append(out, me.c)
+		}
+	}
+	return out
+}
+
+// targets leaves the sender out of broadcasts.
+func (r *room) targets(to string, from int) ([]*client, error) {
+	n := r.leader
 	switch to {
 	case "", "all":
-		out := []*member{}
-		for _, me := range r.members {
-			if me.n != from && me.c != nil {
-				out = append(out, me)
-			}
-		}
-		return out, nil
+		return r.connectedExcept(from), nil
 	case "leader":
-		if me := r.members[r.leader]; me != nil && me.c != nil {
-			return []*member{me}, nil
+	default:
+		var err error
+		n, err = strconv.Atoi(to)
+		if err != nil || n < 1 || n > 253 {
+			return nil, errors.New("to is all, leader or a member's number")
 		}
-		return nil, nil
-	}
-	n, err := strconv.Atoi(to)
-	if err != nil {
-		return nil, errors.New("to is all, leader or a member's number")
 	}
 	if me := r.members[n]; me != nil && me.c != nil {
-		return []*member{me}, nil
+		return []*client{me.c}, nil
 	}
 	return nil, nil
 }
@@ -862,9 +716,8 @@ func (c *client) sendLocked(e event.Event) {
 	out.SetType(TypeMessage)
 	out.SetSource(c.roomSource() + "/members/" + strconv.Itoa(c.me.n))
 	out.SetExtension(extFrom, c.me.n)
-	b, _ := json.Marshal(out)
-	for _, me := range to {
-		me.c.send(frame{typ: websocket.MessageText, b: b})
+	if !c.m.fanout(to, eventFrame(out), false) {
+		c.fail(e, "limit", "room traffic limit")
 	}
 }
 
@@ -896,17 +749,14 @@ func (c *client) binary(msg []byte) error {
 	out := msg            // Read gives this frame its own storage
 	out[1] = byte(c.me.n) //nolint:gosec // G115: a member's number is 1 to 253
 	droppable := msg[2]&1 != 0
-	for _, me := range targets {
-		if droppable && len(me.c.out) > behind {
-			continue
-		}
-		me.c.send(frame{typ: websocket.MessageBinary, b: out})
+	if !c.m.fanout(targets, frame{typ: websocket.MessageBinary, b: out}, droppable) && !droppable {
+		return errors.New("room traffic limit")
 	}
 	return nil
 }
 
 type linkData struct {
-	Room     string `json:"room"`
+	Room     roomID `json:"room"`
 	Owner    string `json:"owner"`
 	Role     string `json:"role"`
 	Name     string `json:"name"`
@@ -914,18 +764,25 @@ type linkData struct {
 	TTL      int    `json:"ttl"` // seconds
 }
 
-// linkLocked makes a ticket: the room's opener, or its leader, may.
+// managedRoom returns a room the caller owns or currently leads.
+func (c *client) managedRoom(id, owner string) *room {
+	if owner != "" {
+		if r := c.group.rooms[id]; r != nil && same(owner, r.owner) {
+			return r
+		}
+	} else if c.me != nil && c.room.leader == c.me.n && (id == "" || id == c.room.id) {
+		return c.room
+	}
+	return nil
+}
+
 func (c *client) linkLocked(e event.Event) {
 	var d linkData
-	_ = json.Unmarshal(e.Data(), &d)
-	r := c.room
-	if d.Owner != "" || r == nil {
-		r = c.m.app(c.app).rooms[d.Room]
-		if r == nil || !same(d.Owner, r.owner) {
-			c.fail(e, "forbidden", "the room's opener or leader makes its links")
-			return
-		}
-	} else if c.me == nil || r.leader != c.me.n {
+	if !c.command(e, &d) {
+		return
+	}
+	r := c.managedRoom(string(d.Room), d.Owner)
+	if r == nil {
 		c.fail(e, "forbidden", "the room's opener or leader makes its links")
 		return
 	}
@@ -944,25 +801,26 @@ func (c *client) linkLocked(e event.Event) {
 	}
 	t := newID(18)
 	until := time.Now().Add(life)
-	r.tickets[t] = ticket{role: rl, name: clean(d.Name, 24), observer: d.Observer, until: until}
-	c.sendEvent(c.answer(e, TypeLinked, map[string]any{"room": r.id, "ticket": t, "until": until.UTC().Format(time.RFC3339)}))
+	if c.sendEvent(c.answer(e, TypeLinked, map[string]any{"room": r.id, "ticket": t, "until": until.UTC().Format(time.RFC3339)})) {
+		r.tickets[t] = ticket{role: rl, name: clean(d.Name, 24), observer: d.Observer, until: until}
+	}
 }
 
 func (c *client) metaLocked(e event.Event) {
 	var d struct {
-		Room  string          `json:"room"`
+		Room  roomID          `json:"room"`
 		Owner string          `json:"owner"`
 		Meta  json.RawMessage `json:"meta"`
 	}
-	_ = json.Unmarshal(e.Data(), &d)
-	r := c.room
-	if d.Owner != "" || r == nil {
-		r = c.m.app(c.app).rooms[d.Room]
-		if r == nil || !same(d.Owner, r.owner) {
-			c.fail(e, "forbidden", "the room's opener or leader sets its meta")
-			return
-		}
-	} else if c.me == nil || r.leader != c.me.n {
+	if !c.command(e, &d) {
+		return
+	}
+	if d.Meta == nil {
+		c.fail(e, "invalid", "meta is required")
+		return
+	}
+	r := c.managedRoom(string(d.Room), d.Owner)
+	if r == nil {
 		c.fail(e, "forbidden", "the room's opener or leader sets its meta")
 		return
 	}
@@ -982,7 +840,7 @@ type listed struct {
 	Participants int             `json:"participants"`
 	Observers    int             `json:"observers"`
 	Open         bool            `json:"open,omitempty"`
-	Created      string          `json:"created"`
+	Created      time.Time       `json:"created"`
 }
 
 func (m *Manager) listLocked(app string) []listed {
@@ -993,9 +851,14 @@ func (m *Manager) listLocked(app string) []listed {
 		}
 		p, w := r.counts()
 		out = append(out, listed{Room: r.id, Meta: r.meta, Players: p, Watchers: w, Participants: r.participants,
-			Observers: r.observers, Open: r.open, Created: r.created.UTC().Format(time.RFC3339)})
+			Observers: r.observers, Open: r.open, Created: r.created.UTC()})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Created > out[j].Created })
+	slices.SortFunc(out, func(a, b listed) int {
+		if order := b.Created.Compare(a.Created); order != 0 {
+			return order
+		}
+		return strings.Compare(a.Room, b.Room)
+	})
 	return out
 }
 
@@ -1028,7 +891,7 @@ func (m *Manager) electLocked(r *room) {
 	}
 	if best != r.leader {
 		r.leader, r.leaderAway = best, time.Time{}
-		m.broadcastLocked(r, newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeLeader, map[string]int{"leader": best}))
+		m.notifyLocked(r.connectedExcept(0), newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeLeader, map[string]int{"leader": best}))
 	}
 }
 
@@ -1038,7 +901,7 @@ func (m *Manager) endLocked(r *room, reason string) {
 		return
 	}
 	r.closed = true
-	m.broadcastLocked(r, newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeClosed, map[string]string{"reason": reason}))
+	m.notifyLocked(r.connectedExcept(0), newEvent("/apps/"+r.app+"/rooms/"+r.id, TypeClosed, map[string]string{"reason": reason}))
 	for _, me := range r.members {
 		if c := me.c; c != nil {
 			c.room, c.me = nil, nil
@@ -1075,7 +938,11 @@ func (m *Manager) sweep() {
 			}
 			for _, r := range a.rooms {
 				changed := false
+				var pending []*client
 				for _, me := range r.members {
+					if me.c != nil && me.c.refresh {
+						pending = append(pending, me.c)
+					}
 					if me.c == nil && now.Sub(me.away) > r.grace {
 						delete(r.members, me.n)
 						m.members--
@@ -1093,6 +960,8 @@ func (m *Manager) sweep() {
 				}
 				if changed {
 					m.membersLocked(r)
+				} else if len(pending) != 0 {
+					m.notifyLocked(pending, r.snapshot())
 				}
 				switch {
 				case len(r.members) == 0 && now.Sub(r.empty) > unjoined, !r.empty.IsZero() && now.Sub(r.empty) > idleRoom:

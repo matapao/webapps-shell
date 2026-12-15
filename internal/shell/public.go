@@ -26,8 +26,8 @@ type publicApp struct {
 
 // publicApps are the public apps installed, by name.
 func (rm *remote) publicApps() []publicApp {
-	revMu.Lock()
-	defer revMu.Unlock()
+	revMu.RLock()
+	defer revMu.RUnlock()
 	out := []publicApp{}
 	conf, _ := rm.confNow()
 	for name, id := range conf.Public {
@@ -46,10 +46,27 @@ func (rm *remote) publicApps() []publicApp {
 	return out
 }
 
-// homeFiles are the home page's own files: the page and what it loads.
+// homeFile admits only the home page, its modules and its installable assets.
 func homeFile(p string) bool {
-	return p == "/" || p == "/shell/shell.css" || p == "/shell/icon.svg" ||
-		(strings.HasPrefix(p, "/shell/js/") && strings.HasSuffix(p, ".js"))
+	switch p {
+	case "/", "/shell/shell.css", "/shell/icon.svg", "/shell/manifest.json", "/shell/apple-touch-icon.png",
+		"/shell/icon-192.png", "/shell/icon-512.png", "/shell/icon-maskable-512.png":
+		return true
+	}
+	return strings.HasPrefix(p, "/shell/js/") && strings.HasSuffix(p, ".js")
+}
+
+// Forward the same path that was checked, preserving directory links.
+func pagePath(r *http.Request) string {
+	p := path.Clean("/" + r.URL.Path)
+	if strings.HasSuffix(r.URL.Path, "/") && p != "/" {
+		p += "/"
+	}
+	return p
+}
+
+func appPageFile(app, p string) bool {
+	return p == "/apps/"+app || strings.HasPrefix(p, "/apps/"+app+"/") || p == roomsModule
 }
 
 // public serves a public name: the home (home), or app's files and its
@@ -63,10 +80,7 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		http.Error(w, "only files here", http.StatusMethodNotAllowed)
 		return
 	}
-	p := path.Clean("/" + r.URL.Path)
-	if strings.HasSuffix(r.URL.Path, "/") && p != "/" {
-		p += "/"
-	}
+	p := pagePath(r)
 	local, page := "", ""
 	if !home {
 		// publicFor may have matched a previous installation. Capture the
@@ -117,7 +131,7 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 	case !home && p == "/":
 		http.Redirect(w, r, "/apps/"+app+"/", http.StatusFound)
 		return
-	case !home && (p == "/apps/"+app || strings.HasPrefix(p, "/apps/"+app+"/") || p == roomsModule):
+	case !home && appPageFile(app, p):
 		// Opened from the home, in its frame, or on its own.
 		fa := "'self'"
 		if conf, _ := rm.confNow(); conf.Home != "" {

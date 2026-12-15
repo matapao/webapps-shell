@@ -2,11 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <meta name="referrer" content="no-referrer" />
     <title>WebApps</title>
     <link rel="icon" id="favicon" href="/shell/icon.svg" type="image/svg+xml" />
+    <!-- Added to a phone's home screen or installed, the page opens as an app of its own. -->
+    <link rel="manifest" href="/shell/manifest.json" />
+    <link rel="apple-touch-icon" href="/shell/apple-touch-icon.png" />
+    <meta name="theme-color" content="#f3f2f7" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b0c10" media="(prefers-color-scheme: dark)" />
     <link rel="stylesheet" href="/shell/shell.css" />
     <script type="module" src="/shell/js/shell.js"></script>
   </head>
@@ -37,12 +42,12 @@
             <h2 id="welcome-title">Welcome</h2>
             <label for="welcome-name" id="welcome-text"></label>
             <span class="name-field">
-              <input type="text" id="welcome-name" maxlength="60" autocomplete="off" required />
+              <input type="text" id="welcome-name" autocomplete="off" required />
               <button type="submit" class="button primary" id="welcome-save">Save</button>
               <button type="button" class="button" id="welcome-keep"></button>
             </span>
-            <p class="error-line" id="welcome-error" role="alert" hidden></p>
           </form>
+          <p class="error-line" id="welcome-error" role="alert" hidden></p>
           <!-- The apps' sheet reaches the foot of the page, however few apps there are. Its heading, as the page's, is
                for screen readers: the page shows the name in its tab, and the computer on its icon. -->
           <section class="home-apps" aria-labelledby="apps-title">
@@ -55,10 +60,13 @@
             <p class="error-line" id="apps-error" role="alert" hidden></p>
           </section>
         </main>
+        <!-- A public home's dock: WebApps for this computer, or, on a phone, how to add this page as an app (shell.ts). -->
+        <nav class="dock" id="dock" hidden></nav>
+        <dialog class="add-sheet" id="add-sheet" aria-labelledby="add-title"></dialog>
         <!-- The assistant: over the icons, from the right, and never over an app. -->
         <div class="chat-scrim" id="chat-scrim" hidden></div>
-        <aside class="chat-drawer" id="chat-drawer" aria-label="Assistant" hidden>
-          <section class="pane" id="pane-chat" aria-label="Assistant">
+        <aside class="chat-drawer" id="chat-drawer" aria-labelledby="chat-title" hidden>
+          <section class="pane" id="pane-chat" aria-labelledby="chat-title">
             <header class="pane-head">
               <h2 id="chat-title">Assistant</h2>
               <div class="segmented" id="runtime-picker" role="radiogroup" aria-label="Agent"></div>
@@ -95,7 +103,7 @@
         <form id="make-form">
           <h2 id="make-title">Make an app</h2>
           <label for="make-name" id="make-name-label">What will you call it?</label>
-          <input type="text" id="make-name" maxlength="60" autocomplete="off" required />
+          <input type="text" id="make-name" autocomplete="off" required />
           <p class="error-line" id="make-error" role="alert" hidden></p>
           <div class="dialog-actions">
             <button type="button" class="button" id="make-cancel">Cancel</button>
@@ -109,7 +117,7 @@
           <h2 id="view-title">Save these apps together</h2>
           <p class="muted small" id="view-help"></p>
           <label for="view-name" id="view-name-label">Name</label>
-          <input type="text" id="view-name" maxlength="60" autocomplete="off" required />
+          <input type="text" id="view-name" autocomplete="off" required />
           <p class="error-line" id="view-error" role="alert" hidden></p>
           <div class="dialog-actions">
             <button type="button" class="button" id="view-cancel">Cancel</button>
@@ -137,7 +145,7 @@
                 <span class="muted" id="name-help">Its icon in your apps, the Start menu or your applications menu takes this name, and so does this tab.</span>
               </span>
               <span class="name-field">
-                <input type="text" id="name-input" maxlength="60" autocomplete="off" required />
+                <input type="text" id="name-input" autocomplete="off" required />
                 <button type="submit" class="button primary" id="name-save">Save</button>
               </span>
               <span class="muted small" id="name-saved" role="status"></span>
@@ -200,9 +208,9 @@
 
       <section class="no-token" id="no-token" hidden>
         <div class="no-token-card">
-          <h1>Open the shell from your computer</h1>
-          <p>This page needs the key that <code>webapps-shell</code> gives the browser it opens.</p>
-          <p>Run <code>webapps-shell open</code>, or click the app's icon, and the shell opens here with it.</p>
+          <h1 id="no-token-title"></h1>
+          <p id="no-token-why"></p>
+          <p id="no-token-how"></p>
         </div>
       </section>
     </div>

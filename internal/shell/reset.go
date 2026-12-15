@@ -57,6 +57,7 @@ func (s *shell) retire(id string, nodes map[string]bool) error {
 // The caller holds the turn and document locks.
 func (s *shell) clearInstallation(id string, st *appState) {
 	st.retired = true
+	s.resources.Retire(id, nil)
 	s.smu.Lock()
 	delete(s.states, id)
 	s.smu.Unlock()
@@ -110,7 +111,7 @@ func (r *registry) ForgetApp(app string) error {
 			changed = true
 			continue
 		}
-		if !slices.Contains(c.Apps, app) {
+		if c.Grants[app] == "" {
 			next[key] = c
 			continue
 		}
@@ -118,6 +119,7 @@ func (r *registry) ForgetApp(app string) error {
 		changed = true
 		copy.Apps = slices.DeleteFunc(slices.Clone(c.Apps), func(a string) bool { return a == app })
 		copy.Revision++
+		copy.setGrants(c.Grants)
 		next[key] = &copy
 	}
 	if !changed && !r.retrying {
@@ -137,8 +139,8 @@ func (r *registry) ForgetApp(app string) error {
 			if err := r.g.Replace(key, nil, nil); err != nil {
 				return err
 			}
-		} else if c.sharing != nil {
-			c.sharing.Store(int64(c.Revision))
+		} else {
+			r.publish(c, old)
 		}
 	}
 	return nil

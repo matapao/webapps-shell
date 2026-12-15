@@ -34,6 +34,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/textutil"
 	"github.com/matapao/webapps-shell/internal/tunnel"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -152,9 +153,7 @@ func (rm *remote) assistantsMCP() http.Handler {
 // sawAssistant keeps when a chat last asked, and what it says it is: on
 // disk the first time, when that changes, and hourly.
 func (rm *remote) sawAssistant(id, agent string) {
-	if len(agent) > 160 {
-		agent = agent[:160]
-	}
+	agent = textutil.Clip(agent, 160)
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	a := rm.assistants[id]
@@ -224,11 +223,10 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 		var body struct {
 			Label string `json:"label"`
 		}
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&body)
-		label := strings.Join(strings.Fields(body.Label), " ")
-		if r := []rune(label); len(r) > 40 {
-			label = string(r[:40])
+		if !readObject(w, r, 1<<10, &body) {
+			return
 		}
+		label := oneLine(body.Label, 40)
 		if label == "" {
 			label = "AI chat"
 		}
@@ -251,16 +249,37 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 		}
 		writeJSON(w, 200, map[string]any{"id": id, "label": label, "url": "https://" + conn + assistantPath + id + "." + secret})
 	}))
-	// Approved with the code the chat shows: the person has it in front of them.
-	mux.HandleFunc("POST /shell/remote/assistants/{a}/approve", joined(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /shell/remote/assistants/{a}/approve", joined(s.assistantAccess(true)))
+	mux.HandleFunc("POST /shell/remote/assistants/{a}/apps", joined(s.assistantAccess(false)))
+	mux.HandleFunc("DELETE /shell/remote/assistants/{a}", joined(func(w http.ResponseWriter, r *http.Request) {
+		rm, id := s.remote, r.PathValue("a")
+		lockedReply(w, &rm.mu, func() (int, any) {
+			if rm.assistants[id] == nil {
+				return 404, errors.New("no such AI chat")
+			}
+			delete(rm.assistants, id)
+			delete(rm.aiServers, id)
+			delete(rm.aiMCP, id)
+			if err := rm.saveLocked(); err != nil {
+				rm.revokedLocked()
+				return 500, err
+			}
+			return 204, nil
+		})
+	}))
+}
+
+// The first grant requires the code shown in the chat. Later changes require
+// approval and the current version so an old page cannot undo a revocation.
+func (s *shell) assistantAccess(approve bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Code    string   `json:"code"`
 			Manage  []string `json:"manage"`
 			Create  bool     `json:"create"`
 			Version uint64   `json:"version"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		if !readObject(w, r, 1<<16, &body) {
 			return
 		}
 		managed, err := s.selectedApps(body.Manage)
@@ -270,109 +289,57 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 		}
 		rm, id := s.remote, r.PathValue("a")
 		digits := strings.Join(strings.Fields(body.Code), "")
-		rm.mu.Lock()
-		defer rm.mu.Unlock()
-		a := rm.assistants[id]
-		switch {
-		case a == nil:
-			writeJSON(w, 404, map[string]any{"error": "no such AI chat"})
-		case a.Approved:
-			writeJSON(w, 409, map[string]any{"error": "already approved"})
-		case subtle.ConstantTimeCompare([]byte(digits), []byte(strings.ReplaceAll(rm.assistantCode(id), " ", ""))) != 1:
-			writeJSON(w, 403, map[string]any{"error": "that isn't the code the chat shows"})
-		case body.Version != a.Version:
-			writeJSON(w, 409, map[string]any{"error": "the chat's permissions have changed"})
-		default:
-			a.Approved, a.Manage, a.Create = true, managed, body.Create
-			if err := rm.saveLocked(); err != nil {
-				a.Approved, a.Manage, a.Create = false, nil, false
-				writeJSON(w, 500, map[string]any{"error": err.Error()})
-				return
+		lockedReply(w, &rm.mu, func() (int, any) {
+			a := rm.assistants[id]
+			switch {
+			case a == nil:
+				return 404, errors.New("no such AI chat")
+			case approve && a.Approved:
+				return 409, errors.New("already approved")
+			case !approve && !a.Approved:
+				return 403, errors.New("approve this AI chat first")
+			case approve && subtle.ConstantTimeCompare([]byte(digits), []byte(strings.ReplaceAll(rm.assistantCode(id), " ", ""))) != 1:
+				return 403, errors.New("that isn't the code the chat shows")
+			case body.Version != a.Version:
+				return 409, errors.New("the chat's permissions have changed")
 			}
-			w.WriteHeader(204)
-		}
-	}))
-	mux.HandleFunc("DELETE /shell/remote/assistants/{a}", joined(func(w http.ResponseWriter, r *http.Request) {
-		rm, id := s.remote, r.PathValue("a")
-		rm.mu.Lock()
-		defer rm.mu.Unlock()
-		if rm.assistants[id] == nil {
-			writeJSON(w, 404, map[string]any{"error": "no such AI chat"})
-			return
-		}
-		delete(rm.assistants, id)
-		delete(rm.aiServers, id)
-		delete(rm.aiMCP, id)
-		if err := rm.saveLocked(); err != nil {
-			rm.revokedLocked()
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		w.WriteHeader(204)
-	}))
-	// What an approved chat may do: the apps it may change, and whether it
-	// may make new ones. Version: the permissions the page saw, so an
-	// older page changes nothing.
-	mux.HandleFunc("POST /shell/remote/assistants/{a}/apps", joined(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Manage  []string `json:"manage"`
-			Create  bool     `json:"create"`
-			Version uint64   `json:"version"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
-			return
-		}
-		managed, err := s.selectedApps(body.Manage)
-		if err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
-			return
-		}
-		rm, id := s.remote, r.PathValue("a")
-		rm.mu.Lock()
-		defer rm.mu.Unlock()
-		a := rm.assistants[id]
-		switch {
-		case a == nil:
-			writeJSON(w, 404, map[string]any{"error": "no such AI chat"})
-			return
-		case !a.Approved:
-			writeJSON(w, 403, map[string]any{"error": "approve this AI chat first"})
-			return
-		case body.Version != a.Version:
-			writeJSON(w, 409, map[string]any{"error": "the chat's permissions have changed"})
-			return
-		}
-		before := *a
-		a.Manage, a.Create = managed, body.Create
-		a.Version++
-		if err := rm.saveLocked(); err != nil {
-			a.Manage = retainedApps(a.Manage, before.Manage)
-			a.Create = a.Create && before.Create
-			rm.revokedLocked()
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"manage": managed, "create": body.Create, "version": a.Version})
-	}))
+			before := *a
+			a.Approved, a.Manage, a.Create = true, managed, body.Create
+			if !approve {
+				a.Version++
+			}
+			if err := rm.saveLocked(); err != nil {
+				if approve {
+					*a = before
+				} else {
+					a.Manage = retainedApps(a.Manage, before.Manage)
+					a.Create = a.Create && before.Create
+					rm.revokedLocked()
+				}
+				return 500, err
+			}
+			if approve {
+				return 204, nil
+			}
+			return 200, map[string]any{"manage": slices.Clone(managed), "create": body.Create, "version": a.Version}
+		})
+	}
 }
 
 // selectedApps is the installed apps of ids, each once, sorted; an id no
 // longer installed is left out, so it never keeps a change from being made.
 func (s *shell) selectedApps(ids []string) ([]string, error) {
 	out := make([]string, 0, len(ids))
-	for _, id := range ids {
+	slices.Sort(ids)
+	for _, id := range slices.Compact(ids) {
 		if !appID.MatchString(id) {
 			return nil, errors.New("invalid app id")
 		}
 		if _, ok := s.verifiedApp(id); !ok {
 			continue
 		}
-		if !slices.Contains(out, id) {
-			out = append(out, id)
-		}
+		out = append(out, id)
 	}
-	slices.Sort(out)
 	return out, nil
 }
 
@@ -396,30 +363,29 @@ func (rm *remote) assistantServer(id string) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version},
 		&mcp.ServerOptions{Instructions: assistantInstructions})
 	for _, t := range rm.s.assistantTools(id) {
-		srv.AddTool(t.tool, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		srv.AddTool(t.tool, toolHandler(func(_ context.Context, args map[string]any) *mcp.CallToolResult {
 			if t.tool.Name != "app_api" && !rm.approved(id) {
 				return errorResult("WebApps on %q hasn't approved this chat yet. Ask the person to enter the code %s in WebApps "+
-					"(Settings, AI chats) to approve it, then try again.", rm.s.namer.Name(), rm.assistantCode(id)), nil
+					"(Settings, AI chats) to approve it, then try again.", rm.s.namer.Name(), rm.assistantCode(id))
 			}
-			args := argsOf(req.Params.Arguments)
 			switch t.tool.Name {
 			case "app_api", "list_apps":
 			default:
 				app := str(args, "app")
 				if app != "" {
 					if _, ok := rm.s.installed(app); !ok {
-						return errorResult("No such app."), nil
+						return errorResult("No such app.")
 					}
 					access := rm.s.appAccess(app)
 					access.RLock()
 					defer access.RUnlock()
 				}
 				if !rm.canManage(id, app, t.tool.Name == "deploy_app") {
-					return errorResult("The person hasn't allowed this chat to manage that app."), nil
+					return errorResult("The person hasn't allowed this chat to manage that app.")
 				}
 			}
-			return t.run(args), nil
-		})
+			return t.run(args)
+		}))
 	}
 	rm.aiServers[id] = srv
 	rm.mu.Unlock()
@@ -436,7 +402,11 @@ func (rm *remote) canManage(id, app string, deploy bool) bool {
 func appProp() map[string]any { return strProp("The app's id, as list_apps says it") }
 
 func objectSchema(props map[string]any, required ...string) map[string]any {
-	return map[string]any{"type": "object", "properties": props, "required": required}
+	schema := map[string]any{"type": "object", "properties": props}
+	if len(required) > 0 {
+		schema["required"] = required
+	}
+	return schema
 }
 
 // assistantTools are what an approved chat may do: the apps, never what is
@@ -454,9 +424,18 @@ func (s *shell) assistantTools(id string) []appTool {
 			Description: "The web apps installed in WebApps: each one's id, name, version and description, and whether it is locked.",
 			InputSchema: objectSchema(map[string]any{})},
 			run: func(map[string]any) *mcp.CallToolResult {
+				revMu.RLock()
+				defer revMu.RUnlock()
+				rm := s.remote
+				rm.mu.Lock()
+				var managed []string
+				if a := rm.assistants[id]; a != nil && a.Approved {
+					managed = slices.Clone(a.Manage)
+				}
+				rm.mu.Unlock()
 				var b strings.Builder
 				for _, app := range s.Apps() {
-					if !s.remote.canManage(id, app.ID, false) || !s.activeApp(app.ID) {
+					if !slices.Contains(managed, app.ID) || !s.activeApp(app.ID) {
 						continue
 					}
 					fmt.Fprintf(&b, "%s: %s %s. %s", app.ID, app.Name, app.Version, app.Description)
@@ -706,8 +685,8 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 	if err := s.validateAppGraph(after); err != nil {
 		return fail(err)
 	}
-	if !fileExists(filepath.Join(tmp, "index.html")) {
-		return fail(errors.New("the app needs an index.html"))
+	if err := entryPage(tmp); err != nil {
+		return fail(err)
 	}
 	incoming := []string{tmp}
 	if made {
@@ -722,6 +701,11 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 	a := rm.assistants[chatID]
 	if a == nil || !a.Approved || (made && !a.Create) || (!made && !slices.Contains(a.Manage, id)) {
 		return fail(errors.New("approval was revoked"))
+	}
+	if !made {
+		if _, err := commitLocked(s.data, id, "Before deployment"); err != nil {
+			return fail(err)
+		}
 	}
 	previous := *a
 	var rev string
@@ -785,7 +769,7 @@ func (s *shell) historyTool(args map[string]any) *mcp.CallToolResult {
 	}
 	var out strings.Builder
 	for _, r := range list {
-		fmt.Fprintf(&out, "%s  %s  %s (%d files, +%d -%d)\n", r.Hash, r.At.Format(time.RFC3339), firstLine(r.Message), r.Files, r.Added, r.Removed)
+		fmt.Fprintf(&out, "%s  %s  %s (%d files, +%d -%d)\n", r.Hash, r.At.Format(time.RFC3339), textutil.FirstLine(r.Message), r.Files, r.Added, r.Removed)
 	}
 	return textResult(out.String())
 }

@@ -8,8 +8,11 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 // ValidateTool checks the SDK's complete schema contract before publishing an
@@ -128,21 +131,18 @@ func (g *Graph) ValidateReplacement(group string, clients map[string]*Client, no
 func (g *Graph) Replace(group string, clients map[string]*Client, nodes map[string]*Node) error {
 	g.mu.Lock()
 	next, err := g.replacement(group, clients, nodes)
-	var retired []*Client
+	var retired sync.WaitGroup
 	if err == nil {
 		for name, old := range g.clients {
 			if old != next.clients[name] {
-				old.retire()
-				retired = append(retired, old)
+				g.retire(old, &retired)
 			}
 		}
 		g.publish(next)
 	}
 	changed := g.changed
 	g.mu.Unlock()
-	for _, c := range retired {
-		c.close()
-	}
+	retired.Wait()
 	if err == nil && changed != nil {
 		changed("tools")
 	}
@@ -162,7 +162,7 @@ func (g *Graph) copyIndexes() *Graph {
 func (g *Graph) publish(next *Graph) {
 	g.clients, g.nodes, g.keys, g.edges, g.revealed = next.clients, next.nodes, next.keys, next.edges, next.revealed
 	g.exports = next.exports
-	g.stale.Store(true)
+	g.idx = nil
 }
 
 func (g *Graph) dropNode(name string) {
@@ -177,6 +177,19 @@ func (g *Graph) dropNode(name string) {
 	for _, tos := range g.edges {
 		delete(tos, name)
 	}
+}
+
+// Copy only the public definition. A registration assigns its own identity.
+func cloneNode(n *Node) (*Node, error) {
+	raw, err := json.Marshal(n)
+	if err != nil {
+		return nil, err
+	}
+	var cp Node
+	if err := jsonutil.Decode(raw, &cp); err != nil {
+		return nil, err
+	}
+	return &cp, nil
 }
 
 func (g *Graph) replacement(group string, clients map[string]*Client, nodes map[string]*Node) (*Graph, error) {
@@ -218,16 +231,12 @@ func (g *Graph) replacement(group string, clients map[string]*Client, nodes map[
 		if b := n.Behind; b != nil && b.Client != "" && clients[b.Client] == nil {
 			return nil, fmt.Errorf("node %s: client %s is outside its graph", name, b.Client)
 		}
-		raw, err := json.Marshal(n)
+		cp, err := cloneNode(n)
 		if err != nil {
 			return nil, err
 		}
-		var cp Node
-		if err := json.Unmarshal(raw, &cp); err != nil {
-			return nil, err
-		}
 		cp.LocalName = n.LocalName // assigned by the shell, never by a manifest
-		if _, err := next.add(name, &cp, group); err != nil {
+		if err := next.add(name, cp, group); err != nil {
 			return nil, err
 		}
 	}

@@ -19,8 +19,8 @@ import (
 
 // A name is random, says nothing but where it routes, and routes there alone.
 func TestNames(t *testing.T) {
-	a, b := NewName("h3h3h3h3", "zone.test"), NewName("h3h3h3h3", "zone.test")
-	if a == b || !strings.HasSuffix(a, "h3h3h3h3.zone.test") || len(strings.Split(a, ".")[0]) != randLen+8 || !ValidName(a) {
+	a, b := NewName("h3h3h3h3", "Zone.Test"), NewName("h3h3h3h3", "zone.test")
+	if a == b || !strings.HasSuffix(a, "h3h3h3h3.zone.test") || len(strings.Split(a, ".")[0]) != 26+8 || !ValidName(a) {
 		t.Fatalf("names %q %q", a, b)
 	}
 	if h, ok := HostOf(strings.ToUpper(a), "zone.test"); !ok || h != "h3h3h3h3" {

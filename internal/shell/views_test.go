@@ -54,3 +54,26 @@ func TestViews(t *testing.T) {
 		t.Fatalf("after removing: %+v", vs)
 	}
 }
+
+func TestRejectAmbiguousViews(t *testing.T) {
+	e := newShell(t)
+	for _, v := range []string{"app=demo&split=cols&p=demo,other", "app=demo&chat", "app=demo&app=other", "app=%GG", "split=cols", "split=grid&p=demo,demo", "split=cols&p=demo,", "split=cols&p=a,b,c,d,e", "split=main&p=a,b&s=20,10", "split=cols&p=a,b&s=0,100"} {
+		b, _ := json.Marshal(savedView{Name: "test", View: v})
+		if res, _ := e.do("POST", "/shell/views", string(b), nil); res.StatusCode != 400 {
+			t.Errorf("invalid view %s returned %d", v, res.StatusCode)
+		}
+	}
+}
+
+func TestViewDimensions(t *testing.T) {
+	for _, s := range []string{"app=demo", "split=cols&p=demo,:make=demo", "split=rows&p=a,b,c&s=33.3,33.3,33.3", "split=grid&p=a,b,c,d&s=10,90", "split=main&p=a,b&s=62,100"} {
+		if apps, _ := viewApps(s); len(apps) == 0 {
+			t.Errorf("rejected %s", s)
+		}
+	}
+	for _, s := range []string{"app=shell", "split=grid&p=a,b&s=5,90", "split=cols&p=a,b&s=50,49", "split=cols&p=a,b&s=50,NaN", "split=main&p=a,b&s=92,100", "split=cols&p=a,b&p=b,c", "split=cols&p=a,b&s=40,60&other=1"} {
+		if apps, _ := viewApps(s); len(apps) > 0 {
+			t.Errorf("accepted %s", s)
+		}
+	}
+}

@@ -19,20 +19,19 @@ func (r *registry) restrictOnFailure(key string, old, next *connection, cause er
 		delete(r.conns, key)
 	case old.Enabled && !next.Enabled || next.Generation != old.Generation && (old.Token != nil || old.Enabled || len(old.Apps) != 0 || r.signIns[key] != nil):
 		c := *old
-		c.Enabled, c.Apps, c.Token, c.Generation = false, nil, nil, randID()
+		c.Enabled, c.Apps, c.Grants, c.Token, c.Generation = false, nil, nil, nil, randID()
 		c.Revision++
 		r.conns[key] = &c
 	default:
 		c := *old
-		c.Apps = slices.DeleteFunc(slices.Clone(old.Apps), func(app string) bool { return !slices.Contains(next.Apps, app) })
+		c.Apps = slices.DeleteFunc(slices.Clone(old.Apps), func(app string) bool { return next.Grants[app] == "" })
 		if len(c.Apps) == len(old.Apps) {
 			return cause
 		}
 		c.Revision++
 		r.conns[key] = &c
-		if c.sharing != nil {
-			c.sharing.Store(int64(c.Revision))
-		}
+		c.setGrants(old.Grants)
+		r.publish(&c, old)
 		r.cancelSignIn(key)
 		return r.saveFallback(cause)
 	}

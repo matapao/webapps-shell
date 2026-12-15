@@ -325,7 +325,7 @@ func TestConnectorGrantGeneration(t *testing.T) {
 	}
 	owner, borrowed := plan(), plan()
 	borrowed.Origin = &graph.Origin{App: "demo"}
-	borrowed.BindCaller(true)
+	borrowed.BindCaller()
 	if !borrowed.Current() {
 		t.Fatal("fresh grant expired")
 	}
@@ -338,7 +338,7 @@ func TestConnectorGrantGeneration(t *testing.T) {
 	}
 	reshared := plan()
 	reshared.Origin = &graph.Origin{App: "demo"}
-	reshared.BindCaller(true)
+	reshared.BindCaller()
 	if borrowed.Current() || !owner.Current() || !reshared.Current() || borrowed.Target == reshared.Target || borrowed.Digest == reshared.Digest {
 		t.Fatal("share generation did not isolate borrowed approvals")
 	}
@@ -359,7 +359,7 @@ func TestOfflineConnectionCollision(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := Install(e.data, src); err == nil {
+		if _, err := installFolder(e.data, src, nil); err == nil {
 			t.Fatal("offline install accepted an existing connector's tool")
 		}
 		if _, ok := e.s.installed("fresh"); ok {
@@ -397,4 +397,78 @@ func TestConnectorGrantAfterReplacement(t *testing.T) {
 	if r.Lets("_you.private", "demo") {
 		t.Fatal("grant transferred to next installation")
 	}
+}
+
+func TestRejectCollidingCallNames(t *testing.T) {
+	e := newShell(t)
+	_, err := e.s.addConnector("Books", "", "https://example.invalid", map[string]callSpec{"getItems": {Method: "GET", Path: "/all"}, "get_items": {Method: "POST", Path: "/one"}}, nil, "assistant", false)
+	if err == nil {
+		t.Error("accepted ambiguous connector")
+	}
+	for _, a := range e.s.connectorTools() {
+		if a.tool.Name == "add_connector" {
+			for _, method := range []any{42, nil} {
+				out := a.run(map[string]any{"title": "Other", "base_url": "https://example.invalid", "calls": map[string]any{"foo": map[string]any{"method": method, "path": "/one"}}})
+				if !out.IsError {
+					t.Errorf("invalid method %v became GET", method)
+				}
+			}
+		}
+	}
+}
+
+func TestRejectedHeaderEditPreservesConnection(t *testing.T) {
+	e := newShell(t)
+	r := e.s.registry
+	c, err := r.Put(&connection{App: "demo", ID: "fixture", Kind: "http", BaseURL: "https://example.invalid", Headers: map[string]string{"X-Key": "fixture"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"headers":{"X-Key":123}}`, `{"headers":{"X-Key":"ok","X-Key":""}}`, `{"headers":{"X-Key":null}}`, `{"headers":{"X-Key":""}} {}`, `null`, ""} {
+		res, _ := e.do("POST", "/shell/connections/demo/fixture/headers", body, nil)
+		if res.StatusCode != 400 {
+			t.Errorf("invalid edit returned %d", res.StatusCode)
+		}
+	}
+	reopened, _, err := readRegistry(r.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.conns["demo.fixture"]; got.Headers["X-Key"] != "fixture" || got.Revision != c.Revision {
+		t.Error("invalid edit changed saved headers or revision")
+	}
+}
+
+func TestConnectorKeepsExactSchemaAndRevision(t *testing.T) {
+	e := newShell(t)
+	const number = json.Number("9007199254740993")
+	c, err := e.s.addConnector("Exact", "", "https://example.invalid", map[string]callSpec{"lookup": {Path: "/", InputSchema: map[string]any{"type": "object", "default": number}}}, nil, "assistant", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"revision":0,"Revision":%d}`, c.Revision)
+	if res, _ := e.do("POST", "/shell/connectors/_you/"+c.ID+"/enable", body, nil); res.StatusCode != 400 {
+		t.Errorf("conflicting revision accepted (%d)", res.StatusCode)
+	}
+	r, _, err := readRegistry(e.s.registry.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := r.conns[yours+"."+c.ID].Nodes["lookup"].InputSchema["default"]
+	if got != number {
+		t.Errorf("schema number changed on disk reload to %v", got)
+	}
+}
+
+// Inspect the owner's view and access decisions in connector tests.
+func (r *registry) List(app string) []connView {
+	own, _ := r.forApp(app)
+	return own
+}
+
+func (r *registry) Lets(client, app string) bool { return r.grant(client, app) != "" }
+
+func (ts *turns) othersTool(n *graph.Node, app string) bool {
+	_, allowed := ts.toolGrant(n, app)
+	return !allowed
 }

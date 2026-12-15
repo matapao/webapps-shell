@@ -27,13 +27,15 @@ import (
 	"maps"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/matapao/webapps-shell/internal/jsonutil"
+	"github.com/matapao/webapps-shell/internal/resources"
 )
 
 // Version is the program's version, as its MCP clients and servers give it.
@@ -47,13 +49,13 @@ type Client struct {
 	Name            string `json:"-"`
 	Revision        string `json:"-"` // credential/configuration generation
 	group           string
-	CanSend         func() bool       `json:"-"` // current service owner is still allowed to use this definition
-	SharingRevision func() string     `json:"-"` // current generation of access by other apps
-	Kind            string            `json:"kind"`
-	Title           string            `json:"title,omitempty"`       // how people name this service, e.g. "Customer database"
-	Description     string            `json:"description,omitempty"` // shown to approvers
-	Headers         map[string]string `json:"headers,omitempty"`     // values may use ${ENV}; never shown, never in a request's payload
-	TimeoutSec      int               `json:"timeout_sec,omitempty"`
+	CanSend         func() bool             `json:"-"` // current service owner is still allowed to use this definition
+	SharingRevision func(app string) string `json:"-"` // lock-free grant ID for app, empty when withdrawn
+	Kind            string                  `json:"kind"`
+	Title           string                  `json:"title,omitempty"`       // how people name this service, e.g. "Customer database"
+	Description     string                  `json:"description,omitempty"` // shown to approvers
+	Headers         map[string]string       `json:"headers,omitempty"`     // values may use ${ENV}; never shown, never in a request's payload
+	TimeoutSec      int                     `json:"timeout_sec,omitempty"`
 	// Zone says whether traffic to this client leaves the system: "external"
 	// (the default) passes the outbox and inbox; "internal" does not.
 	Zone string `json:"zone,omitempty"`
@@ -61,11 +63,8 @@ type Client struct {
 	// Literal: its values are used as given, never with ${ENV} filled in
 	// from the shell's own environment (a client an app registered).
 	Literal bool `json:"-"`
-	// auth gives the headers a signed-in client's calls carry now (a token
-	// got, or refreshed, as it is needed); authFailed says the service
-	// refused the last one.
-	auth       func(context.Context) (map[string]string, error)
-	authFailed func()
+	// The failure callback is bound to the credential this request used.
+	auth func(context.Context) (map[string]string, func(), error)
 
 	raw      json.RawMessage // the whole client object, for the kind
 	conn     conn
@@ -73,6 +72,7 @@ type Client struct {
 	headers  map[string]string // resolved when the client opens
 	lifetime context.Context   // cancelled when this client generation is withdrawn
 	retire   context.CancelFunc
+	channels map[resources.Identity]*channel // app transports, under the graph lock
 }
 
 // RunsHere reports whether the client starts a program on this computer: an
@@ -112,10 +112,22 @@ func (c *Client) resolvedHeaders() map[string]string {
 	return headers
 }
 
-// SetAuth signs the client's calls in: auth gives the headers each call
-// carries now, and failed is told when the service refuses them.
-func (c *Client) SetAuth(auth func(context.Context) (map[string]string, error), failed func()) {
-	c.auth, c.authFailed = auth, failed
+// SetAuth obtains the headers for a call and a callback for a rejected token.
+func (c *Client) SetAuth(auth func(context.Context) (map[string]string, func(), error)) {
+	c.auth = auth
+}
+
+// ConfiguredAddress is the declared endpoint before any environment or
+// credential substitution. The caller must redact it before display.
+func (c *Client) ConfiguredAddress() string {
+	if c.Kind == "mcp" {
+		var cfg mcpConfig
+		_ = json.Unmarshal(c.raw, &cfg)
+		return cfg.URL
+	}
+	var cfg httpConfig
+	_ = json.Unmarshal(c.raw, &cfg)
+	return cfg.BaseURL
 }
 
 // Service is how people name the client: its title, or its name in words.
@@ -174,6 +186,12 @@ func (n *Node) reveals() bool {
 	return b != nil && (len(b.Discover) > 0 || len(b.Opens) > 0)
 }
 
+// IsCall distinguishes a tool that calls its client from a node that
+// reveals other tools.
+func (n *Node) IsCall() bool {
+	return n != nil && n.Behind != nil && n.Behind.Client != "" && len(n.Behind.Call) != 0 && !n.reveals()
+}
+
 // ReadOnly reports the conservative effect assigned when registering the node.
 func (n *Node) ReadOnly() bool { return n.Annotations["readOnlyHint"] == true }
 
@@ -187,8 +205,8 @@ func (n *Node) Key() string { return n.key }
 func (n *Node) Summary() string { return firstSentence(n.Description) }
 
 // External reports whether calling the node sends anything out of the system.
-// Revealing configured nodes never does; everything else follows the node's
-// zone, then its client's, and is external unless marked internal.
+// Revealing configured nodes never does. Only the operator's graph may
+// mark traffic internal, first on a node, then on its client.
 func (g *Graph) External(n *Node) bool {
 	b := n.Behind
 	if b == nil || len(b.Opens) > 0 {
@@ -200,7 +218,7 @@ func (g *Graph) External(n *Node) bool {
 			zone = c.Zone
 		}
 	}
-	return zone != "internal"
+	return zone != "internal" || g.AppOf(n) != ""
 }
 
 // Attach carries extra MCP primitives with a node. Each is rendered only for
@@ -301,11 +319,11 @@ type Graph struct {
 	edges    map[string]map[string]bool // reveals: from -> to
 	changed  func(kind string)          // called after nodes are added or removed
 	closed   bool
+	retiring sync.WaitGroup
 	revealed map[string]bool // nodes whose discovery has been delivered
 	rules    []Rule
-	idx      *searchIndex // rebuilt when stale
+	idx      *searchIndex // cleared when a new generation is published
 	imu      sync.Mutex
-	stale    atomic.Bool
 }
 
 var termRe = regexp.MustCompile(`[a-z0-9]+`)
@@ -326,9 +344,12 @@ func Terms(s string) []string {
 
 var camelRe = regexp.MustCompile(`([a-z0-9])([A-Z])`)
 
+// TermKey is the registration key shared by every ordering of a name's terms.
+func TermKey(name string) string { return setKey(Terms(name)) }
+
 func setKey(terms []string) string {
-	c := append([]string(nil), terms...)
-	sort.Strings(c)
+	c := slices.Clone(terms)
+	slices.Sort(c)
 	return strings.Join(c, "_")
 }
 
@@ -342,7 +363,7 @@ func Load(path string, raw []byte) (*Graph, error) {
 		raw = b
 	}
 	var f File
-	if err := json.Unmarshal(raw, &f); err != nil {
+	if err := jsonutil.Decode(raw, &f); err != nil {
 		return nil, fmt.Errorf("graph: %w", err)
 	}
 	g := &Graph{name: f.Name, extra: f.Instructions, clients: map[string]*Client{}, nodes: map[string]*Node{},
@@ -359,13 +380,8 @@ func Load(path string, raw []byte) (*Graph, error) {
 			return nil, err
 		}
 	}
-	names := make([]string, 0, len(f.Nodes))
-	for n := range f.Nodes {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
-		if _, err := g.add(n, f.Nodes[n], ""); err != nil {
+	for _, n := range slices.Sorted(maps.Keys(f.Nodes)) {
+		if err := g.add(n, f.Nodes[n], ""); err != nil {
 			return nil, err
 		}
 	}
@@ -378,27 +394,27 @@ func Load(path string, raw []byte) (*Graph, error) {
 }
 
 // add registers a node under the canonical spelling of its name.
-func (g *Graph) add(raw string, n *Node, importer string) (*Node, error) {
+func (g *Graph) add(raw string, n *Node, importer string) error {
 	if n == nil {
-		return nil, fmt.Errorf("missing node %q", raw)
+		return fmt.Errorf("missing node %q", raw)
 	}
 	if err := validateAttachments(n.Attach, importer == ""); err != nil {
-		return nil, err
+		return err
 	}
 	terms := Terms(raw)
 	if len(terms) == 0 {
-		return nil, fmt.Errorf("node %q: name has no terms", raw)
+		return fmt.Errorf("node %q: name has no terms", raw)
 	}
 	name := strings.Join(terms, "_")
 	if len(name) > 56 {
-		return nil, fmt.Errorf("node %q: name longer than 56 characters (keep %s_<name> under the 64-character tool-name limit)", raw, "mcp__server__")
+		return fmt.Errorf("node %q: name longer than 56 characters (keep %s_<name> under the 64-character tool-name limit)", raw, "mcp__server__")
 	}
 	key := setKey(terms)
 	if importer != "" && (reservedTool(name) || reservedTool(n.LocalName)) {
-		return nil, fmt.Errorf("reserved tool name %q", name)
+		return fmt.Errorf("reserved tool name %q", name)
 	}
 	if other, dup := g.keys[key]; dup {
-		return nil, fmt.Errorf("node %q: same term set as %q", raw, other)
+		return fmt.Errorf("node %q: same term set as %q", raw, other)
 	}
 	n.Name, n.terms, n.key, n.importer = name, terms, key, importer
 	if n.InputSchema == nil {
@@ -436,18 +452,17 @@ func (g *Graph) add(raw string, n *Node, importer string) (*Node, error) {
 		n.Title = strings.Join(terms, " ")
 	}
 	if err := ValidateTool(&mcp.Tool{Name: name, InputSchema: n.InputSchema, OutputSchema: n.OutputSchema}); err != nil {
-		return nil, err
+		return err
 	}
 	for _, export := range n.exports() {
 		if owner := g.exports[export]; owner != "" {
-			return nil, fmt.Errorf("node %q: %s already belongs to %q", name, export, owner)
+			return fmt.Errorf("node %q: %s already belongs to %q", name, export, owner)
 		}
 		g.exports[export] = name
 	}
 	g.nodes[name] = n
 	g.keys[key] = name
-	g.stale.Store(true)
-	return n, nil
+	return nil
 }
 
 var revealSchema = map[string]any{
@@ -516,19 +531,14 @@ func (g *Graph) reaches(from, to string) bool {
 }
 
 func (g *Graph) sortedNames() []string {
-	out := make([]string, 0, len(g.nodes))
-	for n := range g.nodes {
-		out = append(out, n)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(g.nodes))
 }
 
 func (g *Graph) lookup(name string) *Node {
 	if n := g.nodes[name]; n != nil {
 		return n
 	}
-	if k, ok := g.keys[setKey(Terms(name))]; ok {
+	if k, ok := g.keys[TermKey(name)]; ok {
 		return g.nodes[k]
 	}
 	return nil
@@ -546,43 +556,29 @@ func (g *Graph) Node(name string) *Node {
 // ("app:<id>"), one of an app's clients ("<app>.<name>"), or one found by
 // such a node; "" for the shell's own.
 func (g *Graph) AppOf(n *Node) string {
+	app, _ := g.Owner(n)
+	return app
+}
+
+// Owner returns an app and its client from the same graph generation.
+func (g *Graph) Owner(n *Node) (app, client string) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	for i := 0; n != nil && i < 64; i++ {
 		if b := n.Behind; b != nil {
 			if app, _, ok := strings.Cut(b.Client, "."); ok {
-				return app
+				return app, b.Client
 			}
 		}
 		if app, ok := strings.CutPrefix(n.importer, "app:"); ok {
-			return app
+			return app, ""
 		}
 		if app, _, ok := strings.Cut(n.importer, "."); ok {
-			return app
+			return app, n.importer
 		}
 		n = g.lookup(n.importer)
 	}
-	return ""
-}
-
-// ClientOf names the app's client a node is of, as AppOf finds its app: its
-// own ("<app>.<name>"), or that of the node that found it; "" for none.
-func (g *Graph) ClientOf(n *Node) string {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	for i := 0; n != nil && i < 64; i++ {
-		if b := n.Behind; b != nil && strings.Contains(b.Client, ".") {
-			return b.Client
-		}
-		if strings.HasPrefix(n.importer, "app:") {
-			return ""
-		}
-		if strings.Contains(n.importer, ".") {
-			return n.importer
-		}
-		n = g.lookup(n.importer)
-	}
-	return ""
+	return "", ""
 }
 
 // Client is the client of that name, or nil.
@@ -590,18 +586,6 @@ func (g *Graph) Client(name string) *Client {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.clients[name]
-}
-
-// Names are the names of every node, sorted.
-func (g *Graph) Names() []string {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	out := make([]string, 0, len(g.nodes))
-	for n := range g.nodes {
-		out = append(out, n)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // Roots are the entry points: nodes no other node reveals.
@@ -620,7 +604,7 @@ func (g *Graph) Roots() []string {
 			out = append(out, name)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -655,18 +639,19 @@ func (g *Graph) OnChange(fn func(kind string)) {
 	g.mu.Unlock()
 }
 
-// ClientNodes are the nodes that call the client of that name (not those that
-// discover its tools), by name.
-func (g *Graph) ClientNodes(client string) []*Node {
+// ClientNodes groups callable nodes by client, ordered by name. Omit the
+// nodes that discover tools so one snapshot can serve the whole registry.
+func (g *Graph) ClientNodes() map[string][]*Node {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	var out []*Node
+	out := make(map[string][]*Node)
 	for _, name := range g.sortedNames() {
 		n := g.nodes[name]
-		if n.Behind == nil || n.Behind.Client != client || len(n.Behind.Discover) > 0 {
+		if !n.IsCall() {
 			continue
 		}
-		out = append(out, n)
+		client := n.Behind.Client
+		out[client] = append(out[client], n)
 	}
 	return out
 }
@@ -697,6 +682,7 @@ func (g *Graph) PutClient(c *Client) error {
 	}
 	// Keep the old generation immutable even if its configuration is reused.
 	next := *c
+	next.channels = make(map[resources.Identity]*channel)
 	next.Headers = maps.Clone(c.Headers)
 	next.headers, next.endpoint = next.resolvedHeaders(), ""
 	opened, err := k.Open(&next)
@@ -711,15 +697,14 @@ func (g *Graph) PutClient(c *Client) error {
 	}
 	next.conn = opened
 	next.lifetime, next.retire = context.WithCancel(context.Background())
+	var retired sync.WaitGroup
 	if old != nil {
 		next.group = old.group
-		old.retire()
+		g.retire(old, &retired)
 	}
 	g.clients[c.Name] = &next
 	g.mu.Unlock()
-	if old != nil {
-		old.close()
-	}
+	retired.Wait()
 	return nil
 }
 
@@ -727,84 +712,34 @@ func (g *Graph) PutClient(c *Client) error {
 // Never wait on the network while holding the graph lock.
 func (g *Graph) Close() {
 	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
-		return
-	}
-	g.closed = true
-	var retired []*Client
-	for _, c := range g.clients {
-		c.retire()
-		retired = append(retired, c)
+	if !g.closed {
+		g.closed = true
+		for _, c := range g.clients {
+			g.retire(c, nil)
+		}
 	}
 	g.mu.Unlock()
-	for _, c := range retired {
-		c.close()
-	}
+	g.retiring.Wait()
 }
 
-func (c *Client) close() {
-	switch conn := c.conn.(type) {
-	case *httpConn:
-		conn.hc.CloseIdleConnections()
-	case *mcpConn:
-		conn.reset(nil)
+// Under g.mu, cancel all calls and register cleanup before Close can wait.
+// Replacement waits for a private client, but never holds up the registry
+// while a shared service acknowledges its sessions' DELETEs.
+func (g *Graph) retire(c *Client, wait *sync.WaitGroup) {
+	c.retire()
+	if wait != nil && c.SharingRevision == nil && len(c.channels) == 0 {
+		wait.Add(1)
+		g.retiring.Go(func() {
+			defer wait.Done()
+			c.conn.close()
+		})
+		return
 	}
+	for id := range c.channels {
+		g.release(c, id)
+	}
+	g.retiring.Go(c.conn.close)
 }
 
 // Canon is a name as the graph spells it: its terms joined by "_".
 func Canon(name string) string { return strings.Join(Terms(name), "_") }
-
-// PutNode adds a node while the graph is served; importer marks it as
-// another's (a connection's), so that it goes with it. A name another
-// importer holds is theirs: names are identities, never taken over.
-func (g *Graph) PutNode(raw string, n *Node, importer string) (*Node, error) {
-	g.mu.Lock()
-	if g.closed {
-		g.mu.Unlock()
-		return nil, fmt.Errorf("the graph is closed")
-	}
-	if old := g.lookup(raw); old != nil && old.importer != importer {
-		g.mu.Unlock()
-		return nil, fmt.Errorf("node %q is another's: give it another name", raw)
-	}
-	next := g.copyIndexes()
-	m, err := next.add(raw, n, importer)
-	if err == nil {
-		err = next.check(m)
-	}
-	if err == nil {
-		g.publish(next)
-	}
-	changed := g.changed
-	g.mu.Unlock()
-	if err == nil && changed != nil {
-		changed("tools")
-	}
-	return m, err
-}
-
-// RemoveClient takes a client out of the graph with every node behind it.
-func (g *Graph) RemoveClient(name string) {
-	g.mu.Lock()
-	old, had := g.clients[name]
-	if old != nil {
-		old.retire()
-	}
-	delete(g.clients, name)
-	for key, n := range g.nodes {
-		if (n.Behind != nil && n.Behind.Client == name) || n.importer == name {
-			g.dropNode(key)
-			g.stale.Store(true)
-			had = true
-		}
-	}
-	changed := g.changed
-	g.mu.Unlock()
-	if old != nil {
-		old.close()
-	}
-	if had && changed != nil {
-		changed("tools")
-	}
-}

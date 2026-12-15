@@ -116,7 +116,10 @@ func mcpMock(rec *recorder) *httptest.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "mock-up", Version: "1"}, nil)
 	s.AddTool(&mcp.Tool{Name: "lookup", Description: "look up", InputSchema: map[string]any{"type": "object"}},
 		func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			args := argsOf(req.Params.Arguments)
+			args, err := DecodeArguments(req.Params.Arguments)
+			if err != nil {
+				return nil, err
+			}
 			rec.add(hit{Method: "MCP", Path: "lookup", Args: args})
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("found %v %s", args["q"], marker)}}}, nil
 		})
@@ -124,7 +127,10 @@ func mcpMock(rec *recorder) *httptest.Server {
 	// processor that uses the graph itself would.
 	s.AddTool(&mcp.Tool{Name: "relay", Description: "call back", InputSchema: map[string]any{"type": "object"}},
 		func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			args := argsOf(req.Params.Arguments)
+			args, err := DecodeArguments(req.Params.Arguments)
+			if err != nil {
+				return nil, err
+			}
 			c, err := mcp.NewClient(&mcp.Implementation{Name: "relay", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: rec.back}, nil)
 			if err != nil {
 				return nil, err
@@ -134,7 +140,7 @@ func mcpMock(rec *recorder) *httptest.Server {
 			if err != nil {
 				return nil, err
 			}
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "relayed: " + joinText(r)}}}, nil
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "relayed: " + textOf(r)}}}, nil
 		})
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true})
 	return httptest.NewServer(h)
@@ -208,7 +214,6 @@ func (e *env) serve(askIn, rulesFile, restURL, mcpURL string) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(g.Close)
 	if e.app, err = NewServer(g, Options{MaxChars: 20000, GraphTools: true, AskIn: askIn}); err != nil {
 		t.Fatal(err)
 	}
@@ -228,6 +233,7 @@ func (e *env) serve(askIn, rulesFile, restURL, mcpURL string) *env {
 		mux.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
+	t.Cleanup(e.app.Close)
 	e.base, e.url = srv.URL, srv.URL+"/mcp"
 	return e
 }
@@ -291,7 +297,7 @@ func (e *env) connectForm(yes func(msg string) bool) *client {
 	return c
 }
 
-func (c *client) call(t *testing.T, name string, args map[string]any) (string, *mcp.CallToolResult) {
+func (c *client) call(t *testing.T, name string, args any) (string, *mcp.CallToolResult) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -662,6 +668,9 @@ func TestStateBindsToTheCall(t *testing.T) {
 	e := newEnv(t, "outbox", "")
 	n := e.app.g.Node("refunds_create")
 	st := e.app.stateFor("out", "ob-1", n, map[string]any{"amount": "5"})
+	if private := e.app.stateFor("out", "ob-1", n, map[string]any{"password": strings.Repeat("private", 1000)}); len(private) != len(st) {
+		t.Fatal("approval state carries the original arguments")
+	}
 	if _, _, ok := e.app.readState(st, n, map[string]any{"amount": "5"}); !ok {
 		t.Fatal("own state rejected")
 	}
@@ -956,7 +965,7 @@ func TestImportWithheld(t *testing.T) {
 // operator configured them), but their tools still wait in the inbox.
 func TestStartupImportWaitsInInbox(t *testing.T) {
 	e := newEnv(t, "outbox", "")
-	e.app.StartDiscoveries()
+	e.app.StartDiscoveries(t.Context())
 	ib := e.waitItem("inbox", "inventory")
 	if ib.Request.AskedBy != "graph file (at startup)" {
 		t.Fatalf("asked by %q", ib.Request.AskedBy)
@@ -1027,17 +1036,25 @@ func TestManyConcurrentCalls(t *testing.T) {
 	e := newEnv(t, "outbox", "")
 	c := e.connect(nil)
 	const n = 25
-	ids := make([]string, n)
+	var results [n]*mcp.CallToolResult
+	var errs [n]error
 	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
 	for i := range n {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			text, _ := c.call(t, "orders_get", map[string]any{"id": fmt.Sprintf("K%02d", i)})
-			ids[i] = heldID(t, text)
-		}(i)
+		wg.Go(func() {
+			params := &mcp.CallToolParams{Name: "orders_get", Arguments: map[string]any{"id": fmt.Sprintf("K%02d", i)}}
+			results[i], errs[i] = c.s.CallTool(ctx, params)
+		})
 	}
 	wg.Wait()
+	var ids [n]string
+	for i, result := range results {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		ids[i] = heldID(t, textOf(result))
+	}
 	items := e.pending()
 	if len(items) != n {
 		t.Fatalf("%d pending", len(items))
@@ -1077,10 +1094,24 @@ func TestLongContent(t *testing.T) {
 	if len(got) > 25000 || !strings.Contains(got, "graph_result") {
 		t.Fatalf("delivered %d chars without paging", len(got))
 	}
+	if again, _ := c.follow(t, id); again != got {
+		t.Fatal("polling replaced an existing page")
+	}
 	// the pages are the content the approver saw, nothing more
-	page, _ := c.call(t, "graph_result", map[string]any{"id": got[strings.Index(got, `{"id": "`)+8 : strings.Index(got, `", "offset"`)], "offset": 20000})
+	_, encoded, ok := strings.Cut(got, "graph_result ")
+	args, err := DecodeArguments(json.RawMessage(encoded))
+	if !ok || err != nil {
+		t.Fatal("missing page continuation", err)
+	}
+	page, _ := c.call(t, "graph_result", args)
 	if !strings.HasPrefix(page, strings.Repeat("x", 100)) {
 		t.Fatalf("page: %.80s", page)
+	}
+	for _, offset := range []any{nil, 1.5, -1, json.Number("100000000000000000000")} {
+		args["offset"] = offset
+		if _, r := c.call(t, "graph_result", args); !r.IsError {
+			t.Fatalf("accepted invalid page offset %v", offset)
+		}
 	}
 }
 
@@ -1134,6 +1165,10 @@ func TestTasksFollowTheBoxes(t *testing.T) {
 		}
 		return r
 	}
+	bad := call("tools/call", map[string]any{"name": "refunds_create", "arguments": []any{}})
+	if bad["isError"] != true || len(e.pending()) != 0 {
+		t.Fatal("invalid arguments started a task", bad)
+	}
 	r := call("tools/call", map[string]any{"name": "orders_get", "arguments": map[string]any{"id": "T1"}})
 	if r["resultType"] != "task" || r["status"] != "working" {
 		t.Fatalf("%v", r)
@@ -1185,12 +1220,12 @@ func hasFlag(f []Flag, word string) bool {
 func TestExactAnswerRule(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "rules.json")
 	e := newEnv(t, "outbox", file)
-	e.app.StartDiscoveries()
+	e.app.StartDiscoveries(t.Context())
 	ib := e.waitItem("inbox", "inventory")
 	e.decide(ib.ID, "always", map[string]any{"scope": "identical"})
 
 	e2 := e.restart("outbox", file) // a restart against the same source
-	e2.app.StartDiscoveries()
+	e2.app.StartDiscoveries(t.Context())
 	awaitBoxes(t, e2.app.boxes, func() bool { return e2.app.g.Node("inv_stock_get") != nil })
 	if e2.app.g.Node("inv_stock_get") == nil {
 		t.Fatal("the same answer was not delivered by the rule")
@@ -1200,7 +1235,7 @@ func TestExactAnswerRule(t *testing.T) {
 	e.rest.openapi = `"/stock/{sku}/reserve":{"post":{"operationId":"inv_reserve","summary":"Reserve stock"}},`
 	e.rest.mu.Unlock()
 	e3 := e.restart("outbox", file) // the source changed
-	e3.app.StartDiscoveries()
+	e3.app.StartDiscoveries(t.Context())
 	ib = e3.waitItem("inbox", "inventory") // changed answer: asks again
 	must(t, ib.Content.Text, "inv_reserve")
 	if e3.app.g.Node("inv_stock_get") != nil {
@@ -1268,7 +1303,10 @@ func TestMain(m *testing.M) {
 		s := mcp.NewServer(&mcp.Implementation{Name: "stdio-mock", Version: "1"}, nil)
 		s.AddTool(&mcp.Tool{Name: "work", Description: "Do a piece of work from a prompt.", InputSchema: map[string]any{"type": "object"}},
 			func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				args := argsOf(req.Params.Arguments)
+				args, err := DecodeArguments(req.Params.Arguments)
+				if err != nil {
+					return nil, err
+				}
 				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("worked on: %v (%s)", args["prompt"], os.Getenv("MOCK_KEY"))}}}, nil
 			})
 		_ = s.Run(context.Background(), &mcp.StdioTransport{})
@@ -1294,8 +1332,8 @@ func TestStdioServerBehindANode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(g.Close)
-	app.StartDiscoveries()
+	t.Cleanup(app.Close)
+	app.StartDiscoveries(t.Context())
 	var ib *BoxItem
 	awaitPending(t, app.boxes, "inbox", "harness", 1)
 	for _, it := range app.boxes.List(true, "") {
@@ -1315,7 +1353,7 @@ func TestStdioServerBehindANode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := r.Send()
+	out, err := r.SendContext(t.Context())
 	if err != nil || out.Text != "worked on: triage T-310 (k-123)" {
 		t.Fatalf("%v %+v", err, out)
 	}

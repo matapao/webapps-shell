@@ -80,9 +80,6 @@ func Serve(ctx context.Context, o Options) error {
 	if err := recoverUpdates(o.Data); err != nil {
 		return err
 	}
-	if _, err := shippedApps(o.Data, true, raw); err != nil { // before the apps' graphs are placed
-		return err
-	}
 	if o.Rules == "" {
 		o.Rules = filepath.Join(o.Data, "rules.json")
 	}
@@ -93,7 +90,11 @@ func Serve(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	defer srv.Close()
 	if err := srv.LoadRules(o.Rules); err != nil {
+		return err
+	}
+	if _, err := shippedApps(o.Data, srv, raw); err != nil { // before the apps' graphs are placed
 		return err
 	}
 	if err := srv.KeepLog(o.Log); err != nil {
@@ -128,7 +129,7 @@ func Serve(ctx context.Context, o Options) error {
 	s.viewRoutes(mux)
 	if s.remote != nil { // the hub, however slow, never holds the shell up
 		go func() {
-			if err := s.remote.start(ctx, s.hosts(mux)); err != nil {
+			if err := s.remote.start(ctx, s.hosts(mux)); err != nil && ctx.Err() == nil {
 				slog.Warn("remote devices not started", "err", err)
 			}
 		}()
@@ -147,7 +148,11 @@ func Serve(ctx context.Context, o Options) error {
 
 	// Discoveries the graph file configures run in the background, so no
 	// client waits on an upstream. What they find waits in the inbox.
-	go srv.StartDiscoveries() //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+	discovered := make(chan struct{})
+	go func() {
+		defer close(discovered)
+		srv.StartDiscoveries(ctx)
+	}()
 
 	if o.Stdio {
 		go func() { done <- srv.RunStdio(ctx) }()
@@ -161,11 +166,17 @@ func Serve(ctx context.Context, o Options) error {
 	s.turns.stopping = true
 	s.turns.mu.Unlock()
 	stop()
+	s.registry.closeSignIns()
+	srv.Close() // release requests waiting for an approval or a service
 	drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if shutdownErr := hs.Shutdown(drain); shutdownErr != nil {
 		_ = hs.Close()
 		err = errors.Join(err, shutdownErr)
+	}
+	<-discovered
+	if remoteErr := s.remote.waitShutdown(drain); remoteErr != nil {
+		err = errors.Join(err, remoteErr)
 	}
 	s.turns.running.Wait()
 	return errors.Join(err, s.storage.flush(), s.remote.flushSeen())
@@ -198,7 +209,7 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 	// for the program that replaced its own.
 	var me launcher
 	_, me.program = thisProgram()
-	pending, _ := shippedApps(data, false, nil) // what can't be read is the shell's to say as it starts
+	pending, _ := shippedApps(data, nil, nil) // what can't be read is the shell's to say as it starts
 	me.update = len(pending) > 0
 	launch := func(ctx context.Context) (string, error) {
 		tok = fromEnv

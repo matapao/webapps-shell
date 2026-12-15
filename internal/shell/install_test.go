@@ -33,7 +33,7 @@ func TestInvalidReplacementPreservesApp(t *testing.T) {
 		t.Fatal("expected invalid graph to be rejected")
 	}
 	if !e.exists("apps", "demo", "app.json") || !e.exists("state", "demo.json") {
-		t.Errorf("HTTP %d %s; old app present %v, document present %v, revisions present %v", res.StatusCode, body, e.exists("apps", "demo"), e.exists("state", "demo.json"), fileExists(revDir(e.data, "demo")))
+		t.Errorf("HTTP %d %s; old app present %v, document present %v, revisions present %v", res.StatusCode, body, e.exists("apps", "demo"), e.exists("state", "demo.json"), exists(revDir(e.data, "demo")))
 	}
 }
 
@@ -81,7 +81,7 @@ func TestBackupRepairsDamagedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if b, err := p.read(path); err != nil || string(b) == "damaged" {
-		_, restoreErr := st.bringBack("demo", entries[0].Name())
+		_, restoreErr := st.restore("demo", restoreRequest{Name: entries[0].Name()}, false)
 		t.Errorf("successful backup retained damaged content, restore returned %v", restoreErr)
 	}
 }
@@ -114,7 +114,7 @@ func TestRejectedInstallRestoresHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	backupCheck(t, filepath.Join(appDir(e.data, "demo"), "index.html"), "<p>demo</p>")
-	if m := metaOf(e.data, "demo"); m.Locked || m.Kind != "folder" || fileExists(sealFile(e.data, "demo")) {
+	if m := metaOf(e.data, "demo"); m.Locked || m.Kind != "folder" || exists(sealFile(e.data, "demo")) {
 		t.Fatalf("settings or seal survived rollback: %+v", m)
 	}
 	if before != head(e.data, "demo") {
@@ -251,7 +251,7 @@ func TestRestoreCannotResurrectMakerLock(t *testing.T) {
 	r, _ := e.do("POST", "/shell/apps/notes/restore", `{"hash":"`+before+`"}`, asJSON)
 	_, ok := e.s.verifiedApp("notes")
 	if !ok || r.StatusCode < 400 {
-		t.Errorf("restore HTTP %v made the app unservable. The original supplier is accepted: %v", r.StatusCode, replaceable(e.data, "notes", src) == nil)
+		t.Errorf("restore HTTP %v made the app unservable. The original supplier is accepted: %v", r.StatusCode, metaOf(e.data, "notes").replaceable(src) == nil)
 	}
 }
 
@@ -285,7 +285,7 @@ func TestFileCannotInheritAnotherFile(t *testing.T) {
 		if err := os.WriteFile(file, zipOf(t, map[string]string{"app.json": `{"id":"notes","version":"` + v + `"}`, "index.html": "v" + v}), 0600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := InstallFrom(t.Context(), e.data, file, "")
+		_, err := (Options{Data: e.data}).InstallFrom(t.Context(), file, "")
 		if v == "1" {
 			if err != nil {
 				t.Fatal(err)
@@ -341,6 +341,9 @@ func TestCopyAndRestoreResolveLocalTools(t *testing.T) {
 		}
 		origin := &graph.Origin{App: id, Turn: "copy-test"}
 		tr := &turn{ID: origin.Turn, spec: turnSpec{App: id, Tools: raws(`"demo_send"`)}}
+		if err := e.s.turns.validateTurnTools(&tr.spec); err != nil {
+			t.Fatal(err)
+		}
 		exposed, missing := ts.exposed(tr)
 		if len(missing) != 0 {
 			t.Fatal(missing)
@@ -388,7 +391,7 @@ func TestCopyAndRestoreResolveLocalTools(t *testing.T) {
 
 func TestRejectedCopyLeavesNothing(t *testing.T) {
 	e := newShell(t)
-	if _, err := e.s.g.PutNode(copyNodeName("demo-copy", "demo_send"), &graph.Node{Description: "Reserved."}, ""); err != nil {
+	if err := e.s.g.Replace("fixture", nil, map[string]*graph.Node{copyNodeName("demo-copy", "demo_send"): {Description: "Reserved."}}); err != nil {
 		t.Fatal(err)
 	}
 	if res, _ := e.do("POST", "/shell/apps/demo/copy", "{}", asJSON); res.StatusCode < 400 || e.exists("apps", "demo-copy") || e.exists("revisions", "demo-copy") {
@@ -400,6 +403,64 @@ func TestRejectedCopyLeavesNothing(t *testing.T) {
 	}
 }
 
+func TestShippedLegacyPermissions(t *testing.T) {
+	e := newShell(t)
+	if err := setMeta(e.data, "demo", func(m *appMeta) { *m = appMeta{} }); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	backupWrite(t, filepath.Join(dir, "demo", "app.json"), `{"id":"demo","version":"2.0.0"}`)
+	backupWrite(t, filepath.Join(dir, "demo", "index.html"), "new")
+	reg := filepath.Join(e.data, "registry.json")
+	backupWrite(t, reg, `[{"app":"demo","id":"own","kind":"http"},{"app":"other","id":"shared","kind":"http","apps":["demo","notes"]}]`)
+	// The replacement can't commit if an old grant can't be read.
+	backupWrite(t, filepath.Join(remoteDir(e.data), "state.json"), "{")
+	if _, err := scanShipped(e.data, dir, e.s.srv, nil); err == nil {
+		t.Fatal("installed with unreadable device permissions")
+	}
+	backupCheck(t, filepath.Join(appDir(e.data, "demo"), "index.html"), "<p>demo</p>")
+	rm := e.s.remote
+	rm.mu.Lock()
+	rm.devices["phone"] = &Device{ID: "phone", Apps: []string{"demo", "notes"}, Keys: map[string]string{"demo": "old"}, Approved: true, Added: time.Now()}
+	err := rm.saveLocked()
+	rm.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := filepath.Join(e.data, "custom-rules.json")
+	if err := e.s.srv.LoadRules(rules); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"demo_send", "other_call"} {
+		if res, b := e.do("POST", "/rules", `{"box":"outbox","node":"`+name+`","decision":"allow"}`, asJSON); res.StatusCode != 200 {
+			t.Fatal(b)
+		}
+	}
+	if added, err := scanShipped(e.data, dir, e.s.srv, nil); err != nil || len(added) != 1 {
+		t.Fatal(added, err)
+	}
+	r, _, err := readRegistry(reg)
+	if err != nil || r.conns["demo.own"] != nil || r.conns["other.shared"] == nil || strings.Join(r.conns["other.shared"].Apps, ",") != "notes" {
+		t.Errorf("incorrect connector retirement: %v", err)
+	}
+	fresh, err := openRemote(e.s)
+	if err != nil || fresh.devices["phone"] == nil || fresh.devices["phone"].Keys["demo"] != "" || strings.Join(fresh.devices["phone"].Apps, ",") != "notes" {
+		t.Errorf("incorrect device retirement: %v", err)
+	}
+	raw, err := readProfileFile(rules)
+	if err != nil || strings.Contains(string(raw), "demo_send") || !strings.Contains(string(raw), "other_call") {
+		t.Errorf("incorrect rule retirement: %v", err)
+	}
+	// Later updates to this bundled app keep its new permission.
+	const current = `[{"app":"demo","id":"new","kind":"http"}]`
+	backupWrite(t, reg, current)
+	backupWrite(t, filepath.Join(dir, "demo", "app.json"), `{"id":"demo","version":"3.0.0"}`)
+	if added, err := scanShipped(e.data, dir, e.s.srv, nil); err != nil || len(added) != 1 {
+		t.Fatal(added, err)
+	}
+	backupCheck(t, reg, current)
+}
+
 func TestShippedUpdateRequiresOfflineProfile(t *testing.T) {
 	e := newShell(t)
 	dir := t.TempDir()
@@ -409,7 +470,7 @@ func TestShippedUpdateRequiresOfflineProfile(t *testing.T) {
 	}
 	write("demo", "3.0.0")
 	write("bundled", "1.0.0")
-	if added, err := installFrom(e.data, dir); err != nil || len(added) != 1 || added[0].ID != "bundled" {
+	if added, err := scanShipped(e.data, dir, e.s.srv, nil); err != nil || len(added) != 1 || added[0].ID != "bundled" {
 		t.Fatal(added, err)
 	}
 	if st, body := e.page("demo", ""); st != 200 || body != "<p>demo</p>" || e.s.g.Node("demo_send") == nil {
@@ -421,20 +482,20 @@ func TestShippedUpdateRequiresOfflineProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = lock.Close() }()
-	if _, err := InstallShipped(e.data); err == nil {
+	if err := Serve(t.Context(), Options{Data: e.data, Addr: "127.0.0.1:0"}); err == nil || !strings.Contains(err.Error(), "exclusively") {
 		t.Fatal("updated live profile")
 	}
-	if _, err := Install(e.data, filepath.Join(dir, "demo")); err == nil {
+	if _, err := installFolder(e.data, filepath.Join(dir, "demo"), nil); err == nil {
 		t.Fatal("installed in a live profile")
 	}
-	if pending, err := scanShipped(e.data, dir, false, nil); err != nil || len(pending) != 1 {
+	if pending, err := scanShipped(e.data, dir, nil, nil); err != nil || len(pending) != 1 {
 		t.Fatal(pending, err)
 	}
 	backupCheck(t, filepath.Join(appDir(e.data, "bundled"), "index.html"), "1.0.0")
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if added, err := installFrom(e.data, dir); err != nil || len(added) != 1 {
+	if added, err := scanShipped(e.data, dir, e.s.srv, nil); err != nil || len(added) != 1 {
 		t.Fatal(added, err)
 	}
 	backupCheck(t, filepath.Join(appDir(e.data, "bundled"), "index.html"), "2.0.0")
@@ -448,7 +509,7 @@ func TestShippedUpdateRequiresOfflineProfile(t *testing.T) {
 	if _, err := opts.InstallFrom(t.Context(), folder, ""); err == nil || e.exists("apps", "extra") {
 		t.Fatal("command ignored configured graph")
 	}
-	if _, err := scanShipped(e.data, dir, true, config); err == nil {
+	if _, err := scanShipped(e.data, dir, e.s.srv, config); err == nil {
 		t.Fatal("bundled update ignored the configured graph")
 	}
 	backupCheck(t, filepath.Join(appDir(e.data, "bundled"), "index.html"), "2.0.0")
@@ -462,7 +523,7 @@ func TestOfflineInstallValidation(t *testing.T) {
 		`{"id":"other","graph":{"nodes":{"other":{"behind":{"client":"missing"}}}}}`,
 	} {
 		dir := appFolder(t, map[string]string{"app.json": m, "index.html": "new"})
-		if _, err := Install(e.data, dir); err == nil || e.exists("apps", "other") {
+		if _, err := installFolder(e.data, dir, nil); err == nil || e.exists("apps", "other") {
 			t.Errorf("installed invalid app %s", m)
 		}
 	}
@@ -476,8 +537,12 @@ func TestCatalogueConsistency(t *testing.T) {
 	if c, ok := readCatalogue([]byte(`{"apps":[{"id":"empty"},{"id":"demo","package":"/one"}]}`), from); !ok || len(c.Apps) != 1 || c.Apps[0].ID != "demo" {
 		t.Fatal("incomplete listing")
 	}
-	dir := appFolder(t, map[string]string{"app.json": `{"id":"other","graph":{"clients":{"one":{"kind":"mcp","base_url":"https://old.example.invalid","url":"https://new.example.invalid"}}}}`})
-	if hosts := strings.Join(servicesIn(dir), ","); !strings.Contains(hosts, "new.example.invalid") || strings.Contains(hosts, "old.example.invalid") {
+	dir := appFolder(t, map[string]string{"app.json": `{"id":"other","graph":{"clients":{"one":{"kind":"mcp","base_url":"https://old.example.invalid","url":"https://new.example.invalid"},"two":{"kind":"http","base_url":"https://second.example.invalid/hidden?q=private","url":42}}}}`})
+	app, err := readApp(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hosts := strings.Join(servicesIn(app), ","); !strings.Contains(hosts, "new.example.invalid") || !strings.Contains(hosts, "second.example.invalid") || strings.Contains(hosts, "private") || strings.Contains(hosts, "old.example.invalid") {
 		t.Fatal("incorrect MCP endpoint", hosts)
 	}
 }
@@ -592,7 +657,7 @@ func TestTurnServerClosesOutstandingCalls(t *testing.T) {
 
 func TestToolResolutionPreservesDistinctNames(t *testing.T) {
 	e := newShell(t)
-	if _, err := e.s.g.PutNode("send", &graph.Node{Description: "A different tool."}, "app:demo"); err != nil {
+	if err := e.s.g.Replace("fixture", nil, map[string]*graph.Node{"send": {Description: "A different tool."}}); err != nil {
 		t.Fatal(err)
 	}
 	if e.s.turns.resolveTool("send", "demo") != e.s.g.Node("send") {
@@ -680,4 +745,52 @@ func TestLauncherOnlyReadsStoredToken(t *testing.T) {
 		t.Fatal("silently replaced an unreadable credential")
 	}
 	backupCheck(t, file, "incomplete")
+}
+
+func TestReplacementNeedsEntryPage(t *testing.T) {
+	e := newShell(t)
+	e.save("demo", `{"before":true}`)
+	history := head(e.data, "demo")
+	origin := e.s.appHost("demo")
+	pkg := string(zipOf(t, map[string]string{"app.json": `{"id":"demo"}`}))
+	if status, got := e.offer(t, pkg, map[string]string{"Content-Type": "application/octet-stream"}); status != 400 {
+		if got.Offer != nil {
+			res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false,"confirmReplace":true}`, asJSON)
+			t.Errorf("missing entry page accepted at preview, install returned %d", res.StatusCode)
+		} else {
+			t.Errorf("preview returned %d", status)
+		}
+	}
+	// Check the staged tree too, independently of the offer.
+	dir := appFolder(t, map[string]string{"app.json": `{"id":"demo"}`})
+	if _, err := e.s.installWithSource(dir, "a file", nil); err == nil {
+		t.Error("replaced a working app without a root page")
+	}
+	_, doc := e.do("GET", "/shell/apps/demo/state", "", nil)
+	if doc != `{"before":true}` || head(e.data, "demo") != history || e.s.appHost("demo") != origin {
+		t.Error("failed replacement altered the prior installation")
+	}
+}
+
+func TestManifestHasOneMeaning(t *testing.T) {
+	for _, raw := range []string{
+		`{"id":"other","editable":false,"editable":true}`,
+		`{"id":"other","editable":false,"Editable":true}`,
+		`{"id":"other","https":[],"HTTPS":[]}`,
+		`{"id":"other","verſion":"2"}`,
+		`{"id":"other","graph":{"clients":{"api":{"kind":"mcp","url":"a","url":"b"}}}}`,
+	} {
+		if _, err := readApp(appFolder(t, map[string]string{"app.json": raw})); err == nil {
+			t.Errorf("accepted ambiguous app.json %s", raw)
+		}
+	}
+}
+
+func TestOfferNeedsOneInstallationChoice(t *testing.T) {
+	e := newShell(t)
+	for _, body := range []string{`{"keep":true,"keep":false}`, `{"keep":true,"Keep":false}`, `{"keep":true,"Keep":false}`, `{"keep":false,"confirmReplace":false,"confirmReplace":true}`} {
+		if res, _ := e.do("POST", "/shell/offers/missing", body, asJSON); res.StatusCode != 400 {
+			t.Errorf("accepted ambiguous choice %s, status %d", body, res.StatusCode)
+		}
+	}
 }

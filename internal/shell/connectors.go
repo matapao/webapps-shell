@@ -11,11 +11,11 @@ package shell
 // off until the person turns it on, never with a key: keys are given here.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -30,6 +30,7 @@ import (
 
 	"github.com/matapao/webapps-shell/internal/agentruntimes"
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 // agentServer is an MCP server the person's own agent reaches.
@@ -204,6 +205,13 @@ type callSpec struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
+// Omitted methods default to GET. Explicit null or an invalid method must
+// not silently select a different operation.
+func (c *callSpec) UnmarshalJSON(raw []byte) error {
+	type spec callSpec
+	return jsonutil.DecodeCommand(raw, (*spec)(c))
+}
+
 // addConnector adds one of the person's own: an MCP server at url, or a web
 // API at baseURL with its calls. On says whether it is on as it is added.
 func (s *shell) addConnector(title, mcpURL, baseURL string, calls map[string]callSpec, headers map[string]string, from string, on bool) (connView, error) {
@@ -225,7 +233,10 @@ func (s *shell) addConnector(title, mcpURL, baseURL string, calls map[string]cal
 		c.Kind, c.BaseURL, c.Nodes = "http", strings.TrimSpace(baseURL), map[string]*graph.Node{}
 		for name, k := range calls {
 			key := graph.Canon(name)
-			method := strings.ToUpper(cmpOr(k.Method, "GET"))
+			if _, exists := c.Nodes[key]; exists {
+				return connView{}, fmt.Errorf("two names refer to call %q", key)
+			}
+			method := strings.ToUpper(cmp.Or(k.Method, "GET"))
 			if key == "" || !slices.Contains([]string{"GET", "POST", "PUT", "PATCH", "DELETE"}, method) || !strings.HasPrefix(k.Path, "/") {
 				return connView{}, fmt.Errorf("call %q: a name, a method (GET, POST, PUT, PATCH or DELETE) and a path beginning with /", name)
 			}
@@ -253,13 +264,6 @@ func (s *shell) addConnector(title, mcpURL, baseURL string, calls map[string]cal
 	return r.putLocked(c)
 }
 
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
-}
-
 // appUse is an app as Settings shows it: the connections it registered, the
 // person's and others' it may use, and what it reaches of its own.
 type appUse struct {
@@ -273,22 +277,30 @@ type appUse struct {
 }
 
 func (s *shell) appUses(conns []connView) []appUse {
-	out := []appUse{}
-	for _, a := range s.Apps() {
-		u := appUse{ID: a.ID, Name: a.Name, Installation: metaOf(s.data, a.ID).Installation,
+	apps := s.Apps()
+	meta := s.metaSnapshot()
+	out := make([]appUse, len(apps))
+	byID := make(map[string]*appUse, len(apps))
+	for i, a := range apps {
+		u := &out[i]
+		byID[a.ID] = u
+		*u = appUse{ID: a.ID, Name: a.Name, Installation: checkedMeta(s.data, a.ID, meta).Installation,
 			Own: []string{}, Uses: []string{}, Reaches: []string{}, Services: []string{}}
-		for _, c := range conns {
-			if c.App == a.ID {
-				u.Own = append(u.Own, c.ID)
-			} else if slices.Contains(c.Apps, a.ID) {
-				u.Uses = append(u.Uses, c.App+"."+c.ID)
-			}
-		}
 		for _, g := range a.HTTPS {
 			u.Reaches = append(u.Reaches, displayAddress(g.URL))
 		}
-		u.Services = servicesIn(filepath.Join(s.data, "apps", a.ID))
-		out = append(out, u)
+		u.Services = servicesIn(a)
+	}
+	// Filter stale grants against the same installed apps shown in Settings.
+	for i := range conns {
+		c := &conns[i]
+		if owner := byID[c.App]; owner != nil {
+			owner.Own = append(owner.Own, c.ID)
+		}
+		c.Apps = slices.DeleteFunc(c.Apps, func(id string) bool { return byID[id] == nil })
+		for _, id := range c.Apps {
+			byID[id].Uses = append(byID[id].Uses, c.App+"."+c.ID)
+		}
 	}
 	return out
 }
@@ -304,17 +316,11 @@ func (s *shell) appUses(conns []connView) []appUse {
 //     signin, signout, key {key}; remove, for one of the person's own.
 func (s *shell) connectorRoutes(mux *http.ServeMux) {
 	r := s.registry
-	installed := func(views []connView) []connView {
-		for i := range views {
-			views[i].Apps = slices.DeleteFunc(views[i].Apps, func(a string) bool { _, ok := s.installed(a); return !ok })
-		}
-		return views
-	}
 	mux.HandleFunc("GET /shell/connectors", s.guard(personOnly(func(w http.ResponseWriter, req *http.Request) {
 		// A replacement changes both the app list and the grants. Never
 		// pair an old name with a replacement's installation identifier.
 		revMu.Lock()
-		all := installed(r.All())
+		all := r.All()
 		apps := s.appUses(all)
 		revMu.Unlock()
 		writeJSON(w, 200, map[string]any{"connectors": all, "apps": apps})
@@ -338,8 +344,7 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 			Name  string `json:"name"`
 			Where string `json:"where"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&body); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		if !readObject(w, req, 1<<20, &body) {
 			return
 		}
 		var v connView
@@ -379,40 +384,27 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 			Expected      []string
 			Revision      int
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20)).Decode(&body); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		if !readObject(w, req, 1<<20, &body) {
 			return
 		}
 		// Keep validation and publication together. A connector that was
 		// never shared with a replaced app keeps its own revision.
-		revMu.Lock()
-		for _, a := range body.Apps {
-			if _, ok := s.installed(a); !ok {
-				revMu.Unlock()
-				writeJSON(w, 400, map[string]any{"error": "no app " + a})
-				return
+		lockedReply(w, &revMu, func() (int, any) {
+			meta := s.metaSnapshot()
+			for _, a := range body.Apps {
+				if _, ok := s.installed(a); !ok {
+					return 400, fmt.Errorf("no app %s", a)
+				}
+				if gen := checkedMeta(s.data, a, meta).Installation; gen == "unavailable" || gen != body.Installations[a] {
+					return 409, errors.New("the app has changed")
+				}
 			}
-			if metaOf(s.data, a).Installation != body.Installations[a] {
-				revMu.Unlock()
-				writeJSON(w, 409, map[string]any{"error": "the app has changed"})
-				return
+			v, err := r.SetApps(req.PathValue("owner"), req.PathValue("id"), body.Apps, body.Expected, body.Revision)
+			if err != nil {
+				return connectionStatus(err, 500), err
 			}
-		}
-		v, err := r.SetApps(req.PathValue("owner"), req.PathValue("id"), body.Apps, body.Expected, body.Revision)
-		revMu.Unlock()
-		if errors.Is(err, errChanged) {
-			writeJSON(w, 409, map[string]any{"error": err.Error()})
-			return
-		}
-		if errors.Is(err, errNotFound) {
-			writeJSON(w, 404, map[string]any{"error": err.Error()})
-			return
-		}
-		if err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, v)
+			return 200, v
+		})
 	})))
 	mux.HandleFunc("POST /shell/connectors/{owner}/{id}/{action}", s.guard(personOnly(func(w http.ResponseWriter, req *http.Request) {
 		owner, id, action := req.PathValue("owner"), req.PathValue("id"), req.PathValue("action")
@@ -420,9 +412,7 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 			Key      *string `json:"key"`
 			Revision int     `json:"revision"`
 		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, req.Body, 1<<20))
-		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) || dec.Decode(new(any)) != io.EOF {
-			writeJSON(w, 400, map[string]any{"error": "invalid connector change"})
+		if req.ContentLength != 0 && !readObject(w, req, 1<<20, &body) {
 			return
 		}
 		var values map[string]string
@@ -444,32 +434,14 @@ func (s *shell) connectorRoutes(mux *http.ServeMux) {
 			}
 		case "signin":
 			u, err := r.signIn(req.Context(), owner, id, &body.Revision)
-			switch {
-			case errors.Is(err, errChanged):
-				writeJSON(w, 409, map[string]any{"error": err.Error()})
-			case errors.Is(err, errNotFound):
-				writeJSON(w, 404, map[string]any{"error": err.Error()})
-			case err != nil:
-				writeJSON(w, 400, map[string]any{"error": err.Error()})
-			default:
-				writeJSON(w, 200, map[string]any{"url": u})
-			}
+			connectionReply(w, map[string]string{"url": u}, err)
 			return
 		default:
 			writeJSON(w, 400, map[string]any{"error": "unknown change " + action})
 			return
 		}
-		v, err := r.change(owner, id, action, values, nil, &body.Revision) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
-		switch {
-		case errors.Is(err, errChanged):
-			writeJSON(w, 409, map[string]any{"error": err.Error()})
-		case errors.Is(err, errNotFound):
-			writeJSON(w, 404, map[string]any{"error": err.Error()})
-		case err != nil:
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
-		default:
-			writeJSON(w, 200, v)
-		}
+		v, err := r.change(owner, id, action, values, nil, &body.Revision) //nolint:contextcheck // held calls outlive the HTTP request and have independent timeouts
+		connectionReply(w, v, err)
 	})))
 }
 
@@ -493,7 +465,7 @@ func (s *shell) connectorTools() []appTool {
 					if c.Enabled {
 						state = "on"
 					}
-					fmt.Fprintf(&b, "%s (%s, %s, %s): %s%s, %d tools", cmpOr(c.Title, c.ID), c.Kind, whose, state, c.URL, c.BaseURL, len(c.Tools))
+					fmt.Fprintf(&b, "%s (%s, %s, %s): %s%s, %d tools", cmp.Or(c.Title, c.ID), c.Kind, whose, state, c.URL, c.BaseURL, len(c.Tools))
 					if len(c.Apps) > 0 {
 						fmt.Fprintf(&b, "; also used by %s", strings.Join(c.Apps, ", "))
 					}
@@ -525,15 +497,15 @@ func (s *shell) connectorTools() []appTool {
 				mcpURL, _ := args["url"].(string)
 				baseURL, _ := args["base_url"].(string)
 				var calls map[string]callSpec
-				if raw, err := json.Marshal(args["calls"]); err == nil {
-					_ = json.Unmarshal(raw, &calls)
+				if raw, err := json.Marshal(args["calls"]); err != nil || jsonutil.Decode(raw, &calls) != nil {
+					return errorResult("Invalid connector calls.")
 				}
 				v, err := s.addConnector(title, mcpURL, baseURL, calls, nil, "assistant", false)
 				if err != nil {
 					return errorResult("%s", err.Error())
 				}
 				return textResult(fmt.Sprintf("Added %s, off. The person turns it on, gives its key or signs in, and chooses the apps "+
-					"that may use it in WebApps' Settings, under Connectors.", cmpOr(v.Title, v.ID)))
+					"that may use it in WebApps' Settings, under Connectors.", cmp.Or(v.Title, v.ID)))
 			},
 		},
 	}

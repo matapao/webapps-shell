@@ -5,6 +5,8 @@ package graph
 // time in proportion to the postings it touches, not to the size of the graph.
 
 import (
+	"cmp"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -35,10 +37,9 @@ func fold(t string) string { return strings.TrimSuffix(t, "s") }
 func (g *Graph) index() *searchIndex {
 	g.imu.Lock()
 	defer g.imu.Unlock()
-	if g.idx != nil && !g.stale.Load() {
+	if g.idx != nil {
 		return g.idx
 	}
-	g.stale.Store(false)
 	ix := &searchIndex{post: map[string]map[string]float64{}, inName: map[string]map[string]bool{}, docLen: map[string]float64{}, n: len(g.nodes)}
 	add := func(term, node string, w float64) {
 		p := ix.post[term]
@@ -75,19 +76,14 @@ func (g *Graph) index() *searchIndex {
 	if ix.n > 0 {
 		ix.avgLen = total / float64(ix.n)
 	}
-	for t := range ix.post {
-		ix.terms = append(ix.terms, t)
-	}
-	sort.Strings(ix.terms)
-	sort.Slice(ix.byTerms, func(i, j int) bool {
-		a, b := g.nodes[ix.byTerms[i]], g.nodes[ix.byTerms[j]]
-		if len(a.terms) != len(b.terms) {
-			return len(a.terms) < len(b.terms)
-		}
-		return a.Name < b.Name
-	})
+	ix.terms = slices.Sorted(maps.Keys(ix.post))
+	slices.SortFunc(ix.byTerms, g.byTermCount)
 	g.idx = ix
 	return ix
+}
+
+func (g *Graph) byTermCount(a, b string) int {
+	return cmp.Or(cmp.Compare(len(g.nodes[a].terms), len(g.nodes[b].terms)), strings.Compare(a, b))
 }
 
 // expand returns the indexed terms a query term matches, with a weight:
@@ -119,13 +115,14 @@ func (g *Graph) Find(query string, limit int) ([]Hit, int) {
 	ix := g.index()
 	q := Terms(query)
 	if len(q) == 0 {
-		hits := make([]Hit, 0, len(ix.byTerms))
-		for _, n := range ix.byTerms {
-			hits = append(hits, Hit{Name: n, Exact: true})
+		names := ix.byTerms
+		total := len(names)
+		if limit > 0 && limit < total {
+			names = names[:limit]
 		}
-		total := len(hits)
-		if limit > 0 && len(hits) > limit {
-			hits = hits[:limit]
+		hits := make([]Hit, len(names))
+		for i, name := range names {
+			hits[i] = Hit{Name: name, Exact: true}
 		}
 		return hits, total
 	}
@@ -149,13 +146,7 @@ func (g *Graph) Find(query string, limit int) ([]Hit, int) {
 	for name := range exactSet {
 		exact = append(exact, Hit{Name: name, Exact: true})
 	}
-	sort.Slice(exact, func(i, j int) bool {
-		a, b := g.nodes[exact[i].Name], g.nodes[exact[j].Name]
-		if len(a.terms) != len(b.terms) {
-			return len(a.terms) < len(b.terms)
-		}
-		return a.Name < b.Name
-	})
+	slices.SortFunc(exact, func(a, b Hit) int { return g.byTermCount(a.Name, b.Name) })
 
 	// Ranked: BM25 over the postings of each query term's expansions.
 	scores := map[string]float64{}

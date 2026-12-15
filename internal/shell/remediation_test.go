@@ -332,7 +332,7 @@ func TestAppFilesAndRevalidation(t *testing.T) {
 func TestMakerLockIsNotInferredFromCurrentFiles(t *testing.T) {
 	e := newShell(t)
 	src := appFolder(t, map[string]string{"app.json": `{"id":"fixed","version":"2","editable":false}`, "index.html": "locked"})
-	if _, err := Install(e.data, src); err != nil {
+	if _, err := installFolder(e.data, src, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(metaFile(e.data)); err != nil {
@@ -344,7 +344,7 @@ func TestMakerLockIsNotInferredFromCurrentFiles(t *testing.T) {
 	if e.s.activeApp("fixed") {
 		t.Fatal("maker lock disappeared with its verification records")
 	}
-	if _, err := Install(e.data, src); !errors.Is(err, errMakerLocked) {
+	if _, err := installFolder(e.data, src, nil); !errors.Is(err, errMakerLocked) {
 		t.Fatalf("maker replacement allowed: %v", err)
 	}
 }

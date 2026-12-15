@@ -54,7 +54,7 @@ WizardStyle=modern
 SetupIconFile={#Stage}\icon.ico
 UninstallDisplayIcon={app}\icon.ico
 UninstallDisplayName={#Title}
-CloseApplications=yes
+CloseApplications=no
 ; A .webapp file and a webapps: link open with WebApps (the [Registry] entries, the user's own).
 ChangesAssociations=yes
 Compression=lzma2/max
@@ -72,7 +72,7 @@ Source: "{#Stage}\apps\*"; DestDir: "{app}\.webapps-update\new\apps"; Flags: ign
 [Icons]
 ; The shortcut runs "webapps-shell.exe open": start WebApps if it isn't running, then open it in the browser. Its
 ; console window starts minimized, since it only waits for WebApps to answer.
-Name: "{autoprograms}\{#Title}"; Filename: "{app}\webapps-shell.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized uninsneveruninstall; Check: NeedShortcut
+Name: "{autoprograms}\{#Title}"; Filename: "{app}\webapps-shell.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized uninsneveruninstall; Check: NeedShortcut; AfterInstall: PinShortcut
 
 [Registry]
 ; A .webapp file (an app's package) and a webapps: link (an app to install, on a site) open with WebApps, which offers
@@ -92,8 +92,12 @@ Filename: "{app}\webapps-shell.exe"; Parameters: "{#FirstArgs}"; Description: "O
 [UninstallDelete]
 Type: files; Name: "{app}\start-menu-name"
 Type: files; Name: "{app}\start-menu-sha256"
+Type: files; Name: "{app}\.webapps-install"
 
 [Code]
+var
+  SetupComplete: Boolean;
+
 function IsLink(const Path: String): Boolean;
 var
   Entry: TFindRec;
@@ -195,8 +199,14 @@ begin
     Result := True;
     Exit;
   end;
-  if IsLink(Tx + '\new') or IsLink(Tx + '\old') or IsLink(Tx + '\path') or
-      not LoadStringFromFile(Tx + '\path', Marker) or (UTF8Decode(Marker) <> Dir) then Exit;
+  if IsLink(Tx + '\new') or IsLink(Tx + '\old') or IsLink(Tx + '\path') then Exit;
+  // A stop immediately before writing or after removing the path can only
+  // leave an empty journal. RemoveDir refuses a non-empty directory.
+  if not FileExists(Tx + '\path') then begin
+    Result := RemoveDir(Tx);
+    Exit;
+  end;
+  if not LoadStringFromFile(Tx + '\path', Marker) or (UTF8Decode(Marker) <> Dir) then Exit;
   if not FileExists(Tx + '\committed') then begin
     if FileExists(Tx + '\publishing') then begin
       if not MoveCarried(Dir, Tx + '\new') then Exit;
@@ -227,10 +237,20 @@ end;
 
 function OwnLink(const Path: String): Boolean;
 var
+  Receipt: String;
+  Hash: AnsiString;
   Wsh, Link: Variant;
 begin
   Result := False;
   if not FileExists(Path) or IsLink(Path) then Exit;
+  Receipt := ExpandConstant('{app}\start-menu-sha256');
+  if IsLink(Receipt) then Exit;
+  if FileExists(Receipt) then begin
+    Result := LoadStringFromFile(Receipt, Hash) and
+              (CompareText(UTF8Decode(Hash), GetSHA256OfFile(Path)) = 0);
+    Exit;
+  end;
+  // An interrupted setup can have made the link without recording its hash.
   try
     Wsh := CreateOleObject('WScript.Shell');
     Link := Wsh.CreateShortcut(Path);
@@ -244,6 +264,17 @@ end;
 function MenuPath: String;
 begin
   Result := ExpandConstant('{autoprograms}\WebApps.lnk');
+end;
+
+// Pin the exact link made by the [Icons] entry for renames by the program.
+procedure PinShortcut;
+var
+  Receipt: String;
+begin
+  Receipt := ExpandConstant('{app}\start-menu-sha256');
+  if IsLink(Receipt) or IsLink(MenuPath) or not FileExists(MenuPath) or
+      not SaveStringToFile(Receipt, GetSHA256OfFile(MenuPath), False) then
+    RaiseException('Could not record the Start menu shortcut.');
 end;
 
 function RecordedPath: String;
@@ -269,16 +300,24 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Dir: String;
+  Dir, Receipt: String;
+  Marker: AnsiString;
 begin
   Dir := ExpandConstant('{app}');
+  Receipt := Dir + '\.webapps-install';
   Result := 'Choose an empty directory or an existing WebApps installation.';
   if IsLink(Dir) or IsLink(Dir + '\webapps-shell.exe') or IsLink(Dir + '\icon.ico') or
-     IsLink(Dir + '\start-menu-sha256') or IsLink(Dir + '\start-menu-name') then Exit;
-  if not (FileExists(Dir + '\unins000.exe') and FileExists(Dir + '\start-menu-sha256')) and
+     IsLink(Dir + '\unins000.exe') or IsLink(Dir + '\start-menu-sha256') or
+     IsLink(Dir + '\start-menu-name') or IsLink(Receipt) or DirExists(Receipt) then Exit;
+  // New versions record the root before installing any files. Older versions
+  // only left the uninstaller and a verified shortcut receipt.
+  if FileExists(Receipt) then begin
+    if not LoadStringFromFile(Receipt, Marker) or (UTF8Decode(Marker) <> Dir) then Exit;
+  end else if not (FileExists(Dir + '\unins000.exe') and FileExists(Dir + '\start-menu-sha256')) and
      (FileExists(Dir + '\webapps-shell.exe') or FileExists(Dir + '\icon.ico') or
       FileExists(Dir + '\start-menu-name') or FileExists(Dir + '\carried-files') or
-      FileExists(Dir + '\start-menu-sha256') or DirExists(Dir + '\apps')) then Exit;
+      FileExists(Dir + '\start-menu-sha256') or DirExists(Dir + '\apps') or
+      DirExists(Dir + '\.webapps-update')) then Exit;
   Result := 'Another program already uses the WebApps shortcut.';
   if NeedShortcut and (IsLink(MenuPath) or (FileExists(MenuPath) and not OwnLink(MenuPath))) then Exit;
   Result := 'The apps directory contains unrecognized files. Move them before updating.';
@@ -308,7 +347,6 @@ begin
   Result := True;
 end;
 
-// Pin the bytes of the verified shortcut for renames by the program.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Path, Dir, Tx: String;
@@ -317,20 +355,30 @@ begin
   Dir := ExpandConstant('{app}');
   Tx := Dir + '\.webapps-update';
   if CurStep = ssInstall then begin
-    if DirExists(Tx) or IsLink(Tx) or not ForceDirectories(Tx + '\new') or
-        not ForceDirectories(Tx + '\old') or not SaveStringToFile(Tx + '\path', UTF8Encode(Dir), False) then
+    Path := Dir + '\.webapps-install';
+    if not ForceDirectories(Dir) or IsLink(Path) or
+        (not FileExists(Path) and not SaveStringToFile(Path, UTF8Encode(Dir), False)) then
+      RaiseException('Could not record the installation folder.');
+    if DirExists(Tx) or IsLink(Tx) or not CreateDir(Tx) or
+        not SaveStringToFile(Tx + '\path', UTF8Encode(Dir), False) or
+        not CreateDir(Tx + '\new') or not CreateDir(Tx + '\old') then
       RaiseException('Could not prepare the app update.');
     Exit;
   end;
   try
+    if not OwnLink(RecordedPath) and not OwnLink(MenuPath) then
+      RaiseException('Could not verify the Start menu shortcut.');
     if not PublishUpdate(Dir) then RaiseException('Could not install the carried app.');
   finally
     if not RecoverUpdate(Dir) then RaiseException('Run the installer again to recover the previous app.');
   end;
-  Path := RecordedPath;
-  if not OwnLink(Path) then Path := MenuPath;
-  if OwnLink(Path) then
-    SaveStringToFile(ExpandConstant('{app}\start-menu-sha256'), GetSHA256OfFile(Path), False);
+  SetupComplete := True;
+end;
+
+// Inno otherwise reports success even when ssPostInstall raises an exception.
+function GetCustomSetupExitCode: Integer;
+begin
+  if SetupComplete then Result := 0 else Result := 10;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

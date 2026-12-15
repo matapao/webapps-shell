@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,17 +15,26 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/resources"
 )
 
+type pageScope struct {
+	owner    string // turn or authenticated caller
+	quota    string // one budget per app, across its turns and instances
+	instance string // empty for the default
+}
+
 type resultPage struct {
-	text, owner string
-	expires     time.Time
+	text    string
+	scope   pageScope
+	expires time.Time
 }
 type resultStore struct {
-	mu    sync.Mutex
-	data  map[string]resultPage
-	ord   []string
-	bytes int
+	mu     sync.Mutex
+	data   map[string]resultPage
+	ord    []string
+	bytes  int
+	closed bool
 }
 
 const (
@@ -34,73 +42,61 @@ const (
 	maxResultBytes = 64 << 20
 )
 
-func (r *resultStore) Put(text, owner string) string {
+func (r *resultStore) Put(text string, scope pageScope) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(text) > maxResultBytes {
+	if r.closed || len(text) > maxResultBytes {
 		return ""
 	}
 	if r.data == nil {
 		r.data = map[string]resultPage{}
 	}
 	now := time.Now()
-	for len(r.ord) != 0 {
-		first := r.ord[0]
-		page := r.data[first]
-		if len(r.ord) < maxPages && r.bytes+len(text) <= maxResultBytes && now.Before(page.expires) {
-			break
+	// A task and graph_result can both be polled repeatedly. Reuse live
+	// continuations for this owner, without extending their lifetime.
+	for id, page := range r.data {
+		if page.scope == scope && now.Before(page.expires) && page.text == text {
+			return id
 		}
-		r.bytes -= len(page.text)
-		delete(r.data, first)
-		r.ord = r.ord[1:]
+	}
+	for len(r.ord) != 0 {
+		i := 0
+		if now.Before(r.data[r.ord[0]].expires) {
+			if len(r.ord) < maxPages && r.bytes+len(text) <= maxResultBytes {
+				break
+			}
+			// Prefer the busy app's own oldest page, even across turns.
+			i = max(0, slices.IndexFunc(r.ord, func(id string) bool { return r.data[id].scope.quota == scope.quota }))
+		}
+		id := r.ord[i]
+		r.bytes -= len(r.data[id].text)
+		delete(r.data, id)
+		r.ord = slices.Delete(r.ord, i, i+1)
 	}
 	id := "r-" + randID()
-	r.data[id] = resultPage{text, owner, now.Add(heldLifetime)}
+	r.data[id] = resultPage{text, scope, now.Add(heldLifetime)}
 	r.ord = append(r.ord, id)
 	r.bytes += len(text)
 	return id
 }
 
-func (r *resultStore) Get(id, owner string) (string, bool) {
+func (r *resultStore) Get(id, owner string, instances map[string]resources.Handle) (string, bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	t, ok := r.data[id]
-	if !ok || t.owner != owner || !time.Now().Before(t.expires) {
+	r.mu.Unlock()
+	if !ok || t.scope.owner != owner || !time.Now().Before(t.expires) {
+		return "", false
+	}
+	// A nil export map is a default-only reader. An explicit map must
+	// include the default key too. Active may consult the graph.
+	h, exported := instances[t.scope.instance]
+	if instances != nil && !exported {
+		return "", false
+	}
+	if t.scope.instance != "" && (h == nil || !h.Active()) {
 		return "", false
 	}
 	return t.text, true
-}
-
-// signature: name(required, optional?)
-func signature(n *graph.Node) string {
-	props, _ := n.InputSchema["properties"].(map[string]any)
-	req := map[string]bool{}
-	switch r := n.InputSchema["required"].(type) {
-	case []any:
-		for _, x := range r {
-			req[fmt.Sprint(x)] = true
-		}
-	case []string:
-		for _, x := range r {
-			req[x] = true
-		}
-	}
-	keys := make([]string, 0, len(props))
-	for k := range props {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if req[keys[i]] != req[keys[j]] {
-			return req[keys[i]]
-		}
-		return keys[i] < keys[j]
-	})
-	for i, k := range keys {
-		if !req[k] {
-			keys[i] = k + "?"
-		}
-	}
-	return n.Name + "(" + strings.Join(keys, ", ") + ")"
 }
 
 func hints(n *graph.Node) string {
@@ -118,19 +114,16 @@ func line(n *graph.Node) string {
 	if d == "" {
 		d = n.Title
 	}
-	return fmt.Sprintf("%s — %s%s", signature(n), d, hints(n))
+	return fmt.Sprintf("%s — %s%s", n.Signature(), d, hints(n))
 }
 
 func (s *Server) find(terms string, limit int) *mcp.CallToolResult {
-	if limit <= 0 {
-		limit = 15
-	}
 	var b strings.Builder
 	q := graph.Terms(terms)
 	if len(q) == 0 {
 		roots := s.g.Roots()
 		fmt.Fprintf(&b, "%d entry points of %d tools.\n", len(roots), s.g.Count())
-		for _, r := range roots {
+		for _, r := range roots[:min(limit, len(roots))] {
 			if n := s.g.Node(r); n != nil {
 				b.WriteString(line(n) + "\n")
 			}
@@ -201,15 +194,9 @@ func (s *Server) revealed(n *graph.Node, tools []*graph.Node) *mcp.CallToolResul
 	return r
 }
 
-// Deliver prepares a result for the caller: long text is cut and the rest
-// kept for graph_result. It runs after the inbox, so an approver always sees
-// all of what the caller can read. Running it twice changes nothing.
-func (s *Server) Deliver(r *mcp.CallToolResult) *mcp.CallToolResult { return s.deliver(r, "shell") }
-
-// DeliverForTurn keeps continuations private to the originating turn, even
-// when its agent runs with the shell's own set of connectors.
-func (s *Server) DeliverForTurn(r *mcp.CallToolResult, turn string) *mcp.CallToolResult {
-	return s.deliver(r, "turn:"+turn)
+// DeliverForTurn binds each continuation to its turn and connector instance.
+func (s *Server) DeliverForTurn(r *mcp.CallToolResult, turn, app, instance string) *mcp.CallToolResult {
+	return s.deliverFor(r, pageScope{owner: "turn:" + turn, quota: "app:" + app, instance: instance})
 }
 
 // ForgetTurnResults releases the remaining pages once this turn and all
@@ -220,7 +207,7 @@ func (s *Server) ForgetTurnResults(turn string) {
 	defer r.mu.Unlock()
 	r.ord = slices.DeleteFunc(r.ord, func(id string) bool {
 		page := r.data[id]
-		if page.owner != "turn:"+turn {
+		if page.scope.owner != "turn:"+turn {
 			return false
 		}
 		r.bytes -= len(page.text)
@@ -230,6 +217,10 @@ func (s *Server) ForgetTurnResults(turn string) {
 }
 
 func (s *Server) deliver(r *mcp.CallToolResult, owner string) *mcp.CallToolResult {
+	return s.deliverFor(r, pageScope{owner: owner, quota: owner})
+}
+
+func (s *Server) deliverFor(r *mcp.CallToolResult, scope pageScope) *mcp.CallToolResult {
 	if r == nil {
 		return nil
 	}
@@ -237,32 +228,32 @@ func (s *Server) deliver(r *mcp.CallToolResult, owner string) *mcp.CallToolResul
 	out.Content = make([]mcp.Content, len(r.Content))
 	for i, c := range r.Content {
 		if t, ok := c.(*mcp.TextContent); ok && len(t.Text) > s.maxChars+200 {
-			c = &mcp.TextContent{Text: s.cut(t.Text, owner)}
+			c = &mcp.TextContent{Text: s.cut(t.Text, scope)}
 		}
 		out.Content[i] = c
 	}
-	if strings.HasPrefix(owner, "turn:") && out.StructuredContent != nil {
+	if strings.HasPrefix(scope.owner, "turn:") && out.StructuredContent != nil {
 		// A discovery also carries full tool definitions. Keep those
 		// pageable rather than overflowing the turn's replay buffer.
 		if data, err := json.Marshal(out.StructuredContent); err == nil && len(data) > s.maxChars+200 {
-			out.Content = append(out.Content, &mcp.TextContent{Text: s.cut(string(data), owner)})
+			out.Content = append(out.Content, &mcp.TextContent{Text: s.cut(string(data), scope)})
 			out.StructuredContent = nil
 		}
 	}
 	return &out
 }
 
-func (s *Server) cut(text, owner string) string {
+func (s *Server) cut(text string, scope pageScope) string {
 	if len(text) <= s.maxChars+200 {
 		return text
 	}
-	id := s.results.Put(text, owner)
+	id := s.results.Put(text, scope)
 	end := pageSize(text, s.maxChars)
 	if id == "" {
 		return text[:end] + fmt.Sprintf("\n… the result exceeds the %d MiB paging limit.", maxResultBytes>>20)
 	}
 	more := "continue with graph_result {\"id\": %q, \"offset\": %d}"
-	if !s.graphTools && !strings.HasPrefix(owner, "turn:") {
+	if !s.graphTools && !strings.HasPrefix(scope.owner, "turn:") {
 		more = "result %q continues at offset %d"
 	}
 	return text[:end] + fmt.Sprintf("\n… cut at %d of %d bytes; "+more, end, len(text), id, end)
@@ -282,8 +273,8 @@ func pageSize(text string, limit int) int {
 	return limit
 }
 
-func (s *Server) page(id string, offset int, owner string) *mcp.CallToolResult {
-	t, ok := s.results.Get(id, owner)
+func (s *Server) page(id string, offset int, owner string, instances map[string]resources.Handle) *mcp.CallToolResult {
+	t, ok := s.results.Get(id, owner, instances)
 	if !ok {
 		return ErrorResult("No result %q (up to %d recent results are kept).", id, maxPages)
 	}

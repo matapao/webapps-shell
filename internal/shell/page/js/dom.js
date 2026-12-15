@@ -1,7 +1,7 @@
 // Small DOM helpers. Text from the API is always set as text, never as HTML.
 /**
  * h("div", {class: "x", onclick: fn}, child, "text", [more])
- * Attributes: on* become listeners, `class`, `text`, `html` (trusted SVG only),
+ * Attributes: on* become listeners, `text` becomes textContent,
  * booleans set or omit the attribute, null and undefined are skipped.
  */
 export function h(tag, attrs = {}, ...children) {
@@ -13,8 +13,6 @@ export function h(tag, attrs = {}, ...children) {
             el.addEventListener(k.slice(2), v);
         else if (k === "text")
             el.textContent = String(v);
-        else if (k === "html")
-            el.innerHTML = String(v);
         else if (k === "dataset") {
             if (typeof v === "object")
                 Object.assign(el.dataset, v);
@@ -39,12 +37,29 @@ function append(el, children) {
 }
 /** An inline icon from icons.ts. */
 export function icon(svg, cls = "icon") {
-    const span = h("span", { class: cls, "aria-hidden": "true", html: svg });
+    const span = h("span", { class: cls, "aria-hidden": "true" });
+    span.innerHTML = svg;
     return span;
 }
-export function clear(el) {
-    while (el.firstChild)
-        el.firstChild.remove();
+/** A sentence with one command in it. */
+export function withCode(sentence, code) {
+    const [before = "", after = ""] = sentence.split("{code}");
+    return [before, h("code", { text: code }), after];
+}
+let frameVersion = 0;
+/** Reload without losing the app's own fragment or query. */
+export function reloadFrame(frame, src) {
+    const url = new URL(src, location.href);
+    url.searchParams.append("v", String(++frameVersion));
+    frame.src = url.href;
+}
+export function hostOf(addr = "") {
+    try {
+        return new URL(addr).host;
+    }
+    catch {
+        return addr;
+    }
 }
 export function byId(id, type = HTMLElement) {
     const el = document.getElementById(id);
@@ -52,11 +67,14 @@ export function byId(id, type = HTMLElement) {
         throw new Error(`The page has no ${type.name} #${id}.`);
     return el;
 }
+/** Return a whole code point, including letters outside the BMP. */
+export const initial = (name) => [...name.trim()][0]?.toUpperCase() || "?";
+export const timestamp = (iso) => Date.parse(iso ?? "") || 0;
 const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const fullFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
 /** "2 minutes ago" for recent times, the clock time after an hour. */
-export function when(iso) {
+function when(iso) {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime()))
         return "";
@@ -87,13 +105,14 @@ export function refreshTimes(root) {
             t.textContent = text;
     }
 }
+export const appLabel = (app) => app.name && app.name !== app.id ? `${app.name} (${app.id})` : app.id;
 /** A grant is toggled against the last acknowledged list. The caller refreshes it after a save or conflict. */
 export function grantButtons(apps, granted, change, busy = false) {
     return h("span", { class: "conn-chips" }, apps.map((app) => {
         const allowed = granted.includes(app.id);
         return h("button", {
             type: "button", class: "conn-chip", disabled: busy, "aria-pressed": String(allowed),
-            text: app.name && app.name !== app.id ? `${app.name} (${app.id})` : app.id,
+            text: appLabel(app),
             onclick: () => change(allowed ? granted.filter((id) => id !== app.id) : [...granted, app.id]),
         });
     }));

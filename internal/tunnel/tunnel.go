@@ -41,10 +41,12 @@ func (a addr) String() string { return string(a) }
 
 // conn is one direction sent on `out` and the other heard on `in`.
 type conn struct {
-	nc   *nats.Conn
-	out  string
-	in   *nats.Subscription
-	name string // the name a device asked the gateway for, when the gateway ended its TLS
+	nc         *nats.Conn
+	out        string
+	in         *nats.Subscription
+	name       string // the name a device asked the gateway for, when the gateway ended its TLS
+	status     chan nats.Status
+	reconnects uint64
 
 	readMu, writeMu sync.Mutex
 	mu              sync.Mutex
@@ -57,7 +59,16 @@ type conn struct {
 }
 
 func newConn(nc *nats.Conn, out string, in *nats.Subscription, first []byte) *conn {
-	return &conn{nc: nc, out: out, in: in, buf: first}
+	// Core NATS does not replay missed chunks or EOF. Keep the listener,
+	// but end each stream as soon as its subscription can have a gap.
+	c := &conn{nc: nc, out: out, in: in, buf: first, reconnects: nc.Stats().Reconnects,
+		status: nc.StatusChanged(nats.RECONNECTING, nats.DISCONNECTED, nats.CLOSED)}
+	go func() {
+		if _, interrupted := <-c.status; interrupted {
+			_ = c.Close()
+		}
+	}()
+	return c
 }
 
 func (c *conn) Read(p []byte) (int, error) {
@@ -91,16 +102,23 @@ func (c *conn) Read(p []byte) (int, error) {
 		c.mu.Unlock()
 		m, err := sub.NextMsgWithContext(ctx)
 		cancel()
+		// A message on a fast reconnect can beat the status goroutine.
+		if err == nil && c.nc.Stats().Reconnects != c.reconnects {
+			err = net.ErrClosed
+		}
+		// A subscription reports a dropped message only once. Never let a
+		// retry read past that gap, or continue writing on a broken stream.
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			_ = c.Close()
+		}
 		c.mu.Lock()
 		c.wake = nil
-		switch {
-		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-			continue
-		case err != nil:
-			return 0, net.ErrClosed
-		case len(m.Data) == 0:
+		if err != nil {
+			continue // recheck closure or a changed deadline
+		}
+		if len(m.Data) == 0 {
 			c.eof = true
-		default:
+		} else {
 			c.buf = m.Data
 		}
 	}
@@ -117,7 +135,7 @@ func (c *conn) Write(p []byte) (int, error) {
 		c.mu.Lock()
 		closed, deadline := c.closed, c.writeDeadline
 		c.mu.Unlock()
-		if closed {
+		if closed || !c.nc.IsConnected() || c.nc.Stats().Reconnects != c.reconnects {
 			return n, net.ErrClosed
 		}
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
@@ -148,6 +166,7 @@ func (c *conn) Close() error {
 		c.wake()
 	}
 	c.mu.Unlock()
+	c.nc.RemoveStatusListener(c.status)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	_ = c.nc.Publish(c.out, nil)
@@ -221,15 +240,16 @@ func dial(ctx context.Context, nc *nats.Conn, host string, first []byte) (net.Co
 	if err != nil {
 		return nil, err
 	}
+	c := newConn(nc, prefix+".up", in, nil)
 	res, err := nc.RequestWithContext(ctx, "tunnel."+host+".open", append([]byte(s), first...))
 	if err == nil && string(res.Data) != "ok" {
 		err = errors.New("host refused: " + string(res.Data))
 	}
 	if err != nil {
-		_ = in.Unsubscribe()
+		_ = c.Close()
 		return nil, err
 	}
-	return newConn(nc, prefix+".up", in, nil), nil
+	return c, nil
 }
 
 // Listener is a host's end: each stream a gateway opens is a connection.

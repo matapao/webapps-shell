@@ -90,22 +90,21 @@ func TestStaleGrants(t *testing.T) {
 	t.Cleanup(server.Close)
 	c := fixtureClient(t, fmt.Sprintf(`{"kind":"http","base_url":%q}`, server.URL))
 	c.Name, c.Revision = "one.api", "1"
-	if err := g.PutClient(c); err != nil {
+	t.Cleanup(g.Close)
+	nodes := map[string]*Node{"read": {Behind: &Behind{Client: c.Name, Call: json.RawMessage(`{"method":"GET","path":"/"}`)}}}
+	if err := g.Replace(c.Name, map[string]*Client{c.Name: c}, nodes); err != nil {
 		t.Fatal(err)
 	}
-	n, err := g.PutNode("read", &Node{Behind: &Behind{Client: c.Name, Call: json.RawMessage(`{"method":"GET","path":"/"}`)}}, c.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
+	n := g.Node("read")
 	r, err := g.Plan(n, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out, err := r.Send(); err != nil || out.Text != "whole" || r.Effect != "read" {
+	if out, err := r.SendContext(t.Context()); err != nil || out.Text != "whole" || r.Effect != "read" {
 		t.Fatal(out, err)
 	}
 	r.Origin = &Origin{CanSend: func() bool { return false }}
-	if _, err := r.Send(); err == nil {
+	if _, err := r.SendContext(t.Context()); err == nil {
 		t.Fatal("revoked request sent")
 	}
 	r.Origin = nil
@@ -172,7 +171,7 @@ func TestHTTPPlanningAndCredentials(t *testing.T) {
 	if strings.Contains(string(display), "hidden") || strings.Contains(string(display), "private") {
 		t.Fatal("settings exposed")
 	}
-	if _, err := r.Send(); err == nil || escaped.Load() != 0 {
+	if _, err := r.SendContext(t.Context()); err == nil || escaped.Load() != 0 {
 		t.Fatal("redirect followed")
 	}
 	secret, err := g.Plan(g.Node("write"), map[string]any{"id": "two", "password": marker})
@@ -209,6 +208,46 @@ func TestResponseLimits(t *testing.T) {
 		out, err := h.Send(t.Context(), map[string]any{"url": server.URL + p, "method": "GET"})
 		if p == "/exact" && (err != nil || len(out.Text) != limit) || p != "/exact" && err == nil {
 			t.Fatalf("%s: %v", p, err)
+		}
+	}
+}
+
+func TestSensitiveHTTPAliases(t *testing.T) {
+	const marker = "fixture-private-value"
+	for _, tc := range []struct{ template, field, query string }{
+		{"", "value", "[]"},
+		{"", "value", `["value"]`},
+		{"{value}-{suffix}", "input", "[]"},
+		{"{value}-{suffix}", "input", `["input"]`},
+		{marker, "input", `["input"]`},
+	} {
+		g, err := Load("", []byte(fmt.Sprintf(`{"clients":{"api":{"kind":"http","base_url":"https://example.invalid"}},"nodes":{"save":{"behind":{"client":"api","template":%q,"call":{"method":"POST","query":%s,"rename":{%q:"api_key"}}}}}}`, tc.template, tc.query, tc.field)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(g.Close)
+		args := map[string]any{"label": "visible"}
+		if tc.template != marker {
+			args["value"] = marker
+		}
+		expected := marker
+		if strings.Contains(tc.template, "{suffix}") {
+			args["suffix"] = "private-suffix"
+			expected += "-private-suffix"
+		}
+		r, err := g.Plan(g.Node("save"), args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		display, err := json.Marshal(r)
+		shown := string(display) + r.Text()
+		if err != nil || !r.Secret || strings.Contains(shown, marker) || strings.Contains(shown, "private-suffix") || r.Arguments["label"] != "visible" || !strings.Contains(fmt.Sprint(r.wire), expected) {
+			t.Errorf("private service field mishandled (template %q, query %s)", tc.template, tc.query)
+		}
+	}
+	for _, scheme := range []string{"Bearer", "Basic"} {
+		if strings.Contains(fmt.Sprint(Redact("Authorization: "+scheme+" "+marker)), marker) {
+			t.Errorf("visible %s credential in header text", scheme)
 		}
 	}
 }

@@ -19,6 +19,7 @@ const isLayout = (v: unknown): v is Layout => LAYOUTS.some((l) => l === v);
 export const MAX_PANES = 4;
 /** The least share of the stage a pane keeps, in percent. */
 const MIN = 10;
+const validID = (id: string): boolean => id !== "shell" && /^[a-z0-9][a-z0-9-]{0,62}$/.test(id);
 
 export type View =
   /** The icons; chat: with the chat open over them. */
@@ -29,23 +30,28 @@ export type View =
 
 /** The view an address's fragment names. */
 export function viewOf(hash: string): View {
-  const params = new URLSearchParams(hash.replace(/^#/, ""));
-  if (params.has("settings")) return { kind: "settings" };
-  if (params.has("chat")) return { kind: "home", chat: true };
-  const app = params.get("app");
-  if (app) return { kind: "panes", layout: "cols", panes: [app], sizes: [100] };
-  const make = params.get("make");
-  if (make) return { kind: "panes", layout: "cols", panes: [makeKey(make)], sizes: [100] };
-  const split = params.get("split");
-  if (split !== null) {
-    const layout = isLayout(split) ? split : "cols";
-    // No app's id starts with a colon: a pane that does is a maker, or nothing.
-    const panes = [...new Set((params.get("p") || "").split(",").filter((k) => k !== "" && (!k.startsWith(":") || makeOf(k) !== "")))].slice(0, MAX_PANES);
-    if (panes.length === 0) return { kind: "home" };
-    const sizes = (params.get("s") || "").split(",").map(Number);
-    return { kind: "panes", layout, panes, sizes: sizesFor(layout, panes.length, sizes) };
+  const fragment = hash.replace(/^#/, "");
+  const home: View = { kind: "home" };
+  // URLSearchParams silently skips empty fields and an initial "?". Match views.go.
+  if (fragment.length > 1006 || /^[?&]|&&|&$/.test(fragment)) return home;
+  const params = new URLSearchParams(fragment);
+  if (params.size === 1) {
+    if (params.has("settings")) return { kind: "settings" };
+    if (params.has("chat")) return { kind: "home", chat: true };
+    const id = params.get("app") ?? params.get("make") ?? "";
+    if (validID(id)) return { kind: "panes", layout: "cols", panes: [params.has("make") ? makeKey(id) : id], sizes: [100] };
   }
-  return { kind: "home" };
+  // Match saved views (views.go). Never select one of two conflicting routes.
+  const layout = params.get("split");
+  const raw = params.get("s");
+  if (!isLayout(layout) || !params.has("p") || params.size !== (raw === null ? 2 : 3)) return home;
+  const panes = (params.get("p") ?? "").split(",");
+  if (panes.length < 2 || panes.length > MAX_PANES || new Set(panes).size !== panes.length ||
+      !panes.every((k) => validID(makeOf(k) || k))) return home;
+  const parts = raw?.split(",") ?? [];
+  if (!parts.every((s) => /^\d+(?:\.\d+)?$/.test(s))) return home;
+  const sizes = checkedSizes(layout, panes.length, parts.map(Number));
+  return sizes ? { kind: "panes", layout, panes, sizes } : home;
 }
 
 /** The fragment of a view, without its #. The chat is #chat; one pane is #app=… or #make=…; more are #split=…&p=…&s=…. */
@@ -57,14 +63,35 @@ export function hashOf(v: View): string {
     if (makeOf(only)) return "make=" + encodeURIComponent(makeOf(only));
     return "app=" + encodeURIComponent(only);
   }
-  const p = new URLSearchParams({ split: v.layout, p: v.panes.join(","), s: v.sizes.map((n) => Math.round(n * 10) / 10).join(",") });
+  const p = new URLSearchParams({ split: v.layout, p: v.panes.join(",") });
+  if (v.sizes.length) p.set("s", v.sizes.map((n) => Math.round(n * 10) / 10).join(","));
   return p.toString().replace(/%2C/g, ",").replace(/%3A/g, ":").replace(/%3D/g, "=");
 }
 
 const inRange = (x: number): boolean => Number.isFinite(x) && x >= MIN && x <= 100 - MIN;
-/** Shares of a whole: each at least MIN, together 100. */
-const whole = (a: readonly number[]): boolean =>
-  a.every((x) => Number.isFinite(x) && x >= MIN) && Math.abs(a.reduce((x, y) => x + y, 0) - 100) < 1;
+
+function defaultSizes(layout: Layout, n: number): number[] {
+  if (n <= 1) return [100];
+  if (layout === "grid") return [50, 50];
+  if (layout === "main") return [62, ...Array<number>(n - 1).fill(100 / (n - 1))];
+  return Array<number>(n).fill(100 / n);
+}
+
+/** Fill any rounding gap in a bookmarked layout without reducing a minimum-size pane. */
+function checkedSizes(layout: Layout, n: number, given: readonly number[]): number[] | null {
+  if (!given.length || n <= 1) return defaultSizes(layout, n);
+  if (layout === "grid") return given.length === 2 && given.every(inRange) ? [...given] : null;
+  if (given.length !== n || !given.every((x) => Number.isFinite(x) && x >= MIN)) return null;
+  const main = layout === "main";
+  const width = given[0] ?? 0;
+  if (main && !inRange(width)) return null;
+  const shares = given.slice(main ? 1 : 0);
+  const gap = 100 - shares.reduce((x, y) => x + y, 0);
+  if (Math.abs(gap) >= 1) return null;
+  const largest = Math.max(...shares);
+  shares[shares.indexOf(largest)] = largest + gap;
+  return main ? [width, ...shares] : shares;
+}
 
 /**
  * The sizes given, when they fit the layout of n panes; even ones when not.
@@ -72,21 +99,11 @@ const whole = (a: readonly number[]): boolean =>
  * line are. main: the large pane's width, then the shares of the column.
  */
 export function sizesFor(layout: Layout, n: number, given: readonly number[]): number[] {
-  if (n <= 1) return [100];
-  if (layout === "grid") return given.length === 2 && given.every(inRange) ? [...given] : [50, 50];
-  if (layout === "main") {
-    const [x = NaN, ...column] = given;
-    return given.length === n && inRange(x) && whole(column) ? [...given] : [62, ...even(n - 1)];
-  }
-  return given.length === n && whole(given) ? [...given] : even(n);
-}
-
-function even(n: number): number[] {
-  return Array.from({ length: n }, () => 100 / n);
+  return checkedSizes(layout, n, given) ?? defaultSizes(layout, n);
 }
 
 /** Where a pane sits on the stage, in percent of it. */
-export interface Rect {
+interface Rect {
   x: number;
   y: number;
   w: number;

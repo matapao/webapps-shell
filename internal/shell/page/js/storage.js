@@ -2,8 +2,9 @@
 // choosing (a disk, or a folder their own cloud keeps in step), where it is kept after each change and can be brought
 // back from. The dialog lists the folders found here by the cloud that keeps them, or takes any other folder's path.
 import { w } from "./words.js";
-import { api, errorMessage, listIn, objectOf } from "./api.js";
-import { h, clear, timeEl } from "./dom.js";
+import { api, errorMessage, isRecord, listIn, objectOf, text } from "./api.js";
+import { h, timeEl } from "./dom.js";
+import { declaredServices } from "./catalogue.js";
 /** The clouds whose company is American: what a business keeps there is theirs to allow. */
 const AMERICAN = new Set(["icloud", "google", "onedrive", "dropbox", "box"]);
 const CLOUD_NAME = {
@@ -32,24 +33,26 @@ export function openStorage(id, name, installation, onBack) {
     const body = h("div", { class: "storage-body" }, h("p", { class: "note", text: w("storageLoading") }));
     const close = h("button", { type: "button", class: "button", text: w("close"), onclick: () => d.close() });
     d.append(h("div", { class: "storage-frame" }, h("h2", { id: "storage-title", text: w("storageOf", name) }), body, h("div", { class: "dialog-actions" }, close)));
-    d.addEventListener("close", () => d.remove());
+    d.addEventListener("close", () => {
+        if (dialog === d)
+            dialog = null;
+        d.remove();
+    });
     document.body.append(d);
     d.showModal();
     const path = `/shell/apps/${encodeURIComponent(id)}/storage`;
     async function load(note = "") {
         try {
             const got = objectOf(await api(path));
-            if (got)
+            if (got && d.open)
                 render(got, note);
         }
         catch (err) {
-            clear(body);
-            body.append(h("p", { class: "error-line", role: "alert", text: w("storageError") + errorMessage(err) }));
+            body.replaceChildren(h("p", { class: "error-line", role: "alert", text: w("storageError") + errorMessage(err) }));
         }
     }
     function render(v, note) {
-        clear(body);
-        body.append(h("p", { text: w("storageIntro", name) }));
+        body.replaceChildren(h("p", { text: w("storageIntro", name) }));
         const places = listIn(v.places);
         const known = places.some((p) => p.path === v.folder);
         const group = h("fieldset", { class: "storage-places" }, h("legend", { text: w("storageWhere") }));
@@ -70,12 +73,10 @@ export function openStorage(id, name, installation, onBack) {
         const error = h("p", { class: "error-line", role: "alert", hidden: true });
         const save = h("button", { type: "submit", class: "button primary", text: w("storageSave") });
         const form = h("form", { class: "storage-form" }, group, otherRow, warning, error, h("div", { class: "dialog-actions" }, save));
-        const chosen = () => {
-            const picked = form.querySelector("input[name=storage-place]:checked")?.value ?? "";
-            return picked === "other" ? other.value.trim() : picked;
-        };
+        const choiceValue = () => group.querySelector(":checked")?.value;
         const update = () => {
-            const picked = form.querySelector("input[name=storage-place]:checked")?.value ?? "";
+            const picked = choiceValue();
+            error.hidden = true;
             otherRow.hidden = picked !== "other";
             const place = places.find((p) => p.path === picked);
             warning.textContent = place && AMERICAN.has(place.kind) ? w("storageAmerican", CLOUD_NAME[place.kind] ?? "") : "";
@@ -83,23 +84,31 @@ export function openStorage(id, name, installation, onBack) {
         };
         form.addEventListener("change", update);
         update();
-        form.addEventListener("submit", (e) => {
+        form.addEventListener("submit", async (e) => {
             e.preventDefault();
-            void (async () => {
-                save.disabled = true;
-                error.hidden = true;
-                try {
-                    await api(path, { method: "PUT", installation, body: { folder: chosen() } });
-                    await load(w("storageSaved"));
-                }
-                catch (err) {
-                    error.textContent = w("storageFailed") + errorMessage(err);
-                    error.hidden = false;
-                }
-                finally {
-                    save.disabled = false;
-                }
-            })();
+            const picked = choiceValue();
+            if (body.inert || !d.open || picked === undefined)
+                return;
+            const folder = picked === "other" ? other.value.trim() : picked;
+            if (picked === "other" && !folder) {
+                error.textContent = w("storagePathRequired");
+                error.hidden = false;
+                other.focus();
+                return;
+            }
+            body.inert = true;
+            error.hidden = true;
+            try {
+                await api(path, { method: "PUT", installation, body: { folder } });
+                await load(w("storageSaved"));
+            }
+            catch (err) {
+                error.textContent = w("storageFailed") + errorMessage(err);
+                error.hidden = false;
+            }
+            finally {
+                body.inert = false;
+            }
         });
         body.append(form);
         const status = h("p", { class: "note", role: "status" });
@@ -113,6 +122,42 @@ export function openStorage(id, name, installation, onBack) {
         if (v.folder)
             body.append(keptList(listIn(v.kept)));
     }
+    async function restore(k, button, copy) {
+        if (body.inert || !d.open || !button.isConnected)
+            return;
+        body.inert = true;
+        body.querySelector(".restore-error")?.remove();
+        try {
+            if (k.foreign && !copy) {
+                const got = await api(path + "/review", { method: "POST", installation, body: { name: k.name } });
+                if (!d.open || !button.isConnected)
+                    return;
+                if (!isRecord(got) || !text(got.digest) || !Array.isArray(got.reaches) || !got.reaches.every((r) => typeof r === "string")) {
+                    throw new Error(w("storageReviewFailed"));
+                }
+                const digest = text(got.digest);
+                const confirm = h("button", { type: "button", class: "button primary", text: w("storageCopy"),
+                    onclick: () => void restore(k, confirm, digest) });
+                const cancel = h("button", { type: "button", class: "button", text: w("cancel"), onclick: () => {
+                        body.replaceChildren();
+                        void load();
+                    } });
+                body.replaceChildren(h("section", { class: "storage-review" }, h("p", { text: w("storageCopyReview", text(got.name) || k.appName || name) }), declaredServices(got.reaches), h("div", { class: "dialog-actions" }, cancel, confirm)));
+                body.inert = false;
+                cancel.focus();
+                return;
+            }
+            await api(path + "/back", { method: "POST", installation, body: { name: k.name, copy } });
+            onBack(Boolean(copy));
+            await load(w(copy ? "storageCopied" : "storageBackDone"));
+        }
+        catch (err) {
+            button.after(h("span", { class: "error-line restore-error", role: "alert", text: w("storageError") + errorMessage(err) }));
+        }
+        finally {
+            body.inert = false;
+        }
+    }
     function keptList(kept) {
         const section = h("section", { class: "storage-kept", "aria-labelledby": "storage-kept-title" }, h("h3", { id: "storage-kept-title", text: w("storageKept") }));
         if (!kept.length) {
@@ -122,23 +167,10 @@ export function openStorage(id, name, installation, onBack) {
         section.append(h("p", { class: "note", text: w("storageNote") }));
         const list = h("ol", { class: "storage-kept-list" });
         for (const k of kept) {
-            const back = h("button", { type: "button", class: "button", text: w("storageBack") });
-            back.addEventListener("click", () => {
-                void (async () => {
-                    back.disabled = true;
-                    try {
-                        await api(`${path}/back`, { method: "POST", installation, body: { name: k.name } });
-                        onBack();
-                        await load(w("storageBackDone"));
-                    }
-                    catch (err) {
-                        back.disabled = false;
-                        back.after(h("span", { class: "error-line", role: "alert", text: w("storageError") + errorMessage(err) }));
-                    }
-                })();
-            });
+            const back = h("button", { type: "button", class: "button", text: w(k.foreign ? "storageCopy" : "storageBack") });
+            back.addEventListener("click", () => void restore(k, back));
             const where = k.here ? w("storageThis") : k.computer;
-            list.append(h("li", {}, h("span", {}, timeEl(k.at), " ", h("small", { text: w("storageOn", where) })), back));
+            list.append(h("li", {}, h("span", {}, timeEl(k.at), " ", h("small", { text: w("storageOn", where) }), k.foreign ? h("strong", { text: " · " + w("storageForeign", k.appName || name) }) : null), back));
         }
         section.append(list);
         return section;

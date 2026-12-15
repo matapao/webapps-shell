@@ -2,7 +2,7 @@
 // side with thin lines between, which drag. Nothing of the shell shows over an
 // app: what to show, and how, is chosen on the home, and the browser's Back
 // returns there.
-import { byId as $, h } from "./dom.js";
+import { byId as $, h, reloadFrame } from "./dom.js";
 import { arrange, makeOf } from "./layout.js";
 import { w } from "./words.js";
 /** A narrow screen, as a phone's held upright: apps side by side there stack, each the screen's width. */
@@ -14,16 +14,17 @@ export function setupStage(o) {
     let lineEls = [];
     let lines = [];
     let view = null;
+    let cancelDrag;
     function slotFor(key) {
         let slot = slots.get(key);
         if (slot)
             return slot;
         const made = makeOf(key);
         if (made) {
-            slot = h("div", { class: "slot slot-maker" }, o.maker(made));
+            slot = h("div", { class: "slot" }, o.maker(made));
         }
         else {
-            const app = o.apps().find((a) => a.id === key);
+            const app = o.app(key);
             slot = h("div", { class: "slot" }, h("iframe", {
                 class: "app-frame",
                 src: app?.url ?? "about:blank",
@@ -50,15 +51,20 @@ export function setupStage(o) {
         });
         lines = got.lines;
         lines.forEach((l, i) => {
-            const el = lineEls[i];
-            if (!el)
-                return;
+            let el = lineEls[i];
+            if (!el || !el.classList.contains("line-" + l.dir)) {
+                el?.remove();
+                lineEls[i] = el = lineEl(i, l.dir);
+                stage.append(el);
+            }
             if (l.dir === "v")
                 Object.assign(el.style, { left: l.x + "%", top: l.y + "%", height: l.len + "%", width: "" });
             else
                 Object.assign(el.style, { top: l.y + "%", left: l.x + "%", width: l.len + "%", height: "" });
             el.setAttribute("aria-valuenow", String(Math.round(l.dir === "v" ? l.x : l.y)));
         });
+        for (const extra of lineEls.splice(lines.length))
+            extra.remove();
     }
     function lineEl(i, dir) {
         const el = h("div", {
@@ -70,31 +76,47 @@ export function setupStage(o) {
             "aria-valuemin": "0",
             "aria-valuemax": "100",
         });
-        let sizes = [];
         const moveTo = (pct) => {
             const l = lines[i];
-            if (!l)
+            if (!l || !view)
                 return;
-            sizes = l.move(pct);
-            place(sizes);
+            view = { ...view, sizes: l.move(pct) };
+            place(view.sizes);
         };
         el.addEventListener("pointerdown", (e) => {
+            if (!e.isPrimary || e.button !== 0)
+                return;
             e.preventDefault();
+            cancelDrag?.();
             el.setPointerCapture(e.pointerId);
             document.body.classList.add("resizing", dir === "v" ? "resizing-v" : "resizing-h");
             const box = stage.getBoundingClientRect();
-            const move = (ev) => moveTo(dir === "v" ? ((ev.clientX - box.left) * 100) / box.width : ((ev.clientY - box.top) * 100) / box.height);
-            const up = () => {
+            const move = (ev) => {
+                if (ev.pointerId !== e.pointerId)
+                    return;
+                moveTo(dir === "v" ? ((ev.clientX - box.left) * 100) / box.width : ((ev.clientY - box.top) * 100) / box.height);
+            };
+            const up = (event) => {
+                if (event.pointerId !== e.pointerId)
+                    return;
+                cancelDrag?.();
+                if (view)
+                    o.resized(view);
+            };
+            cancelDrag = () => {
+                cancelDrag = undefined;
                 document.body.classList.remove("resizing", "resizing-v", "resizing-h");
                 el.removeEventListener("pointermove", move);
                 el.removeEventListener("pointerup", up);
                 el.removeEventListener("pointercancel", up);
-                if (view && sizes.length)
-                    o.go({ ...view, sizes }, true);
+                el.removeEventListener("lostpointercapture", up);
+                if (el.hasPointerCapture(e.pointerId))
+                    el.releasePointerCapture(e.pointerId);
             };
             el.addEventListener("pointermove", move);
             el.addEventListener("pointerup", up);
             el.addEventListener("pointercancel", up);
+            el.addEventListener("lostpointercapture", up);
         });
         el.addEventListener("keydown", (e) => {
             const l = lines[i];
@@ -111,15 +133,15 @@ export function setupStage(o) {
                 return;
             e.preventDefault();
             moveTo(to);
-            o.go({ ...view, sizes }, true);
+            o.resized(view);
         });
         return el;
     }
     const shown = {
         show(v) {
-            view = { ...v, panes: [...v.panes], sizes: [...v.sizes] };
+            cancelDrag?.();
+            view = v;
             stage.hidden = false;
-            stage.classList.toggle("solo", v.panes.length === 1);
             for (const [key, slot] of slots) {
                 if (v.panes.includes(key))
                     continue;
@@ -128,14 +150,10 @@ export function setupStage(o) {
             }
             for (const key of v.panes)
                 slotFor(key);
-            for (const el of lineEls)
-                el.remove();
-            const got = arrange(shapeOf(v), v.panes.length, v.sizes);
-            lineEls = got.lines.map((l, i) => lineEl(i, l.dir));
-            stage.append(...lineEls);
             place(v.sizes);
         },
         hide() {
+            cancelDrag?.();
             view = null;
             stage.hidden = true;
             for (const slot of slots.values())
@@ -155,13 +173,9 @@ export function setupStage(o) {
         },
         reload(app) {
             const frame = slots.get(app)?.querySelector("iframe.app-frame");
-            const url = o.apps().find((a) => a.id === app)?.url;
-            if (!frame || !url)
-                return;
-            // Its address with a query of its own, so even the same address loads anew.
-            const at = url.indexOf("#");
-            const base = at < 0 ? url : url.slice(0, at);
-            frame.src = base + (base.includes("?") ? "&" : "?") + "v=" + Date.now() + (at < 0 ? "" : url.slice(at));
+            const url = o.app(app)?.url;
+            if (frame && url)
+                reloadFrame(frame, url);
         },
     };
     // Turned, or the window made narrower: the same apps, placed again.

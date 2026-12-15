@@ -54,7 +54,7 @@ func serve(t *testing.T) (*Manager, string) {
 	t.Helper()
 	m := New(func(s string) (string, error) { return "data:image/png;base64,QR", nil })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		m.Serve(w, r, "games", origin)
+		m.ServeCurrent(w, r, "games", origin, nil)
 	}))
 	t.Cleanup(func() { m.Close(); srv.Close() })
 	return m, "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -571,7 +571,7 @@ func TestRoomBudgets(t *testing.T) {
 	if _, d := p.next(TypeError); d.Code != "limit" {
 		t.Fatal("room limit")
 	}
-	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.Serve(w, r, "second", origin) }))
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { m.ServeCurrent(w, r, "second", origin, nil) }))
 	defer other.Close()
 	opened(t, dial(t, "ws"+strings.TrimPrefix(other.URL, "http")), nil)
 }
@@ -617,5 +617,217 @@ func TestFullRoomPreservesTicket(t *testing.T) {
 	}
 	if len(r.tickets) == 0 {
 		t.Error("failed join consumed the ticket")
+	}
+}
+
+func TestSharedTrafficLimit(t *testing.T) {
+	for _, limit := range []string{"queued", "rate", "droppable", "text", "state"} {
+		t.Run(limit, func(t *testing.T) {
+			m := &Manager{apps: map[string]*appRooms{}}
+			a := m.app("test")
+			r := &room{app: "test", id: "one", members: map[int]*member{}}
+			for n := 1; n <= 9; n++ {
+				c := &client{m: m, group: a, app: r.app, room: r, out: make(chan frame, queued), done: make(chan struct{}), source: "/test"}
+				c.gone.Do(func() {}) // No real socket in this fixture.
+				c.me = &member{n: n, c: c}
+				r.members[n] = c.me
+			}
+			sender := r.members[1].c
+			msg := []byte{0, 0, 0}
+			if limit == "queued" || limit == "droppable" {
+				// Eight copies are just over the app's 32 MiB queue.
+				msg = make([]byte, (4<<20)+3)
+				if limit == "droppable" {
+					msg[2] = 1
+				}
+			} else {
+				m.traffic = traffic{since: time.Now(), count: 2048*16 - 4}
+			}
+			if !sender.accept(len(msg)) {
+				t.Fatal("inbound message should fit")
+			}
+			switch limit {
+			case "text":
+				sender.handle(newEvent("/test", TypeSend, 1))
+			case "state":
+				sender.handle(newEvent("/test", TypeState, 1))
+				if sender.me.state != nil {
+					t.Error("kept a state whose update didn't fit")
+				}
+			default:
+				err := sender.binary(msg)
+				if (err != nil) != (limit != "droppable") {
+					t.Errorf("binary send: %v", err)
+				}
+			}
+			for n, me := range r.members {
+				if me.c.stopping {
+					t.Errorf("member %d disconnected over a shared limit", n)
+				}
+				if me.c != sender && len(me.c.out) > 0 {
+					t.Errorf("partial broadcast to member %d", n)
+				}
+			}
+			if limit == "text" || limit == "state" {
+				if len(sender.out) != 1 || !strings.Contains(string((<-sender.out).b), TypeError) {
+					t.Error("no refusal sent to sender")
+				}
+			} else if m.traffic.queued != 0 || a.traffic.queued != 0 {
+				t.Error("charged bytes for an unsent broadcast")
+			}
+		})
+	}
+}
+
+func TestMembershipBackpressure(t *testing.T) {
+	m := &Manager{}
+	a := &appRooms{traffic: traffic{since: time.Now(), count: 2048 * 4}}
+	c := &client{m: m, group: a, out: make(chan frame, 1)}
+	r := &room{app: "test", id: "one", members: map[int]*member{1: {n: 1, c: c}}}
+	m.membersLocked(r)
+	if !c.refresh || c.stopping || len(c.out) != 0 {
+		t.Fatal("a shared limit should defer a membership update")
+	}
+	a.traffic = traffic{}
+	r.leader = 1
+	m.notifyLocked([]*client{c}, r.snapshot())
+	if c.refresh || len(c.out) != 1 {
+		t.Fatal("the deferred update wasn't delivered")
+	}
+	// A droppable frame must leave the waiting update intact.
+	if !m.fanout([]*client{c}, frame{b: []byte("stream")}, true) || c.stopping {
+		t.Fatal("a full queue closed the reader over a droppable frame")
+	}
+	f := <-c.out
+	if !strings.Contains(string(f.b), `"leader":1`) || m.traffic.queued != len(f.b) {
+		t.Fatal("queued a stale membership update or charged for a dropped frame")
+	}
+}
+
+func TestJoinRoomAndCodeAgree(t *testing.T) {
+	_, addr := serve(t)
+	host := dial(t, addr)
+	a := opened(t, host, map[string]bool{"code": true})
+	b := opened(t, host, map[string]bool{"code": true})
+	for name, payload := range map[string]any{
+		"conflicting": map[string]string{"room": a.Room, "code": b.Code},
+		"duplicate":   map[string]string{"Room": a.Room, "room": b.Room, "code": b.Code},
+		"number":      map[string]any{"room": 123, "code": b.Code},
+		"null":        map[string]any{"room": nil, "code": b.Code},
+		"empty":       map[string]string{"room": "", "code": b.Code},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := dial(t, addr)
+			id := p.send(TypeJoin, payload)
+			if e, d := p.next(TypeError); e.InReplyTo != id || d.Code != "invalid" {
+				t.Fatalf("ambiguous join: %v", d)
+			}
+		})
+	}
+	p := dial(t, addr)
+	p.send(TypeJoin, map[string]string{"room": b.Room, "code": strings.ToLower(b.Code)})
+	if _, d := p.next(TypeWelcome); d.Room != b.Room || d.You.N != 1 {
+		t.Fatal("valid join failed or an invalid one took a place")
+	}
+}
+
+func TestInvalidRoomCommands(t *testing.T) {
+	m, addr := serve(t)
+	p := dial(t, addr)
+	info := opened(t, p, map[string]any{"open": true, "meta": 1})
+	p.send(TypeJoin, map[string]string{"room": info.Room})
+	p.next(TypeWelcome)
+	p.next(TypeMembers)
+	for _, tc := range []struct {
+		kind    string
+		payload any
+	}{
+		{TypeLink, map[string]any{"observer": "true", "ttl": 1.5}},
+		{TypeLink, map[string]any{"room": nil}},
+		{TypeMeta, map[string]any{}},
+		{TypeMeta, map[string]any{"room": "", "meta": 2}},
+		{TypeMeta, "not an object"},
+		{TypeMeta, map[string]any{"owner": true, "meta": 2}},
+		{TypeClose, map[string]any{"room": info.Room, "owner": false}},
+	} {
+		id := p.send(tc.kind, tc.payload)
+		if e, d := p.next(TypeError); e.InReplyTo != id || d.Code != "invalid" {
+			t.Fatalf("%s: %+v", tc.kind, d)
+		}
+	}
+	m.mu.Lock()
+	r := m.apps["games"].rooms[info.Room]
+	if r == nil || len(r.tickets) != 0 || string(r.meta) != "1" {
+		t.Error("invalid command changed room state")
+	}
+	m.mu.Unlock()
+	// Links need no options. An explicit null clears metadata.
+	p.send(TypeLink, nil)
+	p.next(TypeLinked)
+	p.send(TypeMeta, map[string]any{"meta": nil})
+	p.next(TypeOK)
+}
+
+func TestRoomOrder(t *testing.T) {
+	m := &Manager{apps: map[string]*appRooms{}}
+	a := m.app("games")
+	for i := range 16 {
+		id := strconv.Itoa(i)
+		a.rooms[id] = &room{id: id, listed: true, created: time.Unix(10, int64(i))}
+	}
+	for i, v := range m.listLocked("games") {
+		if v.Room != strconv.Itoa(15-i) {
+			t.Fatalf("room %d is %s, want newest first", i, v.Room)
+		}
+	}
+}
+
+func TestJoinBackpressurePreservesTicket(t *testing.T) {
+	m := &Manager{apps: map[string]*appRooms{}}
+	a := m.app("fixture")
+	a.traffic = traffic{since: time.Now(), queued: 32 << 20}
+	r := &room{id: "room", app: "fixture", participants: 1, members: map[int]*member{}, tickets: map[string]ticket{"link": {until: time.Now().Add(time.Minute)}}}
+	a.rooms[r.id] = r
+	c := &client{m: m, app: r.app, group: a, out: make(chan frame, queued), done: make(chan struct{}), source: "/test"}
+	c.gone.Do(func() {})
+	c.joinLocked(newEvent("/test", TypeJoin, map[string]string{"room": r.id, "ticket": "link"}))
+	if c.me != nil || len(r.tickets) != 1 || m.members != 0 || a.members != 0 || r.leader != 0 {
+		t.Fatal("queued no welcome but consumed the place or ticket")
+	}
+	old := &client{m: m, group: a, room: r, out: make(chan frame, 1)}
+	old.me = &member{n: 1, c: old, resume: "held"}
+	r.members[1], r.leader = old.me, 1
+	c.joinLocked(newEvent("/test", TypeJoin, map[string]string{"room": r.id, "resume": "held"}))
+	if c.me != nil || r.members[1].c != old || old.room != r || len(old.out) != 0 {
+		t.Fatal("failed resume displaced the current connection")
+	}
+}
+
+func TestRoomAddressIsLossless(t *testing.T) {
+	const attrs = `"specversion":"1.0","type":"webapps.room.send","id":"one","source":"/"`
+	for _, field := range []string{
+		`"to":null`, `"to":""`, `"to":1.5`, `"channel":null`, `"channel":1.5`, `"channel":"1.5"`,
+		`"to":"1","to":"all"`, `"TO":"1","to":"all"`, `"to":"1","t\u006f":"leader"`,
+		`"channel":1,"Channel":"2"`, `"channel":"1","channel":2`,
+	} {
+		_, err := readEvent([]byte(`{` + field + `,` + attrs + `}`))
+		if err == nil {
+			t.Errorf("accepted ambiguous %s", field)
+		}
+	}
+	const data = `{"to":"leader","TO":"all","channel":0.5,"id":9007199254740993}`
+	for fields, want := range map[string]string{
+		"": "", `"to":2,"channel":0,`: "2", `"TO":"le\u0061der","channel":"255",`: "leader",
+	} {
+		e, err := readEvent([]byte(`{` + attrs + `,` + fields + `"data":` + data + `}`))
+		if err != nil || toOf(e) != want || string(e.Data()) != data {
+			t.Errorf("changed address or app data for %s: %v", fields, err)
+		}
+	}
+	r := &room{}
+	for _, to := range []string{"-1", "0", "254", "255"} {
+		if _, err := r.targets(to, 1); err == nil {
+			t.Errorf("accepted member %s", to)
+		}
 	}
 }

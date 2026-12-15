@@ -31,7 +31,8 @@ type launches struct {
 func localAddr(addr string) bool {
 	host, port, err := net.SplitHostPort(addr)
 	n, errPort := strconv.ParseUint(port, 10, 16)
-	return err == nil && errPort == nil && n != 0 && net.JoinHostPort(host, port) == addr && (host == "localhost" || net.ParseIP(host).IsLoopback())
+	sub, local := gates.LocalName(host)
+	return err == nil && errPort == nil && n != 0 && net.JoinHostPort(host, port) == addr && local && sub == ""
 }
 
 func launchMAC(token, data, kind, nonce string) string {
@@ -233,7 +234,7 @@ func (s *shell) mcpAuth(r *http.Request) (string, bool) {
 	if !ok || len(token) < 32 || r.Header.Get("Origin") != "" {
 		return "", false
 	}
-	b, err := os.ReadFile(filepath.Join(s.data, "mcp-tokens"))
+	b, err := readProfileFile(filepath.Join(s.data, "mcp-tokens"))
 	if err != nil {
 		return "", false
 	}

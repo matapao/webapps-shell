@@ -125,10 +125,6 @@ select {
   font-size: 12.5px;
 }
 
-.spacer {
-  flex: 1;
-}
-
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -269,10 +265,6 @@ button.pill {
   background: var(--accent-soft);
   color: var(--text);
   font-size: 15px;
-}
-
-.mode-bar[hidden] {
-  display: none;
 }
 
 .mode-bar p {
@@ -466,9 +458,6 @@ button.pill {
   font-size: 13px;
   font-weight: 650;
   background: linear-gradient(145deg, hsl(var(--hue) 50% 38%), hsl(calc(var(--hue) + 30) 50% 28%));
-}
-
-.view-mini {
   position: relative;
   overflow: hidden;
 }
@@ -1268,19 +1257,6 @@ body.resizing .app-frame {
   border-color: var(--border-strong);
 }
 
-.cards.decided .card {
-  box-shadow: none;
-  background: var(--surface-2);
-  opacity: 0.72;
-  padding: 10px 12px;
-  gap: 6px;
-}
-
-.cards.decided .card:hover,
-.cards.decided .card:focus-within {
-  opacity: 1;
-}
-
 .card-head {
   display: flex;
   align-items: baseline;
@@ -1340,10 +1316,6 @@ body.resizing .app-frame {
   overflow-wrap: anywhere;
 }
 
-.cards.decided .summary {
-  font-size: 13px;
-}
-
 .fields {
   display: grid;
   grid-template-columns: minmax(70px, max-content) minmax(0, 1fr);
@@ -1366,10 +1338,6 @@ body.resizing .app-frame {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-.cards.decided .fields {
-  display: none;
 }
 
 .flags {
@@ -1461,10 +1429,6 @@ body.resizing .app-frame {
   line-height: 1.5;
 }
 
-.cards.decided .content-text {
-  max-height: 90px;
-}
-
 .card-meta {
   display: flex;
   flex-wrap: wrap;
@@ -1505,10 +1469,6 @@ body.resizing .app-frame {
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-.exact .line {
-  font-weight: 500;
 }
 
 .exact p {
@@ -1615,42 +1575,6 @@ body.resizing .app-frame {
   padding: 6px 9px 4px;
   border-top: 1px solid var(--border);
   margin-top: 3px;
-}
-
-.decided-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  color: var(--muted);
-}
-
-.decided-icon {
-  width: 15px;
-  height: 15px;
-  display: inline-flex;
-}
-
-.decided-icon svg {
-  width: 100%;
-  height: 100%;
-}
-
-.card.approved .decided-icon {
-  color: var(--ok);
-}
-
-.card.rejected .decided-icon {
-  color: var(--danger);
-}
-
-.decided-line strong {
-  color: var(--text);
-  font-weight: 600;
-}
-
-.decided-line .note {
-  font-style: italic;
 }
 
 /* ------------------------------------------------------------ smaller --- */
@@ -1886,10 +1810,6 @@ body.resizing .app-frame {
   margin: 0 0 0 28px;
   padding: 0;
   list-style: none;
-}
-
-.scope-apps[hidden] {
-  display: none;
 }
 
 .scope-app {
@@ -2190,10 +2110,6 @@ body.resizing .app-frame {
 
 /* An app's maker: the app as it is now fills it, and the panel (chat, changes, history) is on its right. When the pane
    is narrow, the panel lies over the app, and its button in the bar hides it. */
-.slot-maker > .maker {
-  height: 100%;
-}
-
 .maker {
   container: maker / inline-size;
   position: relative;
@@ -2268,10 +2184,6 @@ body.resizing .maker-frame {
   min-height: 0;
   background: var(--surface);
   border-left: 1px solid var(--border);
-}
-
-.maker-side[hidden] {
-  display: none;
 }
 
 .maker-head {
@@ -2353,10 +2265,6 @@ body.resizing .maker-frame {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-}
-
-.maker-panel[hidden] {
-  display: none;
 }
 
 .panel-chat {
@@ -2598,11 +2506,6 @@ body.resizing .maker-frame {
   animation: slide-in 0.18s ease-out;
 }
 
-.chat-drawer[hidden],
-.chat-scrim[hidden] {
-  display: none;
-}
-
 .chat-drawer > .pane {
   width: 100%;
 }
@@ -2635,10 +2538,6 @@ body.resizing .maker-frame {
   background: var(--surface);
   box-shadow: var(--shadow-lg);
   font-size: 15px;
-}
-
-.tour[hidden] {
-  display: none;
 }
 
 .tour h2 {
@@ -2749,10 +2648,13 @@ body.resizing .maker-frame {
 }
 
 .storage-body,
+.storage-review,
 .storage-form {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .storage-places {
@@ -2801,10 +2703,6 @@ body.resizing .maker-frame {
   gap: 6px;
 }
 
-.storage-other[hidden] {
-  display: none;
-}
-
 .storage-dialog input[type="text"] {
   min-height: 44px;
   padding: 8px 12px;
@@ -2813,10 +2711,6 @@ body.resizing .maker-frame {
   background: var(--surface);
   color: var(--text);
   font: inherit;
-}
-
-.storage-warning[hidden] {
-  display: none;
 }
 
 .storage-kept h3 {
@@ -2858,10 +2752,6 @@ body.resizing .maker-frame {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.add-section[hidden] {
-  display: none;
 }
 
 .add-section h3,
@@ -3133,5 +3023,540 @@ body.resizing .maker-frame {
   .app-status.working {
     animation: none;
     border-color: var(--accent);
+  }
+}
+
+/* -------------------------------------------------------- public home --- */
+
+/* A public home (a name that serves its apps to anyone) shows them as a computer or a phone shows its own: icons with
+   their names on a quiet wallpaper, nothing written over them, and a dock at the foot. */
+body.public {
+  --wall-ink: #15171b;
+  --wall-label: #23262c;
+  --wall:
+    radial-gradient(1100px 760px at 12% 4%, #dfe6ff 0%, transparent 62%),
+    radial-gradient(900px 640px at 88% 12%, #fde3d6 0%, transparent 58%),
+    radial-gradient(1200px 820px at 55% 112%, #dcefe7 0%, transparent 62%),
+    #f3f2f7;
+  --glass: rgb(255 255 255 / 52%);
+  --glass-strong: rgb(255 255 255 / 78%);
+  --glass-line: rgb(255 255 255 / 70%);
+  --glass-shadow: 0 18px 50px -18px rgb(20 24 40 / 35%), 0 1px 0 rgb(255 255 255 / 60%) inset;
+  --letter-bg: linear-gradient(155deg, #2c2f37, #101216);
+  --letter: #f6f6f3;
+  /* The accent is the logo's own: its ink here, its blue screen on a dark page. */
+  --accent: #1b1d22;
+  --accent-hover: #000;
+  --accent-text: #fff;
+  --accent-soft: rgb(27 29 34 / 8%);
+  background: #f3f2f7;
+}
+
+@media (prefers-color-scheme: dark) {
+  body.public {
+    --wall-ink: #eef0f3;
+    --wall-label: #e9ebef;
+    --wall:
+      radial-gradient(1100px 760px at 12% 4%, #1d2654 0%, transparent 62%),
+      radial-gradient(900px 640px at 88% 12%, #3a1e30 0%, transparent 58%),
+      radial-gradient(1200px 820px at 55% 112%, #0f3129 0%, transparent 62%),
+      #0b0c10;
+    --glass: rgb(36 38 48 / 55%);
+    --glass-strong: rgb(52 55 68 / 80%);
+    --glass-line: rgb(255 255 255 / 10%);
+    --glass-shadow: 0 18px 50px -18px rgb(0 0 0 / 70%), 0 1px 0 rgb(255 255 255 / 8%) inset;
+    --letter-bg: linear-gradient(155deg, #f3f3f0, #d2d5da);
+    --letter: #111316;
+    --accent: #c7d2ff;
+    --accent-hover: #dde3ff;
+    --accent-text: #111316;
+    --accent-soft: rgb(199 210 255 / 14%);
+    background: #0b0c10;
+  }
+}
+
+.public .home {
+  color: var(--wall-ink);
+  background: var(--wall);
+  background-attachment: fixed;
+}
+
+/* The top line, as a computer's menu bar: the name and three words on the left, a few small signs on the right, and
+   nothing written over the icons. */
+.public .bar {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 4;
+  flex-wrap: nowrap;
+  gap: 10px;
+  max-width: none;
+  min-height: 44px;
+  padding: calc(6px + env(safe-area-inset-top)) max(var(--gutter), 14px) 6px;
+  color: var(--wall-ink);
+}
+
+.public .bar-title {
+  flex: none;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0;
+}
+
+.bar-tagline {
+  display: none;
+}
+
+.public .bar-tagline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 450;
+  color: color-mix(in srgb, var(--wall-ink) 64%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.public .bar-nav {
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.public .bar-gap {
+  display: none;
+}
+
+.public .bar-sign {
+  justify-content: center;
+  width: 34px;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--wall-ink);
+  box-shadow: none;
+}
+
+.public .bar-sign > span:not(.icon) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.public .bar-sign .icon svg {
+  width: 19px;
+  height: 19px;
+}
+
+.public a.bar-sign {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+/* On a touch screen, a finger's size. */
+@media (pointer: coarse) {
+  .public .bar-sign {
+    width: 44px;
+    min-height: 44px;
+  }
+}
+
+.public .bar-sign:hover,
+.public .bar-sign[aria-pressed="true"] {
+  background: var(--glass);
+}
+
+/* What a sign shows: a small pane of glass under it. */
+.bar-pop {
+  position: fixed;
+  inset: auto;
+  width: min(300px, calc(100vw - 24px));
+  margin: 0;
+  padding: 18px;
+  border: 1px solid var(--glass-line);
+  border-radius: 18px;
+  color: var(--wall-ink);
+  background: var(--glass-strong);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(28px) saturate(170%);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
+}
+
+.bar-pop h2 {
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.bar-pop p {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--wall-ink) 72%, transparent);
+}
+
+.steer-qr {
+  display: grid;
+  place-items: center;
+  width: 184px;
+  height: 184px;
+  margin: 2px auto 14px;
+  border-radius: 14px;
+  background: #fff;
+}
+
+.steer-qr img {
+  width: 168px;
+  height: 168px;
+  image-rendering: pixelated;
+}
+
+.bar-pop .steer-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-weight: 550;
+}
+
+.steer-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--wall-ink) 30%, transparent);
+}
+
+.steer-live .steer-dot {
+  background: #1f8a52;
+  box-shadow: 0 0 0 3px rgb(31 138 82 / 22%);
+}
+
+@media (prefers-color-scheme: dark) {
+  .steer-live .steer-dot {
+    background: #2fb36d;
+    box-shadow: 0 0 0 3px rgb(47 179 109 / 22%);
+  }
+}
+
+/* Choosing apps to show side by side: the same glass, under the top line. */
+.public .mode-bar {
+  position: fixed;
+  top: calc(52px + env(safe-area-inset-top));
+  left: 50%;
+  z-index: 4;
+  width: auto;
+  max-width: calc(100% - 24px);
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 8px 8px 8px 18px;
+  border: 1px solid var(--glass-line);
+  border-radius: 18px;
+  color: var(--wall-ink);
+  background: var(--glass-strong);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(28px) saturate(170%);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
+  font-size: 14px;
+}
+
+.public .home-main {
+  max-width: 1180px;
+  padding: max(clamp(56px, 11vh, 120px), calc(68px + env(safe-area-inset-top))) var(--gutter) calc(120px + env(safe-area-inset-bottom));
+}
+
+.public .home-apps {
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+}
+
+/* As a computer's launcher: seven icons to a row, each over its name. */
+.public .app-grid {
+  grid-template-columns: repeat(7, 1fr);
+  gap: 34px 8px;
+}
+
+.public .app-tile {
+  gap: 9px;
+  padding: 6px 4px;
+  border-radius: 14px;
+  background: none;
+}
+
+.public .app-tile:hover {
+  background: none;
+}
+
+/* Chosen to show side by side: a quiet pane of glass behind the icon, and its place in the row as a number. */
+.public .app-tile.picked {
+  background: var(--glass);
+  box-shadow: 0 0 0 1px var(--glass-line);
+}
+
+.public .pick-mark {
+  top: 0;
+  right: calc(50% - 52px);
+  box-shadow: 0 2px 6px rgb(0 0 0 / 25%);
+}
+
+.public .app-art {
+  width: 88px;
+  height: 88px;
+  border-radius: 22.5%;
+  box-shadow: 0 6px 18px -6px rgb(16 18 28 / 45%), 0 1px 2px rgb(16 18 28 / 18%);
+  transition: transform 0.18s;
+}
+
+.public .app-tile:hover .app-art {
+  transform: translateY(-2px) scale(1.03);
+}
+
+.public .app-tile:active .app-art {
+  transform: scale(0.96);
+}
+
+.public .app-letter {
+  font-size: 38px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--letter);
+  background: var(--letter-bg);
+}
+
+.public .app-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--wall-label);
+}
+
+@media (prefers-color-scheme: dark) {
+  .public .app-name {
+    text-shadow: 0 1px 2px rgb(0 0 0 / 50%);
+  }
+}
+
+/* The dock: glass at the foot of the screen, as a computer's. */
+.dock {
+  position: fixed;
+  left: 50%;
+  bottom: calc(18px + env(safe-area-inset-bottom));
+  z-index: 5;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 6px;
+  padding: 7px;
+  max-width: calc(100% - 24px);
+  border-radius: 22px;
+  background: var(--glass);
+  border: 1px solid var(--glass-line);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(24px) saturate(170%);
+  -webkit-backdrop-filter: blur(24px) saturate(170%);
+}
+
+.dock-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 16px 0 13px;
+  border: 0;
+  border-radius: 15px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--wall-ink);
+  background: transparent;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.dock-item:hover,
+.dock-item.here {
+  background: var(--glass-strong);
+}
+
+.dock-item .icon {
+  opacity: 0.8;
+}
+
+.dock-menu {
+  position: fixed;
+  margin: 0;
+  inset: auto;
+  transform: translateX(-50%);
+  min-width: 180px;
+  padding: 6px;
+  border-radius: 14px;
+  color: var(--wall-ink);
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-line);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(24px) saturate(170%);
+  -webkit-backdrop-filter: blur(24px) saturate(170%);
+}
+
+.dock-menu a {
+  display: block;
+  padding: 10px 14px;
+  border-radius: 9px;
+  color: inherit;
+  text-decoration: none;
+}
+
+.dock-menu a:hover {
+  background: var(--glass);
+}
+
+/* How to add the page as an app: a sheet from the foot of the screen, as a phone's own. */
+.add-sheet {
+  margin: auto auto 0;
+  width: 100%;
+  max-width: 520px;
+  padding: 22px 22px calc(18px + env(safe-area-inset-bottom));
+  border: 0;
+  border-radius: 26px 26px 0 0;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 -10px 40px rgb(0 0 0 / 20%);
+}
+
+.add-sheet::backdrop {
+  background: rgb(10 12 18 / 35%);
+  backdrop-filter: blur(3px);
+}
+
+.sheet-head {
+  font-size: 20px;
+  font-weight: 650;
+}
+
+.sheet-lead {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 15px;
+}
+
+.sheet-steps {
+  margin: 18px 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+  display: grid;
+  gap: 14px;
+}
+
+.sheet-steps strong {
+  font-weight: 650;
+}
+
+.sheet-steps li > span {
+  padding-top: 3px;
+}
+
+.sheet-steps li {
+  counter-increment: step;
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  gap: 12px;
+  align-items: start;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.sheet-steps li::before {
+  content: counter(step);
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--accent-text);
+  background: var(--accent);
+}
+
+.sheet-other {
+  margin-top: 16px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.sheet-done {
+  justify-content: center;
+  width: 100%;
+  margin-top: 20px;
+  min-height: 48px;
+}
+
+@media (max-width: 960px) {
+  .public .app-grid {
+    grid-template-columns: repeat(5, 1fr);
+  }
+}
+
+/* A phone: its home screen, four icons to a row. */
+@media (max-width: 600px) {
+  .public .home-main {
+    padding: calc(76px + env(safe-area-inset-top)) 18px calc(110px + env(safe-area-inset-bottom));
+  }
+
+  .public .app-grid {
+    grid-template-columns: repeat(4, 1fr);
+    justify-content: stretch;
+    gap: 24px 6px;
+  }
+
+  .public .app-art {
+    width: 62px;
+    height: 62px;
+  }
+
+  .public .app-letter {
+    font-size: 28px;
+  }
+
+  .public .app-name {
+    font-size: 12px;
+  }
+
+  .dock {
+    left: 12px;
+    right: 12px;
+    transform: none;
+    justify-content: center;
+    border-radius: 28px;
+    padding: 8px;
+  }
+
+  .dock-item {
+    flex: 1;
+    justify-content: center;
+    min-height: 52px;
+    border-radius: 21px;
+    font-size: 15px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .public .app-art,
+  .dock-item {
+    transition: none;
+  }
+
+  .public .app-tile:hover .app-art,
+  .public .app-tile:active .app-art {
+    transform: none;
   }
 }

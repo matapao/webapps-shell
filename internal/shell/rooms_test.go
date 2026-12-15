@@ -106,17 +106,18 @@ func TestRooms(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:"+port)
 	}}}
 	t.Cleanup(local.CloseIdleConnections)
-	demo := "http://demo.localhost:" + port
+	demo := r.s.appOrigin("demo")
+	socket := "ws://" + strings.TrimPrefix(demo, "http://") + roomsPath
 
 	// Here: the app's own page alone.
-	if _, st := roomsAt(t, local, "ws://demo.localhost:"+port+"/.webapps/rooms", "http://other.localhost:"+port); st != 403 {
+	if _, st := roomsAt(t, local, socket, r.s.appOrigin("other")); st != 403 {
 		t.Fatalf("another app's page: %d", st)
 	}
 	if _, st := roomsAt(t, local, "ws://127.0.0.1:"+port+"/.webapps/rooms", "http://127.0.0.1:"+port); st != 404 {
 		t.Fatalf("the shell's own page: %d", st)
 	}
 	client(t, local, demo+roomsModule)
-	screen, _ := roomsAt(t, local, "ws://demo.localhost:"+port+"/.webapps/rooms", demo)
+	screen, _ := roomsAt(t, local, socket, demo)
 	opened := say(t, screen, rooms.TypeOpen, map[string]any{"code": true}, rooms.TypeOpened)
 	say(t, screen, rooms.TypeJoin, map[string]any{"room": opened.Room, "owner": opened.Owner, "observer": true}, rooms.TypeWelcome)
 	if qr := say(t, screen, rooms.TypeQR, map[string]string{"text": demo + "/apps/demo/#webapps.room=x"}, rooms.TypeQRCode); !strings.HasPrefix(qr.QR, "data:image/png;base64,") {
@@ -183,6 +184,19 @@ func TestRooms(t *testing.T) {
 	}
 }
 
+func TestRoomsRejectChangedApp(t *testing.T) {
+	e := newShell(t)
+	if res, _ := e.do("PUT", "/shell/apps/demo/lock", `{"locked":true}`, nil); res.StatusCode != 200 {
+		t.Fatalf("lock: %d", res.StatusCode)
+	}
+	e.touch("demo", "index.html", "changed")
+	origin := e.s.appOrigin("demo")
+	headers := map[string]string{"Host": strings.TrimPrefix(origin, "http://"), "Origin": origin}
+	if res, _ := e.do("GET", roomsPath, "", headers); res.StatusCode != http.StatusConflict {
+		t.Fatalf("changed app reached the socket handshake: %d", res.StatusCode)
+	}
+}
+
 // An app's sandboxed folders are served as content it doesn't trust: their
 // own opaque origin, framed by the app's pages alone, their files readable
 // from it; the app's other files as they were.
@@ -210,7 +224,7 @@ func TestSandboxed(t *testing.T) {
 	}
 	src := t.TempDir()
 	_ = os.WriteFile(filepath.Join(src, "app.json"), []byte(`{"id":"bad","sandboxed":["../x"]}`), 0o600)
-	if _, err := Install(e.data, src); err == nil {
+	if _, err := installFolder(e.data, src, nil); err == nil {
 		t.Fatal("a sandboxed folder outside the app")
 	}
 }
@@ -264,14 +278,16 @@ func TestExpiredDeviceLeavesRoomsAndViews(t *testing.T) {
 }
 
 func TestDeviceSocketShutdown(t *testing.T) {
-	for _, action := range []string{"forget", "disconnect"} {
+	for _, action := range []string{"forget", "disconnect", "narrow", "replace"} {
 		t.Run(action, func(t *testing.T) {
 			r := newRemote(t)
-			code, _ := r.code()
-			if r.pair(code) != 303 {
+			res, b := r.do("POST", "/shell/remote/code", `{"apps":["demo","other"],"edit":true}`, nil)
+			var code struct{ Code string }
+			if res.StatusCode != 200 || json.Unmarshal([]byte(b), &code) != nil || r.pair(code.Code) != 303 {
 				t.Fatal("pair")
 			}
 			id := r.approve()
+			seat := r.seat()
 			if r.open("demo") != remoteName {
 				t.Fatal("open")
 			}
@@ -282,14 +298,31 @@ func TestDeviceSocketShutdown(t *testing.T) {
 				t.Fatalf("open socket: %d", st)
 			}
 			say(t, ws, rooms.TypeTime, nil, rooms.TypeTime)
-			method, path, body := "DELETE", "/shell/remote/devices/"+id, `{"revision":2}`
-			if action == "disconnect" {
-				method, path, body = "PUT", "/shell/remote", `{"on":false}`
-			}
-			if res, _ := r.do(method, path, body, nil); res.StatusCode != 204 {
-				t.Fatalf("revoke: %d", res.StatusCode)
+			if action == "replace" {
+				replaceFromFile(t, r.shellEnv, "demo")
+			} else {
+				method, path, body := "DELETE", "/shell/remote/devices/"+id, `{"revision":2}`
+				switch action {
+				case "disconnect":
+					method, path, body = "PUT", "/shell/remote", `{"on":false}`
+				case "narrow":
+					method, body = "PUT", `{"revision":2,"apps":["other"],"edit":true}`
+				}
+				if res, _ := r.do(method, path, body, nil); res.StatusCode != 204 {
+					t.Fatalf("revoke: %d", res.StatusCode)
+				}
 			}
 			requireRoomClosed(t, ws)
+			if action == "narrow" || action == "replace" {
+				if got := r.seatApps(); len(got) != 1 || got[0] != "other" || r.open("demo") != "" {
+					t.Fatalf("device retained demo or lost other: %v", got)
+				}
+				for app, want := range map[string]int{"demo": 404, "other": 200} {
+					if st, _, _ := r.home("GET", "/shell/apps/"+app+"/revisions", "", seat); st != want {
+						t.Fatalf("editing %s: got %d, want %d", app, st, want)
+					}
+				}
+			}
 		})
 	}
 }

@@ -5,6 +5,7 @@
 // sign in, or touch keys. On a device, it renames nothing and adds no device either: those are the computer's. Making and changing apps are the shell's own tools of its turns (apptools.go). The
 // descriptions are the agent's, in English, whatever the page's language.
 
+import type { AppIdentity } from "./dom.js";
 import type { PageFunction } from "./chat.js";
 import { LAYOUTS, MAX_PANES, sizesFor, viewOf, type Layout, type View } from "./layout.js";
 
@@ -17,8 +18,8 @@ export interface SavedView {
 }
 
 /** What the window lends the assistant's functions. */
-export interface AssistantHost {
-  apps: () => readonly { id: string; name: string }[];
+interface AssistantHost {
+  apps: () => readonly AppIdentity[];
   views: () => readonly SavedView[];
   go: (v: View) => void;
   saveView: (name: string, v: View) => Promise<void>;

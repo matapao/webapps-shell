@@ -2,8 +2,8 @@
 // behalf; what each app uses and reaches; adding one by its address; and what their own Claude Code and Codex reach,
 // added with a click where WebApps can call it. Keys go to the shell and are never shown back.
 import { w } from "./words.js";
-import { api, errorMessage, installationsOf, listIn, text } from "./api.js";
-import { h, clear, grantButtons } from "./dom.js";
+import { api, errorMessage, installationsOf, isRecord, listIn, text } from "./api.js";
+import { h, grantButtons, hostOf } from "./dom.js";
 const YOURS = "_you";
 const FROM = {
     "": "connFromHere",
@@ -12,14 +12,6 @@ const FROM = {
     codex: "connFromCodex",
 };
 const WHY = { command: "connWhyCommand", sse: "connWhySse", address: "connWhyAddress" };
-function hostOf(addr = "") {
-    try {
-        return new URL(addr).host;
-    }
-    catch {
-        return addr;
-    }
-}
 const nameOf = (c) => c.title || c.id;
 const path = (c, action) => "/shell/connectors/" + encodeURIComponent(c.app) + "/" + encodeURIComponent(c.id) + "/" + action;
 const showing = new WeakMap();
@@ -41,19 +33,19 @@ export async function showConnectors(root, message = "") {
     catch (err) {
         if (showing.get(root) !== view)
             return;
-        clear(root);
+        root.replaceChildren();
         root.append(error, h("p", { class: "error-line", role: "alert", text: w("connError") + errorMessage(err) }));
         return;
     }
     const appName = (id) => apps.find((a) => a.id === id)?.name ?? id;
     /** Keep one change in flight, then replace every control with confirmed state, even on failure. */
-    const change = (run) => {
+    const change = (run, refresh = true) => {
         if (saving.has(root) || showing.get(root) !== view)
             return;
         saving.add(root);
         root.inert = true;
         error.hidden = true;
-        void run().then(() => showConnectors(root), (err) => showConnectors(root, w("connError") + errorMessage(err))).finally(() => {
+        void run().then(() => refresh ? showConnectors(root) : undefined, (err) => showConnectors(root, w("connError") + errorMessage(err))).finally(() => {
             root.inert = false;
             saving.delete(root);
         });
@@ -86,15 +78,25 @@ export async function showConnectors(root, message = "") {
         });
         const chips = grants(c);
         const actions = h("div", { class: "conn-actions" });
+        if (c.enabled && c.discoveryFailed && !c.discovering) {
+            actions.append(h("button", { type: "button", class: "button", text: w("retry"),
+                onclick: () => change(() => post(c, "rediscover")) }));
+        }
         if (c.grant === "code" && !c.signedIn) {
-            actions.append(h("button", { type: "button", class: "button", text: w("connSignIn"), onclick: () => {
+            const signIn = h("button", { type: "button", class: "button", text: w("connSignIn"), onclick: () => {
                     change(async () => {
                         const got = await post(c, "signin");
-                        const u = got && typeof got === "object" ? text(got.url) : "";
-                        if (u)
-                            window.open(u, "_blank", "noopener");
-                    });
-                } }));
+                        const url = isRecord(got) ? text(got.url) : "";
+                        if (!/^https?:\/\//i.test(url))
+                            throw new Error(w("connWhyAddress"));
+                        if (showing.get(root) !== view)
+                            return;
+                        // A delayed popup can be blocked. Keep the same sign-in available without starting a second one.
+                        signIn.replaceWith(h("a", { class: "button", href: url, target: "_blank", rel: "noopener noreferrer", text: w("connSignIn") }));
+                        window.open(url, "_blank", "noopener,noreferrer");
+                    }, false);
+                } });
+            actions.append(signIn);
         }
         if (mine && !c.grant) {
             const key = h("input", { type: "password", class: "conn-key", autocomplete: "off", placeholder: w("connKey"), hidden: true });
@@ -137,7 +139,7 @@ export async function showConnectors(root, message = "") {
     const agents = h("ul", { class: "conn-list" }, h("li", { class: "muted small", text: w("connAgentsLooking") }));
     void api("/shell/connectors/found").then((got) => {
         const list = listIn(got, "found");
-        clear(agents);
+        agents.replaceChildren();
         if (!list.length)
             agents.append(h("li", { class: "muted small", text: w("connAgentsNone") }));
         for (const f of list) {
@@ -148,7 +150,7 @@ export async function showConnectors(root, message = "") {
                 : null));
         }
     }, (err) => {
-        clear(agents);
+        agents.replaceChildren();
         agents.append(h("li", { class: "error-line", text: w("connError") + errorMessage(err) }));
     });
     // Each app: the connectors it uses, and what it reaches of its own.

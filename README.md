@@ -57,6 +57,8 @@ installed for the signed-in user alone. The first time it opens, it asks for a n
   while WebApps is stopped and reopen the apps. Reconnect affected clients and devices.
 - A saved approval needs a known caller, tool and service. WebApps asks again for older rules that lack
   this information. Start a new turn for sessions created before WebApps tracked their app and folder.
+- After updating, open the home from the launcher. Each profile has its own browser session. Older tabs'
+  unlabelled chats and pending replies stay in those tabs. Older approvals for shared connectors need a new OK.
 - If an older Windows or Linux installation has no record of which bundled files belong to WebApps,
   the installer may stop. Back up that installation before moving its old program files aside.
   Keep the separate WebApps data folder.
@@ -142,8 +144,10 @@ disk, or a cloud folder a provider keeps in step, which WebApps finds by itself.
 there again, its files, its document and its folders, and **Bring back** puts it back as it was any time it was kept.
 The folder holds plain files, each stored once by its content's SHA-256 under `WebApps/<app>/files/`, and one JSON
 list per time kept under `WebApps/<app>/kept/`. That folder lies outside the WebApps data folder. Each profile keeps
-its own recovery points and checks stored files before reusing them. **Bring back** is for an app that has finished
-its work.
+its own recovery points and checks stored files before reusing them. **Bring back** is available once the app has
+finished its work. A backup from another installation, or one made before WebApps recorded its origin, opens
+with **Restore as a copy**. WebApps shows the services the saved app can reach before asking for confirmation.
+The copy has its own files, data and history. The installed app and its permissions stay as they were.
 
 The **Assistant** on the home makes one too, when asked. To add WebApps to a local MCP client, use
 `http://127.0.0.1:8099/mcp` with bearer authentication. On first start the shell creates
@@ -213,6 +217,16 @@ that app's own cards, as the app shows them: its own rules are for its own tools
 tools on its word. The home's Assistant never shows or decides an app's calls; an app's tile counts what waits there.
 Changing a connector's destination or credentials clears sharing. Review access again in Settings.
 
+Sharing gives each installed app its own approval scope and HTTP connection pool or MCP session.
+Taking access back cancels its pending calls and
+stops waiting for any reply. A service may already have acted on a request it received. Apps using the same
+connector still use the same account at that service. Give them separate connectors and accounts when their
+records there must stay separate.
+
+Keep the WebApps data folder and backups private. WebApps stores connector keys in the local profile and
+relies on the computer's file permissions and disk encryption. Agents run under the signed-in user's account.
+For people who need separate access to files or programs, use separate operating system accounts.
+
 ## Arrange apps
 
 An app opens alone, filling the window, and the browser's Back button returns to the home. Everything else is done on
@@ -234,6 +248,7 @@ sandboxed for its own pages to frame). Its page gets an origin and a token of it
 - `/shell/turns`: tasks run by the person's agent, with the app's tools
 - `/shell/folders/<app>/<folder>`: its files
 - `/shell/connections`: its services, whose keys and sign-in the shell keeps, and the connectors it is let use
+- `/shell/apps/<id>/resources` for optional, named instances of its connectors and page addresses
 - `/boxes`: its calls waiting for the person
 - `/.webapps/rooms`: a WebSocket (subprotocol `webapps.rooms.v1`) to its rooms, where its pages meet live, here, on
   other devices and on a public name: members in roles the app names, a leader, messages to everyone, the leader or
@@ -250,12 +265,55 @@ plumbing (a licence, its feedback). WebApps shows the service hosts before insta
 can be reached without asking. This list covers requests through WebApps. A web page can also contact
 other sites directly through the browser.
 
+### Separate channels within an app
+
+Existing turns get a private default channel for each connector. When two workflows need independent
+sessions with the same service, the app's page can allocate two instances. Use its usual app token and origin.
+
+1. Choose a callable tool the app already has. For a registered connector, use a tool's `graphName` from
+   `GET /shell/connections?app=<id>`. For a tool in `app.json` use the name a turn calls.
+2. `POST /shell/apps/<id>/resources` with `{"kind":"connector","name":"work","target":"books_find"}`.
+   A successful response includes a fresh `id`. Repeat with another name for a second channel.
+3. In the turn's `tools` array, bind the returned IDs to different tool names. For example, a page can build
+   the array with the two responses `work` and `personal`.
+
+```js
+const tools = [
+  { name: "books_find", instance: work.id, as: "work_find", mode: "ask" },
+  { name: "books_find", instance: personal.id, as: "personal_find", mode: "ask" }
+]
+```
+
+Other tools of the same connector can use the same ID. Use the alias in graph exports. A nested agent
+can fetch the rest of a large reply only if it has that live instance in the same turn. Keep approval
+cards keyed by item ID and show the instance name by matching `item.instance` against the list below.
+Send the item's `instance` and the displayed request or reply `digest` with the person's decision.
+Any standing approval made for that instance ends with it. An app cannot grant itself a standing
+approval for someone else's connector.
+
+For a page address, send `{"kind":"https","name":"uploads","target":"feedback","method":"POST"}`
+to the same endpoint. Pass `X-WebApps-Instance: <id>` to `/shell/apps/<id>/https/feedback`.
+The shell consumes this header and checks the exact method and declared address. Without the header each
+request gets a fresh connection pool. An invalid instance always fails the request.
+
+`GET /shell/apps/<id>/resources` lists live instances in `resources`. App pages on different devices share
+that installation's list. Names are unique within a kind, start with an ASCII letter or digit and allow
+letters, digits, dots, dashes and underscores up to 64 characters. Each installation can have 64 named
+instances at once. `DELETE /shell/apps/<id>/resources/<instance>` releases one and cancels outstanding
+calls. A revoked grant, replaced connector or app, or shell restart also ends the affected instances.
+Recreating a name generates a new ID. No credentials belong in these requests.
+
+Separate channels still use the account configured on the connector. Use separate accounts for separate
+service data. For live messaging, create separate rooms for different groups of members. The channel
+byte in a binary message only labels traffic within a room. Use separate folders for independent agent
+work and sessions. The app's document is shared across its pages and uses revisions to coordinate saves.
+
 ## Build
 
 ```sh
 go build .
 go test ./...
-npm ci && npm run build             # the page
+npm ci --ignore-scripts && npm run build && npm test  # the page
 installers/build.sh                 # the installers (APP=./some-app: an app's own)
 ```
 

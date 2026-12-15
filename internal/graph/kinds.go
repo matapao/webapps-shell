@@ -28,7 +28,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +35,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/matapao/webapps-shell/internal/agentruntimes"
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 type clientKind interface {
@@ -55,12 +55,14 @@ type conn interface {
 	// Tools reads the tools a discovery found. Each node's Behind.Call is
 	// the kind's JSON for calling it; the runtime fills in the client.
 	Tools(spec json.RawMessage, out *Outcome) ([]Discovered, error)
+	close()
 }
 
 type planned struct {
 	Payload  map[string]any
 	Line     string // one line for people: "GET https://…", "MCP tools/call lookup at …"
 	ReadOnly bool
+	rename   map[string]string // service field names also determine which arguments are private
 }
 
 // Discovered is a tool a discovery found, under its source's name for it.
@@ -71,14 +73,7 @@ type Discovered struct {
 
 var kinds = map[string]clientKind{"http": httpKind{}, "mcp": mcpKind{}, "runtime": runtimeKind{}}
 
-func kindNames() []string {
-	var out []string
-	for k := range kinds {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
+func kindNames() []string { return slices.Sorted(maps.Keys(kinds)) }
 
 func timeoutOf(c *Client) time.Duration {
 	if c.TimeoutSec > 0 {
@@ -99,10 +94,12 @@ type httpConn struct {
 	hc   *http.Client
 }
 
+type httpConfig struct {
+	BaseURL string `json:"base_url"`
+}
+
 func (httpKind) Open(c *Client) (conn, error) {
-	var cfg struct {
-		BaseURL string `json:"base_url"`
-	}
+	var cfg httpConfig
 	if err := json.Unmarshal(c.raw, &cfg); err != nil {
 		return nil, err
 	}
@@ -113,8 +110,15 @@ func (httpKind) Open(c *Client) (conn, error) {
 	if err := ValidateAddress(base); err != nil {
 		return nil, err
 	}
-	return &httpConn{c: c, base: base, hc: &http.Client{Timeout: timeoutOf(c), Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}, CheckRedirect: refuseRedirect}}, nil
+	return newHTTPConn(c, base), nil
 }
+
+func newHTTPConn(c *Client, base string) *httpConn {
+	tr := &http.Transport{Proxy: http.ProxyFromEnvironment, IdleConnTimeout: 90 * time.Second}
+	return &httpConn{c: c, base: base, hc: &http.Client{Timeout: timeoutOf(c), Transport: tr, CheckRedirect: refuseRedirect}}
+}
+
+func (h *httpConn) close() { h.hc.CloseIdleConnections() }
 
 // httpCall is the JSON of an http node's call.
 type httpCall struct {
@@ -123,9 +127,10 @@ type httpCall struct {
 	Query  []string `json:"query,omitempty"` // arguments sent as query parameters; the rest go in the body
 	// OpenAPI operations retain the body shape and required fields. A
 	// property called "body" must not be mistaken for a whole JSON body.
-	Body         string   `json:"body,omitempty"` // fields | value | none
-	Required     []string `json:"required,omitempty"`
-	BodyRequired bool     `json:"bodyRequired,omitempty"`
+	Body           string   `json:"body,omitempty"` // fields | value | none
+	Required       []string `json:"required,omitempty"`
+	BodyRequired   bool     `json:"bodyRequired,omitempty"`
+	RequiredIfBody []string `json:"requiredIfBody,omitempty"`
 	// Rename: the API's own name for an argument, where it differs.
 	Rename map[string]string `json:"rename,omitempty"`
 }
@@ -232,7 +237,12 @@ func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, err
 		if len(rest) != 0 {
 			return planned{}, fmt.Errorf("unexpected arguments for a call without a request body")
 		}
-	case len(rest) != 0 || (c.Method != "DELETE" && c.Body != "value"):
+	case len(rest) != 0 || (c.Method != "DELETE" && c.Body == ""):
+		for _, field := range c.RequiredIfBody {
+			if _, ok := rest[field]; !ok {
+				return planned{}, fmt.Errorf("missing required body field %s", field)
+			}
+		}
 		payload := any(rest)
 		if b, ok := rest["body"]; ok && len(rest) == 1 && c.Body != "fields" {
 			payload = b
@@ -245,7 +255,7 @@ func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, err
 		}
 		p["body"] = string(raw)
 	}
-	return planned{Payload: p, Line: c.Method + " " + u, ReadOnly: c.readOnly()}, nil
+	return planned{Payload: p, Line: c.Method + " " + u, ReadOnly: c.readOnly(), rename: c.Rename}, nil
 }
 
 // An http discovery reads an OpenAPI 3 JSON document: {"openapi": "/openapi.json"}.
@@ -284,11 +294,13 @@ func (h *httpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error)
 	for k, v := range h.c.headers {
 		req.Header.Set(k, v)
 	}
+	var authFailed func()
 	if h.c.auth != nil {
-		signed, err := h.c.auth(ctx)
+		signed, failed, err := h.c.auth(ctx)
 		if err != nil {
 			return nil, err
 		}
+		authFailed = failed
 		for k, v := range signed {
 			req.Header.Set(k, v)
 		}
@@ -301,8 +313,8 @@ func (h *httpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error)
 		return nil, fmt.Errorf("service request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusUnauthorized && h.c.authFailed != nil {
-		h.c.authFailed()
+	if resp.StatusCode == http.StatusUnauthorized && authFailed != nil {
+		authFailed()
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxServiceResponse+1))
 	if err != nil {
@@ -314,18 +326,13 @@ func (h *httpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error)
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
+	// Keep the bounded wire text. Pretty printing a deeply nested document
+	// could expand a small response far beyond the response limit.
 	var parsed any
-	if json.Unmarshal(raw, &parsed) != nil {
+	if jsonutil.Decode(raw, &parsed) != nil {
 		parsed = nil
 	}
-	text := string(raw)
-	if parsed != nil {
-		var pretty bytes.Buffer
-		if json.Indent(&pretty, raw, "", " ") == nil {
-			text = pretty.String()
-		}
-	}
-	return &Outcome{Text: text, Data: parsed}, nil
+	return &Outcome{Text: string(raw), Data: parsed, TextIsData: parsed != nil}, nil
 }
 
 func (h *httpConn) Tools(_ json.RawMessage, out *Outcome) ([]Discovered, error) {
@@ -342,16 +349,20 @@ type mcpConn struct {
 	c         *Client
 	url       string
 	command   []string
+	active    sync.RWMutex
+	closed    bool
 	mu        sync.Mutex
 	session   *mcp.ClientSession
 	transport *http.Transport
 }
 
+type mcpConfig struct {
+	URL     string   `json:"url"`
+	Command []string `json:"command"`
+}
+
 func (mcpKind) Open(c *Client) (conn, error) {
-	var cfg struct {
-		URL     string   `json:"url"`
-		Command []string `json:"command"`
-	}
+	var cfg mcpConfig
 	if err := json.Unmarshal(c.raw, &cfg); err != nil {
 		return nil, err
 	}
@@ -364,14 +375,16 @@ func (mcpKind) Open(c *Client) (conn, error) {
 			return nil, err
 		}
 	}
-	return &mcpConn{c: c, url: cfg.URL, command: cfg.Command, transport: &http.Transport{}}, nil
+	return newMCPConn(c, cfg.URL, cfg.Command), nil
 }
 
-func (m *mcpConn) argv() []string { return m.command }
+func newMCPConn(c *Client, endpoint string, command []string) *mcpConn {
+	return &mcpConn{c: c, url: endpoint, command: command, transport: &http.Transport{}}
+}
 
 // where names the server for people and for payloads.
 func (m *mcpConn) where() string {
-	if argv := m.argv(); len(argv) > 0 {
+	if argv := m.command; len(argv) > 0 {
 		return "stdio:" + filepath.Base(argv[0])
 	}
 	return displayEndpoint(m.url)
@@ -439,7 +452,7 @@ func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, er
 	if m.where() != u {
 		return nil, fmt.Errorf("the approved server %q is no longer this client's", u)
 	}
-	argv := m.argv()
+	argv := m.command
 	var t mcp.Transport = &mcp.StreamableClientTransport{Endpoint: m.url,
 		HTTPClient: &http.Client{CheckRedirect: refuseRedirect, Transport: headerTransport{origin: m.url, headers: m.c.headers, base: m.transport}}}
 	if len(argv) > 0 {
@@ -459,6 +472,15 @@ func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, er
 	return s, nil
 }
 
+// Let the SDK finish cancelling active calls before it sends the session's
+// DELETE. Some peers wait for all calls to return before replying to DELETE.
+func (m *mcpConn) close() {
+	m.active.Lock()
+	defer m.active.Unlock()
+	m.closed = true
+	m.reset(nil)
+}
+
 // Only reset the failed session. A concurrent call may have reconnected.
 // Passing nil closes the whole withdrawn client.
 func (m *mcpConn) reset(failed *mcp.ClientSession) {
@@ -474,6 +496,11 @@ func (m *mcpConn) reset(failed *mcp.ClientSession) {
 }
 
 func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) {
+	m.active.RLock()
+	defer m.active.RUnlock()
+	if m.closed {
+		return nil, fmt.Errorf("MCP connection withdrawn")
+	}
 	u, _ := p["server"].(string)
 	s, err := m.connect(ctx, u)
 	if err != nil {
@@ -481,16 +508,22 @@ func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) 
 	}
 	switch p["method"] {
 	case "tools/list":
-		var tools []any
+		var tools []*mcp.Tool
 		for t, err := range s.Tools(ctx, nil) {
 			if err != nil {
-				m.reset(s)
+				if ctx.Err() == nil {
+					m.reset(s)
+				}
 				return nil, fmt.Errorf("MCP discovery failed")
 			}
-			tools = append(tools, asMap(t))
+			tools = append(tools, t)
 		}
-		raw, _ := json.MarshalIndent(map[string]any{"tools": tools}, "", " ")
-		return &Outcome{Text: string(raw), Data: map[string]any{"tools": tools}}, nil
+		data := map[string]any{"tools": tools}
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return nil, fmt.Errorf("invalid MCP discovery")
+		}
+		return &Outcome{Text: string(raw), Data: data, TextIsData: true}, nil
 	case "tools/call":
 		tool, _ := p["tool"].(string)
 		params := &mcp.CallToolParams{Name: tool, Arguments: p["arguments"]}
@@ -499,7 +532,10 @@ func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) 
 		}
 		r, err := s.CallTool(ctx, params)
 		if err != nil {
-			m.reset(s)
+			// Cancelling this call must not close other calls' shared session.
+			if ctx.Err() == nil {
+				m.reset(s)
+			}
 			return nil, fmt.Errorf("MCP call failed")
 		}
 		text := joinText(r)
@@ -513,28 +549,26 @@ func (m *mcpConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) 
 
 func (m *mcpConn) Tools(_ json.RawMessage, out *Outcome) ([]Discovered, error) {
 	data, _ := out.Data.(map[string]any)
-	list, _ := data["tools"].([]any)
-	var found []Discovered
-	for _, x := range list {
-		t, _ := x.(map[string]any)
-		name, _ := t["name"].(string)
-		if name == "" {
+	list, _ := data["tools"].([]*mcp.Tool)
+	found := make([]Discovered, 0, len(list))
+	for _, t := range list {
+		if t == nil || t.Name == "" {
 			continue
 		}
 		ann := map[string]any{}
-		if a, ok := t["annotations"].(map[string]any); ok {
-			for _, k := range []string{"readOnlyHint", "idempotentHint", "destructiveHint", "openWorldHint"} {
-				if v, ok := a[k].(bool); ok {
-					ann[k] = v
-				}
+		if a := t.Annotations; a != nil {
+			ann["readOnlyHint"], ann["idempotentHint"] = a.ReadOnlyHint, a.IdempotentHint
+			if a.DestructiveHint != nil {
+				ann["destructiveHint"] = *a.DestructiveHint
+			}
+			if a.OpenWorldHint != nil {
+				ann["openWorldHint"] = *a.OpenWorldHint
 			}
 		}
-		title, _ := t["title"].(string)
-		desc, _ := t["description"].(string)
-		in, _ := t["inputSchema"].(map[string]any)
-		outS, _ := t["outputSchema"].(map[string]any)
-		call, _ := json.Marshal(mcpCall{Tool: name})
-		found = append(found, Discovered{Name: name, Node: &Node{Title: title, Description: desc, InputSchema: in, OutputSchema: outS,
+		in, _ := t.InputSchema.(map[string]any)
+		outS, _ := t.OutputSchema.(map[string]any)
+		call, _ := json.Marshal(mcpCall{Tool: t.Name})
+		found = append(found, Discovered{Name: t.Name, Node: &Node{Title: t.Title, Description: t.Description, InputSchema: in, OutputSchema: outS,
 			Annotations: ann, Behind: &Behind{Call: call}}})
 	}
 	return found, nil
@@ -605,19 +639,13 @@ func (r *runtimeConn) PlanDiscover(json.RawMessage) (planned, error) {
 
 func (r *runtimeConn) Tools(json.RawMessage, *Outcome) ([]Discovered, error) { return nil, nil }
 
+func (r *runtimeConn) close() {} // each call owns its process
+
 func (r *runtimeConn) Send(ctx context.Context, p map[string]any) (*Outcome, error) {
 	prog, _ := p["program"].(string)
 	cwd, _ := p["cwd"].(string)
 	prompt, _ := p["prompt"].(string)
-	var argv []string
-	switch a := p["args"].(type) {
-	case []string:
-		argv = a
-	case []any:
-		for _, x := range a {
-			argv = append(argv, fmt.Sprint(x))
-		}
-	}
+	argv, _ := p["args"].([]string)
 	cmd, err := agentruntimes.Command(ctx, cwd, prog, argv...)
 	if err != nil {
 		return nil, err
@@ -636,246 +664,4 @@ func (r *runtimeConn) Send(ctx context.Context, p map[string]any) (*Outcome, err
 		return nil, fmt.Errorf("%s failed to complete the request", r.rt.Name)
 	}
 	return &Outcome{Text: strings.TrimSpace(out.String())}, nil
-}
-
-// --------------------------------------------------------------- openapi ---
-
-type oaParam struct {
-	Name        string         `json:"name"`
-	In          string         `json:"in"`
-	Required    bool           `json:"required"`
-	Description string         `json:"description"`
-	Schema      map[string]any `json:"schema"`
-}
-
-type oaOp struct {
-	OperationID string    `json:"operationId"`
-	Summary     string    `json:"summary"`
-	Description string    `json:"description"`
-	Parameters  []oaParam `json:"parameters"`
-	RequestBody *struct {
-		Required bool `json:"required"`
-		Content  map[string]struct {
-			Schema map[string]any `json:"schema"`
-		} `json:"content"`
-	} `json:"requestBody"`
-	Responses map[string]struct {
-		Content map[string]struct {
-			Schema map[string]any `json:"schema"`
-		} `json:"content"`
-	} `json:"responses"`
-}
-
-func fromOpenAPI(text string) ([]Discovered, error) {
-	var doc struct {
-		Paths      map[string]map[string]json.RawMessage `json:"paths"`
-		Components struct {
-			Schemas map[string]map[string]any `json:"schemas"`
-		} `json:"components"`
-	}
-	if err := json.Unmarshal([]byte(text), &doc); err != nil {
-		return nil, fmt.Errorf("openapi: %w (JSON documents only)", err)
-	}
-	// Depth alone does not bound a schema with many references to the
-	// same large component. Charge its encoded size on every expansion.
-	remaining := maxServiceResponse
-	sizes := map[string]int{}
-	var resolve func(v any, depth int) any
-	resolve = func(v any, depth int) any {
-		if remaining < 0 {
-			return nil
-		}
-		switch x := v.(type) {
-		case map[string]any:
-			if r, ok := x["$ref"].(string); ok && depth < 8 {
-				name := strings.TrimPrefix(r, "#/components/schemas/")
-				component := doc.Components.Schemas[name]
-				if sizes[name] == 0 {
-					b, err := json.Marshal(component)
-					if err != nil {
-						remaining = -1
-						return nil
-					}
-					sizes[name] = len(b)
-				}
-				remaining -= sizes[name]
-				return resolve(component, depth+1)
-			}
-			out := map[string]any{}
-			for k, e := range x {
-				out[k] = resolve(e, depth)
-			}
-			return out
-		case []any:
-			out := make([]any, len(x))
-			for i, e := range x {
-				out[i] = resolve(e, depth)
-			}
-			return out
-		}
-		return v
-	}
-	schema := func(s map[string]any) map[string]any {
-		if s == nil {
-			return nil
-		}
-		r, _ := resolve(s, 0).(map[string]any)
-		return r
-	}
-	paths := make([]string, 0, len(doc.Paths))
-	for p := range doc.Paths {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-	var found []Discovered
-	var unsupported error
-	for _, p := range paths {
-		if !strings.HasPrefix(p, "/") {
-			return nil, fmt.Errorf("OpenAPI paths must be relative to the service")
-		}
-		methods := make([]string, 0, len(doc.Paths[p]))
-		var inherited []oaParam
-		if raw := doc.Paths[p]["parameters"]; raw != nil && json.Unmarshal(raw, &inherited) != nil {
-			return nil, fmt.Errorf("invalid OpenAPI path parameters")
-		}
-		for m := range doc.Paths[p] {
-			methods = append(methods, m)
-		}
-		sort.Strings(methods)
-		for _, method := range methods {
-			if remaining < 0 {
-				break
-			}
-			m := strings.ToUpper(method)
-			if !slices.Contains([]string{"GET", "POST", "PUT", "PATCH", "DELETE"}, m) {
-				continue
-			}
-			var op oaOp
-			if json.Unmarshal(doc.Paths[p][method], &op) != nil {
-				continue
-			}
-			id := op.OperationID
-			if id == "" {
-				id = strings.ToLower(m) + "_" + p
-			}
-			spec, in, err := op.input(m, p, inherited, schema)
-			if err != nil {
-				// Unsupported operations cannot safely be called. They do not
-				// prevent unrelated, fully mapped operations from being used.
-				unsupported = fmt.Errorf("OpenAPI operation %s: %w", id, err)
-				continue
-			}
-			var outSchema map[string]any
-			for _, code := range []string{"200", "201"} {
-				if r, ok := op.Responses[code]; ok {
-					if ct, ok := r.Content["application/json"]; ok {
-						if s := schema(ct.Schema); s != nil && s["type"] == "object" {
-							outSchema = s
-						}
-					}
-				}
-			}
-			ann := map[string]any{}
-			switch m {
-			case "GET":
-				ann["readOnlyHint"] = true
-			case "DELETE":
-				ann["destructiveHint"] = true
-			case "PUT":
-				ann["idempotentHint"] = true
-			}
-			desc := op.Summary
-			if op.Description != "" {
-				desc = strings.TrimSpace(desc + ". " + op.Description)
-			}
-			call, _ := json.Marshal(spec)
-			found = append(found, Discovered{Name: id, Node: &Node{Description: desc, InputSchema: in, OutputSchema: outSchema,
-				Annotations: ann, Behind: &Behind{Call: call}}})
-		}
-	}
-	if remaining < 0 {
-		return nil, fmt.Errorf("OpenAPI schema expansion exceeds 16 MiB")
-	}
-	if len(found) == 0 && unsupported != nil {
-		return nil, unsupported
-	}
-	return found, nil
-}
-
-// input builds the public schema and its matching wire mapping together.
-// A caller supplies one flat object, so a name in two locations is ambiguous.
-func (op oaOp) input(method, path string, inherited []oaParam, schema func(map[string]any) map[string]any) (httpCall, map[string]any, error) {
-	c := httpCall{Method: method, Path: path, Body: "none"}
-	props := map[string]any{}
-	type field struct{ in, name string }
-	own := map[field]bool{}
-	for _, p := range op.Parameters {
-		own[field{p.In, p.Name}] = true
-	}
-	params := slices.Clone(op.Parameters)
-	for _, base := range inherited {
-		if !own[field{base.In, base.Name}] {
-			params = append(params, base)
-		}
-	}
-	for _, p := range params {
-		if p.In != "path" && p.In != "query" {
-			if p.Required || p.In == "" {
-				return c, nil, fmt.Errorf("unsupported parameter")
-			}
-			continue
-		}
-		if _, exists := props[p.Name]; exists || p.Name == "" || (p.In == "path") != strings.Contains(path, "{"+p.Name+"}") {
-			return c, nil, fmt.Errorf("ambiguous parameter")
-		}
-		s := map[string]any{}
-		maps.Copy(s, schema(p.Schema))
-		if p.Description != "" {
-			s["description"] = p.Description
-		}
-		props[p.Name] = s
-		if p.Required || p.In == "path" {
-			c.Required = append(c.Required, p.Name)
-		}
-		if p.In == "query" {
-			c.Query = append(c.Query, p.Name)
-		}
-	}
-	if op.RequestBody != nil {
-		ct, ok := op.RequestBody.Content["application/json"]
-		bs := schema(ct.Schema)
-		if !ok || bs == nil || method == "GET" {
-			return c, nil, fmt.Errorf("unsupported request body")
-		}
-		c.BodyRequired = op.RequestBody.Required
-		bp, _ := bs["properties"].(map[string]any)
-		if len(bp) == 0 {
-			c.Body = "value"
-			bp = map[string]any{"body": bs}
-			if c.BodyRequired {
-				c.Required = append(c.Required, "body")
-			}
-		} else {
-			c.Body = "fields"
-			req, _ := bs["required"].([]any)
-			for _, raw := range req {
-				name, ok := raw.(string)
-				if !ok || bp[name] == nil {
-					return c, nil, fmt.Errorf("unmapped required field")
-				}
-				c.Required = append(c.Required, name)
-			}
-		}
-		for k, v := range bp {
-			if _, exists := props[k]; exists || strings.Contains(path, "{"+k+"}") {
-				return c, nil, fmt.Errorf("ambiguous body field")
-			}
-			props[k] = v
-		}
-	}
-	in := map[string]any{"type": "object", "properties": props}
-	if len(c.Required) > 0 {
-		in["required"] = c.Required
-	}
-	return c, in, nil
 }

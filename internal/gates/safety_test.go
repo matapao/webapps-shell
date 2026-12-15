@@ -45,17 +45,15 @@ func muxBefore(t *testing.T, base string) (*Server, *http.ServeMux, *graph.Node)
 		t.Fatal(err)
 	}
 	c.Name = "provider.api"
-	if err := g.PutClient(&c); err != nil {
-		t.Fatal(err)
-	}
-	n, err := g.PutNode("record", &graph.Node{Behind: &graph.Behind{Client: c.Name, Call: json.RawMessage(`{"method":"POST","path":"/record"}`)}}, c.Name)
-	if err != nil {
+	nodes := map[string]*graph.Node{"record": {Behind: &graph.Behind{Client: c.Name, Call: json.RawMessage(`{"method":"POST","path":"/record"}`)}}}
+	if err := g.Replace(c.Name, map[string]*graph.Client{c.Name: &c}, nodes); err != nil {
 		t.Fatal(err)
 	}
 	s, err := NewServer(g, Options{GraphTools: true})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(s.Close)
 	s.SetCallers(func(r *http.Request) (string, bool) {
 		if Bearer(r) == "person" {
 			return "", true
@@ -64,7 +62,7 @@ func muxBefore(t *testing.T, base string) (*Server, *http.ServeMux, *graph.Node)
 	})
 	mux := http.NewServeMux()
 	s.Routes(mux)
-	return s, mux, n
+	return s, mux, g.Node("record")
 }
 
 func command(mux *http.ServeMux, who, path, body string) int {
@@ -166,6 +164,47 @@ func TestDecisionAtomicity(t *testing.T) {
 	}
 }
 
+func TestRevokeOnePendingBorrower(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, mux, n := muxBefore(t, "http://127.0.0.1:9")
+		var revoked atomic.Bool
+		c := *s.g.Client("provider.api")
+		c.SharingRevision = func(app string) string {
+			if app == "a" && revoked.Load() {
+				return ""
+			}
+			return "first"
+		}
+		if err := s.g.PutClient(&c); err != nil {
+			t.Fatal(err)
+		}
+		start := func(app string) Held {
+			return startAs(t, s, n, &graph.Origin{App: app, Turn: app + "-turn"}, "")
+		}
+		a, b := start("a"), start("b")
+		left, _ := s.ItemOf(a.Waiting, "a")
+		right, _ := s.ItemOf(b.Waiting, "b")
+		if left.Request.Target == right.Request.Target {
+			t.Fatal("different apps with equal revision numbers share a target")
+		}
+		revoked.Store(true)
+		s.g.Revoke(c.Name, "a")
+		synctest.Wait()
+		if h, _ := s.Held(a.ID); !h.Done || !h.Final.IsError || len(s.boxes.List(true, "a")) != 0 {
+			t.Fatal("withdrawn app still has an actionable card")
+		}
+		if code := command(mux, "a", "/boxes/"+a.Waiting+"/approve", `{"arguments":{"id":1}}`); code < 400 {
+			t.Fatal("edited a revoked call")
+		}
+		if h := start("a"); !h.Done || !h.Final.IsError {
+			t.Fatal("an absent grant admitted another call")
+		}
+		if h, _ := s.Held(b.ID); h.Done || h.Waiting != b.Waiting || !right.Request.Current() {
+			t.Fatal("another app's grant was affected")
+		}
+	})
+}
+
 func TestRevocationAndExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Nothing listens there, and nothing is to be sent: a call refused for its grant says
@@ -224,8 +263,8 @@ func TestMCPAuthorization(t *testing.T) {
 			}
 		}
 	}
-	id := s.results.Put("private", "first")
-	if !s.page(id, 0, "second").IsError || s.page(id, 0, "first").IsError {
+	id := s.results.Put("private", pageScope{owner: "first", quota: "first"})
+	if !s.page(id, 0, "second", nil).IsError || s.page(id, 0, "first", nil).IsError {
 		t.Fatal("page ownership")
 	}
 }
@@ -338,4 +377,285 @@ func TestGraphReplacementRefreshesMCP(t *testing.T) {
 	}
 	wg.Wait()
 	check("")
+}
+
+func TestReadRuleCannotApproveWrites(t *testing.T) {
+	for _, name := range []string{"refunds_create", "orders_delete"} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "rules.json")
+			e := newEnv(t, "none", file)
+			initial := len(e.app.boxes.Rules())
+			e.connect(nil).call(t, name, map[string]any{"id": "one"})
+			check := func(box string) BoxItem {
+				t.Helper()
+				it := e.waitItem(box, name)
+				code, _ := e.api("POST", "/boxes/"+it.ID+"/always", map[string]string{"scope": "tool-reads"}, e.token)
+				got, ok := e.app.boxes.Get(it.ID)
+				if code < 400 || !ok || got.Status != "pending" || len(e.app.boxes.Rules()) != initial {
+					t.Fatalf("%s: read permission decided a write or saved a rule (%d, %s)", box, code, got.Status)
+				}
+				if _, err := os.Stat(file); !os.IsNotExist(err) {
+					t.Fatal("mismatched rule changed the rules file")
+				}
+				return it
+			}
+			ob := check("outbox")
+			if len(e.rest.all()) != 0 {
+				t.Fatal("write reached the service before approval")
+			}
+			e.decide(ob.ID, "approve", nil)
+			e.decide(check("inbox").ID, "reject", nil)
+		})
+	}
+}
+
+func TestToolArgumentsRequireObjects(t *testing.T) {
+	e := newEnv(t, "none", "")
+	c := e.connect(nil)
+	for _, p := range []*mcp.CallToolParams{
+		{Name: "refunds_create", Arguments: []int{1}},
+		{Name: "refunds_create", Arguments: json.RawMessage("null")},
+		{Name: "graph_run", Arguments: map[string]any{"name": "refunds_create", "arguments": "bad"}},
+		{Name: "graph_run", Arguments: map[string]any{"name": "refunds_create", "arguments": nil}},
+		{Name: "graph_find", Arguments: map[string]any{"limit": 1.5}},
+	} {
+		r, err := c.s.CallTool(t.Context(), p)
+		if err == nil && !r.IsError {
+			t.Errorf("accepted invalid arguments for %s", p.Name)
+		}
+	}
+	if len(e.pending()) != 0 || len(e.rest.all()) != 0 {
+		t.Fatal("malformed call was planned or sent")
+	}
+}
+
+func TestExactNumbersThroughReview(t *testing.T) {
+	e := newEnv(t, "none", "")
+	c := e.connect(nil)
+	const original = "9007199254740993"
+	const edited = "9007199254740995"
+	for _, tool := range []string{"refunds_create", "graph_run"} {
+		args := map[string]any{"order": json.Number(original)}
+		if tool == "graph_run" {
+			args = map[string]any{"name": "refunds_create", "arguments": args}
+		}
+		c.call(t, tool, args)
+		ob := e.waitItem("outbox", "refunds_create")
+		if ob.Request.Payload["body"] != `{"order":`+original+`}` {
+			t.Errorf("%s: inexact plan %v", tool, ob.Request.Payload)
+		}
+		e.decide(ob.ID, "approve", map[string]any{"arguments": map[string]any{"order": json.Number(edited)}})
+		ib := e.waitItem("inbox", "refunds_create")
+		hits := e.rest.all()
+		if last := hits[len(hits)-1]; last.Body != `{"order":`+edited+`}` {
+			t.Errorf("%s: sent %q", tool, last.Body)
+		}
+		res, ok := e.app.boxes.Get(ib.ID)
+		if !ok || !strings.Contains(ib.Content.Text, edited) {
+			t.Errorf("edited ID missing in review %s", ib.Content.Text)
+		}
+		b, err := json.Marshal(res.held.StructuredContent)
+		if err != nil || !strings.Contains(string(b), edited) {
+			t.Errorf("%s: inexact structured result %s", tool, b)
+		}
+		e.decide(ib.ID, "approve", nil)
+	}
+}
+
+func TestExtensionsAddedToRunningGraph(t *testing.T) {
+	e := newEnv(t, "none", "")
+	caps := &mcp.ClientCapabilities{Extensions: map[string]any{extSkills: map[string]any{}, extUI: map[string]any{}}}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, &mcp.ClientOptions{Capabilities: caps})
+	if err := mcp.AddSendingCustomMethod[*mcp.ParamsBase, *skillsListResult](client, "skills/list"); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: e.url}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	got := cs.InitializeResult().Capabilities
+	if got.Extensions[extUI] == nil || got.Extensions[extSkills] == nil || got.Prompts == nil {
+		t.Error("the initial handshake omitted support for live attachments")
+	}
+	check := func(want int) {
+		t.Helper()
+		list, err := mcp.CallCustomMethod[*mcp.ParamsBase, *skillsListResult](t.Context(), cs, "skills/list", &mcp.ParamsBase{})
+		if err != nil || len(list.Skills) != want || list.Skills == nil {
+			t.Fatalf("skill count should be %d: %+v %v", want, list, err)
+		}
+		found := 0
+		for tool, err := range cs.Tools(t.Context(), nil) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tool.Meta["ui"] != nil {
+				found++
+			}
+		}
+		if found != want {
+			t.Fatalf("%d attached views, want %d", found, want)
+		}
+	}
+	nodes := map[string]*graph.Node{"guide": {Attach: &graph.Attach{UI: &graph.AttachedUI{HTML: "<p>guide</p>"}, Skill: &graph.AttachedSkill{Name: "guide", Body: "Guide"}}}}
+	if err := e.app.g.Replace("app:notes", nil, nodes); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+	if err := e.app.g.Replace("app:notes", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}
+
+func TestStartupLeavesInstalledDiscoveriesAlone(t *testing.T) {
+	s, _, _, _ := localMux(t)
+	c := s.g.Client("provider.api")
+	for group, client := range map[string]string{"app:demo": "demo.manifest.api", "demo.books": "demo.books", "_you.person": "_you.person"} {
+		n := &graph.Node{Behind: &graph.Behind{Client: client, Discover: json.RawMessage(`{"openapi":"/openapi.json"}`)}}
+		if err := s.g.Replace(group, map[string]*graph.Client{client: c}, map[string]*graph.Node{client: n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.StartDiscoveries(t.Context())
+	if items := s.boxes.List(false, ""); len(items) != 0 {
+		t.Fatal("startup repeated an installed discovery")
+	}
+}
+
+func TestServerShutdownReleasesHeldCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _, n := muxBefore(t, "http://127.0.0.1:1")
+		r, err := s.g.Plan(n, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := s.Start(n, r, "")
+		waiting := s.boxes.Settle(h.ID).Waiting
+		if waiting == "" {
+			t.Fatal("missing outbox item")
+		}
+		synctest.Wait()
+		scope := pageScope{owner: "stdio", quota: "stdio"}
+		page := s.results.Put("private", scope)
+		s.Close()
+		if !s.page(page, 0, "stdio", nil).IsError || s.results.Put("late", scope) != "" {
+			t.Error("shutdown left the result cache accessible")
+		}
+		if _, err := s.boxes.AddRule(graph.Rule{Box: "outbox", Decision: "allow"}); err == nil {
+			t.Error("a pending approval request can change rules after shutdown")
+		}
+		if h.ctx.Err() == nil || h.timer.Stop() {
+			t.Fatal("approval timer or work survived shutdown")
+		}
+		if _, ok := s.Held(h.ID); ok || len(s.boxes.List(false, "")) != 0 {
+			t.Fatal("shutdown retained a call")
+		}
+		if approved, _ := s.boxes.Wait(waiting); approved {
+			t.Fatal("shutdown approved a pending call")
+		}
+		if next := s.Start(n, r, ""); next.ID != "" || !next.Done || !next.Final.IsError {
+			t.Fatal("accepted a new call during shutdown")
+		}
+	})
+}
+
+func TestDeniedEditStaysPending(t *testing.T) {
+	s, mux, n, count := localMux(t)
+	r, err := s.g.Plan(n, map[string]any{"item": "blocked"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.boxes.AddRule(graph.Rule{Box: "outbox", Decision: "deny", Digest: r.Digest}); err != nil {
+		t.Fatal(err)
+	}
+	h := startAs(t, s, n, &graph.Origin{App: "provider"}, "")
+	path := "/boxes/" + h.Waiting + "/approve"
+	if code := command(mux, "provider", path, `{"arguments":{"item":"blocked"}}`); code != 409 {
+		t.Fatalf("edit matched a deny rule, got %d", code)
+	}
+	if item, _ := s.ItemOf(h.Waiting, "provider"); item.Edited || item.Status != "pending" || count.Load() != 0 {
+		t.Fatal("refusing an edit changed the original request")
+	}
+	if command(mux, "provider", path, `{"arguments":{"item":"allowed"}}`) != 200 || s.boxes.Settle(h.ID).Final.IsError || count.Load() != 1 {
+		t.Fatal("a permitted edit failed")
+	}
+}
+
+func TestDenyAddedWhileWaiting(t *testing.T) {
+	s, mux, n, count := localMux(t)
+	h := startAs(t, s, n, &graph.Origin{App: "provider"}, "")
+	if _, err := s.boxes.AddRule(graph.Rule{Box: "outbox", Decision: "deny", Node: n.Name}); err != nil {
+		t.Fatal(err)
+	}
+	if command(mux, "provider", "/boxes/"+h.Waiting+"/always", `{"scope":"tool"}`) != 409 || len(s.boxes.Rules()) != 1 || count.Load() != 0 {
+		t.Fatal("a new deny rule was bypassed by a pending approval")
+	}
+}
+
+func TestDeniedAnswerEdit(t *testing.T) {
+	s, mux, n, _ := localMux(t)
+	h := startAs(t, s, n, &graph.Origin{App: "borrower"}, "")
+	if command(mux, "person", "/boxes/"+h.Waiting+"/approve", "{}") != 200 {
+		t.Fatal("could not approve the outbox")
+	}
+	ib := s.boxes.Settle(h.ID).Waiting
+	blocked, _ := receivedOf(TextResult("blocked"))
+	if _, err := s.boxes.AddRule(graph.Rule{Box: "inbox", Decision: "deny", Answer: blocked.Digest}); err != nil {
+		t.Fatal(err)
+	}
+	path := "/boxes/" + ib + "/approve"
+	if command(mux, "borrower", path, `{"text":"blocked"}`) != 409 {
+		t.Fatal("delivered an edit matching a denied answer")
+	}
+	if command(mux, "person", path, `{"text":"allowed"}`) != 200 || textOf(s.boxes.Settle(h.ID).Final) != "allowed" {
+		t.Fatal("a permitted edit failed")
+	}
+}
+
+func TestRuleReloadIsAtomic(t *testing.T) {
+	s, _, _ := muxBefore(t, "http://127.0.0.1:1")
+	dir := t.TempDir()
+	original := filepath.Join(dir, "rules")
+	invalid := filepath.Join(dir, "invalid")
+	if err := s.LoadRules(original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invalid, []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LoadRules(invalid); err == nil {
+		t.Fatal("invalid rules loaded")
+	}
+	if _, err := s.boxes.AddRule(graph.Rule{Box: "inbox", Decision: "deny"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(original); err != nil {
+		t.Error("a failed reload redirected subsequent rule writes")
+	}
+	if err := s.LoadRules(filepath.Join(dir, "new")); err != nil || len(s.boxes.Rules()) != 0 {
+		t.Fatal("a new rule file inherited prior rules")
+	}
+}
+
+func TestUniqueCallFields(t *testing.T) {
+	for _, raw := range []string{
+		`{"id":1,"id":2}`,
+		`{"list":[{"id":1,"\u0069d":2}]}`,
+		`{"id":1,"ID":9007199254740993}`,
+	} {
+		args, err := DecodeArguments(json.RawMessage(raw))
+		req := httptest.NewRequestWithContext(t.Context(), "POST", "/", strings.NewReader(`{"arguments":`+raw+`}`))
+		var d decision
+		ok := decodeCommand(httptest.NewRecorder(), req, &d)
+		if !strings.Contains(raw, `"ID"`) {
+			if err == nil || ok {
+				t.Errorf("accepted duplicate argument in %s", raw)
+			}
+			continue
+		}
+		if err != nil || !ok || args["ID"] != json.Number("9007199254740993") || d.Arguments["ID"] != args["ID"] || d.Arguments["id"] != json.Number("1") {
+			t.Fatal("distinct arguments or their numeric values changed")
+		}
+	}
 }

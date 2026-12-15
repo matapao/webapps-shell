@@ -23,22 +23,21 @@ package gates
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/resources"
+	"github.com/matapao/webapps-shell/internal/textutil"
 )
 
 const (
@@ -58,12 +57,8 @@ type Server struct {
 	key        []byte // signs requestState
 	mu         sync.Mutex
 	registered map[string]*graph.Node
-	// ownDiscovery names the nodes whose discovery a connection of an app
-	// runs itself as it is placed: the graph file's startup pass leaves them.
-	ownDiscovery sync.Map
-
-	boxes *boxStore
-	askIn string // which boxes a client that declares elicitation is asked about in its own UI: outbox | both | none
+	boxes      *boxStore
+	askIn      string // which boxes a client that declares elicitation is asked about in its own UI: outbox | both | none
 	// callers, when set, says who an approvals request is from instead: ""
 	// for the person, or the one app whose page it is, which sees and decides
 	// only its own calls; ok is false for anyone else.
@@ -104,7 +99,7 @@ func NewServer(g *graph.Graph, o Options) (*Server, error) {
 	s.boxes.instance = s.instance
 	s.server = mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version}, &mcp.ServerOptions{
 		Instructions: s.instructions(),
-		Capabilities: s.capabilities(),
+		Capabilities: capabilities(),
 		// Dynamic tools and attachments must not outlive their registration
 		// in an SDK client's cache. Keep the default zero TTL.
 	})
@@ -113,6 +108,32 @@ func NewServer(g *graph.Graph, o Options) (*Server, error) {
 	s.syncTools()
 	g.OnChange(func(string) { s.syncTools() })
 	return s, nil
+}
+
+// Close stops pending calls without approving them or leaving expiry
+// callbacks that could later write to another run's profile.
+func (s *Server) Close() {
+	b := s.boxes
+	b.mu.Lock()
+	for _, h := range b.helds {
+		h.timer.Stop()
+		h.cancel()
+	}
+	b.helds = nil
+	for _, stop := range b.temporary {
+		stop()
+	}
+	clear(b.temporary)
+	clear(b.items)
+	clear(b.onDeliver)
+	b.cond.Broadcast()
+	b.mu.Unlock()
+	r := &s.results
+	r.mu.Lock()
+	r.closed, r.data, r.ord, r.bytes = true, nil, nil, 0
+	r.mu.Unlock()
+	s.g.Close()
+	b.workers.Wait()
 }
 
 // Routes serves MCP at /mcp and the approvals API.
@@ -183,9 +204,6 @@ func (s *Server) KeepLog(file string) error { return s.boxes.KeepLog(file) }
 // SetMCPAuth authenticates a local MCP credential before the SDK sees it.
 func (s *Server) SetMCPAuth(f func(*http.Request) (string, bool)) { s.mcpAuth = f }
 
-// ValidateTool checks tool schemas against the SDK before starting a turn.
-func ValidateTool(t *mcp.Tool) error { return graph.ValidateTool(t) }
-
 // SetCallers says who each approvals request is from (callers, above).
 func (s *Server) SetCallers(f func(*http.Request) (app string, ok bool)) { s.callers = f }
 
@@ -216,47 +234,21 @@ func (s *Server) Settled(id string, arrived bool) (BoxItem, bool) {
 	return s.boxes.Settled(id, arrived)
 }
 
-// ClaimDiscovery says that whoever placed the node (an app's connection) runs
-// its discovery itself, so the graph file's startup pass leaves it.
-func (s *Server) ClaimDiscovery(name string) { s.ownDiscovery.Store(name, true) }
-
 // ------------------------------------------------------ what's offered ---
 
-func (s *Server) attachments() (skills, ui, prompts bool) {
-	for _, n := range s.g.Snapshot() {
-		if at := n.Attach; at != nil {
-			skills = skills || at.Skill != nil
-			ui = ui || at.UI != nil
-			prompts = prompts || at.Prompt != nil
-		}
-	}
-	return
-}
-
-func (s *Server) capabilities() *mcp.ServerCapabilities {
-	c := &mcp.ServerCapabilities{
+// Capabilities are negotiated once. A later graph replacement can add the
+// first skill, prompt or view to a server with already connected clients.
+func capabilities() *mcp.ServerCapabilities {
+	return &mcp.ServerCapabilities{
 		Tools:     &mcp.ToolCapabilities{ListChanged: true},
 		Resources: &mcp.ResourceCapabilities{ListChanged: true},
+		Prompts:   &mcp.PromptCapabilities{ListChanged: true},
+		Extensions: map[string]any{
+			extTasks:  map[string]any{},
+			extSkills: map[string]any{},
+			extUI:     map[string]any{},
+		},
 	}
-	skills, ui, prompts := s.attachments()
-	tasks := true // held calls become tasks for clients that declare the extension
-	if prompts {
-		c.Prompts = &mcp.PromptCapabilities{ListChanged: true}
-	}
-	ext := map[string]any{}
-	if tasks {
-		ext[extTasks] = map[string]any{}
-	}
-	if skills {
-		ext[extSkills] = map[string]any{}
-	}
-	if ui {
-		ext[extUI] = map[string]any{}
-	}
-	if len(ext) > 0 {
-		c.Extensions = ext
-	}
-	return c
 }
 
 func (s *Server) instructions() string {
@@ -272,7 +264,7 @@ func (s *Server) instructions() string {
 	}
 	text := b.String()
 	if len(text) > 4000 {
-		text = text[:4000]
+		text = textutil.Clip(text, 4000-len("…"))
 	}
 	return text
 }
@@ -386,22 +378,26 @@ func resultTool() *mcp.Tool {
 			"offset": map[string]any{"type": "integer", "minimum": 0}}, "required": []string{"id"}}}
 }
 
-// AddTurnResult exposes only the pages this turn created. A turn cannot
-// poll other callers' held calls through this tool.
-func (s *Server) AddTurnResult(srv *mcp.Server, turn string) {
+// AddTurnResult exposes this turn's pages to an agent. The immutable map
+// holds only the connector instances exported to this agent.
+func (s *Server) AddTurnResult(srv *mcp.Server, turn string, instances map[string]resources.Handle) {
 	srv.AddTool(resultTool(), func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		var p struct {
-			ID     string `json:"id"`
-			Offset int    `json:"offset"`
+		args, err := DecodeArguments(req.Params.Arguments)
+		if err != nil {
+			return ErrorResult("%s", err), nil
 		}
-		if err := json.Unmarshal(req.Params.Arguments, &p); err != nil {
-			return nil, fmt.Errorf("invalid result arguments")
-		}
-		if turn == "" || p.ID == "" {
+		id, offset, ok := resultArgs(args)
+		if !ok || turn == "" {
 			return ErrorResult("Invalid result ID or offset."), nil
 		}
-		return s.page(p.ID, p.Offset, "turn:"+turn), nil
+		return s.page(id, offset, "turn:"+turn, instances), nil
 	})
+}
+
+func resultArgs(args map[string]any) (string, int, bool) {
+	id, _ := args["id"].(string)
+	offset, ok := integerArg(args, "offset", 0)
+	return id, offset, ok && id != "" && offset >= 0
 }
 
 func (s *Server) registerStatic() {
@@ -428,28 +424,22 @@ func (s *Server) registerStatic() {
 		}
 		for _, t := range defs {
 			s.server.AddTool(t, s.graphHandler(t.Name))
-
 		}
 	}
 	s.server.AddResourceTemplate(&mcp.ResourceTemplate{URITemplate: "webapps://node/{name}", Name: "tool-contract", Title: "Tool contract",
 		Description: "The MCP contract of any tool, by name", MIMEType: "text/markdown"}, s.readContract)
-	if s.hasSkills() {
-		if err := mcp.AddReceivingCustomMethod(s.server, "skills/list", s.skillsList); err != nil {
-			panic(err)
-		}
-		if err := mcp.AddReceivingCustomMethod(s.server, "skills/get", s.skillsGet); err != nil {
-			panic(err)
-		}
+	if err := mcp.AddReceivingCustomMethod(s.server, "skills/list", s.skillsList); err != nil {
+		panic(err)
 	}
-	{ // always: held calls become tasks for clients that declare the extension
-		for _, m := range []string{"tasks/get", "tasks/cancel"} {
-			method := m
-			if err := mcp.AddReceivingCustomMethod(s.server, method, func(ctx context.Context, ss *mcp.ServerSession, p *taskParams) (*taskResult, error) {
-				owner, _ := ctx.Value(taskPrincipal{}).(string)
-				return s.taskMethod(method, p, owner)
-			}); err != nil {
-				panic(err)
-			}
+	if err := mcp.AddReceivingCustomMethod(s.server, "skills/get", s.skillsGet); err != nil {
+		panic(err)
+	}
+	for _, method := range []string{"tasks/get", "tasks/cancel"} {
+		if err := mcp.AddReceivingCustomMethod(s.server, method, func(ctx context.Context, ss *mcp.ServerSession, p *taskParams) (*taskResult, error) {
+			owner, _ := ctx.Value(taskPrincipal{}).(string)
+			return s.taskMethod(method, p, owner)
+		}); err != nil {
+			panic(err)
 		}
 	}
 }
@@ -460,8 +450,7 @@ func (s *Server) registerAttachments(n *graph.Node) {
 	if at == nil {
 		return
 	}
-	for _, r := range at.Resources {
-		ar := r
+	for _, ar := range at.Resources {
 		s.server.AddResource(&mcp.Resource{URI: n.ResourceURI(ar), Name: ar.Name, Title: ar.Title, Description: ar.Description, MIMEType: mimeOf(ar)},
 			func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 				text, ok := readText(ar.Text, ar.File)
@@ -483,8 +472,7 @@ func (s *Server) registerAttachments(n *graph.Node) {
 			})
 	}
 	if at.Skill != nil {
-		for uri, text := range skillFiles(at.Skill) {
-			content := text
+		for uri, content := range skillFiles(at.Skill) {
 			s.server.AddResource(&mcp.Resource{URI: uri, Name: strings.TrimPrefix(uri, "skill://"), MIMEType: "text/markdown", Size: int64(len(content))},
 				func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 					return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: content}}}, nil
@@ -518,45 +506,49 @@ func (s *Server) registerAttachments(n *graph.Node) {
 
 // ------------------------------------------------------------ handlers ---
 
-func argsOf(raw json.RawMessage) map[string]any {
-	m := map[string]any{}
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &m)
-	}
-	return m
-}
-
 func (s *Server) nodeHandler(name string) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		n := s.g.Node(name)
 		if n == nil {
 			return ErrorResult("%s is no longer in the graph.", name), nil
 		}
-		return s.deliver(s.run(req, n, argsOf(req.Params.Arguments)), principal(req)), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		args, err := DecodeArguments(req.Params.Arguments)
+		if err != nil {
+			return ErrorResult("%s", err), nil
+		}
+		return s.deliver(s.run(req, n, args), principal(req)), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.SendContext), not its caller's
 	}
 }
 
 func (s *Server) graphHandler(tool string) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args := argsOf(req.Params.Arguments)
+		args, err := DecodeArguments(req.Params.Arguments)
+		if err != nil {
+			return ErrorResult("%s", err), nil
+		}
 		switch tool {
 		case "graph_find":
 			terms, _ := args["terms"].(string)
-			limit, _ := args["limit"].(float64)
-			return s.find(terms, int(limit)), nil
+			limit, ok := integerArg(args, "limit", 15)
+			if !ok || limit < 1 || limit > 100 {
+				return ErrorResult("Limit must be an integer between 1 and 100."), nil
+			}
+			return s.find(terms, limit), nil
 		case "graph_describe":
 			name, _ := args["name"].(string)
 			return s.describe(name), nil
 		case "graph_result":
-			id, _ := args["id"].(string)
-			off, _ := args["offset"].(float64)
+			id, off, ok := resultArgs(args)
+			if !ok {
+				return ErrorResult("Invalid result ID or offset."), nil
+			}
 			if h, ok := s.boxes.Held(id); ok && h.Owner == principal(req) {
 				if !h.Done {
 					return TextResult(fmt.Sprintf("%s is still held: %s. Nothing reaches you until an approver decides.", id, h.Stage)), nil
 				}
 				return s.deliver(h.Final, h.Owner), nil
 			}
-			return s.page(id, int(off), principal(req)), nil
+			return s.page(id, off, principal(req), nil), nil
 		}
 		name, _ := args["name"].(string)
 		n := s.g.Node(name)
@@ -566,11 +558,14 @@ func (s *Server) graphHandler(tool string) mcp.ToolHandler {
 		if tool == "graph_call" && !n.ReadOnly() {
 			return ErrorResult("%s is not marked read-only; use graph_run or call it directly.", n.Name), nil
 		}
-		inner, _ := args["arguments"].(map[string]any)
-		if inner == nil {
-			inner = map[string]any{}
+		inner := map[string]any{}
+		if value, present := args["arguments"]; present {
+			var ok bool
+			if inner, ok = value.(map[string]any); !ok {
+				return ErrorResult("Tool arguments must be a JSON object."), nil
+			}
 		}
-		return s.deliver(s.run(req, n, inner), principal(req)), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
+		return s.deliver(s.run(req, n, inner), principal(req)), nil //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.SendContext), not its caller's
 	}
 }
 
@@ -591,9 +586,9 @@ func (s *Server) render(n *graph.Node, out *graph.Outcome) *mcp.CallToolResult {
 	var structured any
 	if out.Data != nil {
 		b, err := json.Marshal(out.Data)
-		if m, ok := out.Data.(map[string]any); ok && len(b) <= s.maxChars {
+		if m, ok := out.Data.(map[string]any); err == nil && ok && len(b) <= s.maxChars {
 			structured = m
-		} else if err == nil && !json.Valid([]byte(text)) {
+		} else if err == nil && !out.TextIsData && text != string(b) {
 			// Some MCP tools return only structured data, or a short
 			// summary alongside it. Give a large answer a pageable form.
 			if strings.TrimSpace(text) != "" {
@@ -624,253 +619,10 @@ func (s *Server) readContract(_ context.Context, req *mcp.ReadResourceRequest) (
 	return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/markdown", Text: s.describeText(n)}}}, nil
 }
 
-// ---------------------------------------------------------- extensions ---
-
-// extensionMiddleware keeps extension-only content away from clients that
-// did not declare the extension, and runs Tasks for clients that did.
-type taskPrincipal struct{}
-
-func principal(req mcp.Request) string {
-	if x := req.GetExtra(); x != nil && x.TokenInfo != nil && x.TokenInfo.UserID != "" {
-		return "mcp:" + x.TokenInfo.UserID
-	}
-	return "stdio"
-}
-
-// Bind held HTTP calls to the original credential. Checking only transport
-// authentication misses revocation while the person reviews the outbox.
-func (s *Server) bindPrincipal(req *mcp.CallToolRequest, r *graph.Request) {
-	r.Caller = principal(req)
-	if req.Extra == nil || req.Extra.TokenInfo == nil {
-		return
-	}
-	id := req.Extra.TokenInfo.UserID
-	credential := req.Extra.Header.Get("Authorization")
-	r.Origin = &graph.Origin{CanSend: func() bool {
-		if s.mcpAuth == nil {
-			return false
-		}
-		now, ok := s.mcpAuth(&http.Request{Header: http.Header{"Authorization": {credential}}})
-		return ok && id != "" && now == id
-	}}
-}
-
-func (s *Server) extensionMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
-	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-		switch method {
-		case "tasks/get", "tasks/cancel":
-			ctx = context.WithValue(ctx, taskPrincipal{}, principal(req))
-		case "tools/call":
-			if r, ok := req.(*mcp.CallToolRequest); ok && hasExt(r.ClientCapabilities(), extTasks) && r.Params.RequestState == "" {
-				if n := s.g.Node(r.Params.Name); n != nil && n.Name == r.Params.Name && (!s.graphTools || !graphToolKeys[n.Key()]) {
-					planned, err := s.g.Plan(n, argsOf(r.Params.Arguments))
-					if err == nil && planned != nil {
-						gated := s.g.External(n) && !s.canAsk(r)
-						if gated || (!s.g.External(n) && n.Attach != nil && n.Attach.Task) {
-							if refused := s.enter(r, n, planned); refused != nil {
-								return refused, nil
-							}
-							return s.startTask(r, n, planned)
-						}
-					}
-				}
-			}
-		case "tools/list":
-			res, err := next(ctx, method, req)
-			r, ok := req.(*mcp.ListToolsRequest)
-			lt, isList := res.(*mcp.ListToolsResult)
-			if err != nil || !ok || !isList || hasExt(r.ClientCapabilities(), extUI) {
-				return res, err
-			}
-			out := *lt
-			out.Tools = make([]*mcp.Tool, len(lt.Tools))
-			for i, t := range lt.Tools {
-				if _, has := t.Meta["ui"]; has {
-					c := *t
-					c.Meta = nil
-					t = &c
-				}
-				out.Tools[i] = t
-			}
-			return &out, nil
-		case "resources/list":
-			res, err := next(ctx, method, req)
-			r, ok := req.(*mcp.ListResourcesRequest)
-			lr, isList := res.(*mcp.ListResourcesResult)
-			if err != nil || !ok || !isList {
-				return res, err
-			}
-			ui, skills := hasExt(r.ClientCapabilities(), extUI), hasExt(r.ClientCapabilities(), extSkills)
-			out := *lr
-			out.Resources = nil
-			for _, x := range lr.Resources {
-				if (strings.HasPrefix(x.URI, "ui://") && !ui) || (strings.HasPrefix(x.URI, "skill://") && !skills) {
-					continue
-				}
-				out.Resources = append(out.Resources, x)
-			}
-			return &out, nil
-		}
-		return next(ctx, method, req)
-	}
-}
-
-// -------------------------------------------------------------- tasks ---
-
-// Tasks are a view of held calls, for clients that declare the extension.
-
-type taskParams struct {
-	mcp.ParamsBase
-	TaskID         string         `json:"taskId"`
-	InputResponses map[string]any `json:"inputResponses,omitempty"`
-}
-
-type taskResult struct {
-	mcp.ResultBase
-	ResultType     string              `json:"resultType,omitempty"`
-	TaskID         string              `json:"taskId"`
-	Status         string              `json:"status"`
-	StatusMessage  string              `json:"statusMessage,omitempty"`
-	CreatedAt      string              `json:"createdAt"`
-	LastUpdatedAt  string              `json:"lastUpdatedAt"`
-	TTLMs          int                 `json:"ttlMs"`
-	PollIntervalMs int                 `json:"pollIntervalMs,omitempty"`
-	Result         *mcp.CallToolResult `json:"result,omitempty"`
-}
-
-func (s *Server) taskView(id, resultType, owner string) (*taskResult, error) {
-	h, ok := s.boxes.Held(id)
-	if !ok || h.Owner != owner {
-		return nil, fmt.Errorf("unknown task %q", id)
-	}
-	t := &taskResult{ResultType: resultType, TaskID: h.ID, Status: "working", StatusMessage: h.Node + ": " + h.Stage,
-		CreatedAt: h.Created.UTC().Format(time.RFC3339), LastUpdatedAt: h.Updated.UTC().Format(time.RFC3339), TTLMs: int(heldLifetime.Milliseconds()), PollIntervalMs: 1000}
-	if h.Done {
-		t.Status, t.Result = "completed", s.deliver(h.Final, h.Owner)
-	}
-	return t, nil
-}
-
-// startTask holds a call as a task: a gated call the client cannot be asked
-// about, or an internal call on a node that asks to run as a task.
-func (s *Server) startTask(req *mcp.CallToolRequest, n *graph.Node, r *graph.Request) (*taskResult, error) {
-	s.bindPrincipal(req, r)
-	var h *Held
-	if s.g.External(n) {
-		r.AskedBy = askedBy(req)
-		h = s.Start(n, r, "")
-	} else {
-		h = s.boxes.newHeld(n.Name, r.Caller, r.Caller)
-		if s.boxes.set(h, "running", nil) {
-			go func() { s.boxes.set(h, "done", s.direct(h.ctx, n, r)) }()
-		}
-	}
-	if h.ID == "" {
-		return nil, fmt.Errorf("too many pending calls")
-	}
-	return s.taskView(h.ID, "task", r.Caller)
-}
-
-// taskMethod serves tasks/get and tasks/cancel. Cancelling
-// declines whatever the call waits on: a caller can always stop its own call,
-// never approve it.
-func (s *Server) taskMethod(method string, p *taskParams, owner string) (*taskResult, error) {
-	h, ok := s.boxes.Held(p.TaskID)
-	if !ok || h.Owner != owner {
-		return nil, fmt.Errorf("unknown task %q", p.TaskID)
-	}
-	if method == "tasks/cancel" {
-		s.boxes.cancelCall(h.ID, owner)
-	}
-	return s.taskView(h.ID, "complete", owner)
-}
-
-// ------------------------------------------------------------- skills ---
-
-func (s *Server) hasSkills() bool { skills, _, _ := s.attachments(); return skills }
-
-func skillFiles(s *graph.AttachedSkill) map[string]string {
-	files := map[string]string{s.URI("SKILL.md"): fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", s.Name, s.Description, strings.TrimSpace(s.Body))}
-	for path, text := range s.Files {
-		files[s.URI(path)] = text
-	}
-	return files
-}
-
-type skillEntry struct {
-	URI         string            `json:"uri"`
-	Frontmatter map[string]string `json:"frontmatter"`
-	Resources   []map[string]any  `json:"resources"`
-}
-
-type skillsListResult struct {
-	mcp.ResultBase
-	Skills []skillEntry `json:"skills"`
-}
-
-type skillGetParams struct {
-	mcp.ParamsBase
-	URI string `json:"uri"`
-}
-
-type skillGetResult struct {
-	mcp.ResultBase
-	Skill skillEntry `json:"skill"`
-}
-
-func (s *Server) skillEntries() []skillEntry {
-	var out []skillEntry
-	for _, n := range s.g.Snapshot() {
-		if n.Attach == nil || n.Attach.Skill == nil {
-			continue
-		}
-		files := skillFiles(n.Attach.Skill)
-		uris := make([]string, 0, len(files))
-		for u := range files {
-			uris = append(uris, u)
-		}
-		sort.Strings(uris)
-		var manifest []map[string]any
-		for _, u := range uris {
-			sum := sha256.Sum256([]byte(files[u]))
-			manifest = append(manifest, map[string]any{"uri": u, "digest": "sha256:" + hex.EncodeToString(sum[:]), "size": len(files[u])})
-		}
-		s := n.Attach.Skill
-		out = append(out, skillEntry{URI: s.URI("SKILL.md"),
-			Frontmatter: map[string]string{"name": s.Name, "description": s.Description}, Resources: manifest})
-	}
-	return out
-}
-
-func (s *Server) skillsList(_ context.Context, _ *mcp.ServerSession, _ *mcp.ParamsBase) (*skillsListResult, error) {
-	return &skillsListResult{Skills: s.skillEntries()}, nil
-}
-
-func (s *Server) skillsGet(_ context.Context, _ *mcp.ServerSession, p *skillGetParams) (*skillGetResult, error) {
-	for _, s := range s.skillEntries() {
-		if s.URI == p.URI {
-			return &skillGetResult{Skill: s}, nil
-		}
-	}
-	return nil, fmt.Errorf("unknown skill %q", p.URI)
-}
-
 // ------------------------------------------------------------ helpers ---
 
 // promptParam is a {name} in a prompt's template.
 var promptParam = regexp.MustCompile(`\{([^}]+)\}`)
-
-func joinText(r *mcp.CallToolResult) string {
-	var sb strings.Builder
-	for _, ct := range r.Content {
-		if t, ok := ct.(*mcp.TextContent); ok {
-			sb.WriteString(t.Text)
-		} else {
-			fmt.Fprintf(&sb, "[%T content]", ct)
-		}
-	}
-	return sb.String()
-}
 
 func randID() string {
 	b := make([]byte, 16)

@@ -70,8 +70,10 @@ def check(program, work, data, app, child, addr):
         raise SystemExit("Missing runtime")
     request("/shell/apps", denied=True)
     name = os.getenv("NAME")
-    if name and json.loads(request("/shell/name", auth=True, body={"name": name}))["name"] != name:
-        raise SystemExit("The menu entry did not take its new name.")
+    if name:
+        result = json.loads(request("/shell/name", auth=True, body={"name": name}))
+        if result.get("error") or result.get("name") != name:
+            raise SystemExit("The menu entry did not take its new name.")
     if sys.platform.startswith("linux"):
         # Check desktop launches without opening a browser or reading a catalogue.
         opener = work / "xdg-open"

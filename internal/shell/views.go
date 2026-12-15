@@ -9,12 +9,14 @@ package shell
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -27,9 +29,7 @@ type savedView struct {
 	Device string `json:"device,omitempty"`
 }
 
-// viewHash is the fragment of one app, or of apps side by side: the page
-// reads the rest of it (layout.ts).
-var viewHash = regexp.MustCompile(`^(app|split)=[A-Za-z0-9=&,.:%_-]{1,1000}$`)
+var viewSize = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 
 func (s *shell) viewsFile() string { return filepath.Join(s.data, "views.json") }
 
@@ -55,30 +55,72 @@ func (s *shell) viewsLocked() ([]savedView, error) {
 // viewApps are the apps a saved view shows, as its fragment names them, and
 // whether it shows one being made (a maker's pane).
 func viewApps(view string) (apps []string, making bool) {
+	if len(view) > 1006 || strings.Contains(view, "&&") || strings.HasSuffix(view, "&") || strings.HasPrefix(view, "&") {
+		return nil, false
+	}
 	q, err := url.ParseQuery(view)
 	if err != nil {
 		return nil, false
 	}
-	keys := []string{q.Get("app")}
-	if q.Has("split") {
-		keys = strings.Split(q.Get("p"), ",")
+	for _, vs := range q {
+		if len(vs) != 1 {
+			return nil, false
+		}
 	}
-	for _, k := range keys {
-		if id, ok := strings.CutPrefix(k, makePane); ok {
-			k, making = id, true
+	if id := q.Get("app"); len(q) == 1 && id != "shell" && appID.MatchString(id) {
+		return []string{id}, false
+	}
+	layout := q.Get("split")
+	if !slices.Contains([]string{"cols", "rows", "grid", "main"}, layout) || !q.Has("p") || len(q) != 2 && (len(q) != 3 || !q.Has("s")) {
+		return nil, false
+	}
+	panes := strings.Split(q.Get("p"), ",")
+	if len(panes) < 2 || len(panes) > 4 || q.Has("s") && !validSizes(layout, len(panes), q.Get("s")) {
+		return nil, false
+	}
+	for i, k := range panes {
+		id, makeApp := strings.CutPrefix(k, makePane)
+		if id == "shell" || !appID.MatchString(id) || slices.Contains(panes[:i], k) {
+			return nil, false
 		}
-		if k != "" {
-			apps = append(apps, k)
-		}
+		making = making || makeApp
+		apps = append(apps, id)
 	}
 	return apps, making
+}
+
+// Match layout.ts. Grid stores two divider positions. Main stores its
+// first pane's width, then the percentages within the second column.
+func validSizes(layout string, n int, raw string) bool {
+	parts := strings.Split(raw, ",")
+	if layout == "grid" {
+		n = 2
+	}
+	if len(parts) != n {
+		return false
+	}
+	total := 0.0
+	for i, p := range parts {
+		size, err := strconv.ParseFloat(p, 64)
+		if err != nil || !viewSize.MatchString(p) || size < 10 {
+			return false
+		}
+		if layout == "grid" || layout == "main" && i == 0 {
+			if size > 90 {
+				return false
+			}
+		} else {
+			total += size
+		}
+	}
+	return layout == "grid" || math.Abs(total-100) < 1
 }
 
 // makePane is how a view names an app being made (layout.ts makeKey).
 const makePane = ":make="
 
 func (s *shell) viewRoutes(mux *http.ServeMux) {
-	all := func(string) bool { return true }
+	all := func(view string) bool { apps, _ := viewApps(view); return len(apps) > 0 }
 	mux.HandleFunc("GET /shell/views", s.personal(func(w http.ResponseWriter, r *http.Request) { s.listViews(w, "", all) }))
 	mux.HandleFunc("POST /shell/views", s.personal(func(w http.ResponseWriter, r *http.Request) { s.saveView(w, r, "", all) }))
 	mux.HandleFunc("DELETE /shell/views/{id}", s.personal(func(w http.ResponseWriter, r *http.Request) {
@@ -113,12 +155,11 @@ func (s *shell) saveView(w http.ResponseWriter, r *http.Request, device string, 
 		Name string `json:"name"`
 		View string `json:"view"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&body); err != nil {
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
+	if !readObject(w, r, 1<<12, &body) {
 		return
 	}
 	name := oneLine(body.Name, 60)
-	if name == "" || !viewHash.MatchString(body.View) {
+	if apps, _ := viewApps(body.View); name == "" || len(apps) == 0 {
 		writeJSON(w, 400, map[string]any{"error": "a view needs a name, and one app or apps side by side"})
 		return
 	}

@@ -33,6 +33,10 @@ func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the app's own page alone", http.StatusForbidden)
 		return
 	}
+	if _, ok := s.verifiedApp(app); !ok {
+		refuseChanged(w, r)
+		return
+	}
 	page, _ := r.Context().Value(pageOriginKey{}).(string)
 	if page == "" {
 		page = "http://" + strings.ToLower(r.Host)

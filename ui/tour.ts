@@ -24,7 +24,7 @@ const STEPS: Step[] = [
 ];
 
 export interface Tour {
-  /** Shows it from its first step. */
+  /** Shows it, keeping the current step when the home refreshes. */
   start: () => void;
   /** Ends it where it is, as when the home goes. */
   stop: () => void;
@@ -106,7 +106,11 @@ export function setupTour(done: () => void): Tour {
   });
 
   return {
-    start: () => show(0),
+    start: () => {
+      if (at < 0) show(0);
+      else if (!target?.isConnected) show(at);
+      else place();
+    },
     stop: () => {
       if (at >= 0) stop();
     },

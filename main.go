@@ -44,6 +44,9 @@ func main() {
 	}
 	switch cmd {
 	case "runtimes":
+		if len(args) > 1 {
+			fatal("usage: webapps-shell runtimes [URL]")
+		}
 		if err := agentruntimes.UseLoginPath(context.Background()); err != nil {
 			slog.Warn("the login shell's PATH isn't read", "err", err)
 		}
@@ -59,6 +62,9 @@ func main() {
 		data := fs.String("data", shell.DefaultData(), "the shell's data folder")
 		app := fs.String("app", "", "the id of an installed app to open, in place of the shell's first page")
 		_ = fs.Parse(reorder(args))
+		if fs.NArg() > 1 {
+			fatal("usage: webapps-shell open [flags] [file or link]")
+		}
 		if err := os.MkdirAll(*data, 0o700); err != nil {
 			fatal(cmd+" failed", "err", err)
 		}
@@ -121,6 +127,9 @@ func main() {
 	fs.StringVar(&o.Catalogue, "catalogue", shell.DefaultCatalogue, "the catalogue of apps to add that the shell shows first (webapps.json)")
 	fs.StringVar(&o.Enroll, "enroll", "", "a file saying where the shell enrolls at a hub as its hub switch is turned on: {hub, zone, creds, ca}")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		fatal("usage: webapps-shell serve [flags]")
+	}
 	// Interrupted, told to stop or its terminal closed, the shell stops its
 	// turns' runtimes first.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
@@ -134,7 +143,12 @@ func main() {
 func reorder(args []string) []string {
 	var flags, rest []string
 	for i := 0; i < len(args); i++ {
-		if strings.HasPrefix(args[i], "-") {
+		if args[i] == "--" {
+			flags = append(flags, "--")
+			rest = append(rest, args[i+1:]...)
+			break
+		}
+		if args[i] != "-" && strings.HasPrefix(args[i], "-") {
 			flags = append(flags, args[i])
 			if !strings.Contains(args[i], "=") && i+1 < len(args) {
 				flags = append(flags, args[i+1])
@@ -154,7 +168,11 @@ func pairs(fs *flag.FlagSet, flag, usage string, m map[string]string) {
 		if !ok || name == "" || value == "" {
 			return fmt.Errorf("want name=value, not %q", v)
 		}
-		m[strings.ToLower(name)] = value
+		name = strings.ToLower(name)
+		if _, exists := m[name]; exists {
+			return fmt.Errorf("duplicate name %q", name)
+		}
+		m[name] = value
 		return nil
 	})
 }
@@ -176,7 +194,7 @@ func gateway(args []string) error {
 	key := fs.String("key", "", "its private key (PEM)")
 	_ = fs.Parse(reorder(args))
 	conf.Zone = strings.ToLower(conf.Zone)
-	if *hub == "" || *creds == "" || len(conf.Routes) == 0 && conf.Zone == "" || (conf.Zone == "") != (*cert == "" || *key == "") {
+	if fs.NArg() != 0 || *hub == "" || *creds == "" || len(conf.Routes) == 0 && conf.Zone == "" || (conf.Zone == "") != (*cert == "") || (conf.Zone == "") != (*key == "") {
 		return fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE [-route NAME=HOST] [-zone DOMAIN -cert FILE -key FILE] [-ca FILE] [-listen :443]")
 	}
 	if conf.Zone != "" {
@@ -205,7 +223,6 @@ func gateway(args []string) error {
 	return tunnel.Gateway(ctx, ln, nc, conf)
 }
 
-// remoteJoin keeps the hub and this shell's credentials, for remote devices.
 // enrollService is the hub's enrollment service: each shell turned on with
 // nothing set up gets credentials of its own here (internal/shell/enroll.go).
 func enrollService(args []string) error {
@@ -216,7 +233,7 @@ func enrollService(args []string) error {
 	account := fs.String("account", "", "the account's public key, when -signer is a signing key")
 	ca := fs.String("ca", "", "the hub's own CA (PEM)")
 	_ = fs.Parse(reorder(args))
-	if *hub == "" || *creds == "" || *signer == "" {
+	if fs.NArg() != 0 || *hub == "" || *creds == "" || *signer == "" {
 		return fmt.Errorf("usage: webapps-shell enroll-service -hub URL -creds FILE -signer FILE [-account KEY] [-ca FILE]")
 	}
 	seed, err := os.ReadFile(*signer)
@@ -241,6 +258,7 @@ func enrollService(args []string) error {
 	return shell.ServeEnroll(ctx, nc, kp, *account)
 }
 
+// remoteJoin keeps the hub and this shell's credentials, for remote devices.
 func remoteJoin(args []string) error {
 	fs := flag.NewFlagSet("remote join", flag.ExitOnError)
 	data := fs.String("data", shell.DefaultData(), "the shell's data folder")
@@ -254,7 +272,7 @@ func remoteJoin(args []string) error {
 	fs.StringVar(&conf.Home, "home", "", "the name the public home is reached by: the public apps' icons")
 	_ = fs.Parse(reorder(args))
 	conf.Home, conf.Zone = strings.ToLower(conf.Home), strings.ToLower(conf.Zone)
-	if conf.Hub == "" || *creds == "" || len(conf.Public) == 0 && conf.Home == "" && conf.Zone == "" {
+	if fs.NArg() != 0 || conf.Hub == "" || *creds == "" || len(conf.Public) == 0 && conf.Home == "" && conf.Zone == "" {
 		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE [-zone DOMAIN] [-public NAME=APP] [-home NAME] [-ca FILE] [-data D]")
 	}
 	got, err := shell.RemoteJoin(*data, conf, *creds, *ca)

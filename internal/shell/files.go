@@ -77,22 +77,66 @@ func treeFile(root *os.Root, rel string) (*os.File, error) {
 	return f, nil
 }
 
+// The user may choose the profile directory. Its credentials and grants
+// must be regular files there, including when recovering a failed save.
+func readProfileFile(file string) ([]byte, error) {
+	root, err := os.OpenRoot(filepath.Dir(file))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	return readRegular(root, filepath.Base(file), -1)
+}
+
 func readAppFile(dir, rel string) ([]byte, error) {
+	if dotted(rel) {
+		return nil, fs.ErrPermission
+	}
+	return readConfined(dir, rel, -1)
+}
+
+// Stored app data, session markers and device grants may not use a
+// symlink for either the directory itself or an entry inside it.
+func readStored(file string, limit int64) ([]byte, error) {
+	return readConfined(filepath.Dir(file), filepath.Base(file), limit)
+}
+
+func readConfined(dir, rel string, limit int64) ([]byte, error) {
 	root, err := confinedRoot(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	f, err := appFile(root, rel)
+	return readRegular(root, rel, limit)
+}
+
+func readRegular(root *os.Root, rel string, limit int64) ([]byte, error) {
+	f, err := treeFile(root, rel)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return io.ReadAll(f)
+	if limit < 0 {
+		return io.ReadAll(f)
+	}
+	return readLimit(f, limit)
+}
+
+func writeStored(file string, b []byte) error {
+	root, err := confinedRoot(filepath.Dir(file))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return atomicUpload(root, filepath.Base(file), bytes.NewReader(b))
 }
 
 // Locked bytes are checked in memory. Never reopen a checked file by path.
 func (s *shell) serveAppFile(w http.ResponseWriter, r *http.Request, id string) {
+	if app, known := s.origin(r); !known || app != id {
+		http.NotFound(w, r)
+		return
+	}
 	// A staged revision may still roll back. Hold the publication
 	// barrier until the validated bytes or open file are pinned, never
 	// while streaming the response to a slow reader.
@@ -158,6 +202,12 @@ func (s *shell) serveAppFile(w http.ResponseWriter, r *http.Request, id string) 
 }
 
 func atomicUpload(root *os.Root, p string, r io.Reader) error {
+	return uploadIf(root, p, r, nil)
+}
+
+var errUploadRevoked = errors.New("upload permission changed")
+
+func uploadIf(root *os.Root, p string, r io.Reader, allowed func() bool) error {
 	if err := root.MkdirAll(filepath.Dir(p), 0700); err != nil {
 		return err
 	}
@@ -168,6 +218,9 @@ func atomicUpload(root *os.Root, p string, r io.Reader) error {
 	}
 	_, err = io.Copy(f, r)
 	err = errors.Join(err, f.Close())
+	if err == nil && allowed != nil && !allowed() {
+		err = errUploadRevoked
+	}
 	if err == nil {
 		err = root.Rename(tmp, p)
 	}
@@ -175,4 +228,24 @@ func atomicUpload(root *os.Root, p string, r io.Reader) error {
 		_ = root.Remove(tmp)
 	}
 	return err
+}
+
+// Require the same readable entry page the server would open before
+// replacing the files of an existing app.
+func entryPage(dir string) error {
+	root, err := confinedRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	f, err := appFile(root, "index.html")
+	if err != nil {
+		return errors.New("the app needs a readable index.html")
+	}
+	return f.Close()
+}
+
+func exists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }

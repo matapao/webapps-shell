@@ -60,7 +60,7 @@ func TestUseLoginPath(t *testing.T) {
 	}
 	t.Setenv("SHELL", sh)
 	t.Setenv("PATH", "/usr/bin:/bin")
-	if err := UseLoginPath(context.Background()); err != nil {
+	if err := UseLoginPath(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := os.Getenv("PATH"); got != "/person/bin:/usr/bin:/bin" {
@@ -68,7 +68,7 @@ func TestUseLoginPath(t *testing.T) {
 	}
 	t.Setenv("SHELL", "relative")
 	t.Setenv("PATH", "/usr/bin")
-	if err := UseLoginPath(context.Background()); err != nil {
+	if err := UseLoginPath(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := os.Getenv("PATH"); got != "/usr/bin" {

@@ -1,6 +1,16 @@
 // The shell's API: the token, authorised requests, and Server-Sent Events read
 // from a fetch (EventSource cannot POST or send headers).
-const TOKEN_KEY = "webapps-shell-token";
+let prefix = "webapps-shell-";
+let held;
+/** A different data folder can later use the same home address. Choose the
+ * profile before reading this tab's credentials or resuming any conversation. */
+export function useProfile(id) {
+    prefix = "webapps-shell-" + id + "-";
+    held = undefined;
+}
+export function profileKey(name) {
+    return prefix + name;
+}
 /** Remove the launch credential before any network request. Keep the app or offer to open. */
 export async function takeToken() {
     const params = new URLSearchParams(location.hash.slice(1));
@@ -30,7 +40,7 @@ export async function takeToken() {
         else if (fresh)
             useToken(fresh);
     }
-    return sessionStorage.getItem(TOKEN_KEY) || "";
+    return token();
 }
 // A tab the person opens from this one (Cmd or Ctrl and click, the browser's
 // "Open in new tab") starts without the token: the fragment that brought it
@@ -38,29 +48,35 @@ export async function takeToken() {
 // other tabs in this browser for it, over a channel only this origin's pages
 // share (no app's page, each on an origin of its own, can hear it), and keeps
 // it for its own session as the first tab did.
-const PEERS = "webapps-shell-token";
+function peers() {
+    try {
+        return new BroadcastChannel(profileKey("token"));
+    }
+    catch {
+        return null; // unavailable or blocked by browser privacy settings
+    }
+}
 /** Answers the shell's other tabs that ask for the token, while this one holds it. */
 export function answerPeers() {
-    if (typeof BroadcastChannel === "undefined")
+    const ch = peers();
+    if (!ch)
         return;
-    const ch = new BroadcastChannel(PEERS);
     ch.onmessage = (e) => {
-        const held = token();
-        if (isRecord(e.data) && e.data["ask"] === true && held)
-            ch.postMessage({ token: held });
+        if (isRecord(e.data) && e.data["ask"] === true && token())
+            ch.postMessage({ token: token() });
     };
 }
 /** The token from another tab of the shell, or "" when none answers within `wait` ms. */
 export function askPeers(wait = 500) {
-    if (typeof BroadcastChannel === "undefined")
+    const ch = peers();
+    if (!ch)
         return Promise.resolve("");
     return new Promise((resolve) => {
-        const ch = new BroadcastChannel(PEERS);
         const done = (tok) => {
             clearTimeout(timer);
             ch.close();
             if (tok)
-                sessionStorage.setItem(TOKEN_KEY, tok);
+                useToken(tok);
             resolve(tok);
         };
         const timer = setTimeout(() => done(""), wait);
@@ -73,16 +89,27 @@ export function askPeers(wait = 500) {
 }
 /** Keeps tok as this tab's token: a device's, which its home gives its own page alone (/shell/seat). */
 export function useToken(tok) {
-    sessionStorage.setItem(TOKEN_KEY, tok);
+    held = tok;
+    try {
+        if (tok)
+            sessionStorage.setItem(profileKey("token"), tok);
+        else
+            sessionStorage.removeItem(profileKey("token"));
+    }
+    catch {
+        // This page can still use the token when browser storage is unavailable.
+    }
 }
-export function token() {
-    return sessionStorage.getItem(TOKEN_KEY) || "";
-}
-export function forgetToken() {
-    sessionStorage.removeItem(TOKEN_KEY);
+function token() {
+    try {
+        return held ??= sessionStorage.getItem(profileKey("token")) || "";
+    }
+    catch {
+        return "";
+    }
 }
 /** Thrown for a non-2xx answer; `status` is the HTTP status. */
-export class ApiError extends Error {
+class ApiError extends Error {
     status;
     constructor(status, message) {
         super(message);
@@ -128,20 +155,18 @@ const unauthorisedListeners = new Set();
 export function onUnauthorised(fn) {
     unauthorisedListeners.add(fn);
 }
-function headers(extra = {}) {
-    return { Authorization: "Bearer " + token(), ...extra };
-}
 async function failure(res) {
-    let message = res.status + " " + res.statusText;
+    let message = "";
     try {
-        const body = await res.text();
+        const body = (await res.text()).trim();
         if (body) {
             try {
                 const parsed = JSON.parse(body);
-                message = isRecord(parsed) ? parsed.error || parsed.message || body : body;
+                message = isRecord(parsed) ? text(parsed.error).trim() || text(parsed.message).trim() : text(parsed).trim();
             }
             catch {
-                message = body;
+                if (!res.headers.get("Content-Type")?.includes("json"))
+                    message = body;
             }
         }
     }
@@ -150,41 +175,66 @@ async function failure(res) {
     }
     if (res.status === 401)
         unauthorisedListeners.forEach((fn) => fn());
-    return new ApiError(res.status, String(message).trim());
+    return new ApiError(res.status, message || (res.status + " " + res.statusText).trim());
 }
-/** The request a call sends: its method, headers and JSON body. */
-function request(method, body, signal, extra) {
-    const init = { method, headers: headers(extra), cache: "no-store", redirect: "error" };
+/** One authenticated request path for JSON, event streams and packages. */
+export async function apiResponse(path, { method = "GET", body, signal, installation, accept } = {}) {
+    const headers = { Authorization: "Bearer " + token() };
+    const init = { method, headers, cache: "no-store", redirect: "error" };
     if (signal)
         init.signal = signal;
+    if (accept)
+        headers.Accept = accept;
+    if (installation !== undefined)
+        headers["X-WebApps-Installation"] = installation;
     if (body !== undefined) {
-        init.headers["Content-Type"] = "application/json";
-        init.body = JSON.stringify(body);
+        headers["Content-Type"] = body instanceof Blob ? "application/octet-stream" : "application/json";
+        init.body = body instanceof Blob ? body : JSON.stringify(body);
     }
-    return init;
-}
-/** GET or POST JSON; resolves to the parsed body (or null for an empty one). */
-export async function api(path, { method = "GET", body, signal, installation } = {}) {
-    const check = installation === undefined ? undefined : { "X-WebApps-Installation": installation };
-    const res = await fetch(path, request(method, body, signal, check));
+    const res = await fetch(path, init);
     if (!res.ok)
         throw await failure(res);
+    return res;
+}
+/** Resolves to the parsed body, or null for an empty one. */
+export async function api(path, options) {
+    const res = await apiResponse(path, options);
     const answer = await res.text();
     return answer ? JSON.parse(answer) : null;
 }
+/** Keep the exact numbers in a request shown for review, including across JSON checkpoints. */
+export function parseReview(raw) {
+    const { rawJSON } = JSON;
+    return JSON.parse(raw, (_key, value, context) => {
+        if (typeof value === "number" && context?.source && context.source !== String(value)) {
+            return rawJSON?.(context.source) ?? context.source;
+        }
+        return value;
+    });
+}
+// Older engines lack the reviver's source or JSON.rawJSON. Test both with
+// the first positive integer that a JavaScript number cannot represent.
+const sample = "9007199254740993";
+export const exactReviewNumbers = JSON.stringify(parseReview(sample)) === sample;
 /**
  * Opens an event stream (POST with a JSON body, or GET without one) and calls
  * onEvent({event, id, data}) for each event, data parsed as JSON when it is.
  * Resolves when the stream ends.
  */
 export async function stream(path, { body, signal, onEvent }) {
-    const init = request(body === undefined ? "GET" : "POST", body, signal, { Accept: "text/event-stream" });
-    const res = await fetch(path, init);
-    if (!res.ok)
-        throw await failure(res);
+    const res = await apiResponse(path, { method: body === undefined ? "GET" : "POST", body, signal, accept: "text/event-stream" });
     if (!res.body)
         throw new ApiError(0, "The answer has no body to read.");
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    try {
+        await readEvents(reader, onEvent);
+    }
+    finally {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+    }
+}
+async function readEvents(reader, onEvent) {
     let buffer = "";
     let event = { event: "message", id: "", data: [] };
     const dispatch = () => {
@@ -193,6 +243,8 @@ export async function stream(path, { body, signal, onEvent }) {
             let data = raw;
             try {
                 data = JSON.parse(raw);
+                if (event.event === "call" && isRecord(data) && data.name === "permission")
+                    data = parseReview(raw);
             }
             catch {
                 // plain text data
@@ -203,12 +255,11 @@ export async function stream(path, { body, signal, onEvent }) {
     };
     for (;;) {
         const { value, done } = await reader.read();
-        if (done)
-            break;
-        buffer += value;
+        if (!done)
+            buffer += value;
         let nl;
         while ((nl = buffer.search(/\r\n|\r|\n/)) !== -1) {
-            if (buffer[nl] === "\r" && nl === buffer.length - 1)
+            if (!done && buffer[nl] === "\r" && nl === buffer.length - 1)
                 break; // a \n may follow in the next chunk
             const line = buffer.slice(0, nl);
             buffer = buffer.slice(nl + (buffer.startsWith("\r\n", nl) ? 2 : 1));
@@ -230,6 +281,7 @@ export async function stream(path, { body, signal, onEvent }) {
             else if (field === "id")
                 event.id = val;
         }
+        if (done)
+            return; // Only a blank line commits an event. Replay a truncated one on reconnection.
     }
-    dispatch();
 }

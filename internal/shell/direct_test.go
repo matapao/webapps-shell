@@ -6,10 +6,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -18,6 +20,7 @@ import (
 type directEnv struct {
 	*shellEnv
 	device *http.Client
+	stop   context.CancelFunc
 }
 
 func newDirect(t *testing.T) *directEnv {
@@ -36,8 +39,8 @@ func newDirect(t *testing.T) *directEnv {
 	}
 	e.s.remote.directFirst = free.Addr().(*net.TCPAddr).Port //nolint:forcetypeassert // a TCP listener's address
 	_ = free.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() { cancel(); <-e.s.remote.done })
 	if err := e.s.remote.start(ctx, e.h); err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +49,7 @@ func newDirect(t *testing.T) *directEnv {
 		return http.ErrUseLastResponse
 	}}
 	t.Cleanup(device.CloseIdleConnections)
-	return &directEnv{shellEnv: e, device: device}
+	return &directEnv{shellEnv: e, device: device, stop: cancel}
 }
 
 // fronts is how many direct listeners listen.
@@ -338,4 +341,71 @@ func TestDirectInstallation(t *testing.T) {
 	if fresh := rm.frontFor("demo"); fresh == 0 || fresh == old {
 		t.Fatalf("new app reused port %d", old)
 	}
+}
+
+func TestRemoteCancellation(t *testing.T) {
+	d := newDirect(t)
+	rm := d.s.remote
+	if res, _ := d.do("PUT", "/shell/remote/direct", `{"on":true}`, nil); res.StatusCode != 204 {
+		t.Fatal("direct listener setup")
+	}
+	rm.mu.Lock()
+	rm.devices["d"] = &Device{ID: "d", Approved: true, Added: time.Now(), Seen: time.Now()}
+	rm.expireLocked()
+	rm.persistFailed = true
+	rm.retryLocked()
+	rm.mu.Unlock()
+
+	d.stop()
+	if rm.frontFor("demo") != 0 {
+		t.Error("opened a listener after cancellation")
+	}
+	<-rm.done
+	if err := rm.flushSeen(); err != nil {
+		t.Fatal(err)
+	}
+	rm.switching.Lock()
+	rm.syncDirect()
+	rm.switching.Unlock()
+	if rm.expire != nil || rm.retry != nil {
+		t.Error("timer rearmed after shutdown")
+	}
+	if d.fronts() != 0 || rm.frontFor("demo") != 0 {
+		t.Error("opened a listener after shutdown")
+	}
+}
+
+func TestRemoteShutdownJoinsRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rm, err := openRemote(&shell{data: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if err := rm.start(ctx, http.NotFoundHandler()); err != nil {
+			t.Fatal(err)
+		}
+		entered, release := make(chan struct{}), make(chan struct{})
+		hs := rm.deviceServer(ctx, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			close(entered)
+			<-release
+		}))
+		go hs.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "GET", "/", nil))
+		<-entered
+		cancel()
+		synctest.Wait()
+		select {
+		case <-rm.done:
+			t.Error("shutdown returned with a device request in flight")
+		default:
+		}
+		if err := rm.waitShutdown(ctx); err == nil {
+			t.Error("ignored the drain deadline")
+		}
+		close(release)
+		if err := rm.waitShutdown(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

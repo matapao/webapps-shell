@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"sync"
 )
 
@@ -31,15 +30,19 @@ func (s *appState) read() ([]byte, string, error) {
 	if s.retired {
 		return nil, "", errStale
 	}
-	b, err := os.ReadFile(s.file)
+	b, err := readStored(s.file, maxState)
 	if os.IsNotExist(err) {
 		b, err = []byte("null"), nil
 	}
 	if err != nil {
 		return nil, "", err
 	}
+	return b, documentETag(b), nil
+}
+
+func documentETag(b []byte) string {
 	sum := sha256.Sum256(b)
-	return b, `"` + hex.EncodeToString(sum[:16]) + `"`, nil
+	return `"` + hex.EncodeToString(sum[:16]) + `"`
 }
 
 func (s *appState) get(w http.ResponseWriter) {
@@ -59,13 +62,21 @@ func (s *appState) get(w http.ResponseWriter) {
 	_, _ = w.Write(b)
 }
 
-func (s *appState) put(w http.ResponseWriter, r *http.Request) {
+func (s *shell) putState(w http.ResponseWriter, r *http.Request) {
+	st := s.state(r.PathValue("id"))
+	if st == nil {
+		http.NotFound(w, r)
+		return
+	}
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxState))
 	if err != nil || !json.Valid(b) {
 		writeJSON(w, 400, map[string]any{"error": "the document must be JSON, at most 64 MiB"})
 		return
 	}
-	rev, status, err := s.write(b, r.Header.Get("If-Match"))
+	if !s.mayWrite(w, r) {
+		return
+	}
+	rev, status, err := st.write(b, r.Header.Get("If-Match"))
 	if err != nil {
 		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
@@ -89,28 +100,11 @@ func (s *appState) write(b []byte, ifMatch string) (string, int, error) {
 	if ifMatch != rev {
 		return "", 412, errStale
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.file), ".state-*")
-	if err == nil {
-		_, err = tmp.Write(b)
-		if cerr := tmp.Close(); err == nil {
-			err = cerr
-		}
-		if err == nil {
-			err = os.Rename(tmp.Name(), s.file)
-		}
-		if err != nil {
-			_ = os.Remove(tmp.Name())
-		}
-	}
-	if err != nil {
-		return "", 500, err
-	}
-	_, rev, err = s.read()
-	if err != nil {
+	if err := writeStored(s.file, b); err != nil {
 		return "", 500, err
 	}
 	if s.saved != nil {
 		s.saved()
 	}
-	return rev, 204, nil
+	return documentETag(b), 204, nil
 }

@@ -8,7 +8,7 @@
 // it changes (one event stream), never asked for again.
 
 import { api, errorMessage, errorStatus, installationsOf, listIn, objectOf, stream } from "./api.js";
-import { byId as $, h, icon, refreshTimes, timeEl, grantButtons } from "./dom.js";
+import { byId as $, h, icon, refreshTimes, timeEl, grantButtons, appLabel, type AppIdentity } from "./dom.js";
 import { icons } from "./icons.js";
 import { w } from "./words.js";
 
@@ -28,12 +28,6 @@ interface Device {
   connected?: boolean;
   /** Paired directly, not through the hub. */
   direct?: boolean;
-}
-
-interface RemoteApp {
-  id: string;
-  installation?: string;
-  name: string;
 }
 
 /** An AI chat in a browser (Claude, ChatGPT) the person added: it works with the apps here as a connector. */
@@ -63,7 +57,7 @@ interface Remote {
   /** Devices reach this computer directly. Absent: the shell has no devices at all. */
   direct?: boolean;
   connected?: boolean;
-  apps?: RemoteApp[];
+  apps?: AppIdentity[];
   devices?: Device[];
   /** The live one-time code, while there is one. */
   code?: string;
@@ -104,26 +98,22 @@ async function addAssistant(label: string): Promise<void> {
   render(last);
 }
 
-/** Approve and Remove for an AI chat asking to connect: approving takes the code the chat shows. */
-function decideAssistant(a: Assistant): HTMLElement {
-  const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
+/** Both a device and an AI chat show a code. Keep the input tied to the exact request on screen. */
+function confirmation(label: "aiCodeLabel" | "remoteCodeLabel", dataset: Record<string, string>,
+    approve: (code: string) => void, decline: () => void): HTMLElement {
   const code = h("input", { type: "text", class: "remote-confirm", inputmode: "numeric", autocomplete: "off", maxlength: 7,
-    placeholder: "000 000", "aria-label": w("aiCodeLabel"), dataset: { key: "ai:" + a.id + ":" + a.version } });
-  const approve = (): void => void act(path + "/approve", "POST", { code: code.value, version: a.version, ...drafts.get(a.id) });
+    placeholder: "000 000", "aria-label": w(label), dataset });
+  const submit = (): void => approve(code.value);
   code.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") approve();
+    if (e.key === "Enter" && !e.isComposing) submit();
   });
-  return h(
-    "span",
-    { class: "remote-device-actions" },
-    code,
-    h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: approve }),
-    h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE") }),
-  );
+  return h("span", { class: "remote-device-actions" }, code,
+    h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: submit }),
+    h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: decline }));
 }
 
 /** What the chat may do: change the apps chosen, and make new ones. It never reads or changes an app's data. */
-function chatApps(a: Assistant, apps: RemoteApp[]): HTMLElement | null {
+function chatApps(a: Assistant, apps: AppIdentity[]): HTMLElement | null {
   if (!a.approved && !a.asked) return null;
   const draft = a.approved ? undefined : drafts.get(a.id);
   const manage = draft?.manage ?? a.manage ?? [];
@@ -151,7 +141,7 @@ function chatApps(a: Assistant, apps: RemoteApp[]): HTMLElement | null {
       text: w("aiCreate"), onclick: () => void change({ create: !create }) }));
 }
 
-function assistantRow(a: Assistant, apps: RemoteApp[]): HTMLElement {
+function assistantRow(a: Assistant, apps: AppIdentity[]): HTMLElement {
   const path = "/shell/remote/assistants/" + encodeURIComponent(a.id);
   let status: (Node | string)[];
   if (a.approved) status = a.seen ? [w("aiLastUsed"), " ", timeEl(a.seen)] : [w("aiApproved")];
@@ -168,7 +158,9 @@ function assistantRow(a: Assistant, apps: RemoteApp[]): HTMLElement {
       chatApps(a, apps),
     ),
     !a.approved && a.asked
-      ? decideAssistant(a)
+      ? confirmation("aiCodeLabel", { key: "ai:" + a.id + ":" + a.version },
+          (code) => void act(path + "/approve", "POST", { code, version: a.version, ...drafts.get(a.id) }),
+          () => void act(path, "DELETE"))
       : h("span", { class: "remote-device-actions" },
           h("button", { type: "button", class: "button", text: w("aiRemove"), onclick: () => void act(path, "DELETE") })),
   );
@@ -191,7 +183,7 @@ function renderAssistants(r: Remote): void {
   const label = h("input", { type: "text", maxlength: 40, placeholder: "Claude", "aria-label": w("aiName"), dataset: { key: "ai-label" } });
   const add = (): void => void addAssistant(label.value);
   label.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") add();
+    if (e.key === "Enter" && !e.isComposing) add();
   });
   const shownAddress = made
     ? h(
@@ -207,9 +199,15 @@ function renderAssistants(r: Remote): void {
             "span",
             { class: "remote-device-actions" },
             h("button", { type: "button", class: "button primary", text: w("aiCopy"),
-              onclick: (e: Event) => {
-                const button = e.target as HTMLButtonElement;
-                void navigator.clipboard.writeText(made?.url ?? "").then(() => (button.textContent = w("aiCopied")));
+              onclick: async (e: Event) => {
+                if (!made) return;
+                const button = e.currentTarget as HTMLButtonElement;
+                try {
+                  await navigator.clipboard.writeText(made.url);
+                  button.textContent = w("aiCopied");
+                } catch {
+                  button.textContent = w("aiCopyByHand");
+                }
               } }),
             h("button", { type: "button", class: "button", text: w("aiDone"), onclick: () => {
               made = null;
@@ -234,11 +232,12 @@ function renderAssistants(r: Remote): void {
 }
 
 /** What went wrong last, shown in the settings and the menu until the next change goes through. */
-let error = "";
+const errors = { change: "", stream: "" };
 
 /** The error line: its words, or hidden. */
-function showError(text = ""): void {
-  error = text;
+function showError(message = "", source: keyof typeof errors = "change"): void {
+  errors[source] = message;
+  const text = errors.stream || errors.change;
   $("remote-error").textContent = text;
   $("remote-error").hidden = !text;
   const line = document.querySelector("#remote-menu .error-line");
@@ -273,14 +272,14 @@ let step: Step | null = null;
 type Scope = { all: boolean; apps: string[]; edit: boolean };
 
 /** A device's apps, as the person chooses them: every one, or those checked; and whether it may change them. */
-function scopePicker(apps: RemoteApp[], all: boolean, chosen: string[], edit: boolean): { el: HTMLElement; value: () => Scope | null } {
+function scopePicker(apps: AppIdentity[], all: boolean, chosen: string[], edit: boolean): { el: HTMLElement; value: () => Scope | null } {
   const name = "scope-" + Math.random().toString(36).slice(2);
   const allBox = h("input", { type: "radio", name, checked: all });
   const someBox = h("input", { type: "radio", name, checked: !all });
   const checks = apps.map((a) =>
-    h("input", { type: "checkbox", value: a.id, checked: chosen.includes(a.id), "aria-label": a.name && a.name !== a.id ? `${a.name} (${a.id})` : a.id }));
+    h("input", { type: "checkbox", value: a.id, checked: chosen.includes(a.id), "aria-label": appLabel(a) }));
   const list = h("ul", { class: "scope-apps" },
-    apps.map((a, i) => h("li", null, h("label", { class: "scope-app" }, checks[i] ?? null, h("span", { text: a.name && a.name !== a.id ? `${a.name} (${a.id})` : a.id })))));
+    apps.map((a, i) => h("li", null, h("label", { class: "scope-app" }, checks[i] ?? null, h("span", { text: appLabel(a) })))));
   const sync = (): void => {
     list.hidden = allBox.checked;
   };
@@ -340,14 +339,14 @@ function showStep(next: Step | null, changed = false): void {
     const editing = next.kind === "edit" ? next.device : null;
     const picker = scopePicker(apps, editing ? editing.all === true : !changed, editing?.apps ?? [], editing?.edit === true);
     const go = async (): Promise<void> => {
-      if (step !== next || save.disabled) return;
+      if (step !== next || save.disabled || !save.isConnected) return;
       const scope = picker.value();
       if (!scope) return fail(w("scopeNone"));
       save.disabled = true;
       try {
         if (editing) {
           await api("/shell/remote/devices/" + encodeURIComponent(editing.id), { method: "PUT", body: { ...scope, revision: editing.revision } });
-          if (step?.kind === "edit" && step.device.id === editing.id) showStep(null);
+          if (step === next) showStep(null);
         } else {
           const c = await requestCode(scope, apps);
           if (c && step === next) showStep({ kind: "code", code: c });
@@ -373,7 +372,7 @@ function showStep(next: Step | null, changed = false): void {
   if (!dialog.open) dialog.showModal();
 }
 
-async function requestCode(scope: Scope, apps: RemoteApp[]): Promise<Code | null> {
+async function requestCode(scope: Scope, apps: AppIdentity[]): Promise<Code | null> {
   const body = { ...scope, installations: installationsOf(apps, scope.apps) };
   return objectOf<Code>(await api("/shell/remote/code", { method: "POST", body }));
 }
@@ -386,7 +385,7 @@ export async function showDeviceCode(scope: { all: boolean; apps: string[] }, ap
 }
 
 /** Starts adding a device: from the settings, or the top bar's menu. */
-export function addDevice(): void {
+function addDevice(): void {
   showStep({ kind: "add" });
 }
 
@@ -398,24 +397,14 @@ function nameOf(d: Device): string {
 /** Approve and Decline for a device asking to connect: approving takes the code the device shows. */
 function decide(d: Device): HTMLElement {
   const path = "/shell/remote/devices/" + encodeURIComponent(d.id);
-  const code = h("input", { type: "text", class: "remote-confirm", inputmode: "numeric", autocomplete: "off", maxlength: 7,
-    placeholder: "000 000", "aria-label": w("remoteCodeLabel"), dataset: { device: d.id + ":" + d.revision } });
-  const approve = (): void => void act(path + "/approve", "POST", { code: code.value, revision: d.revision });
-  code.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") approve();
-  });
-  return h(
-    "span",
-    { class: "remote-device-actions" },
-    code,
-    h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: approve }),
-    h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: () => void act(path, "DELETE", { revision: d.revision }) }),
-  );
+  return confirmation("remoteCodeLabel", { device: d.id + ":" + d.revision },
+    (code) => void act(path + "/approve", "POST", { code, revision: d.revision }),
+    () => void act(path, "DELETE", { revision: d.revision }));
 }
 
 /** The same access is shown at pairing, quick approval and in Settings. */
 function scopeSummary(d: Partial<Scope>, ways: ("direct" | "relay")[]): string {
-  const names = new Map((last.apps ?? []).map((a) => [a.id, a.name && a.name !== a.id ? `${a.name} (${a.id})` : a.id]));
+  const names = new Map((last.apps ?? []).map((a) => [a.id, appLabel(a)]));
   const apps = d.all ? w("scopeAll") : (d.apps ?? []).map((id) => names.get(id) ?? id).join(", ");
   const routes = [...new Set(ways)].map((way) => w(way === "direct" ? "deviceDirect" : "deviceRelay"));
   return [...routes, apps || w("deviceNoApps"), w(d.edit ? "deviceEdits" : "deviceNoEdit")].join(" · ");
@@ -492,6 +481,7 @@ function renderMenu(r: Remote): void {
   const relay = !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteStatusOn") : w("remoteStatusOffline");
   const asking = devices.filter((d) => !d.approved);
   const live = devices.filter((d) => d.approved && d.connected);
+  const error = errors.stream || errors.change;
   const parts: (HTMLElement | null)[] = [
     menuSwitch("direct", w("directSwitch"), w("directOn"), r.direct === true, (on) => void act("/shell/remote/direct", "PUT", { on })),
     r.joined
@@ -591,7 +581,12 @@ function render(r: Remote): void {
     const fresh = devices.find((d) => d.id === prior.id);
     if (!fresh) showStep(null);
     else if (appsChanged || prior.revision !== fresh.revision || prior.all !== fresh.all || prior.edit !== fresh.edit ||
-      JSON.stringify(prior.apps) !== JSON.stringify(fresh.apps)) showStep({ kind: "edit", device: fresh }, true);
+      JSON.stringify(prior.apps) !== JSON.stringify(fresh.apps)) {
+      // The save itself can refresh this picker before its response arrives.
+      // Only closing and reopening starts a different edit.
+      step.device = fresh;
+      showStep(step, true);
+    }
   } else if (appsChanged && step?.kind === "add") showStep({ kind: "add" }, true);
   for (const el of document.querySelectorAll<HTMLInputElement>("input.remote-confirm, #remote-ai input")) el.value = typed.get(keyOf(el)) ?? "";
   if (focused) {
@@ -618,17 +613,18 @@ async function listen(): Promise<void> {
       await stream("/shell/remote/events", {
         signal: ctl.signal,
         onEvent: (ev) => {
+          if (ctl.signal.aborted) return;
           const got = objectOf<Remote>(ev.data);
           if (!got) return;
           wait = 1000;
-          showError(got.saveFailed ? w("remoteSaveFailed") : "");
-          render({ ...got, apps: listIn<RemoteApp>(got, "apps"), devices: listIn<Device>(got, "devices"), assistants: listIn<Assistant>(got, "assistants") });
+          showError(got.saveFailed ? w("remoteSaveFailed") : "", "stream");
+          render({ ...got, apps: listIn<AppIdentity>(got, "apps"), devices: listIn<Device>(got, "devices"), assistants: listIn<Assistant>(got, "assistants") });
         },
       });
       if (!present(last)) break; // no devices at all: one answer, and nothing to hear until the shell starts again
     } catch (err) {
       if (ctl.signal.aborted || errorStatus(err) === 401) break;
-      showError(w("remoteError") + errorMessage(err));
+      showError(w("remoteError") + errorMessage(err), "stream");
     }
     await new Promise((done) => setTimeout(done, wait));
     wait = Math.min(wait * 2, 30000);

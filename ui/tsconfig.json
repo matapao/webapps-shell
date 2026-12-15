@@ -10,6 +10,7 @@
     "newLine": "lf",
 
     "strict": true,
+    "noEmitOnError": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noImplicitReturns": true,

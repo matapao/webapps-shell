@@ -197,7 +197,7 @@ func TestStorageTidies(t *testing.T) {
 		if i == 0 { // the oldest, which goes, alone lists it
 			files["x"] = gone
 		}
-		k, _ := json.Marshal(keptApp{App: "demo", Computer: e.s.storage.computer, Owner: e.s.storage.owner, Files: files})
+		k, _ := json.Marshal(keptApp{App: "demo", Lineage: e.s.storage.lineage("demo"), Computer: e.s.storage.computer, Owner: e.s.storage.owner, Files: files})
 		name := time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC).Format("20060102T150405Z") + "-" + e.s.storage.computer + ".json"
 		if err := p.write(base+"/kept/"+name, k); err != nil {
 			t.Fatal(err)
@@ -249,5 +249,83 @@ func TestStoragePlaces(t *testing.T) {
 		if got[want] == "" {
 			t.Errorf("no %s in %v", want, got)
 		}
+	}
+}
+
+func TestRestoreAcrossInstallations(t *testing.T) {
+	e, p := backupFixture(t)
+	folder := metaOf(e.data, "demo").Storage
+	e.save("demo", `{"note":"first"}`)
+	if err := e.s.storage.keep("demo", ""); err != nil {
+		t.Fatal(err)
+	}
+	_, old := e.storageOf()
+	if len(old) != 1 {
+		t.Fatal("missing first backup")
+	}
+	pkg := string(zipOf(t, map[string]string{"app.json": `{"id":"demo","name":"New"}`, "index.html": "second"}))
+	status, got := e.offer(t, pkg, map[string]string{"Content-Type": "application/octet-stream"})
+	if status != 200 || got.Offer == nil {
+		t.Fatalf("preview %d", status)
+	}
+	res, _ := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false,"confirmReplace":true}`, asJSON)
+	if res.StatusCode != 200 {
+		t.Fatal(res.StatusCode)
+	}
+	origin := e.s.appHost("demo")
+	b, _ := json.Marshal(map[string]string{"folder": folder})
+	const path = "/shell/apps/demo/storage"
+	res, _ = e.do("PUT", path, string(b), nil)
+	if res.StatusCode != 200 {
+		t.Fatal(res.StatusCode)
+	}
+	_, after := e.storageOf()
+	if len(after) != 2 || !after[1].Foreign || after[0].Foreign || after[1].AppName != "Demo" {
+		t.Fatal("wrong backup provenance", after)
+	}
+	b, _ = json.Marshal(map[string]string{"name": old[0].Name})
+	res, _ = e.do("POST", path+"/back", string(b), nil)
+	if res.StatusCode == 200 {
+		t.Error("ordinary restore crossed installation boundary")
+	}
+	res, reply := e.do("POST", path+"/review", string(b), nil)
+	var review struct {
+		Digest  string
+		Reaches []string
+	}
+	if res.StatusCode != 200 || json.Unmarshal([]byte(reply), &review) != nil || review.Digest == "" || len(review.Reaches) != 1 {
+		t.Fatalf("review failed: %d", res.StatusCode)
+	}
+	b, _ = json.Marshal(map[string]string{"name": old[0].Name, "copy": review.Digest})
+	// Another computer may have replaced the index after the review.
+	file := "WebApps/demo/kept/" + old[0].Name
+	original, err := p.read(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changed keptApp
+	if err := json.Unmarshal(original, &changed); err != nil {
+		t.Fatal(err)
+	}
+	changed.Document = ""
+	modified, _ := json.Marshal(changed)
+	if err := p.write(file, modified); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := e.do("POST", path+"/back", string(b), nil); res.StatusCode != 409 || e.exists("apps", "demo-copy") {
+		t.Fatal("published a changed backup", res.StatusCode)
+	}
+	if err := p.write(file, original); err != nil {
+		t.Fatal(err)
+	}
+	res, reply = e.do("POST", path+"/back", string(b), nil)
+	var copyApp struct{ ID string }
+	if res.StatusCode != 200 || json.Unmarshal([]byte(reply), &copyApp) != nil || copyApp.ID == "" || copyApp.ID == "demo" {
+		t.Fatalf("copy failed: %d", res.StatusCode)
+	}
+	backupCheck(t, filepath.Join(e.data, "state", copyApp.ID+".json"), `{"note":"first"}`)
+	backupCheck(t, filepath.Join(appDir(e.data, "demo"), "index.html"), "second")
+	if e.exists("state", "demo.json") || e.s.appHost("demo") != origin {
+		t.Error("copy changed existing installation")
 	}
 }

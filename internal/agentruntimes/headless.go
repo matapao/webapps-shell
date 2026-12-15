@@ -28,7 +28,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/matapao/webapps-shell/internal/textutil"
 )
 
 // turnRuntimes is the turn API's name for each runtime.
@@ -229,7 +230,7 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 	str := func(m map[string]any, k string) string { s, _ := m[k].(string); return s }
 	say := func(s string) {
 		if s = strings.TrimSpace(s); s != "" && h.OnActivity != nil {
-			h.OnActivity(clip(firstLine(s), 200))
+			h.OnActivity(textutil.Clip(textutil.FirstLine(s), 200))
 		}
 	}
 	if h.Runtime == "codex" {
@@ -290,24 +291,6 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 		}
 		end.OK, end.Text = true, text
 	}
-}
-
-func clip(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n] + "…"
-}
-
-func firstLine(s string) string {
-	s = strings.TrimSpace(s)
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
-	}
-	return s
 }
 
 // An app's runtime uses its login and operating system settings. Credentials

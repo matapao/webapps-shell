@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/matapao/webapps-shell/internal/tunnel"
@@ -54,6 +55,7 @@ func ReadEnroll(file string) (*EnrollConf, error) {
 	if err := tunnel.CheckHub(ec.Hub); err != nil {
 		return nil, err
 	}
+	ec.Zone = strings.ToLower(ec.Zone)
 	return &ec, nil
 }
 

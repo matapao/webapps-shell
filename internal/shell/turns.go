@@ -34,19 +34,21 @@ import (
 	"github.com/matapao/webapps-shell/internal/agentruntimes"
 	"github.com/matapao/webapps-shell/internal/gates"
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/textutil"
 )
 
 // turnSpec is a turn as an app asks for it.
 type turnSpec struct {
-	Installation    *string           `json:"installation,omitempty"`
-	App             string            `json:"app"`
-	Runtime         string            `json:"runtime"` // claude-code | codex
-	Prompt          string            `json:"prompt"`
-	Instructions    []string          `json:"instructions,omitempty"`
-	Folder          string            `json:"folder,omitempty"` // "none": a scratch folder, removed after
-	Session         string            `json:"session,omitempty"`
-	Model           string            `json:"model,omitempty"`
-	Tools           []json.RawMessage `json:"tools,omitempty"` // a name, or {name, mode: on | ask, wait}
+	Installation    *string  `json:"installation,omitempty"`
+	App             string   `json:"app"`
+	Runtime         string   `json:"runtime"` // claude-code | codex
+	Prompt          string   `json:"prompt"`
+	Instructions    []string `json:"instructions,omitempty"`
+	Folder          string   `json:"folder,omitempty"` // "none": a scratch folder, removed after
+	Session         string   `json:"session,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	uses            []toolUse
+	Tools           []json.RawMessage `json:"tools,omitempty"` // a name, or {name, mode: on | ask, wait, instance, as}
 	SkipUnavailable bool              `json:"skipUnavailable,omitempty"`
 	Functions       []funcSpec        `json:"functions,omitempty"`
 	Graph           *turnGraph        `json:"graph,omitempty"`
@@ -91,13 +93,6 @@ type graphNode struct {
 		Runtime string `json:"runtime"`
 	} `json:"run,omitempty"`
 	Input map[string]any `json:"input,omitempty"`
-}
-
-// toolUse is one of a turn's tools, as it may use it.
-type toolUse struct {
-	node string
-	on   bool          // sent with no one asked first
-	wait time.Duration // how long a held call is waited for
 }
 
 // event is one event of a turn's stream.
@@ -272,16 +267,10 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	var theirs []string
-	for _, u := range toolUses(spec.Tools) {
-		if ts.othersTool(ts.resolveTool(u.node, spec.App), spec.App) {
-			theirs = append(theirs, u.node)
-		}
+	if spec.App == "shell" && spec.Runtime == "claude-code" {
+		spec.Functions = append(slices.Clone(spec.Functions), permissionFunc)
 	}
-	if len(theirs) > 0 {
-		return nil, fmt.Errorf("these tools are another app's: %s", strings.Join(theirs, ", "))
-	}
-	if err := validateTurnTools(spec); err != nil {
+	if err := ts.validateTurnTools(&spec); err != nil {
 		return nil, err
 	}
 	if spec.App == "" || spec.App == yours || !ts.s.activeApp(spec.App) {
@@ -305,10 +294,10 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 		}
 		spec.Folder = "make:" + spec.Make
 	}
-	if spec.Folder == "" {
+	if spec.Folder == "" || spec.Folder == "none" {
 		spec.Folder = "none"
-	}
-	if spec.Folder != "none" && spec.Session != "" && !ts.ownsSession(spec) {
+		spec.Session = ""
+	} else if spec.Session != "" && !ts.ownsSession(spec) {
 		return nil, errors.New("this session is not available in this folder")
 	}
 	if spec.Folder != "none" && ts.busyLocked(spec.App, spec.Folder) {
@@ -318,10 +307,7 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 		return nil, errTooManyTurns
 	}
 	if spec.App == "shell" {
-		spec.Tools = nil
-		if spec.Runtime == "claude-code" {
-			spec.Functions = append(slices.Clone(spec.Functions), permissionFunc)
-		}
+		spec.Tools, spec.uses = nil, nil
 	}
 	encoded, err := json.Marshal(spec)
 	if err != nil || len(encoded) > 16<<20 {
@@ -345,34 +331,50 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 
 var errTooManyTurns = errors.New("too many turns running, try again when one finishes")
 
-// Do not let one long-lived turn pin every completed turn after it.
+// Reserve space for the most recent completed turn of each app first.
+// A busy app may use spare history without crowding out every quieter app.
 func (ts *turns) admitLocked(app string) bool {
-	active, own, used := 0, 0, 0
-	drop := map[string]bool{}
-	for i, id := range slices.Backward(ts.order) {
+	active, own, kept, used := 0, 0, 0, 0
+	type entry struct {
+		id    string
+		bytes int
+	}
+	retain := func(e entry) {
+		if kept >= 200-maxActiveTurns || used+e.bytes > maxHistoryBytes {
+			delete(ts.byID, e.id)
+			return
+		}
+		kept++
+		used += e.bytes
+	}
+	seen := map[string]bool{}
+	var older []entry
+	for _, id := range slices.Backward(ts.order) {
 		t := ts.byID[id]
 		if t == nil {
-			drop[id] = true
 			continue
 		}
 		t.mu.Lock()
-		ended, bytes := !t.Ended.IsZero(), t.eventBytes+t.requestBytes
+		running, size := t.Ended.IsZero(), t.eventBytes+t.requestBytes
 		t.mu.Unlock()
-		if !ended {
+		owner := t.spec.App
+		switch {
+		case running:
 			active++
-			if t.spec.App == app {
+			if owner == app {
 				own++
 			}
-			continue
-		}
-		if used+bytes > maxHistoryBytes || len(ts.order)-i-len(drop) > 200-maxActiveTurns {
-			drop[id] = true
-			delete(ts.byID, id)
-		} else {
-			used += bytes
+		case seen[owner]:
+			older = append(older, entry{id, size})
+		default:
+			seen[owner] = true
+			retain(entry{id, size})
 		}
 	}
-	ts.order = slices.DeleteFunc(ts.order, func(id string) bool { return drop[id] })
+	for _, e := range older {
+		retain(e)
+	}
+	ts.order = slices.DeleteFunc(ts.order, func(id string) bool { return ts.byID[id] == nil })
 	return active < maxActiveTurns && own < maxAppTurns
 }
 
@@ -401,7 +403,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		if !ok || t.overflow {
 			word = "failed"
 		}
-		ts.s.note(activity{Kind: "turn", App: spec.App, Folder: spec.Folder, Text: "A turn " + word + ": " + clip(firstLine(text+failure), 160)})
+		ts.s.note(activity{Kind: "turn", App: spec.App, Folder: spec.Folder, Text: "A turn " + word + ": " + textutil.Clip(textutil.FirstLine(text+failure), 160)})
 		t.Ended = time.Now()
 		t.emitLocked("done", data)
 		t.done = true
@@ -438,10 +440,8 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	// permission questions asked of the person in the chat.
 	own := spec.App == "shell"
 	permissionTool := ""
-	if own {
-		if spec.Runtime == "claude-code" {
-			permissionTool = "mcp__webapps__" + permissionFunc.Name
-		}
+	if own && spec.Runtime == "claude-code" {
+		permissionTool = "mcp__webapps__" + permissionFunc.Name
 	}
 	exposed, unavailable := ts.exposed(t)
 	turnEvent := map[string]any{"turn": t.ID}
@@ -474,7 +474,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		instructions = append(slices.Clone(instructions), appRule)
 	}
 	res := agentruntimes.Headless{Runtime: spec.Runtime, Dir: dir, Prompt: prompt, Instructions: instructions,
-		Session: map[bool]string{true: "", false: spec.Session}[spec.Folder == "none"], Model: spec.Model, MCPURL: url,
+		Session: spec.Session, Model: spec.Model, MCPURL: url,
 		Own: own, PermissionTool: permissionTool,
 		OnSession: func(id string) {
 			if spec.Folder != "none" && ts.rememberSession(spec, id) {
@@ -487,7 +487,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	if spec.Make != "" {
 		// What the turn changed in the app, kept as a revision with the person's words.
 		var err error
-		if revision, err = commitApp(ts.s.data, spec.Make, clip(firstLine(spec.Prompt), 72)); err != nil {
+		if revision, err = commitApp(ts.s.data, spec.Make, textutil.Clip(textutil.FirstLine(spec.Prompt), 72)); err != nil {
 			t.say("Its changes couldn't be kept as a revision: " + err.Error())
 		}
 		if now := head(ts.s.data, spec.Make); revision == "" && now != before {
@@ -509,36 +509,6 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	ended(res.OK, res.Text, res.Err)
 }
 
-// exposed is what the turn's own agent sees: the entry node's exports, or,
-// without a graph, every tool and function it was given. Tools not in the
-// graph now are named apart.
-func (ts *turns) exposed(t *turn) (map[string]bool, []string) {
-	out := map[string]bool{}
-	var missing []string
-	for _, u := range toolUses(t.spec.Tools) {
-		if ts.resolveTool(u.node, t.spec.App) == nil {
-			missing = append(missing, u.node)
-		}
-	}
-	if g := t.spec.Graph; g != nil {
-		for _, n := range g.Nodes {
-			if n.ID == g.Entry {
-				for _, e := range n.Exports {
-					out[e] = true
-				}
-			}
-		}
-		return out, missing
-	}
-	for _, f := range t.spec.Functions {
-		out[f.Name] = true
-	}
-	for _, u := range toolUses(t.spec.Tools) {
-		out[u.node] = true
-	}
-	return out, missing
-}
-
 // permissionFunc answers Claude Code's permission questions in the shell's
 // chat (--permission-prompt-tool): the page asks the person, and answers
 // {"behavior": "allow", "updatedInput": …} or {"behavior": "deny", "message": …}.
@@ -553,145 +523,6 @@ var permissionFunc = funcSpec{Name: "permission", Description: "Asks the person 
 const appRule = "A WebApps app is a folder: index.html is its page, valid HTML, with its CSS, scripts and pictures beside it " +
 	"(relative paths), and app.json. Any framework or library the app uses goes in its folder too, copied or built, " +
 	"so it loads nothing from elsewhere and works offline."
-
-// maxWait is the longest a turn's tool call waits for the person, in
-// seconds: under the 300 an agent's harness waits on a quiet tool (Claude
-// Code's), so the call answers that it is held, and stays held, before then.
-const maxWait = 280
-
-func toolUses(raw []json.RawMessage) []toolUse {
-	var out []toolUse
-	for _, r := range raw {
-		var name string
-		if json.Unmarshal(r, &name) == nil {
-			out = append(out, toolUse{node: name, on: true, wait: maxWait * time.Second})
-			continue
-		}
-		var o struct {
-			Name string `json:"name"`
-			Mode string `json:"mode"`
-			Wait int    `json:"wait"`
-		}
-		if json.Unmarshal(r, &o) == nil && o.Name != "" {
-			wait := maxWait
-			if o.Wait > 0 && o.Wait <= maxWait {
-				wait = o.Wait
-			}
-			out = append(out, toolUse{node: o.Name, on: o.Mode != "ask", wait: time.Duration(wait) * time.Second})
-		}
-	}
-	return out
-}
-
-// server is the MCP server one agent of the turn reaches: what `exposed`
-// names of the turn's tools, functions and asks. ask is the ask whose agent
-// it is, or "" for the turn's own.
-func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, ask string) *mcp.Server {
-	srv := mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version}, nil)
-	gs, g := ts.s.srv, ts.s.g
-	generation := ts.s.appHost(origin.App)
-	_, installation, _ := strings.Cut(generation, ".")
-	paging := false
-	for _, u := range toolUses(t.spec.Tools) {
-		n := ts.resolveTool(u.node, origin.App)
-		if n == nil || !exposed[u.node] {
-			continue
-		}
-		if !paging {
-			gs.AddTurnResult(srv, t.ID)
-			paging = true
-		}
-		tool := gs.Tool(n)
-		if n.LocalName != "" && g.AppOf(n) == origin.App {
-			tool.Name = n.LocalName
-		}
-		srv.AddTool(tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			if ts.resolveTool(u.node, origin.App) != n || ts.s.appHost(origin.App) != generation {
-				return errorResult("%s changed or is no longer in the graph. Start a new turn.", u.node), nil
-			}
-			if ts.othersTool(n, origin.App) {
-				return errorResult("%s is another app's now.", u.node), nil
-			}
-			args := argsOf(req.Params.Arguments)
-			by := ""
-			if unasked(u, g.AppOf(n), origin.App) {
-				by = origin.App + "'s rule for " + n.Name
-			}
-			callOrigin := *origin
-			callOrigin.Installation = installation
-			callOrigin.CanSend = func() bool {
-				return ts.s.appHost(origin.App) == generation && ts.resolveTool(u.node, origin.App) == n && !ts.othersTool(n, origin.App) && ts.s.activeApp(origin.App) && ts.s.activeApp(g.AppOf(n))
-			}
-			res, h := gs.Dispatch(req, n, args, &callOrigin, by) //nolint:contextcheck // a call runs on its own time, with its own timeout (Request.Send), not its caller's
-			if h != nil {
-				res = ts.awaitHeld(ctx, t, h.ID, u.wait)
-			}
-			out := gs.DeliverForTurn(res, t.ID)
-			t.emit("tool", map[string]any{"name": tool.Name, "arguments": graph.Redact(args), "result": out})
-			return out, nil
-		})
-	}
-	for _, f := range t.spec.Functions {
-		if !exposed[f.Name] {
-			continue
-		}
-		input := f.Input
-		if input == nil {
-			input = map[string]any{"type": "object"}
-		}
-		srv.AddTool(&mcp.Tool{Name: f.Name, Description: f.Description, InputSchema: input},
-			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return ts.function(ctx, t, f.Name, argsOf(req.Params.Arguments), ask), nil
-			})
-	}
-	if g := t.spec.Graph; g != nil && ask == "" {
-		for _, n := range g.Nodes {
-			if n.Run == nil || n.ID == g.Entry || !exposed[n.ID] {
-				continue
-			}
-			input := n.Input
-			if input == nil {
-				input = map[string]any{"type": "object", "properties": map[string]any{"question": strProp("What to ask")}, "required": []string{"question"}}
-			}
-			srv.AddTool(&mcp.Tool{Name: n.ID, Title: n.Title, Description: n.Description, InputSchema: input},
-				func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-					return ts.askNode(ctx, t, origin, n, argsOf(req.Params.Arguments)), nil
-				})
-		}
-	}
-	return srv
-}
-
-// awaitHeld waits for a held call to be decided and done, up to wait; then
-// its result, or where it stands.
-func (ts *turns) awaitHeld(ctx context.Context, t *turn, id string, wait time.Duration) *mcp.CallToolResult {
-	deadline := time.Now().Add(wait)
-	lastStage := ""
-	for {
-		h, ok := ts.s.srv.Held(id)
-		if !ok || h.Owner != t.ID {
-			return errorResult("This held call is no longer available.")
-		}
-		if h.Done {
-			return h.Final
-		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			res := textResult(fmt.Sprintf("Held for a person to decide (%s): %s. It goes once they approve it; nothing more comes of it in this turn.", id, h.Stage))
-			// The item it waits on, for the app to show the call where it
-			// shows its work.
-			res.StructuredContent = map[string]any{"held": map[string]any{"id": h.Waiting, "call": id, "stage": h.Stage}}
-			return res
-		}
-		if h.Stage != lastStage {
-			t.emit("activity", map[string]any{"text": "Waiting for you: " + h.Stage})
-			lastStage = h.Stage
-		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(500 * time.Millisecond):
-		}
-	}
-}
 
 // function asks the app's page to answer one of its functions.
 func (ts *turns) function(ctx context.Context, t *turn, name string, args map[string]any, ask string) *mcp.CallToolResult {
@@ -841,31 +672,6 @@ func (ts *turns) serve(parent context.Context, srv *mcp.Server) (string, func())
 	}
 }
 
-func clip(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
-}
-
-func firstLine(s string) string {
-	s = strings.TrimSpace(s)
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
-	}
-	return s
-}
-
-// ------------------------------------------------------- MCP results ---
-
-func argsOf(raw json.RawMessage) map[string]any {
-	m := map[string]any{}
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &m)
-	}
-	return m
-}
-
 func strProp(desc string) map[string]any {
 	return map[string]any{"type": "string", "description": desc}
 }
@@ -884,11 +690,14 @@ func (ts *turns) Routes(mux *http.ServeMux) {
 			return
 		}
 		var spec turnSpec
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&spec); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		if !readObject(w, r, 16<<20, &spec) {
 			return
 		}
 		if !mine(w, r, spec.App) {
+			return
+		}
+		if !s.deviceCurrent(r, spec.App) {
+			http.NotFound(w, r)
 			return
 		}
 		t, err := ts.Start(spec) //nolint:contextcheck // a turn outlives the request that starts it: the page attaches to it again
@@ -955,8 +764,7 @@ func (ts *turns) Routes(mux *http.ServeMux) {
 			ID string `json:"id"`
 			funcAnswer
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<20)).Decode(&body); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		if !readObject(w, r, 16<<20, &body) {
 			return
 		}
 		t := ts.find(r, turnOfCall(body.ID))
@@ -979,7 +787,9 @@ func (ts *turns) Routes(mux *http.ServeMux) {
 		var body struct {
 			Turn string `json:"turn"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !readObject(w, r, 1<<16, &body) {
+			return
+		}
 		t := ts.find(r, body.Turn)
 		if t == nil || t.ended() {
 			writeJSON(w, 404, map[string]any{"error": "no such turn running"})
@@ -1058,10 +868,6 @@ func (ts *turns) stream(w http.ResponseWriter, r *http.Request, t *turn, after i
 	}
 }
 
-// unasked says whether a turn's call goes with no one asked: one the app
-// turned on, of its own tools; any other asks the person.
-func unasked(u toolUse, owner, app string) bool { return u.on && owner == app }
-
 // turnOfCall is the turn a function call's id (<turn>-c<n>) is of: a turn's
 // own id may hold "-c" too.
 func turnOfCall(id string) string { return id[:max(strings.LastIndex(id, "-c"), 0)] }
@@ -1072,35 +878,8 @@ func (ts *turns) find(r *http.Request, id string) *turn {
 	ts.mu.Lock()
 	t := ts.byID[id]
 	ts.mu.Unlock()
-	if t == nil || !gates.Sees(callerOf(r), t.spec.App) {
+	if t == nil || !gates.Sees(callerOf(r), t.spec.App) || !ts.s.deviceCurrent(r, t.spec.App) {
 		return nil
 	}
 	return t
-}
-
-// othersTool says whether n is another app's than app, or the person's own,
-// and not one the person lets app use on their behalf: one no app brought is
-// no one's.
-func (ts *turns) othersTool(n *graph.Node, app string) bool {
-	owner := ts.s.g.AppOf(n)
-	client := ts.s.g.ClientOf(n)
-	if n == nil {
-		return false
-	}
-	if owner == "" {
-		return app != "shell"
-	}
-	return owner != app && !ts.s.registry.Lets(client, app)
-}
-
-// Copies retain the names used by their page. Only a node belonging to the
-// copy may shadow a global name. Authorization always checks that actual node.
-func (ts *turns) resolveTool(name, app string) *graph.Node {
-	g := ts.s.g
-	if app != "" && app != "shell" {
-		if local := g.Node(copyNodeName(app, name)); local != nil && local.LocalName != "" && local.LocalName == graph.Canon(name) && g.AppOf(local) == app {
-			return local
-		}
-	}
-	return g.Node(name)
 }

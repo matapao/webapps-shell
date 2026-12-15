@@ -12,17 +12,23 @@ import (
 	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/matapao/webapps-shell/internal/jsonutil"
+	"github.com/matapao/webapps-shell/internal/resources"
+	"github.com/matapao/webapps-shell/internal/textutil"
 )
 
 // Outcome is what came back from a request.
 type Outcome struct {
-	Text string // what the caller reads
-	Data any    // structured result, when there is one
+	Text       string // what the caller reads
+	Data       any    // structured result, when there is one
+	TextIsData bool   // the complete JSON is already present in Text
 }
 
 // Request binds a display copy to an immutable wire payload. Settings and
@@ -55,26 +61,36 @@ type Request struct {
 	Origin    *Origin `json:"-"`
 	AutoInbox bool    `json:"-"`
 
-	Owner   string `json:"owner,omitempty"` // the app providing this tool
-	Caller  string `json:"-"`               // authenticated rule and quota scope
-	Target  string `json:"-"`               // the precise tool, service and account
-	Secret  bool   `json:"-"`
-	graph   *Graph
-	node    *Node
-	client  *Client
-	account string
-	sharing *string
-	wire    map[string]any
-	conn    conn
-	timeout time.Duration
-	spec    json.RawMessage // discovery spec, for reading what was found
+	Owner    string `json:"owner,omitempty"` // the app providing this tool
+	Caller   string `json:"-"`               // authenticated rule and quota scope
+	Target   string `json:"-"`               // the precise tool, service and account
+	Secret   bool   `json:"-"`
+	graph    *Graph
+	node     *Node
+	client   *Client
+	account  string
+	channel  *channel
+	lifetime context.Context
+	wire     map[string]any
+	conn     conn
+	timeout  time.Duration
+	spec     json.RawMessage // discovery spec, for reading what was found
 }
 
 // Origin is where a call in the gates comes from: an app's turn.
 type Origin struct {
 	App, Folder, Turn string
 	Installation      string // nonempty once an app has been replaced
+	Instance          string // shell-issued connector instance, empty for the app default
 	CanSend           func() bool
+}
+
+// Identity is the scope of a connector channel, independent of turn or folder.
+func (o *Origin) Identity() resources.Identity {
+	if o == nil {
+		return resources.Identity{}
+	}
+	return resources.Identity{App: o.App, Installation: o.Installation, Instance: o.Instance}
 }
 
 // A call chain travels with every request (as _meta for MCP, a header for
@@ -118,14 +134,8 @@ func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 	}
 	account := accountOf(c)
 	r := &Request{graph: g, node: n, client: c, account: account, Owner: g.AppOf(n), Target: digest([]any{n.Name, n.importer, n, c.Name, account}), Node: n.Name, Title: n.Title, Client: c.Name, Kind: c.Kind, conn: c.conn, timeout: timeoutOf(c),
-		Service: c.Service(), Summary: n.Summary()}
-	r.Arguments, _ = Redact(args).(map[string]any)
-	r.Fields = fieldsOf(n, r.Arguments)
-	r.Secret = digest(args) != digest(r.Arguments)
-	for k := range c.Headers {
-		r.Headers = append(r.Headers, k)
-	}
-	sort.Strings(r.Headers)
+		Service: c.Service(), Summary: n.Summary(), lifetime: c.lifetime}
+	r.Headers = slices.Sorted(maps.Keys(c.Headers))
 	var p planned
 	var err error
 	switch {
@@ -140,11 +150,32 @@ func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
+	r.Arguments, _ = Redact(args).(map[string]any)
+	// A template replaces its source arguments with a single service field.
+	// Keep even a literal template out of the displayed URL if that field is private.
+	privateTemplate := b.Template != "" && privateField.MatchString(p.rename["input"])
+	if privateTemplate {
+		for _, match := range pathParam.FindAllStringSubmatch(b.Template, -1) {
+			if _, supplied := args[match[1]]; supplied {
+				r.Arguments[match[1]] = "[redacted]"
+			}
+		}
+	}
+	for key, name := range p.rename {
+		if _, supplied := args[key]; supplied && privateField.MatchString(name) {
+			r.Arguments[key] = "[redacted]"
+		}
+	}
+	r.Fields = fieldsOf(n, r.Arguments)
+	r.Secret = privateTemplate || digest(args) != digest(r.Arguments)
 	r.wire = p.Payload
 	if wireArgs, ok := r.wire["arguments"]; ok {
 		r.wire["arguments"] = copyValue(wireArgs, false)
 	}
 	r.Payload = maps.Clone(p.Payload)
+	if argv, ok := p.Payload["args"].([]string); ok {
+		r.Payload["args"] = slices.Clone(argv)
+	}
 	r.Line = p.Line
 	if h, ok := c.conn.(*httpConn); ok {
 		u, _ := p.Payload["url"].(string)
@@ -156,7 +187,7 @@ func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 		r.Line = fmt.Sprint(p.Payload["method"]) + " " + display
 		if body, ok := p.Payload["body"].(string); ok {
 			var v any
-			if json.Unmarshal([]byte(body), &v) == nil && digest(v) != digest(Redact(v)) {
+			if jsonutil.Decode([]byte(body), &v) == nil && digest(v) != digest(Redact(v)) {
 				r.Secret = true
 			}
 		}
@@ -196,21 +227,35 @@ func accountOf(c *Client) string {
 	return digest([]any{c.ConfigDigest(), c.headers})
 }
 
-// BindCaller ties a standing permission to this install and, for borrowed
-// tools, to the grant that lets it use the tool. Sharing changes leave the
-// owner's own calls unaffected.
-func (r *Request) BindCaller(shared bool) {
-	if r.Origin == nil {
+// Borrowed marks an app's use of a connector belonging to another app or
+// the person. The app's own rules cannot approve those calls.
+func (r *Request) Borrowed() bool {
+	o := r.Origin
+	return o != nil && o.App != "" && o.App != "shell" && o.App != r.Owner
+}
+
+// BindCaller selects the app's channel and binds the approval to its grant.
+// Keep the original permission keys for apps using the default channel.
+func (r *Request) BindCaller() {
+	id := r.Origin.Identity()
+	if id.App == "" || r.client == nil || r.channel != nil || id.Instance != "" && !r.node.IsCall() {
 		return
 	}
-	if shared && r.client != nil && r.client.SharingRevision != nil {
-		revision := r.client.SharingRevision()
-		r.sharing = &revision
-	}
-	if r.Origin.Installation == "" && r.sharing == nil {
+	a := r.graph.channel(r.node, r.client, id, r.Borrowed(), false)
+	if a == nil {
 		return
 	}
-	r.Target = digest([]any{r.Target, r.Origin.Installation, r.sharing})
+	r.channel, r.conn, r.lifetime = a, a.conn, a.lifetime
+	switch {
+	case id.Instance != "":
+		r.Target = digest([]any{r.Target, id, a.revision})
+	case a.borrowed:
+		r.Target = digest([]any{r.Target, id.App, id.Installation, a.revision})
+	case id.Installation != "":
+		r.Target = digest([]any{r.Target, id.Installation, nil})
+	default:
+		return
+	}
 	r.Digest = digest([]any{r.Target, r.wire})
 }
 
@@ -232,30 +277,40 @@ func (r *Request) Current() bool {
 		r.client.CanSend != nil && !r.client.CanSend() {
 		return false
 	}
-	if r.sharing != nil && *r.sharing != r.client.SharingRevision() {
-		return false
-	}
 	if r.Origin != nil && r.Origin.CanSend != nil && !r.Origin.CanSend() {
 		return false
 	}
+	// A channel can disappear during either authorization callback. Check it
+	// and the tool together once those callbacks have released their locks.
 	g := r.graph
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	return !g.closed && g.nodes[r.Node] == r.node && g.clients[r.Client] == r.client && (!r.Discover || !g.revealed[r.Node])
+	if g.closed || g.nodes[r.Node] != r.node || g.clients[r.Client] != r.client || r.Discover && g.revealed[r.Node] {
+		return false
+	}
+	id := r.Origin.Identity()
+	if r.channel == nil {
+		return id == (resources.Identity{})
+	}
+	return r.client.channels[id] == r.channel && r.channel.current(r.client)
 }
 
-// Send transmits only the plan whose bytes and target were approved.
-func (r *Request) Send() (*Outcome, error) { return r.SendContext(context.Background()) }
+// OnWithdrawal runs f when the connector, grant or instance is withdrawn.
+// Call the returned function to unsubscribe after delivery.
+func (r *Request) OnWithdrawal(f func()) func() bool {
+	return context.AfterFunc(r.lifetime, f)
+}
 
+// SendContext transmits only the plan whose bytes and target were approved.
 func (r *Request) SendContext(parent context.Context) (*Outcome, error) {
 	if !r.Current() || digest([]any{r.Target, r.wire}) != r.Digest {
 		return nil, fmt.Errorf("grant or tool changed, request cancelled")
 	}
 	ctx, cancel := context.WithTimeout(context.WithValue(parent, chainCtx{}, r.Chain), r.timeout)
 	defer cancel()
-	stop := context.AfterFunc(r.client.lifetime, cancel) //nolint:contextcheck // withdrawal is a second cancellation source in addition to parent
+	stop := r.OnWithdrawal(cancel)
 	defer stop()
-	if r.client.lifetime.Err() != nil {
+	if r.lifetime.Err() != nil {
 		return nil, fmt.Errorf("the client was withdrawn")
 	}
 	return r.conn.Send(ctx, r.wire)
@@ -325,22 +380,18 @@ func (g *Graph) prepare(n *Node, found []Discovered) ([]Discovered, error) {
 		if d.Node.Name == "" && (g.lookup(name) != nil || reservedTool(name)) {
 			name += "_" + n.Name
 		}
-		raw, err := json.Marshal(d.Node)
+		child, err := cloneNode(d.Node)
 		if err != nil {
 			return nil, err
 		}
-		var child Node
-		if err := json.Unmarshal(raw, &child); err != nil {
-			return nil, err
-		}
 		child.Behind.Client = n.Behind.Client
-		if _, err := g.add(name, &child, n.Name); err != nil {
+		if err := g.add(name, child, n.Name); err != nil {
 			return nil, err
 		}
 		if err := g.addEdge(n.Name, child.Name); err != nil {
 			return nil, err
 		}
-		prepared = append(prepared, Discovered{Name: child.Name, Node: &child})
+		prepared = append(prepared, Discovered{Name: child.Name, Node: child})
 	}
 	g.revealed[n.Name] = true
 	return prepared, nil
@@ -350,11 +401,7 @@ func (g *Graph) prepare(n *Node, found []Discovered) ([]Discovered, error) {
 func (g *Graph) Children(n *Node) []*Node {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	var names []string
-	for m := range g.edges[n.Name] {
-		names = append(names, m)
-	}
-	sort.Strings(names)
+	names := slices.Sorted(maps.Keys(g.edges[n.Name]))
 	out := make([]*Node, 0, len(names))
 	for _, m := range names {
 		out = append(out, g.nodes[m])
@@ -384,24 +431,6 @@ func joinText(r *mcp.CallToolResult) string {
 	return sb.String()
 }
 
-// asMap turns any JSON-shaped value into a map.
-func asMap(v any) map[string]any {
-	if v == nil {
-		return nil
-	}
-	b, _ := json.Marshal(v)
-	var m map[string]any
-	_ = json.Unmarshal(b, &m)
-	return m
-}
-
-func clip(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
-}
-
 // Field is one argument as an approver reads it.
 type Field struct {
 	Label string `json:"label"`
@@ -418,25 +447,44 @@ func humanize(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-func fieldsOf(n *Node, args map[string]any) []Field {
-	props, _ := n.InputSchema["properties"].(map[string]any)
-	keys := make([]string, 0, len(args))
-	for k := range args {
-		keys = append(keys, k)
-	}
-	// schema order is lost in JSON maps; required first, then alphabetical
-	req := map[string]bool{}
-	if r, ok := n.InputSchema["required"].([]any); ok {
+// Both the tool signature and the approval form show required arguments first.
+func (n *Node) orderedArgs(args map[string]any) ([]string, map[string]bool) {
+	required := map[string]bool{}
+	switch r := n.InputSchema["required"].(type) {
+	case []any:
 		for _, x := range r {
-			req[fmt.Sprint(x)] = true
+			required[fmt.Sprint(x)] = true
+		}
+	case []string:
+		for _, x := range r {
+			required[x] = true
 		}
 	}
+	keys := slices.Collect(maps.Keys(args))
 	sort.Slice(keys, func(i, j int) bool {
-		if req[keys[i]] != req[keys[j]] {
-			return req[keys[i]]
+		if required[keys[i]] != required[keys[j]] {
+			return required[keys[i]]
 		}
 		return keys[i] < keys[j]
 	})
+	return keys, required
+}
+
+// Signature lists a tool's arguments, marking optional ones with a question mark.
+func (n *Node) Signature() string {
+	props, _ := n.InputSchema["properties"].(map[string]any)
+	keys, required := n.orderedArgs(props)
+	for i, k := range keys {
+		if !required[k] {
+			keys[i] += "?"
+		}
+	}
+	return n.Name + "(" + strings.Join(keys, ", ") + ")"
+}
+
+func fieldsOf(n *Node, args map[string]any) []Field {
+	props, _ := n.InputSchema["properties"].(map[string]any)
+	keys, _ := n.orderedArgs(args)
 	var out []Field
 	for _, k := range keys {
 		f := Field{Label: humanize(k)}
@@ -470,5 +518,5 @@ func firstSentence(s string) string {
 	if i := strings.Index(s, ". "); i > 0 && i < 160 {
 		return s[:i+1]
 	}
-	return clip(s, 160)
+	return textutil.Clip(s, 160)
 }

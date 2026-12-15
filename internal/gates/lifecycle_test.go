@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,10 +17,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/resources"
 )
 
 func TestRetiredCallsCannotPublishAnswers(t *testing.T) {
-	for _, retired := range []string{"caller", "provider"} {
+	for _, retired := range []string{"caller", "provider", "grant", "server"} {
 		t.Run(retired, func(t *testing.T) {
 			sent, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +37,6 @@ func TestRetiredCallsCannotPublishAnswers(t *testing.T) {
 			defer server.Close()
 			defer close(release)
 			s, mux, n := muxBefore(t, server.URL)
-			defer s.g.Close()
 			r, err := s.g.Plan(n, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -57,8 +58,15 @@ func TestRetiredCallsCannotPublishAnswers(t *testing.T) {
 			if _, ok := s.Settled(ob, true); ok {
 				t.Fatal("settled a request that is still in flight")
 			}
-			if err := s.ForgetApp(retired, nil); err != nil {
-				t.Fatal(err)
+			switch retired {
+			case "server":
+				s.Close()
+			case "grant":
+				s.g.Revoke(r.Client, r.Origin.App)
+			default:
+				if err := s.ForgetApp(retired, nil); err != nil {
+					t.Fatal(err)
+				}
 			}
 			select {
 			case <-cancelled:
@@ -68,10 +76,16 @@ func TestRetiredCallsCannotPublishAnswers(t *testing.T) {
 			if it := s.boxes.Hold(h, "late", "inbox", r, TextResult("late response"), nil); it != nil {
 				t.Fatal("retired call published an answer")
 			}
-			if end := s.boxes.Settle(h.ID); !end.Done || end.Stage != "withheld" || !end.Final.IsError {
+			if retired == "server" {
+				if _, ok := s.Held(h.ID); ok || len(s.boxes.List(false, "")) != 0 {
+					t.Fatal("server kept a call after shutdown")
+				}
+				return
+			}
+			if end := s.boxes.Settle(h.ID); !end.Done || !end.Final.IsError || end.Stage != "withheld" && retired != "grant" {
 				t.Fatal("the call was not stopped")
 			}
-			if len(s.boxes.List(false, "caller")) != 0 || len(s.boxes.List(false, "provider")) != 0 {
+			if retired != "grant" && (len(s.boxes.List(false, "caller")) != 0 || len(s.boxes.List(false, "provider")) != 0) {
 				t.Fatal("a replacement can see the old items")
 			}
 			if it, ok := s.Settled(ob, false); !ok || it.Settled == nil || *it.Settled {
@@ -89,13 +103,14 @@ func TestRetiredCallsCannotPublishAnswers(t *testing.T) {
 
 func TestWithdrawnPlanCannotCreateAnotherCard(t *testing.T) {
 	s, _, n, hits := localMux(t)
-	defer s.g.Close()
 	r, err := s.g.Plan(n, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.Origin = &graph.Origin{App: "provider"}
-	s.g.RemoveClient(r.Client)
+	if err := s.g.Replace(r.Client, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.ForgetApp("provider", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -107,10 +122,12 @@ func TestWithdrawnPlanCannotCreateAnotherCard(t *testing.T) {
 
 func TestBorrowedPermissionEndsWithShareAndCaller(t *testing.T) {
 	s, mux, n, hits := localMux(t)
-	defer s.g.Close()
 	var shared atomic.Bool
 	c := *s.g.Client("provider.api")
-	c.SharingRevision = func() string {
+	c.SharingRevision = func(app string) string {
+		if app != "caller" {
+			return ""
+		}
 		if shared.Load() {
 			return "second"
 		}
@@ -161,7 +178,6 @@ func TestBorrowedPermissionEndsWithShareAndCaller(t *testing.T) {
 
 func TestStandingPermissionIsForOneInstallation(t *testing.T) {
 	s, mux, n, hits := localMux(t)
-	defer s.g.Close()
 	start := func(installation string) Held {
 		return startAs(t, s, n, &graph.Origin{App: "provider", Turn: "turn", Installation: installation}, "")
 	}
@@ -193,7 +209,6 @@ func TestDecodeSettlement(t *testing.T) {
 
 func TestApprovalAttributionAndLogFailure(t *testing.T) {
 	s, mux, n, _ := localMux(t)
-	defer s.g.Close()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "decisions")
 	if err := s.KeepLog(log); err != nil {
@@ -220,34 +235,29 @@ func TestApprovalAttributionAndLogFailure(t *testing.T) {
 	}
 }
 
+func turnPageReader(t *testing.T, s *Server, turn string, instances map[string]resources.Handle) *client {
+	t.Helper()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	s.AddTurnResult(srv, turn, instances)
+	ct, st := mcp.NewInMemoryTransports()
+	ss, err := srv.Connect(t.Context(), st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "1"}, nil).Connect(t.Context(), ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+	return &client{s: cs}
+}
+
 func TestTurnPagesStayWithTheTurn(t *testing.T) {
-	g, err := graph.Load("", []byte("{}"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := NewServer(g, Options{MaxChars: 7})
-	if err != nil {
-		t.Fatal(err)
-	}
-	connect := func(turn string) *client {
-		srv := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
-		s.AddTurnResult(srv, turn)
-		ct, st := mcp.NewInMemoryTransports()
-		ss, err := srv.Connect(t.Context(), st, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = ss.Close() })
-		cs, err := mcp.NewClient(&mcp.Implementation{Name: "agent", Version: "1"}, nil).Connect(t.Context(), ct, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = cs.Close() })
-		return &client{s: cs}
-	}
-	first, other := connect("one"), connect("two")
+	s := &Server{maxChars: 7}
+	first, other := turnPageReader(t, s, "one", nil), turnPageReader(t, s, "two", nil)
 	want := strings.Repeat("ø字🌊a", 30)
-	text := textOf(s.DeliverForTurn(TextResult(want), "one"))
+	text := textOf(s.DeliverForTurn(TextResult(want), "one", "app", ""))
 	var got strings.Builder
 	for {
 		if !utf8.ValidString(text) {
@@ -269,7 +279,7 @@ func TestTurnPagesStayWithTheTurn(t *testing.T) {
 			}
 			id, _ := args["id"].(string)
 			for _, owner := range []string{"shell", "stdio", "mcp:one"} {
-				if !s.page(id, 0, owner).IsError {
+				if !s.page(id, 0, owner, nil).IsError {
 					t.Fatal("unrelated principal read this answer")
 				}
 			}
@@ -289,27 +299,117 @@ func TestTurnPagesStayWithTheTurn(t *testing.T) {
 	}
 }
 
+type pageGrant struct {
+	pages  *resultStore
+	closed atomic.Bool
+}
+
+func (g *pageGrant) Close() { g.closed.Store(true) }
+
+func (g *pageGrant) Active() bool {
+	// The result store must never hold its lock while consulting a grant.
+	if !g.pages.mu.TryLock() {
+		return false
+	}
+	g.pages.mu.Unlock()
+	return !g.closed.Load()
+}
+
+func TestTurnPagesRequireTheExportedInstance(t *testing.T) {
+	s := &Server{maxChars: 10}
+	a, b := &pageGrant{pages: &s.results}, &pageGrant{pages: &s.results}
+	exports := map[string]resources.Handle{"a": a, "b": b, "": nil}
+	all := turnPageReader(t, s, "one", exports)
+	subset := turnPageReader(t, s, "one", map[string]resources.Handle{"a": a, "b": nil})
+	other := turnPageReader(t, s, "two", exports)
+	plain := turnPageReader(t, s, "one", nil)
+	first := func(instance string) map[string]any {
+		t.Helper()
+		answer := &mcp.CallToolResult{StructuredContent: map[string]string{"data": strings.Repeat("x", 300)}}
+		text := textOf(s.DeliverForTurn(answer, "one", "app", instance))
+		_, raw, ok := strings.Cut(text, "graph_result ")
+		var args map[string]any
+		if !ok || json.Unmarshal([]byte(raw), &args) != nil {
+			t.Fatal("missing continuation", text)
+		}
+		return args
+	}
+	left, right, base := first("a"), first("b"), first("")
+	if first("a")["id"] != left["id"] || len(s.results.data) != 3 {
+		t.Fatal("expected one page per instance despite identical content")
+	}
+	check := func(c *client, args map[string]any, allowed bool) {
+		t.Helper()
+		text, result := c.call(t, "graph_result", args)
+		if result.IsError == allowed || strings.Contains(text, "xxxx") != allowed {
+			t.Fatalf("continuation allowed=%t, got %q", allowed, text)
+		}
+	}
+	check(all, base, true)
+	check(plain, base, true)
+	check(plain, left, false)
+	check(other, left, false)
+	check(subset, base, false)
+	check(subset, right, false)
+	check(subset, left, true)
+	a.Close()
+	check(all, left, false)
+	check(subset, left, false)
+	check(all, right, true)
+	s.ForgetTurnResults("one")
+	check(all, right, false)
+}
+
+func TestBusyCallerEvictsItsOwnContinuations(t *testing.T) {
+	var pages resultStore
+	first := pages.Put("pending", pageScope{owner: "turn:first", quota: "app:first"})
+	for i := range maxPages {
+		pages.Put(strconv.Itoa(i), pageScope{owner: "turn:" + strconv.Itoa(i), quota: "app:busy"})
+	}
+	if _, ok := pages.Get(first, "turn:first", nil); !ok || len(pages.data) != maxPages {
+		t.Fatal("one busy turn displaced another turn's only continuation")
+	}
+	s, _, _ := muxBefore(t, "http://127.0.0.1:9")
+	b := s.boxes
+	quiet := b.newHeld("test", "one", "app:first")
+	b.set(quiet, "done", TextResult("first"))
+	busy := b.newHeld("test", "two", "app:busy")
+	b.set(busy, "done", TextResult("second"))
+	for i := range maxHeld - 2 {
+		b.newHeld("test", "other", strconv.Itoa(i))
+	}
+	b.newHeld("test", "three", "app:busy")
+	if _, ok := b.Held(quiet.ID); !ok {
+		t.Fatal("a busy app displaced another app's only finished call")
+	}
+}
+
 func TestPageStoreIsBoundedAcrossCallers(t *testing.T) {
 	var s Server
 	pages := &s.results
 	const chunk = 1 << 20
 	text := strings.Repeat("a", chunk)
-	first := pages.Put(text, "turn:one")
-	for range maxResultBytes/chunk - 1 {
-		pages.Put(text, "turn:one")
+	one := pageScope{owner: "turn:one", quota: "app:one"}
+	first := pages.Put(text, one)
+	// Overlapping slices give each page distinct text with one allocation.
+	const count = maxResultBytes / chunk
+	source := strings.Repeat("b", count) + text
+	for i := range count - 1 {
+		pages.Put(source[i:i+chunk], one)
 	}
-	survivor := pages.Put(text, "turn:two")
-	if _, ok := pages.Get(first, "turn:one"); ok || pages.bytes != maxResultBytes {
+	survivor := pages.Put(text, pageScope{owner: "turn:two", quota: "app:two"})
+	if _, ok := pages.Get(first, "turn:one", nil); ok || pages.bytes != maxResultBytes {
 		t.Fatal("aggregate page budget was not enforced")
 	}
 	s.ForgetTurnResults("one")
-	if got, ok := pages.Get(survivor, "turn:two"); !ok || got != text || pages.bytes != chunk || len(pages.ord) != 1 {
+	if got, ok := pages.Get(survivor, "turn:two", nil); !ok || got != text || pages.bytes != chunk || len(pages.ord) != 1 {
 		t.Fatal("discarding a turn affected another owner's page")
 	}
-	for range maxPages {
-		pages.Put("b", "shell")
+	for i := range maxPages {
+		owner := "mcp:" + strconv.Itoa(i)
+		pages.Put("b", pageScope{owner: owner, quota: owner})
 	}
-	if _, ok := pages.Get(survivor, "turn:two"); ok || pages.bytes != maxPages || len(pages.ord) != maxPages {
+	if _, ok := pages.Get(survivor, "turn:two", nil); ok || pages.bytes != maxPages || len(pages.ord) != maxPages {
 		t.Fatal("page count was not enforced")
 	}
 }
@@ -320,9 +420,10 @@ func TestStructuredTurnDataCanBePaged(t *testing.T) {
 	for _, answer := range []*mcp.CallToolResult{
 		s.render(&graph.Node{}, &graph.Outcome{Data: data}),
 		s.render(&graph.Node{}, &graph.Outcome{Text: "Summary", Data: data}),
+		s.render(&graph.Node{}, &graph.Outcome{Text: `{"ok":true}`, Data: data}),
 		{StructuredContent: data},
 	} {
-		page := s.DeliverForTurn(answer, "one")
+		page := s.DeliverForTurn(answer, "one", "app", "")
 		text := textOf(page)
 		if page.StructuredContent != nil || !strings.Contains(text, "graph_result ") || !strings.Contains(text, "items") || !utf8.ValidString(text) {
 			t.Fatalf("structured answer not paged: %s", text)
@@ -355,5 +456,31 @@ func TestWarningMetadata(t *testing.T) {
 	data, _ := json.Marshal(flags)
 	if strings.Contains(string(data), marker) || len(flags) != 3 || flags[0].Code != "secret" || flags[1].Count != 1 || flags[2].Code != "emails" || rc.Chars != utf8.RuneCountInString(rc.Text) {
 		t.Fatal("warning metadata leaked a match or omitted its kind and count")
+	}
+}
+
+func TestRepeatedPollingKeepsTheSamePage(t *testing.T) {
+	s, _, _, _ := localMux(t)
+	h := s.boxes.newHeld("big", "stdio", "stdio")
+	answer := TextResult(strings.Repeat("a", s.maxChars+500))
+	s.boxes.set(h, "done", answer)
+	read := func() string {
+		t.Helper()
+		task, err := s.taskView(h.ID, "complete", h.Owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return textOf(task.Result)
+	}
+	first := read()
+	if !strings.Contains(first, "graph_result") || read() != first || len(s.results.ord) != 1 {
+		t.Fatal("polling consumed another page")
+	}
+	id := s.results.ord[0]
+	page := s.results.data[id]
+	page.expires = time.Unix(1, 0)
+	s.results.data[id] = page
+	if !s.page(id, 0, h.Owner, nil).IsError || read() == first || len(s.results.ord) != 1 {
+		t.Fatal("repeat polling did not replace an expired reference")
 	}
 }

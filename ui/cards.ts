@@ -4,8 +4,8 @@
 // Polls GET /boxes and renders each pending one as a card.
 
 import { w } from "./words.js";
-import { api, errorMessage, errorStatus, listIn, objectOf } from "./api.js";
-import { byId as $, h, icon, timeEl, refreshTimes } from "./dom.js";
+import { api, apiResponse, errorMessage, errorStatus, exactReviewNumbers, listIn, objectOf, parseReview } from "./api.js";
+import { byId as $, h, icon, timeEl, refreshTimes, timestamp } from "./dom.js";
 import { icons } from "./icons.js";
 
 /** Which box a call waits in: before it is sent, or before its answer is delivered. */
@@ -64,11 +64,8 @@ interface BoxItem {
   call: string;
   node: string;
   status: Status;
-  decidedBy?: string;
-  note?: string;
-  edited?: boolean;
+  auditFailed?: boolean;
   created: string;
-  decided?: string;
   request: CallRequest | null;
   content?: Received;
   flags?: Flag[];
@@ -98,11 +95,6 @@ const ALWAYS: Record<Box, ReadonlyArray<readonly [scope: Scope, label: Word, hin
 
 const own = (it: BoxItem): boolean => !it.app || it.app === "shell";
 
-const STATUS_WORD: Record<Box, Record<Exclude<Status, "pending">, Word>> = {
-  outbox: { approved: "cardSent", rejected: "cardDeclined" },
-  inbox: { approved: "cardDelivered", rejected: "cardWithheld" },
-};
-
 function actionOf(req: Partial<CallRequest>, box: Box): string {
   if (req.discover) return w("cardDiscover");
   if (req.action === "Send for processing") return w("cardProcess");
@@ -130,7 +122,7 @@ function flagWords(f: Flag, service = ""): string {
   }
 }
 
-export interface BoxesOptions {
+interface BoxesOptions {
   /** Whether the chat is on screen. */
   visible: () => boolean;
   /** How many of the shell's own calls wait. */
@@ -138,48 +130,66 @@ export interface BoxesOptions {
   isStopped: () => boolean;
 }
 
-export interface Boxes {
+interface Boxes {
   poll: () => Promise<void>;
   /** The page shows another view: the chat may have come on screen. */
   viewChanged: () => void;
 }
 
 export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Boxes {
-  let items: BoxItem[] = [];
+  let pending: BoxItem[] = [];
   let busy = false;
   let timer = 0;
+  let decisions = 0;
+  let auditWarning = "";
   const cache = new Map<string, { sig: string; el: HTMLElement }>();
   const working = new Set<string>(); // ids with a decision on its way
 
+  function showError(problem = ""): void {
+    const line = $("held-error");
+    const message = [auditWarning, problem].filter(Boolean).join(" ");
+    if (line.textContent !== message) line.textContent = message;
+    line.hidden = !message;
+  }
+
+  // One listener for the whole list. Individual cards come and go between polls.
+  document.addEventListener("pointerdown", (e) => {
+    for (const menu of $("held-cards").querySelectorAll<HTMLDetailsElement>("details.menu[open]")) {
+      if (!(e.target instanceof Node) || !menu.contains(e.target)) menu.open = false;
+    }
+  });
+
   async function poll(): Promise<void> {
+    if (busy || isStopped()) return;
     clearTimeout(timer);
-    if (isStopped()) return;
-    if (document.visibilityState === "visible" && !busy) {
+    if (document.visibilityState === "visible") {
       busy = true;
+      const before = decisions;
       try {
-        const got = await api("/boxes");
-        items = Array.isArray(got) ? listIn<BoxItem>(got) : listIn<BoxItem>(got, "items");
-        $("held-error").hidden = true;
+        const res = await apiResponse("/boxes");
+        const got = parseReview(await res.text());
+        if (before === decisions) {
+          pending = listIn<BoxItem>(got).filter((it) => own(it) && it.status === "pending").sort(byCreated);
+          showError();
+        }
       } catch (err) {
-        items = [];
-        cache.clear();
-        $("held-cards").replaceChildren();
-        if (errorStatus(err) !== 401) {
-          $("held-error").textContent = w("cardReadFailed") + errorMessage(err);
-          $("held-error").hidden = false;
+        if (before === decisions) {
+          pending = [];
+          cache.clear();
+          $("held-cards").replaceChildren();
+          if (errorStatus(err) !== 401) showError(w("cardReadFailed") + errorMessage(err));
         }
       } finally {
         busy = false;
       }
+      if (before !== decisions) return poll(); // Discard a snapshot from before a decision.
       update();
     }
     timer = setTimeout(poll, POLL_MS);
   }
 
-  const waiting = (): BoxItem[] => items.filter((it) => own(it) && it.status === "pending").sort(byCreated);
-
   function update(): void {
-    const n = waiting().length;
+    const n = pending.length;
     const label = w("waiting", String(n));
     $("held").setAttribute("aria-label", label);
     const heading = $("held").querySelector(".decided-head");
@@ -188,31 +198,30 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     badge.hidden = n === 0;
     badge.textContent = n > 99 ? "99+" : String(n);
     const link = $("to-chat");
-    link.setAttribute("aria-label", n ? `${w("chat")}, ${w("waiting", String(n))}` : w("chat"));
+    link.setAttribute("aria-label", n ? `${w("chat")}, ${label}` : w("chat"));
     if (visible()) render();
     onPending(n);
   }
 
   function render(): void {
-    const pending = waiting();
     const seen = new Set<string>();
     const els = pending.map((it) => {
       seen.add(it.id);
       const sig = signature(it);
       const had = cache.get(it.id);
-      if (had && had.sig === sig) return had.el;
-      const el = card(it);
+      const el = had?.sig === sig ? had.el : card(it);
+      el.inert = working.has(it.id);
       cache.set(it.id, { sig, el });
       return el;
     });
     reconcile($("held-cards"), els);
     for (const id of cache.keys()) if (!seen.has(id)) cache.delete(id);
-    $("held").hidden = pending.length === 0;
+    $("held").hidden = pending.length === 0 && $("held-error").hidden;
     refreshTimes($("held"));
   }
 
   function signature(it: BoxItem): string {
-    return JSON.stringify([it.status, it.app, it.node, it.created, it.borrowed, it.request?.digest, it.content?.digest, it.flags, working.has(it.id)]);
+    return JSON.stringify([it.box, it.app, it.node, it.created, it.borrowed, it.request?.effect, it.request?.digest, it.content?.digest, it.flags]);
   }
 
   // ----------------------------------------------------------- a card ---
@@ -220,7 +229,6 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
   function card(it: BoxItem): HTMLElement {
     const box = it.box;
     const req: Partial<CallRequest> = it.request || {};
-    const pending = it.status === "pending";
     const flags = Array.isArray(it.flags) ? it.flags : [];
     const errLine = h("p", { class: "error-line small", role: "alert", hidden: true });
 
@@ -234,7 +242,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
         h("span", { class: "dot", "aria-hidden": "true", text: "·" }),
         h("span", { class: "service", text: req.service || req.client || "" }),
       ),
-      timeEl(pending ? it.created : it.decided || it.created),
+      timeEl(it.created),
     );
 
     const summary = req.discover ? w("cardDiscoverHint", req.service) : req.summary || req.title || req.node || it.node;
@@ -294,11 +302,11 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       box === "outbox" ? flagList : null,
       content,
       meta.length ? h("div", { class: "card-meta small" }, meta) : null,
+      !exactReviewNumbers && req.payload ? h("p", { class: "error-line", role: "alert", text: w("reviewNumbers") }) : null,
       exact,
     );
 
-    if (pending) el.append(actions(it, errLine), errLine);
-    else el.append(decidedLine(it));
+    el.append(actions(it, errLine), errLine);
     return el;
   }
 
@@ -318,49 +326,43 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     );
   }
 
-  function decidedLine(it: BoxItem): HTMLElement {
-    const word = it.status === "pending" ? "" : w(STATUS_WORD[it.box][it.status]);
-    return h(
-      "footer",
-      { class: "decided-line small" },
-      icon(it.status === "approved" ? icons.check : icons.cross, "decided-icon"),
-      h("span", {}, h("strong", { text: word }), it.edited ? " " + w("cardEdited") : "", it.decidedBy ? " " + w("cardBy", it.decidedBy) : ""),
-      it.note ? h("span", { class: "note", text: "“" + it.note + "”" }) : null,
-    );
-  }
-
   // --------------------------------------------------------- decisions ---
 
   function actions(it: BoxItem, errLine: HTMLElement): HTMLElement {
     const box = it.box;
-    const isBusy = working.has(it.id);
     const row = h("div", { class: "card-actions" });
     const decide: Decide = (path, body) => async () => {
       if (working.has(it.id) || !row.isConnected) return;
-      const next = nextFocusIndex(it);
+      const next = Math.max(0, pending.findIndex((x) => x.id === it.id));
       working.add(it.id);
+      const article = row.closest("article");
+      if (article) article.inert = true;
       errLine.hidden = true;
-      for (const b of row.querySelectorAll("button")) b.disabled = true;
       try {
         const digest = it.content?.digest ?? it.request?.digest;
         const got = await api(`/boxes/${encodeURIComponent(it.id)}/${path}`, { method: "POST", body: { digest, ...body } });
         const fresh = objectOf<BoxItem>(got); // the item as it is now
-        if (fresh && fresh.id) items = items.map((x) => (x.id === fresh.id ? fresh : x));
+        if (fresh?.id === it.id && (fresh.status === "approved" || fresh.status === "rejected")) {
+          auditWarning = fresh.auditFailed ? w("cardAuditFailed") : "";
+          showError();
+          decisions++;
+          pending = pending.filter((x) => x.id !== it.id);
+        }
       } catch (err) {
         errLine.textContent = w("cardDecideFailed") + errorMessage(err);
         errLine.hidden = false;
-        for (const b of row.querySelectorAll("button")) b.disabled = false;
       } finally {
         working.delete(it.id);
+        if (article) article.inert = false;
       }
       update();
       refocus(next);
       void poll();
     };
 
-    const approve = h("button", { class: "button primary", type: "button", disabled: isBusy, onclick: decide("approve", {}) }, w(box === "outbox" ? "remoteApprove" : "cardDeliver"));
+    const approve = h("button", { class: "button primary", type: "button", onclick: decide("approve", {}) }, w(box === "outbox" ? "remoteApprove" : "cardDeliver"));
     approve.dataset.primary = "1";
-    const reject = h("button", { class: "button", type: "button", disabled: isBusy, onclick: decide("reject", {}) }, w(box === "outbox" ? "remoteDecline" : "cardWithhold"));
+    const reject = h("button", { class: "button", type: "button", onclick: decide("reject", {}) }, w(box === "outbox" ? "remoteDecline" : "cardWithhold"));
     row.append(approve, reject);
 
     if (box === "inbox" && it.content && !it.request?.discover) {
@@ -374,7 +376,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       );
       const cancel = h("button", { class: "button", type: "button", onclick: () => toggleEdit(false) }, w("cancel"));
       editor.append(area, h("div", { class: "card-actions" }, deliverEdited, cancel));
-      const edit = h("button", { class: "button", type: "button", disabled: isBusy, "aria-expanded": "false", onclick: () => toggleEdit(Boolean(editor.hidden)) }, w("cardEdit"));
+      const edit = h("button", { class: "button", type: "button", "aria-expanded": "false", onclick: () => toggleEdit(true) }, w("cardEdit"));
       const menu = it.borrowed ? null : alwaysMenu(it, decide);
       function toggleEdit(on: boolean): void {
         editor.hidden = !on;
@@ -400,7 +402,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     const list = h(
       "div",
       { class: "menu-list", role: "menu" },
-      ALWAYS[it.box].map(([scope, label, hint]) =>
+      ALWAYS[it.box].filter(([scope]) => scope !== "tool-reads" || it.request?.effect === "read").map(([scope, label, hint]) =>
         h(
           "button",
           {
@@ -420,19 +422,16 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     );
     const details = h("details", { class: "menu" }, h("summary", { class: "button", "aria-haspopup": "menu" }, w("cardAlways")), list);
     details.addEventListener("toggle", () => {
-      if (details.open) {
-        list.querySelector("button")?.focus();
-        const close = (e: Event): void => {
-          if (e instanceof KeyboardEvent && e.key !== "Escape") return;
-          if (e.type === "pointerdown" && e.target instanceof Node && details.contains(e.target)) return;
-          details.open = false;
-          document.removeEventListener("pointerdown", close, true);
-          document.removeEventListener("keydown", close, true);
-          if (e.type === "keydown") details.querySelector("summary")?.focus();
-        };
-        document.addEventListener("pointerdown", close, true);
-        document.addEventListener("keydown", close, true);
-      }
+      if (details.open) list.querySelector("button")?.focus();
+    });
+    details.addEventListener("focusout", (e) => {
+      if (e.relatedTarget instanceof Node && !details.contains(e.relatedTarget)) details.open = false;
+    });
+    details.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape" || !details.open) return;
+      e.preventDefault();
+      details.open = false;
+      details.querySelector("summary")?.focus();
     });
     list.addEventListener("keydown", (e) => {
       const btns = [...list.querySelectorAll("button")];
@@ -443,10 +442,6 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       e.preventDefault();
     });
     return details;
-  }
-
-  function nextFocusIndex(it: BoxItem): number {
-    return Math.max(0, waiting().findIndex((x) => x.id === it.id));
   }
 
   function refocus(index: number): void {
@@ -468,13 +463,8 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
   };
 }
 
-function ms(iso: string | undefined): number {
-  const t = Date.parse(iso ?? "");
-  return Number.isNaN(t) ? 0 : t;
-}
-
 function byCreated(a: BoxItem, b: BoxItem): number {
-  return ms(a.created) - ms(b.created);
+  return timestamp(a.created) - timestamp(b.created);
 }
 
 function effectClass(req: Partial<CallRequest>): string {

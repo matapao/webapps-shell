@@ -162,14 +162,14 @@ func TestSameSourceKeeps(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := InstallFrom(t.Context(), e.data, folder, ""); err == nil || !strings.Contains(err.Error(), "elsewhere") {
+	if _, err := (Options{Data: e.data}).InstallFrom(t.Context(), folder, ""); err == nil || !strings.Contains(err.Error(), "elsewhere") {
 		t.Fatalf("the command line, a folder over one from elsewhere: %v", err)
 	}
 	file := filepath.Join(t.TempDir(), "notes.webapp")
 	if err := os.WriteFile(file, s.pkgs["/pkg/notes.webapp"], 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := InstallFrom(t.Context(), e.data, file, ""); err == nil {
+	if _, err := (Options{Data: e.data}).InstallFrom(t.Context(), file, ""); err == nil {
 		t.Fatal("the command line, a file over one from elsewhere")
 	}
 

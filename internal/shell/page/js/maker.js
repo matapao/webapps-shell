@@ -4,8 +4,8 @@
 // a version (the shell's revisions); the app reloads as one ends. WebApps shapes nothing of the app: what it
 // is and looks like is the person's and their agent's.
 import { w } from "./words.js";
-import { api, errorMessage, isRecord, listIn, text } from "./api.js";
-import { h, icon, clear, timeEl, refreshTimes, fullTime } from "./dom.js";
+import { api, errorMessage, isRecord, listIn, profileKey, text } from "./api.js";
+import { h, icon, timeEl, refreshTimes, fullTime, reloadFrame } from "./dom.js";
 import { icons } from "./icons.js";
 import { Conversation, conversationDom } from "./chat.js";
 const WIDTHS = [
@@ -18,9 +18,56 @@ const TABS = [
     { key: "changes", word: "tabChanges" },
     { key: "history", word: "tabHistory" },
 ];
+/** A version's line as the person reads it: the shell's own (revisions.go) in the page's words, theirs as written. */
+function said(message) {
+    const m = /^(Made|Installed|A copy of|Back to:|From the folder:) (.+)$/s.exec(message);
+    if (message === "As it was")
+        return w("vAsWas");
+    if (message === "Before going back")
+        return w("vBeforeBack");
+    if (!m)
+        return message;
+    const rest = m[2] ?? "";
+    if (m[1] === "Made")
+        return w("vMade", rest);
+    if (m[1] === "Installed")
+        return w("vInstalled", rest);
+    if (m[1] === "A copy of")
+        return w("aCopy", rest);
+    if (m[1] === "From the folder:")
+        return w("vFromFolder", fullTime(rest));
+    return w("vBack", said(rest));
+}
+function counts(added, removed) {
+    const label = w("linesAddedRemoved").replace("{added}", String(added)).replace("{removed}", String(removed));
+    return h("span", { class: "counts", title: label }, h("span", { class: "visually-hidden", text: label }), h("span", { class: "plus", "aria-hidden": "true", text: "+" + added }), h("span", { class: "minus", "aria-hidden": "true", text: "−" + removed }));
+}
+const STATUS_WORD = { added: "fileAdded", removed: "fileRemoved", changed: "fileChanged" };
+function fileEl(f) {
+    const summary = h("summary", { class: "file-sum" }, h("span", { class: "file-status status-" + f.status, text: w(STATUS_WORD[f.status]) }), h("span", { class: "file-path", text: f.path }), f.from ? h("span", { class: "muted small", text: w("fileFrom", f.from) }) : null, counts(f.added, f.removed));
+    const body = f.binary ? h("p", { class: "muted small file-note", text: w("fileBinary") }) : diffEl(f.patch || "");
+    return h("details", { class: "file", open: f.added + f.removed <= 400 }, summary, body);
+}
+/** A unified diff, its lines marked as added, removed or kept; each keeps its + or − too. */
+function diffEl(patch) {
+    const lines = patch.replace(/\n$/, "").split("\n");
+    const start = lines.findIndex((l) => l.startsWith("@@"));
+    const pre = h("pre", { class: "diff" });
+    for (const line of start < 0 ? [] : lines.slice(start)) {
+        let cls = "ctx";
+        if (line.startsWith("@@"))
+            cls = "hunk";
+        else if (line.startsWith("+"))
+            cls = "add";
+        else if (line.startsWith("-"))
+            cls = "del";
+        pre.append(h("span", { class: "diff-line " + cls, text: line + "\n" }));
+    }
+    return pre;
+}
 let makers = 0;
 export function makerKey(id, installation = "") {
-    return "webapps-shell-make-" + id + (installation ? ":" + installation : "");
+    return profileKey("make-" + id + (installation ? ":" + installation : ""));
 }
 export function makeMaker(id, o) {
     const n = ++makers;
@@ -28,20 +75,15 @@ export function makeMaker(id, o) {
     const app = () => o.app() ?? { id, name: id, url: "about:blank" };
     const installation = app().installation ?? "";
     const locked = () => Boolean(app().locked);
-    let loads = 0;
+    let historyRequest = 0;
+    let changesRequest = 0;
     let tab = o.agent ? "chat" : "history";
     let selected = ""; // the version whose changes show; "" the newest
     let versions = [];
     // ------------------------------------------------------------ the app ---
     const frame = h("iframe", { class: "maker-frame" });
     const frameBox = h("div", { class: "maker-frame-box" }, frame);
-    /** The app loaded again: its address with a query of its own, so even the same address loads anew. */
-    function reload() {
-        const url = app().url;
-        const at = url.indexOf("#");
-        const base = at < 0 ? url : url.slice(0, at);
-        frame.src = base + (base.includes("?") ? "&" : "?") + "v=" + ++loads + (at < 0 ? "" : url.slice(at));
-    }
+    const reload = () => reloadFrame(frame, app().url);
     const widths = h("div", { class: "segmented", role: "radiogroup", "aria-label": w("previewWidth") });
     for (const wd of WIDTHS) {
         const rid = uid("w-" + wd.key);
@@ -128,72 +170,56 @@ export function makeMaker(id, o) {
             void loadChanges();
     }
     // The conversation: the person's agent, working in the app's own folder.
-    const conv = conversationDom(uid("conv"));
-    const conversation = o.agent ? new Conversation(conv.els, {
-        key: makerKey(id, installation),
-        body: { make: id, installation },
-        isStopped: o.isStopped,
-        blocked: () => {
-            if (app().maker)
-                return w("makerLockedNote", app().name);
-            return locked() ? w("lockedNote", app().name) : "";
-        },
-        empty: () => h("div", { class: "chat-empty" }, h("p", { text: w("makeEmpty", app().name) }), h("p", { class: "muted small", text: w("makeEmptyMore") })),
-        onDone: (end) => {
-            // Whatever the turn did, the app as it is now.
-            reload();
-            if (!end.revision)
-                return;
-            conversation?.add("note", w("keptVersion"));
-            selected = "";
-            void o.appsChanged();
-            if (tab === "history")
-                void loadVersions();
-            if (tab === "changes")
-                void loadChanges();
-        },
-    }) : null;
-    panels.get("chat")?.append(conv.root);
-    // ----------------------------------------------------------- versions ---
-    /** A version's line as the person reads it: the shell's own (revisions.go) in the page's words, theirs as written. */
-    function said(message) {
-        const m = /^(Made|Installed|A copy of|Back to:|From the folder:) (.+)$/s.exec(message);
-        if (message === "As it was")
-            return w("vAsWas");
-        if (message === "Before going back")
-            return w("vBeforeBack");
-        if (!m)
-            return message;
-        const rest = m[2] ?? "";
-        if (m[1] === "Made")
-            return w("vMade", rest);
-        if (m[1] === "Installed")
-            return w("vInstalled", rest);
-        if (m[1] === "A copy of")
-            return w("aCopy", rest);
-        if (m[1] === "From the folder:")
-            return w("vFromFolder", fullTime(rest));
-        return w("vBack", said(rest));
+    let conversation = null;
+    if (o.agent) {
+        const conv = conversationDom(uid("conv"));
+        conversation = new Conversation(conv.els, {
+            key: makerKey(id, installation),
+            body: { make: id, installation },
+            isStopped: o.isStopped,
+            blocked: () => {
+                if (app().maker)
+                    return w("makerLockedNote", app().name);
+                return locked() ? w("lockedNote", app().name) : "";
+            },
+            empty: () => h("div", { class: "chat-empty" }, h("p", { text: w("makeEmpty", app().name) }), h("p", { class: "muted small", text: w("makeEmptyMore") })),
+            onDone: (end) => {
+                // Whatever the turn did, the app as it is now.
+                reload();
+                if (!end.revision)
+                    return;
+                conversation?.add("note", w("keptVersion"));
+                selected = "";
+                void o.appsChanged();
+                if (tab === "history")
+                    void loadVersions();
+                if (tab === "changes")
+                    void loadChanges();
+            },
+        });
+        panels.get("chat")?.append(conv.root);
     }
-    async function loadVersions() {
-        const panel = panels.get("history");
+    // ----------------------------------------------------------- versions ---
+    async function loadVersions(onError = panels.get("history")) {
+        const request = ++historyRequest;
         try {
-            versions = listIn(await api(`/shell/apps/${encodeURIComponent(id)}/revisions`), "revisions");
-            if (panel)
-                renderVersions(panel);
+            const got = await api(`/shell/apps/${encodeURIComponent(id)}/revisions`, { installation });
+            if (request !== historyRequest)
+                return false;
+            versions = listIn(got, "revisions");
+            const history = panels.get("history");
+            if (history)
+                renderVersions(history);
+            return true;
         }
         catch (err) {
-            if (panel)
-                panel.replaceChildren(h("p", { class: "error-line", role: "alert", text: w("historyError") + errorMessage(err) }));
+            if (request === historyRequest)
+                onError?.replaceChildren(h("p", { class: "error-line", role: "alert", text: w("historyError") + errorMessage(err) }));
+            return false;
         }
-        return versions;
-    }
-    function counts(added, removed) {
-        const label = w("linesAddedRemoved").replace("{added}", String(added)).replace("{removed}", String(removed));
-        return h("span", { class: "counts", title: label }, h("span", { class: "visually-hidden", text: label }), h("span", { class: "plus", "aria-hidden": "true", text: "+" + added }), h("span", { class: "minus", "aria-hidden": "true", text: "−" + removed }));
     }
     function renderVersions(panel) {
-        clear(panel);
+        panel.replaceChildren();
         if (!versions.length) {
             panel.append(h("p", { class: "empty small", text: w("historyNone") }));
             return;
@@ -234,43 +260,27 @@ export function makeMaker(id, o) {
         const panel = panels.get("changes");
         if (!panel)
             return;
-        if (!selected || !versions.length)
-            await loadVersions();
+        const request = ++changesRequest;
+        if ((!selected || !versions.length) && !(await loadVersions(panel)))
+            return;
+        if (request !== changesRequest)
+            return;
         const v = versions.find((x) => x.hash === selected) ?? versions[0];
         if (!v) {
             panel.replaceChildren(h("p", { class: "empty small", text: w("changesNone") }));
             return;
         }
         try {
-            const files = listIn(await api(`/shell/apps/${encodeURIComponent(id)}/revisions/${v.hash}`), "files");
+            const files = listIn(await api(`/shell/apps/${encodeURIComponent(id)}/revisions/${v.hash}`, { installation }), "files");
+            if (request !== changesRequest)
+                return;
             panel.replaceChildren(h("div", { class: "changes-head" }, h("h3", { text: w("changesIn", said(v.message)) }), h("div", { class: "muted small" }, timeEl(v.at), counts(v.added, v.removed))), files.length ? h("div", { class: "files" }, files.map(fileEl)) : h("p", { class: "empty small", text: w("changesNone") }));
         }
         catch (err) {
+            if (request !== changesRequest)
+                return;
             panel.replaceChildren(h("p", { class: "error-line", role: "alert", text: w("historyError") + errorMessage(err) }));
         }
-    }
-    const STATUS_WORD = { added: "fileAdded", removed: "fileRemoved", changed: "fileChanged" };
-    function fileEl(f) {
-        const summary = h("summary", { class: "file-sum" }, h("span", { class: "file-status status-" + f.status, text: w(STATUS_WORD[f.status]) }), h("span", { class: "file-path", text: f.path }), f.from ? h("span", { class: "muted small", text: w("fileFrom", f.from) }) : null, counts(f.added, f.removed));
-        const body = f.binary ? h("p", { class: "muted small file-note", text: w("fileBinary") }) : diffEl(f.patch || "");
-        return h("details", { class: "file", open: f.added + f.removed <= 400 }, summary, body);
-    }
-    /** A unified diff, its lines marked as added, removed or kept; each keeps its + or − too. */
-    function diffEl(patch) {
-        const lines = patch.replace(/\n$/, "").split("\n");
-        const start = lines.findIndex((l) => l.startsWith("@@"));
-        const pre = h("pre", { class: "diff" });
-        for (const line of start < 0 ? [] : lines.slice(start)) {
-            let cls = "ctx";
-            if (line.startsWith("@@"))
-                cls = "hunk";
-            else if (line.startsWith("+"))
-                cls = "add";
-            else if (line.startsWith("-"))
-                cls = "del";
-            pre.append(h("span", { class: "diff-line " + cls, text: line + "\n" }));
-        }
-        return pre;
     }
     // -------------------------------------------------------- lock, copy ---
     function renderHead() {
@@ -278,13 +288,11 @@ export function makeMaker(id, o) {
         title.textContent = w("making", a.name);
         sub.textContent = a.copyOf ? w("aCopy", o.nameOf(a.copyOf)) : "";
         sub.hidden = !a.copyOf;
-        clear(lockButton);
-        lockButton.append(icon(icons.lock), w(a.maker ? "makerLocked" : a.locked ? "locked" : "lock"));
+        lockButton.replaceChildren(icon(icons.lock), w(a.maker ? "makerLocked" : a.locked ? "locked" : "lock"));
         lockButton.setAttribute("aria-pressed", String(Boolean(a.locked)));
         lockButton.disabled = Boolean(a.maker);
         lockButton.title = a.maker ? w("makerLockedNote", a.name) : "";
-        clear(copyButton);
-        copyButton.append(icon(icons.copy), w("makeCopy"));
+        copyButton.replaceChildren(icon(icons.copy), w("makeCopy"));
         copyButton.title = w("makeCopyOf", a.name);
         copyButton.disabled = Boolean(a.locked);
         if (storageButton)
@@ -346,8 +354,12 @@ export function makeMaker(id, o) {
             refreshTimes(side);
         },
         changed() {
+            selected = "";
             reload();
-            void loadVersions();
+            if (tab === "changes")
+                void loadChanges();
+            else
+                void loadVersions();
         },
     };
 }

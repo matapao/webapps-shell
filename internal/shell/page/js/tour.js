@@ -72,7 +72,14 @@ export function setupTour(done) {
             finish();
     });
     return {
-        start: () => show(0),
+        start: () => {
+            if (at < 0)
+                show(0);
+            else if (!target?.isConnected)
+                show(at);
+            else
+                place();
+        },
         stop: () => {
             if (at >= 0)
                 stop();

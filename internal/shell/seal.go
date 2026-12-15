@@ -143,12 +143,11 @@ func sealAsMade(data string, app AppInfo) error {
 // replaceable says whether the installed app id may be replaced by what
 // came from src: not one the person locked; one its maker locked only by
 // what comes after it where it came from.
-func replaceable(data, id string, src *source) error {
-	m := metaOf(data, id)
+func (m appMeta) replaceable(src *source) error {
 	switch {
 	case !m.Locked:
 		return nil
-	case m.Maker && m.Source != nil && src != nil && *src == *m.Source:
+	case m.Maker && sameSource(m.Source, src):
 		return nil
 	case m.Maker:
 		return errMakerLocked
@@ -157,7 +156,7 @@ func replaceable(data, id string, src *source) error {
 }
 
 func readSums(data, id string) map[string]string {
-	b, err := os.ReadFile(sealFile(data, id))
+	b, err := readStored(sealFile(data, id), -1)
 	if err != nil {
 		return nil
 	}
@@ -170,11 +169,14 @@ func readSums(data, id string) map[string]string {
 
 // A missing seal requires explicit recovery. Never trust a fresh digest
 // just because the earlier verification record is unreadable.
-func (s *shell) changed(id, _ string) bool {
-	if _, err := readMetaChecked(s.data); err != nil {
+func (s *shell) changed(id string) bool {
+	return s.filesChanged(id, metaOf(s.data, id))
+}
+
+func (s *shell) filesChanged(id string, m appMeta) bool {
+	if m.Installation == "unavailable" {
 		return true
 	}
-	m := metaOf(s.data, id)
 	if !m.Locked {
 		_, err := os.Lstat(sealFile(s.data, id))
 		return !errors.Is(err, fs.ErrNotExist)
@@ -189,13 +191,14 @@ func (s *shell) changed(id, _ string) bool {
 
 func (s *shell) verifiedApp(id string) (AppInfo, bool) {
 	app, ok := s.installed(id)
-	if !ok || s.changed(id, "") {
-		return AppInfo{}, false
-	}
-	if metaOf(s.data, id).Locked && hex.EncodeToString(app.manifestSum[:]) != readSums(s.data, id)["app.json"] {
+	if !ok || !s.validApp(app, metaOf(s.data, id)) {
 		return AppInfo{}, false
 	}
 	return app, true
+}
+
+func (s *shell) validApp(app AppInfo, m appMeta) bool {
+	return !s.filesChanged(app.ID, m) && (!m.Locked || hex.EncodeToString(app.manifestSum[:]) == readSums(s.data, app.ID)["app.json"])
 }
 
 func (s *shell) activeApp(id string) bool {

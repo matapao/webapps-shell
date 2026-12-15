@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"log/slog"
 	"maps"
 	"net"
@@ -154,6 +155,8 @@ type remote struct {
 
 	switching sync.Mutex // one change of the relay or the direct listeners at a time
 	ctx       context.Context
+	done      chan struct{} // closed after startup, listeners, handlers and timers have ended
+	work      sync.WaitGroup
 	next      http.Handler
 	fronts    map[string]*directFront // the direct listeners, the home's and apps'; switching is held
 
@@ -207,8 +210,11 @@ func (rm *remote) changedLocked() {
 // closeLocked closes the open connections of the devices which says (and of
 // any no longer one), after the lock: closing a TLS connection writes to it.
 func (rm *remote) closeLocked(which func(*Device) bool) {
+	if rm.ctx != nil && rm.ctx.Err() != nil {
+		return
+	}
 	if cs := rm.deviceConnsLocked(which); len(cs) > 0 {
-		go closeDeviceConns(cs)
+		rm.work.Go(func() { closeDeviceConns(cs) })
 	}
 }
 
@@ -239,26 +245,48 @@ func ends(d *Device) time.Time {
 // expireLocked sets the timer for the next device to go: then it goes, its
 // connections close, and the person and a waiting device hear it.
 func (rm *remote) expireLocked() {
+	rm.stopTimerLocked(&rm.expire)
+	if rm.ctx == nil || rm.ctx.Err() != nil {
+		return
+	}
 	var next time.Time
 	for _, d := range rm.devices {
 		if t := ends(d); next.IsZero() || t.Before(next) {
 			next = t
 		}
 	}
-	if rm.expire != nil {
-		rm.expire.Stop()
-		rm.expire = nil
+	if !next.IsZero() {
+		rm.scheduleLocked(&rm.expire, time.Until(next)+time.Second)
 	}
-	if next.IsZero() {
-		return
-	}
-	rm.expire = time.AfterFunc(time.Until(next)+time.Second, func() {
+}
+
+// Both timers retry a save. A callback already running may be waiting on mu
+// when it is replaced or stopped, so check ownership before writing.
+func (rm *remote) scheduleLocked(slot **time.Timer, delay time.Duration) {
+	rm.work.Add(1)
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		defer rm.work.Done()
 		rm.mu.Lock()
 		defer rm.mu.Unlock()
+		if *slot != timer || rm.ctx.Err() != nil {
+			return
+		}
+		*slot = nil
 		if err := rm.saveLocked(); err != nil {
 			slog.Warn("remote devices", "err", err)
 		}
 	})
+	*slot = timer
+}
+
+func (rm *remote) stopTimerLocked(slot **time.Timer) {
+	if *slot != nil {
+		if (*slot).Stop() {
+			rm.work.Done()
+		}
+		*slot = nil
+	}
 }
 
 func remoteDir(data string) string { return filepath.Join(data, "remote") }
@@ -266,11 +294,11 @@ func remoteDir(data string) string { return filepath.Join(data, "remote") }
 // openRemote reads what `remote join` wrote, if it ran, and the state since.
 func openRemote(s *shell) (*remote, error) {
 	dir := remoteDir(s.data)
-	rm := &remote{s: s, dir: dir, names: map[string]string{}, devices: map[string]*Device{}, passes: map[string]pass{},
+	rm := &remote{s: s, dir: dir, done: make(chan struct{}), names: map[string]string{}, devices: map[string]*Device{}, passes: map[string]pass{},
 		ports: map[string]int{}, fronts: map[string]*directFront{}, conns: map[net.Conn]string{}, live: map[string]int{}, ring: make(chan struct{}),
 		assistants: map[string]*Assistant{}, aiServers: map[string]*mcp.Server{}}
 	rm.aiMCP = make(map[string]http.Handler)
-	b, err := os.ReadFile(filepath.Join(dir, "remote.json")) //nolint:gosec // the shell's own data folder
+	b, err := readStored(filepath.Join(dir, "remote.json"), -1)
 	switch {
 	case err == nil:
 		if err := json.Unmarshal(b, &rm.conf); err != nil {
@@ -284,9 +312,9 @@ func openRemote(s *shell) (*remote, error) {
 		return nil, err
 	}
 	var st remoteState
-	b, err = os.ReadFile(filepath.Join(s.data, "remote-revoked.json"))
+	b, err = readProfileFile(filepath.Join(s.data, "remote-revoked.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		b, err = os.ReadFile(filepath.Join(dir, "state.json")) //nolint:gosec // the shell's own data folder
+		b, err = readStored(filepath.Join(dir, "state.json"), -1)
 	} else if err == nil {
 		rm.persistFailed = true
 	}
@@ -309,11 +337,11 @@ func openRemote(s *shell) (*remote, error) {
 	}
 	for app, n := range st.Names {
 		if rm.ours(n) {
-			rm.names[app] = n
+			rm.names[app] = strings.ToLower(n)
 		}
 	}
 	if rm.ours(st.Connector) {
-		rm.conn = st.Connector
+		rm.conn = strings.ToLower(st.Connector)
 	}
 	for _, d := range st.Devices {
 		if d == nil || d.ID == "" || d.Added.IsZero() || rm.devices[d.ID] != nil {
@@ -342,9 +370,6 @@ func openRemote(s *shell) (*remote, error) {
 		a.savedSeen = a.Seen
 		rm.assistants[a.ID] = a
 	}
-	rm.mu.Lock()
-	rm.expireLocked()
-	rm.mu.Unlock()
 	return rm, nil
 }
 
@@ -375,9 +400,7 @@ func (rm *remote) saveLocked() error {
 		}
 	}
 	rm.persistFailed = err != nil
-	if rm.persistFailed || len(rm.cleanup) != 0 {
-		rm.retryLocked()
-	}
+	rm.retryLocked()
 	return err
 }
 
@@ -410,19 +433,11 @@ func (rm *remote) revokedLocked() {
 }
 
 func (rm *remote) retryLocked() {
-	if rm.retry != nil || rm.ctx == nil || rm.ctx.Err() != nil {
-		return
+	if !rm.persistFailed && len(rm.cleanup) == 0 {
+		rm.stopTimerLocked(&rm.retry)
+	} else if rm.retry == nil && rm.ctx != nil && rm.ctx.Err() == nil {
+		rm.scheduleLocked(&rm.retry, 30*time.Second)
 	}
-	rm.retry = time.AfterFunc(30*time.Second, func() {
-		rm.mu.Lock()
-		defer rm.mu.Unlock()
-		rm.retry = nil
-		if rm.ctx.Err() == nil && (rm.persistFailed || len(rm.cleanup) > 0) {
-			if err := rm.saveLocked(); err != nil {
-				slog.Warn("retry saving remote settings", "err", err)
-			}
-		}
-	})
 }
 
 func (rm *remote) cleanViewsLocked() {
@@ -523,25 +538,10 @@ func (rm *remote) start(ctx context.Context, next http.Handler) error {
 	defer rm.switching.Unlock()
 	rm.mu.Lock()
 	rm.ctx, rm.next = ctx, next
-	if rm.persistFailed || len(rm.cleanup) > 0 {
-		rm.retryLocked()
-	}
+	rm.expireLocked()
+	rm.retryLocked()
 	rm.mu.Unlock()
-	go func() {
-		<-ctx.Done()
-		rm.switching.Lock()
-		defer rm.switching.Unlock()
-		rm.mu.Lock()
-		rm.closeLocked(func(d *Device) bool { return d.Direct })
-		if rm.retry != nil {
-			rm.retry.Stop()
-		}
-		if rm.expire != nil {
-			rm.expire.Stop()
-		}
-		rm.mu.Unlock()
-		rm.stopDirect()
-	}()
+	context.AfterFunc(ctx, rm.shutdown)
 	rm.syncDirect()
 	rm.mu.Lock()
 	relay := rm.joined && !rm.off
@@ -552,8 +552,73 @@ func (rm *remote) start(ctx context.Context, next http.Handler) error {
 	return rm.connect(ctx)
 }
 
+// Shutdown joins startup through switching. Do not hold it while waiting
+// for handlers, which may themselves be trying to open an app.
+func (rm *remote) shutdown() {
+	rm.switching.Lock()
+	rm.mu.Lock()
+	rm.stopTimerLocked(&rm.retry)
+	rm.stopTimerLocked(&rm.expire)
+	active := rm.deviceConnsLocked(func(d *Device) bool { return d.Direct })
+	rm.mu.Unlock()
+	rm.stopDirect()
+	rm.disconnect()
+	rm.switching.Unlock()
+	closeDeviceConns(active)
+	rm.work.Wait()
+	close(rm.done)
+}
+
+// Use the local server's drain deadline for device requests as well.
+func (rm *remote) waitShutdown(ctx context.Context) error {
+	if rm == nil {
+		return nil
+	}
+	select {
+	case <-rm.done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for device requests: %w", ctx.Err())
+	}
+}
+
+// Closing an HTTP server does not wait for active requests. Admit each
+// handler under the same lock that shutdown acquires after cancellation.
+func (rm *remote) deviceServer(ctx context.Context, next http.Handler) *http.Server {
+	return &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rm.mu.Lock()
+			if ctx.Err() != nil {
+				rm.mu.Unlock()
+				http.Error(w, "stopping", http.StatusServiceUnavailable)
+				return
+			}
+			rm.work.Add(1)
+			rm.mu.Unlock()
+			defer rm.work.Done()
+			next.ServeHTTP(w, r)
+		}),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
+		ErrorLog:    log.New(io.Discard, "", 0),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, connKey{}, c) },
+		ConnState: func(c net.Conn, st http.ConnState) {
+			if st == http.StateClosed {
+				rm.detach(c)
+			}
+		},
+	}
+}
+
 type connKey struct{}
 type deviceKey struct{}
+
+// An app on a device uses the app's local credential after forwarding.
+// Check the original device grant again after reading a potentially slow body.
+func (s *shell) deviceCurrent(r *http.Request, app string) bool {
+	d, _ := r.Context().Value(deviceKey{}).(*Device)
+	return d == nil || s.remote != nil && r.Context().Err() == nil && s.remote.attach(r, d, app)
+}
 
 // attach counts the request's connection as the device's: it is connected.
 // False when the device was forgotten, or no longer reaches key (an app, or
@@ -673,7 +738,7 @@ func (rm *remote) serveHome(w http.ResponseWriter, r *http.Request, wy way) {
 		rm.icon(w, r, d, app)
 		return
 	}
-	rm.seat(w, r.WithContext(context.WithValue(r.Context(), deviceKey{}, d)), d, wy)
+	rm.seat(w, r, d, wy)
 }
 
 // open gives the device a pass to app, at the app's own address: its port
@@ -737,10 +802,10 @@ var iconTypes = map[string]bool{".svg": true, ".png": true, ".jpg": true, ".jpeg
 // has it, as a picture alone. It is served on the home's address, so nothing
 // in it runs there: not a page, and an SVG's script sandboxed.
 func (rm *remote) icon(w http.ResponseWriter, r *http.Request, d *Device, app string) {
-	revMu.Lock()
+	revMu.RLock()
 	a, ok := rm.s.verifiedApp(app)
 	if !ok || !d.reaches(app) || a.Icon == "" || r.Method != http.MethodGet || !iconTypes[lowerExt(a.Icon)] || !rm.attach(r, d, app) {
-		revMu.Unlock()
+		revMu.RUnlock()
 		http.NotFound(w, r)
 		return
 	}
@@ -748,7 +813,7 @@ func (rm *remote) icon(w http.ResponseWriter, r *http.Request, d *Device, app st
 	q := r.Clone(r.Context())
 	q.URL.Path, q.URL.RawPath, q.URL.RawQuery = a.Icon, "", ""
 	q.Host, q.RemoteAddr, q.TLS = strings.TrimPrefix(rm.s.appOrigin(app), "http://"), "127.0.0.1:0", nil
-	revMu.Unlock()
+	revMu.RUnlock()
 	q.Header = http.Header{}
 	rm.next.ServeHTTP(pictureOnly{noStore{w}}, q)
 }
@@ -863,7 +928,7 @@ func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Han
 		http.NotFound(w, r)
 		return
 	}
-	local, appToken := rm.s.appOrigin(app), rm.s.appToken(app)
+	local, appToken := rm.s.appAddress(app, metaOf(rm.s.data, app))
 	d := rm.deviceOf(r, app, wy)
 	if d == nil || !d.Approved || !rm.attach(r, d, app) {
 		lease.RUnlock()
@@ -893,9 +958,9 @@ func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Han
 	// Past the app's own files, the API: asked with the device's token
 	// alone, which only the app's page on the device has. Its rooms'
 	// socket, which a browser opens with no token, from its page alone.
-	p := path.Clean("/" + r.URL.Path)
-	if p != "/apps/"+app && !strings.HasPrefix(p, "/apps/"+app+"/") && p != roomsPath && p != roomsModule &&
-		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+	p := pagePath(r)
+	page := appPageFile(app, p) || p == roomsPath
+	if !page && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 		http.Error(w, "only the app's page asks this", http.StatusUnauthorized)
 		return
 	}
@@ -908,7 +973,7 @@ func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Han
 	}
 	// As the app's own page asks, from this computer: every check after
 	// this is the one its page gets.
-	if p == roomsPath && r.ProtoMajor == 1 && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+	if p == roomsPath && r.ProtoMajor == 1 {
 		// HTTP hands the connection to the socket. Keep it revocable until the reader returns.
 		if c, ok := r.Context().Value(connKey{}).(net.Conn); ok {
 			defer rm.detach(c)
@@ -919,7 +984,12 @@ func (rm *remote) serveApp(w http.ResponseWriter, r *http.Request, next http.Han
 	q := r.Clone(context.WithValue(ctx, framerKey{}, home))
 	q.Host, q.RemoteAddr, q.TLS = strings.TrimPrefix(local, "http://"), "127.0.0.1:0", nil
 	q.Header.Del("Cookie")
-	q.Header.Set("Authorization", "Bearer "+appToken)
+	if page {
+		q.URL.Path, q.URL.RawPath = p, ""
+		q.Header.Del("Authorization")
+	} else {
+		q.Header.Set("Authorization", "Bearer "+appToken)
+	}
 	if o != "" {
 		q.Header.Set("Origin", local)
 	}
@@ -1101,8 +1171,8 @@ func (rm *remote) pair(w http.ResponseWriter, r *http.Request, wy way) {
 func (rm *remote) newCode(sc scope) pairCode {
 	// An offline editor may still show an old app with this same id. Issue
 	// a code only for the installation it chose, on one side of any swap.
-	revMu.Lock()
-	defer revMu.Unlock()
+	revMu.RLock()
+	defer revMu.RUnlock()
 	for _, app := range sc.Apps {
 		if metaOf(rm.s.data, app).Installation != sc.Installations[app] {
 			return pairCode{}
@@ -1210,8 +1280,8 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 	}
 	// Keep the app list and the permissions of the devices and chats on
 	// the same side of any replacement.
-	revMu.Lock()
-	defer revMu.Unlock()
+	revMu.RLock()
+	defer revMu.RUnlock()
 	apps := []remoteApp{}
 	for _, a := range s.Apps() {
 		apps = append(apps, remoteApp{ID: a.ID, Name: a.Name, Installation: metaOf(s.data, a.ID).Installation})
@@ -1254,8 +1324,7 @@ type scope struct {
 
 func (s *shell) readScope(w http.ResponseWriter, r *http.Request) (scope, bool) {
 	var sc scope
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<14)).Decode(&sc); err != nil {
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
+	if !readObject(w, r, 1<<14, &sc) {
 		return sc, false
 	}
 	if sc.All {
@@ -1275,6 +1344,20 @@ func (s *shell) readScope(w http.ResponseWriter, r *http.Request) (scope, bool) 
 		return sc, false
 	}
 	return sc, true
+}
+
+func readSwitch(w http.ResponseWriter, r *http.Request) (on, ok bool) {
+	var body struct {
+		On *bool `json:"on"`
+	}
+	if !readObject(w, r, 1<<10, &body) {
+		return false, false
+	}
+	if body.On == nil {
+		writeJSON(w, 400, map[string]any{"error": "expected on to be true or false"})
+		return false, false
+	}
+	return *body.On, true
 }
 
 func (s *shell) remoteRoutes(mux *http.ServeMux) {
@@ -1313,11 +1396,8 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 	// The relay's switch: off, the shell leaves the hub.
 	// Turned on at a shell never at a hub: it enrolls (enroll.go), then goes there.
 	mux.HandleFunc("PUT /shell/remote", devices(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			On bool `json:"on"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&body); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		on, ok := readSwitch(w, r)
+		if !ok {
 			return
 		}
 		rm := s.remote
@@ -1327,7 +1407,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		joinedNow := rm.joined
 		rm.mu.Unlock()
 		if !joinedNow {
-			if !body.On {
+			if !on {
 				w.WriteHeader(204)
 				return
 			}
@@ -1342,21 +1422,21 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		}
 		rm.mu.Lock()
 		before := rm.off
-		rm.off = !body.On
+		rm.off = !on
 		if rm.off && !rm.direct {
 			rm.code = pairCode{} // no way is left to use it
 		}
 		err := rm.saveLocked()
 		if err != nil {
-			if body.On {
+			if on {
 				rm.off = before
 			} else {
 				rm.revokedLocked()
 			}
 		}
 		rm.mu.Unlock()
-		if err == nil && body.On {
-			if err = rm.connect(rm.ctx); err != nil { //nolint:contextcheck // the hub's connection lasts as the shell does, not as this request
+		if err == nil && on {
+			if err = rm.connect(rm.ctx); err != nil && rm.ctx.Err() == nil { //nolint:contextcheck // the hub's connection lasts as the shell does, not as this request
 				// Not at the hub: the switch says so, to be tried again.
 				rm.mu.Lock()
 				rm.off = true
@@ -1366,7 +1446,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 				rm.mu.Unlock()
 			}
 		}
-		if !body.On {
+		if !on {
 			rm.disconnect()
 		}
 		if err != nil {
@@ -1378,11 +1458,8 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 	// The direct switch: on, the devices' home listens on its port, and each
 	// app opened before on its own; off, none.
 	mux.HandleFunc("PUT /shell/remote/direct", devices(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			On bool `json:"on"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&body); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		on, ok := readSwitch(w, r)
+		if !ok {
 			return
 		}
 		rm := s.remote
@@ -1390,14 +1467,14 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		defer rm.switching.Unlock()
 		rm.mu.Lock()
 		before := rm.direct
-		rm.direct = body.On
-		if !body.On && (rm.off || !rm.joined) {
+		rm.direct = on
+		if !on && (rm.off || !rm.joined) {
 			rm.code = pairCode{} // no way is left to use it
 		}
-		rm.closeLocked(func(d *Device) bool { return d.Direct && !body.On })
+		rm.closeLocked(func(d *Device) bool { return d.Direct && !on })
 		err := rm.saveLocked()
 		if err != nil {
-			if body.On {
+			if on {
 				rm.direct = before
 			} else {
 				rm.revokedLocked()
@@ -1492,8 +1569,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			Code     string `json:"code"`
 			Revision uint64 `json:"revision"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&body); err != nil {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		if !readObject(w, r, 1<<10, &body) {
 			return
 		}
 		rm, id := s.remote, r.PathValue("d")
@@ -1508,8 +1584,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		var body struct {
 			Revision uint64 `json:"revision"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			writeJSON(w, 400, map[string]any{"error": err.Error()})
+		if !readObject(w, r, 1<<10, &body) {
 			return
 		}
 		s.remote.change(w, r.PathValue("d"), body.Revision, func(rm *remote, d *Device) {

@@ -88,8 +88,27 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           $setup = Get-ChildItem dist -Filter "*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
-          Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\WebApps'
+          ./installers/windows/silent.ps1 $setup.FullName
+          if ([IO.File]::ReadAllText("$dir\.webapps-install") -ne $dir) { throw 'missing installation receipt' }
+          ./installers/windows/silent.ps1 (Join-Path $dir 'unins000.exe')
+          if (Test-Path "$dir\.webapps-install") { throw 'uninstall kept the receipt' }
+          # A first install was interrupted before the shortcut could be recorded.
+          # Neither a missing receipt nor a receipt for another root is sufficient.
+          $tx = Join-Path $dir '.webapps-update'
+          New-Item -ItemType Directory -Path "$tx\new", "$tx\old"
+          $receipt = Join-Path $dir '.webapps-install'
+          [IO.File]::WriteAllText("$tx\path", $dir)
+          [IO.File]::WriteAllText("$dir\webapps-shell.exe", 'fixture')
+          foreach ($bad in @('', 'elsewhere')) {
+            if ($bad) { [IO.File]::WriteAllText($receipt, $bad) }
+            ./installers/windows/silent.ps1 $setup.FullName -ExpectFailure
+            if ([IO.File]::ReadAllText("$dir\webapps-shell.exe") -ne 'fixture') { throw 'overwrote an unrelated program' }
+          }
+          [IO.File]::WriteAllText($receipt, $dir)
+          ./installers/windows/silent.ps1 $setup.FullName
+          if (Test-Path $tx) { throw 'interrupted setup was not recovered' }
+          if (-not (Test-Path "$dir\start-menu-sha256")) { throw 'missing shortcut receipt' }
           if (-not (Test-Path (Join-Path $dir 'webapps-shell.exe'))) { throw "not installed in $dir" }
           $link = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\WebApps.lnk'
           if (-not (Test-Path $link)) { throw "no Start menu shortcut at $link" }
@@ -103,7 +122,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           $setup = Get-ChildItem carried -Filter "demo-*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
-          Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          ./installers/windows/silent.ps1 $setup.FullName
           if (-not (Test-Path (Join-Path $env:dir 'apps\demo\app.json'))) { throw "the app isn't carried in $env:dir" }
           if ((Test-Path (Join-Path $env:dir 'apps\demo\.env')) -or (Test-Path (Join-Path $env:dir 'apps\demo\.git'))) { throw 'shipped private files' }
           # One WebApps, updated: one uninstaller, one Start menu entry, and none of the app's own.
@@ -124,7 +143,7 @@ jobs:
           if (-not (Test-Path $named)) { throw 'the entry has no name of its own' }
           if (Test-Path (Join-Path $programs 'WebApps.lnk')) { throw 'the entry by its old name is still there' }
           $setup = Get-ChildItem carried -Filter "demo-*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
-          Start-Process -Wait -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          ./installers/windows/silent.ps1 $setup.FullName
       - name: Started again after the update, on what it kept
         shell: bash
         run: DATA="$RUNNER_TEMP/kept" SHIPPED=demo installers/smoke.sh "$dir/webapps-shell.exe"
@@ -136,8 +155,7 @@ jobs:
           $extra = Join-Path $env:dir 'apps\extra'
           New-Item -ItemType Directory -Path $extra
           $setup = Get-ChildItem dist -Filter "*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
-          $attempt = Start-Process -Wait -PassThru -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
-          if ($attempt.ExitCode -eq 0) { throw 'accepted an unknown folder' }
+          ./installers/windows/silent.ps1 $setup.FullName -ExpectFailure
           if (-not (Test-Path (Join-Path $env:dir 'apps\demo\app.json'))) { throw 'lost the carried app' }
           if (-not (Test-Path (Join-Path $env:dir 'carried-files'))) { throw 'lost the receipt' }
           Remove-Item -LiteralPath $extra
@@ -150,7 +168,7 @@ jobs:
       - name: Uninstall, silently
         shell: pwsh
         run: |
-          Start-Process -Wait -FilePath (Join-Path $env:dir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
+          ./installers/windows/silent.ps1 (Join-Path $env:dir 'unins000.exe')
           if (Test-Path (Join-Path $env:dir 'webapps-shell.exe')) { throw 'still installed' }
           if (Test-Path (Join-Path $env:dir 'apps')) { throw 'what it carries is still there' }
           $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'

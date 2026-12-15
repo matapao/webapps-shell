@@ -6,7 +6,6 @@ package gates
 // approver token and a local connection.
 
 import (
-	"bytes"
 	"encoding/json"
 	"io"
 	"net"
@@ -15,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 // ------------------------------------------------------ approvals (HTTP) ---
@@ -108,20 +108,14 @@ func WriteJSON(w http.ResponseWriter, code int, v any) {
 }
 
 type decision struct {
-	Digest string  `json:"digest"`
-	By     string  `json:"by"`
-	Note   string  `json:"note"`
-	Text   *string `json:"text"`  // inbox: deliver this instead
-	Scope  string  `json:"scope"` // always: identical | tool | tool-reads
+	Instance *string `json:"instance"` // optional check, never a change of destination
+	Digest   string  `json:"digest"`
+	By       string  `json:"by"`
+	Note     string  `json:"note"`
+	Text     *string `json:"text"`  // inbox: deliver this instead
+	Scope    string  `json:"scope"` // always: identical | tool | tool-reads
 	// Arguments: outbox, approve only: send the call with these instead.
 	Arguments map[string]any `json:"arguments"`
-}
-
-func (d *decision) who() string {
-	if d.By == "" {
-		return "approver"
-	}
-	return d.By
 }
 
 func (s *Server) approvalRoutes(mux *http.ServeMux) {
@@ -154,9 +148,8 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 			if who != "" {
 				d.By = "app " + who
 			}
-			id := cur.ID
 			var rule *graph.Rule
-			if action != "reject" && (action == "always" || cur.Request.Discover) && !cur.Request.Current() {
+			if action != "reject" && (action == "always" || cur.Request.Discover || cur.Instance != "") && !cur.Request.Current() {
 				WriteJSON(w, 409, map[string]any{"error": "the original permission or tool changed"})
 				return
 			}
@@ -165,7 +158,7 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 					WriteJSON(w, 403, map[string]any{"error": "only the person can allow a borrowed tool"})
 					return
 				}
-				rule = &graph.Rule{Box: cur.Box, Node: cur.Node, Client: cur.Request.Client, Caller: cur.Request.Caller, Target: cur.Request.Target, Decision: "allow", By: d.who(), Note: d.Note, Service: cur.Request.Service, Summary: cur.Request.Summary}
+				rule = &graph.Rule{Box: cur.Box, Node: cur.Node, Client: cur.Request.Client, Caller: cur.Request.Caller, Target: cur.Request.Target, Decision: "allow", By: d.By, Note: d.Note, Service: cur.Request.Service, Summary: cur.Request.Summary}
 				switch d.Scope {
 				case "identical":
 					rule.Digest = cur.Request.Digest
@@ -189,7 +182,12 @@ func (s *Server) approvalRoutes(mux *http.ServeMux) {
 					return
 				}
 			}
-			it, err := s.boxes.resolve(id, action != "reject", d, replacement, rule)
+			// A device's permission may have changed while the decision arrived.
+			if now, ok := s.callers(r); !ok || now != who {
+				http.Error(w, "approver changed", http.StatusUnauthorized)
+				return
+			}
+			it, err := s.boxes.resolve(cur.ID, action != "reject", d, replacement, rule)
 			if err != nil {
 				WriteJSON(w, 409, map[string]any{"error": err.Error()})
 				return
@@ -278,32 +276,7 @@ func (s *Server) ItemOf(id, who string) (BoxItem, bool) {
 	return it, ok && Sees(who, it.App)
 }
 
-// An incomplete edit must never turn into an approval of the original.
-// Require one object, unique keys and non-null command fields.
 func decodeCommand(w http.ResponseWriter, r *http.Request, dst any) bool {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err != nil {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	start, err := dec.Token()
-	if err != nil || start != json.Delim('{') {
-		return false
-	}
-	seen := map[string]bool{}
-	for dec.More() {
-		key, err := dec.Token()
-		name, ok := key.(string)
-		if err != nil || !ok || seen[strings.ToLower(name)] {
-			return false
-		}
-		seen[strings.ToLower(name)] = true
-		var v json.RawMessage
-		if dec.Decode(&v) != nil || string(v) == "null" {
-			return false
-		}
-	}
-	dec = json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	return dec.Decode(dst) == nil && dec.Decode(new(any)) == io.EOF
+	return err == nil && jsonutil.DecodeCommand(raw, dst) == nil
 }

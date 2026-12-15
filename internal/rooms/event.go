@@ -5,15 +5,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/cloudevents/sdk-go/v2/event"
 	"github.com/cloudevents/sdk-go/v2/types"
 )
 
-// Every message is a CloudEvent (v1.0): on a page's socket in CloudEvents'
-// JSON format; on NATS, its binding's binary mode. The rooms read only the
-// envelope and these extensions; data is the app's and passes on as it came.
+// Pages exchange CloudEvents 1.0 in JSON. The rooms inspect these extensions
+// and pass the app's own message data through unchanged.
 const (
 	extTo      = "to"        // where a message goes: all, leader, or a member's number
 	extFrom    = "from"      // the member who sent it
@@ -90,23 +90,39 @@ func readEvent(b []byte) (event.Event, error) {
 	if len(e.ID()) > 128 || len(e.Source()) > 512 {
 		return e, errors.New("id or source too long")
 	}
-	if ch := channelOf(e); ch < 0 || ch > 255 {
-		return e, errors.New("channel is 0 to 255")
+	// The CloudEvents SDK drops null extensions and truncates fractional
+	// numbers. A destination must never change to another member or to all.
+	var address struct{ To, Channel addressField }
+	if e.Type() == TypeSend {
+		if err := json.Unmarshal(b, &address); err != nil {
+			return e, err
+		}
+		if string(address.To) != toOf(e) {
+			return e, errors.New("invalid recipient")
+		}
+	}
+	if v, ok := e.Extensions()[extChannel]; ok || address.Channel != "" {
+		ch, _ := types.Format(v)
+		if _, err := strconv.ParseUint(ch, 10, 8); err != nil || address.Channel != "" && string(address.Channel) != ch {
+			return e, errors.New("channel is 0 to 255")
+		}
 	}
 	return e, nil
 }
 
-// channelOf is an event's channel: 0 if it has none, -1 if it isn't a number.
-func channelOf(e event.Event) int {
-	v, ok := e.Extensions()[extChannel]
-	if !ok {
-		return 0
+// encoding/json matches the SDK's case-insensitive extension names. Reject
+// repeated fields on the envelope without imposing rules on the app's data.
+type addressField string
+
+func (a *addressField) UnmarshalJSON(raw []byte) error {
+	if *a != "" || string(raw) == `""` {
+		return errors.New("empty or repeated room address field")
 	}
-	n, err := types.ToInteger(v)
-	if err != nil {
-		return -1
+	if raw[0] == '"' {
+		return json.Unmarshal(raw, (*string)(a))
 	}
-	return int(n)
+	*a = addressField(raw) // preserve number spelling for comparison with the SDK
+	return nil
 }
 
 // toOf is where an event goes, as text: "" for everyone.

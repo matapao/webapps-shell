@@ -2,7 +2,7 @@ package tunnel
 
 // Names under a gateway's zone: each is random, and says nothing of what it
 // reaches. A host makes one for each thing it serves there (NewName): 26
-// random letters and digits (crypto/rand's Text, 130 bits), then the host's
+// random letters and digits (the first 26 of crypto/rand's Text), then the host's
 // own name at the hub, which is random too, as one label under the zone. The
 // gateway reads the host from the name alone (HostOf): it keeps no table, and
 // nothing is added anywhere when a name is made.
@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-// randLen is a name's random part, as rand.Text makes it.
+// The wire format fixes this length even if rand.Text grows.
 const randLen = 26
 
 const (
@@ -23,7 +23,7 @@ const (
 // NewName is a new random name for host under zone: at most 26 + 32 in its
 // label, within DNS's 63.
 func NewName(host, zone string) string {
-	return strings.ToLower(rand.Text()) + host + "." + zone
+	return strings.ToLower(rand.Text()[:randLen] + host + "." + zone)
 }
 
 // HostOf is the host a name under zone routes to: false for any other name.

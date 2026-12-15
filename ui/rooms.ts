@@ -13,6 +13,20 @@ const BEHIND = 16 << 10;
 /** Who a message is for: everyone else, the leader, or a member's number. */
 export type To = "all" | "leader" | number;
 
+interface Address {
+  to?: To;
+  channel?: number;
+}
+
+// Validate before narrowing to a byte. Zero broadcasts and 255 selects the leader.
+function address({ to = "all", channel = 0 }: Address): Required<Address> {
+  if (to !== "all" && to !== "leader" && (!Number.isInteger(to) || to < 1 || to > 253))
+    throw new RoomsError("invalid", "to must be all, leader or a member number from 1 to 253");
+  if (!Number.isInteger(channel) || channel < 0 || channel > 255)
+    throw new RoomsError("invalid", "channel must be an integer from 0 to 255");
+  return { to, channel };
+}
+
 export interface Member {
   n: number;
   name: string;
@@ -171,6 +185,7 @@ const nextID = (): string => `${Date.now().toString(36)}-${(++seq).toString(36)}
 export class Rooms {
   #url: string;
   #WS: WebSocketClass;
+  #source = "/apps/" + location.pathname.split("/")[2] + "/rooms";
   #ws: WebSocket | null = null;
   #pending = new Map<string, Pending>();
   #handlers = new Map<keyof Events, Set<(e: never) => void>>();
@@ -204,7 +219,14 @@ export class Rooms {
   }
 
   #emit<K extends keyof Events>(type: K, e: Events[K]): void {
-    for (const fn of this.#handlers.get(type) ?? []) (fn as (e: Events[K]) => void)(e);
+    for (const fn of this.#handlers.get(type) ?? []) {
+      try {
+        (fn as (e: Events[K]) => void)(e);
+      } catch (err) {
+        // Report listener errors without interrupting other listeners or socket cleanup.
+        setTimeout(() => { throw err; }, 0);
+      }
+    }
   }
 
   /** Opens the socket: resolves once it is open. */
@@ -254,7 +276,7 @@ export class Rooms {
       return;
     }
     const waiting = e.inreplyto === undefined ? undefined : this.#pending.get(e.inreplyto);
-    if (waiting && e.inreplyto !== undefined && e.source === "/apps/" + location.pathname.split("/")[2] + "/rooms"
+    if (waiting && e.inreplyto !== undefined && e.source === this.#source
         && (e.type === waiting.expected || e.type === "webapps.room.error")) {
       this.#pending.delete(e.inreplyto);
       if (e.type === "webapps.room.error") {
@@ -318,7 +340,7 @@ export class Rooms {
     if (this.#ended || code === 4001 || code === 1008) return;
     const wait = Math.min(10_000, 250 * 2 ** this.#tries++);
     this.#reconnect = setTimeout(() => {
-      if (this.#ended) return;
+      if (this.#ended || this.#ws) return;
       this.start()
         .then(async () => {
           const again = this.#rejoin;
@@ -369,10 +391,11 @@ export class Rooms {
   }
 
   /** A message to everyone else, the leader or one member, as JSON. */
-  send(data: unknown, o: { to?: To; channel?: number } = {}): void {
+  send(data: unknown, o: Address = {}): void {
+    const { to, channel } = address(o);
     const ext: Partial<Envelope> = {};
-    if (o.to !== undefined && o.to !== "all") ext.to = String(o.to);
-    if (o.channel) ext.channel = o.channel;
+    if (to !== "all") ext.to = String(to);
+    if (channel) ext.channel = channel;
     this.#send("webapps.room.send", data, ext);
   }
 
@@ -381,13 +404,14 @@ export class Rooms {
    * ones (a stream's, which the next replaces) are left out for a reader
    * already behind, and not sent while this socket is: it says whether it sent.
    */
-  sendBytes(bytes: Uint8Array, o: { to?: To; channel?: number; droppable?: boolean } = {}): boolean {
+  sendBytes(bytes: Uint8Array, o: Address & { droppable?: boolean } = {}): boolean {
+    const { to, channel } = address(o);
     const ws = this.#ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     if (o.droppable && ws.bufferedAmount > BEHIND) return false;
     const frame = new Uint8Array(bytes.length + 3);
-    frame[0] = o.channel ?? 0;
-    frame[1] = o.to === "leader" ? 255 : typeof o.to === "number" ? o.to : 0;
+    frame[0] = channel;
+    frame[1] = to === "leader" ? 255 : to === "all" ? 0 : to;
     frame[2] = o.droppable ? 1 : 0;
     frame.set(bytes, 3);
     ws.send(frame);

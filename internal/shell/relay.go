@@ -17,8 +17,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"io"
-	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -74,6 +72,7 @@ func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error
 	if err := tunnel.CheckHub(conf.Hub); err != nil {
 		return conf, err
 	}
+	conf.Zone = strings.ToLower(conf.Zone)
 	conf.Pinned = ca != nil
 	if ca != nil && !x509.NewCertPool().AppendCertsFromPEM(ca) {
 		return conf, errors.New("the hub's CA: no PEM certificate")
@@ -182,6 +181,7 @@ func (conf RemoteConf) hubFile(dir, name string) string {
 // Remember the CA of a pre-existing enrollment before the first connection.
 // From then on, losing the file cannot silently change the trust roots.
 func (rm *remote) checkHub() error {
+	rm.conf.Zone = strings.ToLower(rm.conf.Zone)
 	if err := tunnel.CheckHub(rm.conf.Hub); err != nil {
 		return err
 	}
@@ -208,7 +208,7 @@ func (rm *remote) checkHub() error {
 func (rm *remote) ours(n string) bool {
 	conf, _ := rm.confNow()
 	host, ok := tunnel.HostOf(n, conf.Zone)
-	return ok && host == conf.Host && n == strings.ToLower(n)
+	return ok && host == conf.Host
 }
 
 // confNow is the hub's settings as joined, and whether the shell is: for
@@ -271,9 +271,14 @@ func (rm *remote) connect(ctx context.Context) error {
 	if rm.next == nil || rm.stop != nil {
 		return nil // not serving yet, or already at the hub
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	status := func(*nats.Conn) {
 		rm.mu.Lock()
-		rm.changedLocked()
+		if ctx.Err() == nil {
+			rm.changedLocked()
+		}
 		rm.mu.Unlock()
 	}
 	conf, _ := rm.confNow()
@@ -293,6 +298,10 @@ func (rm *remote) connect(ctx context.Context) error {
 	}
 	nc, err := tunnel.ConnectHub(conf.Hub, opts...)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		nc.Close()
 		return err
 	}
 	ln, err := tunnel.Listen(nc, conf.Host)
@@ -324,36 +333,20 @@ func (rm *remote) connect(ctx context.Context) error {
 	protocols.SetHTTP1(true)
 	protocols.SetHTTP2(true)
 	protocols.SetUnencryptedHTTP2(true)
-	hs := &http.Server{Handler: rm.relayHandler(rm.next), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
-		Protocols: protocols, ErrorLog: log.New(io.Discard, "", 0),
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, connKey{}, c) },
-		ConnState: func(c net.Conn, st http.ConnState) {
-			if st == http.StateClosed {
-				rm.detach(c)
-			}
-		}}
-	ctx, stop := context.WithCancel(ctx)
+	relayCtx, stop := context.WithCancel(ctx)
+	hs := rm.deviceServer(relayCtx, rm.relayHandler(rm.next))
+	hs.Protocols = protocols
 	stopped := make(chan struct{})
 	rm.mu.Lock()
 	rm.nc, rm.stop, rm.stopped = nc, stop, stopped
 	rm.publicRooms = make(map[net.Conn]bool)
 	rm.changedLocked()
 	rm.mu.Unlock()
-	go func() {
-		<-ctx.Done()
-		_ = hs.Close()
-		_ = ln.Close() // ends the accepting below
-		rm.closeRelaySockets()
-		if nc.IsConnected() {
-			_ = nc.FlushTimeout(2 * time.Second)
-		}
-		nc.Close()
-		close(stopped)
-	}()
 	// Each stream to its server: what the gateway ended TLS for as it is, a
 	// public name's TLS to end here.
 	plain, sealed := newConnQueue(ln.Addr()), newConnQueue(ln.Addr())
-	go func() {
+	var serving sync.WaitGroup
+	serving.Go(func() {
 		defer func() { _ = plain.Close(); _ = sealed.Close() }()
 		for {
 			c, err := ln.Accept()
@@ -368,14 +361,28 @@ func (rm *remote) connect(ctx context.Context) error {
 				_ = c.Close()
 			}
 		}
-	}()
+	})
 	for _, l := range []net.Listener{plain, tls.NewListener(sealed, tc)} {
-		go func() {
+		serving.Go(func() {
 			if err := hs.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 				slog.Warn("relay", "err", err)
 			}
-		}()
+		})
 	}
+	go func() {
+		<-relayCtx.Done()
+		_ = hs.Close()
+		_ = ln.Close()
+		_ = plain.Close()
+		_ = sealed.Close()
+		serving.Wait()
+		rm.closeRelaySockets()
+		if nc.IsConnected() {
+			_ = nc.FlushTimeout(2 * time.Second)
+		}
+		nc.Close()
+		close(stopped)
+	}()
 	slog.Info("relay: at the hub")
 	return nil
 }

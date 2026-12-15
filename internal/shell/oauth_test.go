@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -8,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -101,7 +104,7 @@ func (e *shellEnv) callMe(t *testing.T) (string, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := r.Send()
+	out, err := r.SendContext(t.Context())
 	if err != nil {
 		return "", err
 	}
@@ -148,6 +151,22 @@ func TestSignInInTheBrowser(t *testing.T) {
 	}
 	if v := e.view(t); !v.SigningIn || v.SignedIn {
 		t.Fatalf("while signing in: %+v", v)
+	}
+	// A malformed redirect cannot claim or consume the pending sign-in.
+	for _, suffix := range []string{"code=first&state=another", "code=first&code=second", "code=first&error=denied", "code=first&other=%zz", "code=", "error="} {
+		address := q.Get("redirect_uri") + "?state=" + q.Get("state") + "&" + suffix
+		req, err := http.NewRequestWithContext(t.Context(), "GET", address, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != 400 || !e.view(t).SigningIn {
+			t.Fatalf("ambiguous redirect %s consumed the sign-in (%d)", suffix, res.StatusCode)
+		}
 	}
 	// The browser: the provider's page, then back to the shell's listener.
 	req, err := http.NewRequestWithContext(t.Context(), "GET", started.URL, nil)
@@ -254,6 +273,40 @@ func TestBrowserSignInUsesOnlyPublicFields(t *testing.T) {
 	}
 }
 
+func TestSignInShutdown(t *testing.T) {
+	e, p := newShell(t), newProvider(t)
+	e.connect(t, map[string]any{"authorizationUrl": p.URL + "/authorize", "tokenUrl": p.URL + "/token", "clientId": "public"}, p.URL)
+	r := e.s.registry
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.ctx = ctx
+	defer r.closeSignIns()
+	page, err := r.SignIn(t.Context(), "demo", "acct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, page, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusConflict || e.view(t).SignedIn {
+		t.Error("a late callback saved a credential after shutdown")
+	}
+	r.closeSignIns()
+	if e.view(t).SigningIn {
+		t.Error("the callback listener survived shutdown")
+	}
+	if _, err := r.SignIn(t.Context(), "demo", "acct"); err == nil {
+		t.Error("a sign-in started after shutdown")
+	}
+}
+
 func TestSignOutCancelsRefresh(t *testing.T) {
 	e := newShell(t)
 	started := make(chan struct{})
@@ -277,7 +330,7 @@ func TestSignOutCancelsRefresh(t *testing.T) {
 	r.mu.Unlock()
 	done := make(chan error, 1)
 	go func() {
-		_, err := r.authHeaders(t.Context(), key, generation)
+		_, _, err := r.authHeaders(t.Context(), key, generation)
 		done <- err
 	}()
 	select {
@@ -294,5 +347,124 @@ func TestSignOutCancelsRefresh(t *testing.T) {
 	}
 	if e.view(t).SignedIn {
 		t.Fatal("signed in again after sign-out")
+	}
+}
+
+func TestRefreshIncludesConfiguredAudience(t *testing.T) {
+	e := newShell(t)
+	p := newProvider(t)
+	e.connect(t, map[string]any{"grant": "refresh", "tokenUrl": p.URL + "/token", "clientId": "app", "refreshToken": "refresh", "tokenParams": map[string]string{"audience": "books"}}, p.URL)
+	if _, err := e.s.registry.Change("demo", "acct", "inputs", map[string]string{"refresh": "sample"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.callMe(t); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.forms) != 1 || p.forms[0].Get("audience") != "books" {
+		t.Error("refresh omitted configured parameters")
+	}
+}
+
+func TestTokenRequestsUseSeparateConnections(t *testing.T) {
+	var connections atomic.Int32
+	revoked := make(chan struct{})
+	provider := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/revoke" {
+			close(revoked)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSON(w, 200, map[string]string{"access_token": "access", "refresh_token": "refresh"})
+	}))
+	provider.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	provider.StartTLS()
+	old := authTransport
+	authTransport = provider.Client().Transport
+	defer func() { authTransport = old }()
+	defer provider.Close()
+
+	r := new(registry)
+	login := &connection{App: "a", ID: "acct", Auth: &authSpec{Grant: "login", TokenURL: provider.URL, TokenField: "access_token"}}
+	if _, err := r.fetchToken(t.Context(), login, nil); err != nil {
+		t.Fatal(err)
+	}
+	client := &connection{App: "b", ID: "acct", Auth: &authSpec{Grant: "client", TokenURL: provider.URL, ClientID: "app"}}
+	tok, err := r.fetchToken(t.Context(), client, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh := &connection{App: "b", ID: "other", Auth: &authSpec{TokenURL: provider.URL,
+		TokenParams: map[string]string{"audience": "books"}}}
+	if _, err := r.fetchToken(t.Context(), refresh, &token{Refresh: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	client.Token = tok
+	client.Auth.RevocationURL = provider.URL + "/revoke"
+	r.revoke(client)
+	select {
+	case <-revoked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing revocation")
+	}
+	if n := connections.Load(); n != 4 {
+		t.Fatalf("login, client credentials, refresh and revocation used %d TLS connections", n)
+	}
+}
+
+func TestLateUnauthorizedResponse(t *testing.T) {
+	e := newShell(t)
+	p := newProvider(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			close(started)
+			<-release
+			w.WriteHeader(401)
+		case 2:
+			w.WriteHeader(401)
+		default:
+			writeJSON(w, 200, map[string]bool{"ok": true})
+		}
+	}))
+	defer srv.Close()
+	defer finish()
+	e.connect(t, map[string]any{"grant": "client", "tokenUrl": p.URL + "/token", "clientId": "app"}, srv.URL)
+	plan, err := e.s.g.Plan(e.s.g.Node("acct_me"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = plan.SendContext(t.Context()) }()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("initial request failed")
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial request timed out")
+	}
+	if _, err = e.callMe(t); err == nil {
+		t.Fatal("expected rejection")
+	}
+	if _, err = e.callMe(t); err != nil {
+		t.Fatal(err)
+	}
+	finish()
+	<-done
+	if _, err = e.callMe(t); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tokens != 2 {
+		t.Errorf("%d token issues for one rejected credential", p.tokens)
 	}
 }

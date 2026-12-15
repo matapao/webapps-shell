@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5"
@@ -27,6 +29,8 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/format/diff"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/storage/filesystem"
+
+	"github.com/matapao/webapps-shell/internal/textutil"
 )
 
 // revMu keeps one change at a time to any app's folder and repository.
@@ -261,10 +265,7 @@ func changes(data, id, hash string) ([]fileChange, error) {
 		if !fc.Binary {
 			var b strings.Builder
 			if err := diff.NewUnifiedEncoder(&b, diff.DefaultContextLines).Encode(onePatch{fp}); err == nil {
-				fc.Patch = b.String()
-				if len(fc.Patch) > maxPatch {
-					fc.Patch = fc.Patch[:maxPatch] + "\n…"
-				}
+				fc.Patch = textutil.Clip(b.String(), maxPatch)
 			}
 		}
 		out = append(out, fc)
@@ -345,20 +346,23 @@ func restoreRevision(data, id, hash string, live *shell, check func(AppInfo) err
 	if app.Editable != nil && !*app.Editable {
 		return "", errMakerLocked
 	}
+	if err := entryPage(tmp); err != nil {
+		return "", err
+	}
 	if err := check(app); err != nil {
 		return "", err
 	}
 	var rev string
 	err = publishApp(data, app, live, []string{tmp}, func() error {
 		var e error
-		rev, e = commitLocked(data, id, "Back to: "+firstLine(c.Message))
+		rev, e = commitLocked(data, id, "Back to: "+textutil.FirstLine(c.Message))
 		return e
 	}, nil)
 	return rev, err
 }
 
 // copyApp copies an app, its history and all, to a new id with name, and says what it is.
-func (s *shell) copyApp(id, name string) (AppInfo, error) {
+func (s *shell) copyApp(id, name string, device *Device) (AppInfo, error) {
 	data := s.data
 	revMu.Lock()
 	defer revMu.Unlock()
@@ -408,9 +412,7 @@ func (s *shell) copyApp(id, name string) (AppInfo, error) {
 	if _, err := commitLocked(work, newID, "A copy of "+src.Name); err != nil {
 		return src, err
 	}
-	err = publishApp(data, app, s, []string{dir, "", "", revDir(work, newID)}, func() error {
-		return recordLocalApp(data, newID, id)
-	}, nil)
+	err = s.publishCopy(id, app, []string{dir, "", "", revDir(work, newID)}, device)
 	return app, err
 }
 
@@ -451,7 +453,7 @@ func newApp(data, name string) (AppInfo, error) {
 
 func prepareApp(data, id, name string) (AppInfo, error) {
 	name = strings.TrimSpace(name)
-	if name == "" || len(name) > 60 {
+	if name == "" || utf8.RuneCountInString(name) > 60 {
 		return AppInfo{}, errors.New("an app's name is 1 to 60 characters")
 	}
 	dir := appDir(data, id)
@@ -460,7 +462,7 @@ func prepareApp(data, id, name string) (AppInfo, error) {
 	}
 	manifest, _ := json.MarshalIndent(map[string]any{"id": id, "name": name, "version": "0.1.0"}, "", "  ")
 	page := "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" +
-		htmlEscape(name) + "</title>\n</head>\n<body>\n</body>\n</html>\n"
+		html.EscapeString(name) + "</title>\n</head>\n<body>\n</body>\n</html>\n"
 	if err := os.WriteFile(filepath.Join(dir, "app.json"), append(manifest, '\n'), 0o644); err != nil { //nolint:gosec // an app's files are its page, served as web files
 		return AppInfo{}, err
 	}
@@ -468,10 +470,6 @@ func prepareApp(data, id, name string) (AppInfo, error) {
 		return AppInfo{}, err
 	}
 	return readApp(dir)
-}
-
-func htmlEscape(s string) string {
-	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;").Replace(s)
 }
 
 // slug is an id made of a name: lowercase letters, digits and dashes.
@@ -553,16 +551,33 @@ func rewriteManifest(dir, id, name string) error {
 	if err != nil {
 		return err
 	}
-	var m map[string]any
+	var m map[string]json.RawMessage
 	if err := json.Unmarshal(b, &m); err != nil {
 		return fmt.Errorf("app.json: %w", err)
 	}
-	// Copies coexist with the source, including when restoring a revision
-	// inherited from it. Move all tool definitions and internal references together.
-	if m["id"] != id && m["graph"] != nil {
-		m["localTools"] = true
+	var oldID string
+	if m == nil || json.Unmarshal(m["id"], &oldID) != nil {
+		return errors.New("invalid app.json id")
 	}
-	m["id"], m["name"] = id, name
+	// readApp accepts case variants here. Replace existing spellings
+	// without decoding unrelated fields such as numbers in tool schemas.
+	hasGraph, toolsKey := false, "localTools"
+	for key := range m {
+		switch {
+		case strings.EqualFold(key, "name"):
+			delete(m, key)
+		case strings.EqualFold(key, "graph"):
+			hasGraph = true
+		case strings.EqualFold(key, "localTools"):
+			toolsKey = key
+		}
+	}
+	if oldID != id && hasGraph {
+		delete(m, toolsKey)
+		m["localTools"] = json.RawMessage("true")
+	}
+	m["id"], _ = json.Marshal(id)
+	m["name"], _ = json.Marshal(name)
 	out, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -643,7 +658,7 @@ func metaFile(data string) string { return filepath.Join(data, "apps.json") }
 
 func readMetaChecked(data string) (map[string]appMeta, error) {
 	out := map[string]appMeta{}
-	b, err := os.ReadFile(metaFile(data))
+	b, err := readProfileFile(metaFile(data))
 	if errors.Is(err, fs.ErrNotExist) {
 		return out, nil
 	}
@@ -667,12 +682,23 @@ func installationFile(data, id string) string {
 func metaOf(data, id string) appMeta {
 	metaMu.Lock()
 	defer metaMu.Unlock()
-	all, err := readMetaChecked(data)
+	return checkedMeta(data, id, readMeta(data))
+}
+
+// Lists hold revMu for one snapshot. Read the profile once and still
+// verify the installation marker and lock of every app separately.
+func (s *shell) metaSnapshot() map[string]appMeta {
+	metaMu.Lock()
+	defer metaMu.Unlock()
+	return readMeta(s.data)
+}
+
+func checkedMeta(data, id string, all map[string]appMeta) appMeta {
 	m, ok := all[id]
-	if err != nil || m.Maker && !m.Locked {
+	if all == nil || m.Maker && !m.Locked {
 		return appMeta{Locked: true, Maker: true, Installation: "unavailable"}
 	}
-	marker, e := os.ReadFile(installationFile(data, id))
+	marker, e := readStored(installationFile(data, id), int64(len(m.Installation)))
 	needsMarker := m.Installation != "" && m.Kind != ""
 	if missing := errors.Is(e, fs.ErrNotExist); (missing && needsMarker) || (!missing && (e != nil || m.Installation == "" || string(marker) != m.Installation)) {
 		return appMeta{Locked: true, Maker: true, Installation: "unavailable"}
@@ -702,7 +728,7 @@ func setMeta(data, id string, change func(*appMeta)) error {
 	}
 	m := all[id]
 	change(&m)
-	if b, _ := json.Marshal(m); string(b) == "{}" {
+	if m == (appMeta{}) {
 		delete(all, id)
 	} else {
 		all[id] = m

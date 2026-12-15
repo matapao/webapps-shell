@@ -1,7 +1,6 @@
 package graph
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +9,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 // ValidateAddress is the common policy for service endpoints, including
@@ -59,7 +60,7 @@ func displayEndpoint(address string) string {
 
 var (
 	privateField = regexp.MustCompile(`(?i)(?:authorization|password|passwd|secret|token|api[_-]?key|private[_-]?key|cookie|credential)`)
-	privateText  = regexp.MustCompile(`(?i)(?:sk-[a-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*|ghp_[a-z0-9]{30,}|xox[abp]-[a-z0-9-]{10,}|(?:bearer|basic)\s+[^\s",]+|(?:password|passwd|api[_-]?key|secret|token|authorization)"?\s*[:=]\s*"?[^\s",]+)`)
+	privateText  = regexp.MustCompile(`(?i)(?:sk-[a-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*|ghp_[a-z0-9]{30,}|xox[abp]-[a-z0-9-]{10,}|(?:bearer|basic)\s+[^\s",]+|(?:password|passwd|api[_-]?key|secret|token|authorization)"?\s*[:=]\s*"?(?:(?:bearer|basic)\s+)?[^\s",]+)`)
 	addressText  = regexp.MustCompile(`https?://[^\s"'<>)]+`)
 )
 
@@ -105,8 +106,6 @@ func digest(v any) string {
 // ConfigDigest includes the kind-specific JSON, independent of its formatting.
 func (c *Client) ConfigDigest() string {
 	var cfg any
-	d := json.NewDecoder(bytes.NewReader(c.raw))
-	d.UseNumber()
-	_ = d.Decode(&cfg)
+	_ = jsonutil.Decode(c.raw, &cfg)
 	return digest([]any{cfg, c, c.Revision, c.Literal})
 }

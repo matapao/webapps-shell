@@ -11,7 +11,6 @@ package shell
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -317,11 +316,6 @@ func renameMenuEntry(file, exe, name string) error {
 	return atomicUpload(root, entry, strings.NewReader(strings.Join(lines, "\n")))
 }
 
-func exists(p string) bool {
-	_, err := os.Stat(p)
-	return err == nil
-}
-
 // nameRoutes: the person's alone, never an app's.
 func (s *shell) nameRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /shell/name", s.personal(func(w http.ResponseWriter, r *http.Request) {
@@ -331,8 +325,7 @@ func (s *shell) nameRoutes(mux *http.ServeMux) {
 		var body struct {
 			Name string `json:"name"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&body); err != nil {
-			writeJSON(w, 400, map[string]any{"error": "the body is {\"name\": …}"})
+		if !readObject(w, r, 4<<10, &body) {
 			return
 		}
 		name, err := checkName(body.Name)

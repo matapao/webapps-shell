@@ -17,10 +17,8 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -38,6 +36,8 @@ import (
 	"github.com/matapao/webapps-shell/internal/agentruntimes"
 	"github.com/matapao/webapps-shell/internal/gates"
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/jsonutil"
+	"github.com/matapao/webapps-shell/internal/resources"
 	"github.com/matapao/webapps-shell/internal/rooms"
 )
 
@@ -53,6 +53,7 @@ type shell struct {
 	g        *graph.Graph
 	data     string
 	token    string
+	profile  string // persistent namespace for apps in this profile
 	registry *registry
 	turns    *turns
 	addr     string
@@ -79,6 +80,7 @@ type shell struct {
 	remoteUnavailable bool
 	remote            *remote // nil until `remote join`
 	rooms             *rooms.Manager
+	resources         resources.Registry
 
 	storage *storage
 
@@ -162,7 +164,11 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 			return nil, err
 		}
 	}
-	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, states: map[string]*appState{}, namer: newNamer(data), catalogue: DefaultCatalogue, agents: defaultSetups()}
+	profile, err := browserProfile(data)
+	if err != nil {
+		return nil, err
+	}
+	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, profile: profile, states: map[string]*appState{}, namer: newNamer(data), catalogue: DefaultCatalogue, agents: defaultSetups()}
 	tok, err := readToken(data)
 	if err != nil {
 		return nil, err
@@ -175,6 +181,7 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 	srv.SetMCPAuth(s.mcpAuth)
 	s.rooms = rooms.New(qrImage)
 	context.AfterFunc(ctx, s.rooms.Close)
+	context.AfterFunc(ctx, s.resources.Close)
 	srv.SetCallers(s.caller)
 	if s.remote, err = openRemote(s); err != nil {
 		slog.Warn("remote devices are off", "err", err) // the shell serves on without them
@@ -188,7 +195,7 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 	s.addAppTools(srv)
 	srv.OnDecision(s.heard)
 	for _, app := range s.Apps() {
-		if s.changed(app.ID, "") {
+		if s.changed(app.ID) {
 			continue
 		}
 		if err := s.placeApp(app); err != nil {
@@ -215,12 +222,7 @@ func readToken(data string) (string, error) {
 }
 
 func storedToken(data string) (string, error) {
-	root, err := os.OpenRoot(data)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = root.Close() }()
-	b, err := root.ReadFile("token")
+	b, err := readProfileFile(filepath.Join(data, "token"))
 	if err != nil {
 		return "", err
 	}
@@ -295,10 +297,7 @@ func readApp(dir string) (AppInfo, error) {
 	if err != nil {
 		return app, err
 	}
-	if err := manifestIdentity(b); err != nil {
-		return app, err
-	}
-	if err := json.Unmarshal(b, &app); err != nil {
+	if err := jsonutil.DecodeObject(b, &app, "id", "version"); err != nil {
 		return app, fmt.Errorf("app.json: %w", err)
 	}
 	if !appID.MatchString(app.ID) {
@@ -394,7 +393,11 @@ func (s *shell) updateGraph(app AppInfo, live bool) error {
 	if !live {
 		return s.g.ValidateReplacement(group, clients, nodes)
 	}
-	return s.g.Replace(group, clients, nodes)
+	if err := s.g.Replace(group, clients, nodes); err != nil {
+		return err
+	}
+	s.retirePageChannels(app)
+	return nil
 }
 
 func (s *shell) discoverApp(app AppInfo) {
@@ -404,7 +407,7 @@ func (s *shell) discoverApp(app AppInfo) {
 	for name, n := range app.Graph.Nodes {
 		if n.Behind != nil && len(n.Behind.Discover) > 0 {
 			if placed := s.g.Node(app.nodeName(name)); placed != nil {
-				startDiscovery(s.srv, s.g, placed, app.ID, app.Name+" (its app.json)", "", false)
+				startDiscovery(s.srv, s.g, placed, &graph.Origin{App: app.ID, Installation: metaOf(s.data, app.ID).Installation}, app.Name+" (its app.json)", "", false)
 			}
 		}
 	}
@@ -431,20 +434,9 @@ func same(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(sa, sb)
 }
 
-// InstallShipped installs each app shipped with the program, in apps/ next
-// to it or, in a macOS bundle, in its Resources (an installer that carries an
-// app puts it there: a bundle's Helpers holds code alone), that isn't
-// installed at the version shipped; and says which it installed.
-func InstallShipped(data string) ([]AppInfo, error) {
-	lock, err := lockProfile(data)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = lock.Close() }()
-	return shippedApps(data, true, nil)
-}
-
-func shippedApps(data string, apply bool, base []byte) ([]AppInfo, error) {
+// shippedApps checks the folders beside this program and in a macOS
+// bundle. Only startup holds the profile lock and supplies the rules server.
+func shippedApps(data string, srv *gates.Server, base []byte) ([]AppInfo, error) {
 	self, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -461,7 +453,7 @@ func shippedApps(data string, apply bool, base []byte) ([]AppInfo, error) {
 	}
 	var done []AppInfo
 	for _, shipped := range places {
-		got, err := scanShipped(data, shipped, apply, base)
+		got, err := scanShipped(data, shipped, srv, base)
 		done = append(done, got...)
 		if err != nil {
 			return done, err
@@ -470,10 +462,7 @@ func shippedApps(data string, apply bool, base []byte) ([]AppInfo, error) {
 	return done, nil
 }
 
-func installFrom(data, shipped string) ([]AppInfo, error) {
-	return scanShipped(data, shipped, true, nil)
-}
-func scanShipped(data, shipped string, apply bool, base []byte) ([]AppInfo, error) {
+func scanShipped(data, shipped string, srv *gates.Server, base []byte) ([]AppInfo, error) {
 	entries, err := os.ReadDir(shipped)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -491,6 +480,7 @@ func scanShipped(data, shipped string, apply bool, base []byte) ([]AppInfo, erro
 		if app.ID != e.Name() {
 			return done, errors.New("a bundled app's directory does not match its id")
 		}
+		plan := installation{kind: "shipped", id: app.ID, check: func(a AppInfo) error { return validateOffline(data, a, base) }}
 		if have, err := readApp(appDir(data, app.ID)); err == nil {
 			m := metaOf(data, app.ID)
 			// One kept before WebApps recorded where apps come from starts over (install.go).
@@ -498,9 +488,11 @@ func scanShipped(data, shipped string, apply bool, base []byte) ([]AppInfo, erro
 			if !newer(app.Version, have.Version) || !kept && (m.Kind != "shipped" || m.Source != nil || m.Locked && !m.Maker) {
 				continue
 			}
+			if kept && srv != nil {
+				plan.retireLegacy = func() error { return retireLegacy(data, have, srv) }
+			}
 		}
-		if apply {
-			plan := installation{kind: "shipped", id: app.ID, check: func(a AppInfo) error { return validateOffline(data, a, base) }}
+		if srv != nil {
 			app, err = plan.install(data, src)
 			if err != nil {
 				return done, err
@@ -629,6 +621,19 @@ func folderPath(r *http.Request) string {
 // Routes serves the shell's page, the apps, and the shell's API.
 func (s *shell) Routes(mux *http.ServeMux) {
 	s.nameRoutes(mux)
+	// Scope local tab storage and token exchange before a tab asks its peers.
+	// This public identifier confers no access to the profile.
+	mux.HandleFunc("GET /shell/seat", func(w http.ResponseWriter, r *http.Request) {
+		if app, known := s.origin(r); !known || app != "" || r.Context().Value(deviceKey{}) != nil {
+			http.NotFound(w, r)
+			return
+		}
+		label := sha256.Sum256([]byte("browser storage\x00" + s.storage.owner))
+		w.Header().Set("X-WebApps-Profile", hex.EncodeToString(label[:16]))
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("GET "+roomsPath, s.roomsSocket)
 	mux.HandleFunc("GET "+roomsModule, pageModule("rooms.js"))
 	s.makingRoutes(mux)
@@ -654,13 +659,8 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		http.StripPrefix("/shell", files).ServeHTTP(w, r)
 	})
 	mux.HandleFunc("GET /apps/{id}/", func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		if !appID.MatchString(id) {
-			http.NotFound(w, r)
-			return
-		}
 		w.Header().Set("Cache-Control", "no-cache")
-		s.serveAppFile(w, r, id)
+		s.serveAppFile(w, r, r.PathValue("id"))
 	})
 	mux.HandleFunc("GET /apps/{id}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/apps/"+r.PathValue("id")+"/", http.StatusFound)
@@ -683,18 +683,17 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		// The URL, its token and the editor's installation identifier all
 		// have to describe the same version of the profile.
 		revMu.RLock()
-		meta := map[string]appMeta{}
+		meta := s.metaSnapshot()
+		var visible []AppInfo
 		if who == "" {
-			metaMu.Lock()
-			meta = readMeta(s.data)
-			metaMu.Unlock()
+			visible = s.Apps()
+		} else if app, ok := s.installed(who); ok {
+			visible = []AppInfo{app}
 		}
-		apps := []appView{}
-		for _, app := range s.Apps() {
-			if !gates.Sees(who, app.ID) {
-				continue
-			}
-			origin := s.appOrigin(app.ID)
+		apps := make([]appView, 0, len(visible))
+		for _, app := range visible {
+			settings := checkedMeta(s.data, app.ID, meta)
+			origin, token := s.appAddress(app.ID, settings)
 			app.Graph = nil
 			for i := range app.HTTPS {
 				app.HTTPS[i].URL = displayAddress(app.HTTPS[i].URL)
@@ -703,12 +702,13 @@ func (s *shell) Routes(mux *http.ServeMux) {
 				app.Icon = origin + app.Icon
 			}
 			app.URL = origin + app.URL
+			v := appView{AppInfo: app}
 			if who == "" {
-				app.URL += "#token=" + s.appToken(app.ID)
+				v.URL += "#token=" + token
+				settings.Source = nil // the listing address is private to the update check
+				v.appMeta = settings
+				v.Changed = s.filesChanged(app.ID, settings)
 			}
-			settings := meta[app.ID]
-			settings.Source = nil // the listing address is private to the update check
-			v := appView{AppInfo: app, appMeta: settings, Changed: who == "" && s.changed(app.ID, "")}
 			if st, ok := status[app.ID]; ok {
 				v.Status = &st
 			}
@@ -739,13 +739,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		}
 		http.NotFound(w, r)
 	})))
-	mux.HandleFunc("PUT /shell/apps/{id}/state", s.guard(forApp("id", func(w http.ResponseWriter, r *http.Request) {
-		if st := s.state(r.PathValue("id")); st != nil {
-			st.put(w, r)
-			return
-		}
-		http.NotFound(w, r)
-	})))
+	mux.HandleFunc("PUT /shell/apps/{id}/state", s.guard(forApp("id", s.putState)))
 	mux.HandleFunc("GET /shell/runtimes", s.guard(func(w http.ResponseWriter, r *http.Request) {
 		// What is found is kept for every window a while, so one request going
 		// away doesn't cut the checks short.
@@ -767,23 +761,20 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /shell/folders/{app}/{folder}", s.guard(forApp("app", s.writeFolder)))
 	mux.HandleFunc("DELETE /shell/folders/{app}/{folder}", s.guard(forApp("app", func(w http.ResponseWriter, r *http.Request) {
 		app, name := r.PathValue("app"), r.PathValue("folder")
-		s.turns.mu.Lock()
-		defer s.turns.mu.Unlock()
-		if s.turns.busyLocked(app, name) {
-			writeJSON(w, 409, map[string]any{"error": "a turn still works there"})
-			return
-		}
-		dir, err := s.folder(app, name, false)
-		if err != nil {
-			writeJSON(w, 404, map[string]any{"error": "no such folder"})
-			return
-		}
-		if err := os.RemoveAll(dir); err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		s.storage.changed(app)
-		w.WriteHeader(204)
+		lockedReply(w, &s.turns.mu, func() (int, any) {
+			if s.turns.busyLocked(app, name) {
+				return 409, map[string]any{"error": "a turn still works there"}
+			}
+			dir, err := s.folder(app, name, false)
+			if err != nil {
+				return 404, map[string]any{"error": "no such folder"}
+			}
+			if err := os.RemoveAll(dir); err != nil {
+				return 500, err
+			}
+			s.storage.changed(app)
+			return 204, nil
+		})
 	})))
 	mux.HandleFunc("POST /shell/held/{id}/settle", s.guard(func(w http.ResponseWriter, r *http.Request) {
 		it, ok := s.srv.ItemOf(r.PathValue("id"), callerOf(r))
@@ -793,7 +784,11 @@ func (s *shell) Routes(mux *http.ServeMux) {
 				http.Error(w, "an arrival decision is required", http.StatusBadRequest)
 				return
 			}
-			it, ok = s.srv.Settled(it.ID, arrived)
+			if s.deviceCurrent(r, it.App) {
+				it, ok = s.srv.Settled(it.ID, arrived)
+			} else {
+				ok = false
+			}
 		}
 		if !ok {
 			writeJSON(w, 404, map[string]any{"error": "no such item"})
@@ -820,87 +815,8 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /shell/apps/{id}/https/{name}", s.guard(forApp("id", s.reach)))
 	mux.HandleFunc("POST /shell/launch", s.launch)
 	s.registryRoutes(mux)
+	s.resourceRoutes(mux)
 	s.turns.Routes(mux)
-}
-
-// reachTransport is how granted addresses are reached (a test's own TLS).
-var reachTransport http.RoundTripper = http.DefaultTransport
-
-// reach sends an app's request to an address it was granted, exactly, and
-// passes back the answer as it came: its status, its body, its Date and
-// Content-Type. What the page gives as X-Authorization goes as
-// Authorization. A refusal of the shell's own says so in X-Webapps-Shell.
-func (s *shell) reach(w http.ResponseWriter, r *http.Request) {
-	refuse := func(code int, why string) {
-		w.Header().Set("X-Webapps-Shell", "refused")
-		writeJSON(w, code, map[string]any{"error": why})
-	}
-	app, ok := s.verifiedApp(r.PathValue("id"))
-	if !ok {
-		refuse(404, "no such app")
-		return
-	}
-	var g *Grant
-	for i := range app.HTTPS {
-		if app.HTTPS[i].Name == r.PathValue("name") {
-			g = &app.HTTPS[i]
-		}
-	}
-	if g == nil || !strings.HasPrefix(g.URL, "https://") || graph.ValidateAddress(g.URL) != nil {
-		refuse(403, "the app has no such address")
-		return
-	}
-	if !strings.EqualFold(r.Method, g.Method) {
-		refuse(405, "that address takes "+g.Method)
-		return
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err != nil {
-		refuse(413, "at most 1 MiB")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	var in io.Reader
-	if len(body) > 0 {
-		in = strings.NewReader(string(body))
-	}
-	req, err := http.NewRequestWithContext(ctx, g.Method, g.URL, in)
-	if err != nil {
-		refuse(500, err.Error())
-		return
-	}
-	if v := r.Header.Get("X-Authorization"); v != "" {
-		req.Header.Set("Authorization", v)
-	}
-	if v := r.Header.Get("Content-Type"); v != "" && len(body) > 0 {
-		req.Header.Set("Content-Type", v)
-	}
-	c := http.Client{Transport: reachTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := c.Do(req)
-	if err != nil {
-		refuse(502, "couldn't reach the service")
-		return
-	}
-	defer func() { _ = res.Body.Close() }()
-	for _, h := range []string{"Date", "Content-Type"} {
-		if v := res.Header.Get(h); v != "" {
-			w.Header().Set(h, v)
-		}
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	raw, err := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
-	if err != nil || len(raw) > 8<<20 {
-		refuse(http.StatusBadGateway, "incomplete or oversized service response")
-		return
-	}
-	// Responses are fetched as data. They must never run as an app or shell page.
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Disposition", "attachment")
-	w.WriteHeader(res.StatusCode)
-	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
-	_, _ = w.Write(raw)
 }
 
 func (s *shell) readFolder(w http.ResponseWriter, r *http.Request) {
@@ -968,7 +884,13 @@ func (s *shell) writeFolder(w http.ResponseWriter, r *http.Request) {
 	case "mkdir":
 		err = root.MkdirAll(p, 0700)
 	case "write":
-		err = atomicUpload(root, p, http.MaxBytesReader(w, r.Body, 512<<20))
+		err = uploadIf(root, p, http.MaxBytesReader(w, r.Body, 512<<20), func() bool {
+			return s.deviceCurrent(r, r.PathValue("app"))
+		})
+		if errors.Is(err, errUploadRevoked) {
+			http.NotFound(w, r)
+			return
+		}
 	default:
 		writeJSON(w, 400, map[string]any{"error": "op is write or mkdir"})
 		return

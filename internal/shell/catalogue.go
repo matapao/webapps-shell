@@ -33,6 +33,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 // DefaultCatalogue is the catalogue the shell shows first: none, until one is given (serve -catalogue).
@@ -715,6 +717,12 @@ func (s *shell) stage(f found) (*offer, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
+	if _, existing := s.installed(app.ID); existing {
+		if err := entryPage(dir); err != nil {
+			_ = os.RemoveAll(dir)
+			return nil, err
+		}
+	}
 	if f.src != nil && f.src.ID != "" && f.src.ID != app.ID {
 		_ = os.RemoveAll(dir)
 		return nil, errors.New("the package is for a different app")
@@ -724,7 +732,7 @@ func (s *shell) stage(f found) (*offer, error) {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	of := &offer{fingerprint: fingerprint, ID: rand.Text(), App: app, Site: f.site, Reaches: reaches(dir), dir: dir, src: f.src}
+	of := &offer{fingerprint: fingerprint, ID: rand.Text(), App: app, Site: f.site, Reaches: reaches(app), dir: dir, src: f.src}
 	of.Icon = iconData(dir, app)
 	of.App.Graph, of.App.HTTPS = nil, nil
 	// The replacement decision must describe the exact installation reviewed.
@@ -733,7 +741,7 @@ func (s *shell) stage(f found) (*offer, error) {
 	if have, ok := s.installed(app.ID); ok {
 		m := metaOf(s.data, app.ID)
 		same := sameSource(m.Source, f.src)
-		locked := replaceable(s.data, app.ID, f.src) != nil || m.Maker && !makerUpdate(s.data, app, m)
+		locked := m.replaceable(f.src) != nil || m.Maker && !makerUpdate(s.data, app, m)
 		of.Installed = &installedApp{Name: have.Name, Version: have.Version, Locked: locked, Same: same, Update: same && !locked && (newer(app.Version, have.Version) || m.Maker)}
 	}
 	revMu.Unlock()
@@ -741,47 +749,23 @@ func (s *shell) stage(f found) (*offer, error) {
 	return of, nil
 }
 
-// reaches is what an app in dir may reach, as its app.json says: the
-// addresses its page may, and the services its graph adds.
-func reaches(dir string) []string {
-	var m struct {
-		HTTPS []Grant `json:"https"`
-	}
-	b, err := os.ReadFile(filepath.Join(dir, "app.json")) //nolint:gosec // the app.json of a package the shell unpacked
-	if err != nil || json.Unmarshal(b, &m) != nil {
-		return []string{}
-	}
-	out := servicesIn(dir)
-	for _, g := range m.HTTPS {
+// Review the same parsed manifest that identifies the app.
+func reaches(app AppInfo) []string {
+	out := servicesIn(app)
+	for _, g := range app.HTTPS {
 		out = append(out, displayAddress(g.URL))
 	}
 	sort.Strings(out)
 	return out
 }
 
-// servicesIn is what the graph of the app in dir brings: each service, by its
-// name and address.
-func servicesIn(dir string) []string {
-	var m struct {
-		Graph struct {
-			Clients map[string]struct {
-				Kind    string `json:"kind"`
-				Title   string `json:"title"`
-				BaseURL string `json:"base_url"`
-				URL     string `json:"url"`
-			} `json:"clients"`
-		} `json:"graph"`
-	}
-	b, err := os.ReadFile(filepath.Join(dir, "app.json")) //nolint:gosec // the app.json of an app the shell keeps or unpacked
-	if err != nil || json.Unmarshal(b, &m) != nil {
-		return []string{}
-	}
+func servicesIn(app AppInfo) []string {
 	out := []string{}
-	for name, c := range m.Graph.Clients {
-		where := c.BaseURL
-		if c.Kind == "mcp" || where == "" {
-			where = c.URL
-		}
+	if app.Graph == nil {
+		return out
+	}
+	for name, c := range app.Graph.Clients {
+		where := c.ConfiguredAddress()
 		if where == "" {
 			where = name
 		} else {
@@ -903,14 +887,8 @@ func (s *shell) applyInstall(folder, where string, plan installation) (AppInfo, 
 	return app, nil
 }
 
-// InstallFrom installs, for the command line, what an address or a package
-// file holds (the person typed it, so nothing waits for their word): an app's
-// folder is Install's. In a catalogue of several apps, id names one.
-func InstallFrom(ctx context.Context, data, what, id string) (AppInfo, error) {
-	return Options{Data: data}.InstallFrom(ctx, what, id)
-}
-
-// InstallFrom checks the app against the same optional graph as Serve.
+// InstallFrom installs a folder, package or catalogue entry, checked
+// against the same optional graph as Serve.
 func (o Options) InstallFrom(ctx context.Context, what, id string) (AppInfo, error) {
 	data := o.Data
 	base, err := baseGraph(o.Graph)
@@ -1008,8 +986,7 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 				From string `json:"from"`
 				ID   string `json:"id"`
 			}
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body); err != nil {
-				writeJSON(w, 400, map[string]any{"error": `the body is a package, or {"from": an address}`})
+			if !readObject(w, r, 1<<16, &body) {
 				return
 			}
 			var err error
@@ -1054,9 +1031,8 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 			Keep           *bool `json:"keep"`
 			ConfirmReplace bool  `json:"confirmReplace"`
 		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
-		dec.DisallowUnknownFields()
-		if dec.Decode(&body) != nil || body.Keep == nil || dec.Decode(&struct{}{}) != io.EOF {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
+		if err != nil || jsonutil.DecodeCommand(raw, &body) != nil || body.Keep == nil {
 			http.Error(w, "invalid installation choice", 400)
 			return
 		}
@@ -1068,47 +1044,39 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 			return
 		}
 		defer func() { _ = os.RemoveAll(of.dir) }()
-		if !s.editableNow(w, r, of.App.ID) {
-			return
-		}
-		defer s.turns.mu.Unlock()
-		fingerprint, err := packageSum(of.dir)
-		if err != nil || fingerprint != of.fingerprint || of.installedAt == "unavailable" || of.installedAt != s.installedFingerprint(of.App.ID) {
-			http.Error(w, "the app changed, review it again", http.StatusConflict)
-			return
-		}
-		if of.Installed != nil && !*body.Keep && !of.Installed.Same && !body.ConfirmReplace {
-			http.Error(w, "confirm that the app it replaces is removed, with its data and permissions", http.StatusConflict)
-			return
-		}
-		src := of.src
-		_, installed := s.installed(of.App.ID)
-		if installed && *body.Keep {
-			id, err := freeID(s.data, of.App.ID)
+		s.edit(w, r, of.App.ID, func() (int, any) {
+			fingerprint, err := packageSum(of.dir)
+			if err != nil || fingerprint != of.fingerprint || of.installedAt == "unavailable" || of.installedAt != s.installedFingerprint(of.App.ID) {
+				return 409, "the app changed, review it again"
+			}
+			if of.Installed != nil && !*body.Keep && !of.Installed.Same && !body.ConfirmReplace {
+				return 409, "confirm that the app it replaces is removed, with its data and permissions"
+			}
+			src := of.src
+			_, installed := s.installed(of.App.ID)
+			if installed && *body.Keep {
+				id, err := freeID(s.data, of.App.ID)
+				if err != nil {
+					return 500, err
+				}
+				if err := rewriteManifest(of.dir, id, of.App.Name); err != nil {
+					return 500, err
+				}
+				src = nil // what comes after it there is the other's
+			} else if err := metaOf(s.data, of.App.ID).replaceable(of.src); err != nil {
+				return 409, err
+			}
+			where := "a file"
+			if of.Site != "" {
+				where = of.Site
+			}
+			app, err := s.installWithSource(of.dir, where, src)
 			if err != nil {
-				writeJSON(w, 500, map[string]any{"error": err.Error()})
-				return
+				return 500, err
 			}
-			if err := rewriteManifest(of.dir, id, of.App.Name); err != nil {
-				writeJSON(w, 500, map[string]any{"error": err.Error()})
-				return
-			}
-			src = nil // what comes after it there is the other's
-		} else if err := replaceable(s.data, of.App.ID, of.src); err != nil {
-			writeJSON(w, 409, map[string]any{"error": err.Error()})
-			return
-		}
-		where := "a file"
-		if of.Site != "" {
-			where = of.Site
-		}
-		app, err := s.installWithSource(of.dir, where, src)
-		if err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		app.Graph, app.HTTPS = nil, nil
-		writeJSON(w, 200, app)
+			app.Graph, app.HTTPS = nil, nil
+			return 200, app
+		})
 	})))
 	mux.HandleFunc("DELETE /shell/offers/{id}", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
 		if of := s.offers.take(r.PathValue("id")); of != nil {

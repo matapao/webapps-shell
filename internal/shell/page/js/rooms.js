@@ -26,11 +26,19 @@ var __rest = (this && this.__rest) || function (s, e) {
         }
     return t;
 };
-var _Rooms_instances, _Rooms_url, _Rooms_WS, _Rooms_ws, _Rooms_pending, _Rooms_handlers, _Rooms_rejoin, _Rooms_ended, _Rooms_reconnect, _Rooms_tries, _Rooms_emit, _Rooms_heard, _Rooms_closed, _Rooms_lost, _Rooms_send, _Rooms_ask, _Rooms_clearRoom;
+var _Rooms_instances, _Rooms_url, _Rooms_WS, _Rooms_source, _Rooms_ws, _Rooms_pending, _Rooms_handlers, _Rooms_rejoin, _Rooms_ended, _Rooms_reconnect, _Rooms_tries, _Rooms_emit, _Rooms_heard, _Rooms_closed, _Rooms_lost, _Rooms_send, _Rooms_ask, _Rooms_clearRoom;
 const PROTOCOL = "webapps.rooms.v1";
 const PATH = "/.webapps/rooms";
 /** Bytes waiting to go, past which a droppable message isn't sent. */
 const BEHIND = 16 << 10;
+// Validate before narrowing to a byte. Zero broadcasts and 255 selects the leader.
+function address({ to = "all", channel = 0 }) {
+    if (to !== "all" && to !== "leader" && (!Number.isInteger(to) || to < 1 || to > 253))
+        throw new RoomsError("invalid", "to must be all, leader or a member number from 1 to 253");
+    if (!Number.isInteger(channel) || channel < 0 || channel > 255)
+        throw new RoomsError("invalid", "channel must be an integer from 0 to 255");
+    return { to, channel };
+}
 /** A failed request: the rooms' code for why, and their words. */
 export class RoomsError extends Error {
     constructor(code, message) {
@@ -54,6 +62,7 @@ export class Rooms {
         _Rooms_instances.add(this);
         _Rooms_url.set(this, void 0);
         _Rooms_WS.set(this, void 0);
+        _Rooms_source.set(this, "/apps/" + location.pathname.split("/")[2] + "/rooms");
         _Rooms_ws.set(this, null);
         _Rooms_pending.set(this, new Map());
         _Rooms_handlers.set(this, new Map());
@@ -128,11 +137,12 @@ export class Rooms {
     }
     /** A message to everyone else, the leader or one member, as JSON. */
     send(data, o = {}) {
+        const { to, channel } = address(o);
         const ext = {};
-        if (o.to !== undefined && o.to !== "all")
-            ext.to = String(o.to);
-        if (o.channel)
-            ext.channel = o.channel;
+        if (to !== "all")
+            ext.to = String(to);
+        if (channel)
+            ext.channel = channel;
         __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_send).call(this, "webapps.room.send", data, ext);
     }
     /**
@@ -141,15 +151,15 @@ export class Rooms {
      * already behind, and not sent while this socket is: it says whether it sent.
      */
     sendBytes(bytes, o = {}) {
-        var _a;
+        const { to, channel } = address(o);
         const ws = __classPrivateFieldGet(this, _Rooms_ws, "f");
         if (!ws || ws.readyState !== WebSocket.OPEN)
             return false;
         if (o.droppable && ws.bufferedAmount > BEHIND)
             return false;
         const frame = new Uint8Array(bytes.length + 3);
-        frame[0] = (_a = o.channel) !== null && _a !== void 0 ? _a : 0;
-        frame[1] = o.to === "leader" ? 255 : typeof o.to === "number" ? o.to : 0;
+        frame[0] = channel;
+        frame[1] = to === "leader" ? 255 : to === "all" ? 0 : to;
         frame[2] = o.droppable ? 1 : 0;
         frame.set(bytes, 3);
         ws.send(frame);
@@ -216,10 +226,17 @@ export class Rooms {
         (_a = __classPrivateFieldGet(this, _Rooms_ws, "f")) === null || _a === void 0 ? void 0 : _a.close(1000);
     }
 }
-_Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap(), _Rooms_pending = new WeakMap(), _Rooms_handlers = new WeakMap(), _Rooms_rejoin = new WeakMap(), _Rooms_ended = new WeakMap(), _Rooms_reconnect = new WeakMap(), _Rooms_tries = new WeakMap(), _Rooms_instances = new WeakSet(), _Rooms_emit = function _Rooms_emit(type, e) {
+_Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakMap(), _Rooms_ws = new WeakMap(), _Rooms_pending = new WeakMap(), _Rooms_handlers = new WeakMap(), _Rooms_rejoin = new WeakMap(), _Rooms_ended = new WeakMap(), _Rooms_reconnect = new WeakMap(), _Rooms_tries = new WeakMap(), _Rooms_instances = new WeakSet(), _Rooms_emit = function _Rooms_emit(type, e) {
     var _a;
-    for (const fn of (_a = __classPrivateFieldGet(this, _Rooms_handlers, "f").get(type)) !== null && _a !== void 0 ? _a : [])
-        fn(e);
+    for (const fn of (_a = __classPrivateFieldGet(this, _Rooms_handlers, "f").get(type)) !== null && _a !== void 0 ? _a : []) {
+        try {
+            fn(e);
+        }
+        catch (err) {
+            // Report listener errors without interrupting other listeners or socket cleanup.
+            setTimeout(() => { throw err; }, 0);
+        }
+    }
 }, _Rooms_heard = function _Rooms_heard(raw) {
     var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r;
     if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
@@ -243,7 +260,7 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
         return;
     }
     const waiting = e.inreplyto === undefined ? undefined : __classPrivateFieldGet(this, _Rooms_pending, "f").get(e.inreplyto);
-    if (waiting && e.inreplyto !== undefined && e.source === "/apps/" + location.pathname.split("/")[2] + "/rooms"
+    if (waiting && e.inreplyto !== undefined && e.source === __classPrivateFieldGet(this, _Rooms_source, "f")
         && (e.type === waiting.expected || e.type === "webapps.room.error")) {
         __classPrivateFieldGet(this, _Rooms_pending, "f").delete(e.inreplyto);
         if (e.type === "webapps.room.error") {
@@ -311,7 +328,7 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_ws = new WeakMap()
         return;
     const wait = Math.min(10000, 250 * 2 ** (__classPrivateFieldSet(this, _Rooms_tries, (_b = __classPrivateFieldGet(this, _Rooms_tries, "f"), _a = _b++, _b), "f"), _a));
     __classPrivateFieldSet(this, _Rooms_reconnect, setTimeout(() => {
-        if (__classPrivateFieldGet(this, _Rooms_ended, "f"))
+        if (__classPrivateFieldGet(this, _Rooms_ended, "f") || __classPrivateFieldGet(this, _Rooms_ws, "f"))
             return;
         this.start()
             .then(async () => {

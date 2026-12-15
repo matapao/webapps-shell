@@ -3,6 +3,7 @@ package shell
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -40,6 +41,9 @@ func (r *remoteEnv) chat(address string) *mcp.ClientSession {
 // call is a tool's result as text, and whether it was an error.
 func call(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) (string, bool) {
 	t.Helper()
+	if args == nil {
+		args = map[string]any{}
+	}
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
@@ -91,6 +95,9 @@ func TestAssistant(t *testing.T) {
 	names := map[string]bool{}
 	for _, tl := range tools.Tools {
 		names[tl.Name] = true
+		if b, err := json.Marshal(tl.InputSchema); err != nil || strings.Contains(string(b), `"required":null`) {
+			t.Errorf("invalid required field for %s", tl.Name)
+		}
 	}
 	for _, want := range []string{"app_api", "list_apps", "read_app", "deploy_app", "app_history", "app_changes", "restore_version"} {
 		if !names[want] {
@@ -291,7 +298,6 @@ func TestAssistantConfinedRead(t *testing.T) {
 // before the chat is approved.
 func TestAssistantPermissions(t *testing.T) {
 	r := newRemote(t)
-	installAnother(t, r.shellEnv, `{"id":"other","name":"Other"}`)
 	id, address := r.addAssistant("Claude")
 	path := "/shell/remote/assistants/" + id + "/apps"
 	if res, _ := r.do("POST", path, `{"manage":["demo"],"version":1}`, nil); res.StatusCode != 403 {
@@ -317,5 +323,72 @@ func TestAssistantPermissions(t *testing.T) {
 	}
 	if _, bad := call(t, cs, "read_app", map[string]any{"app": "demo"}); !bad {
 		t.Fatal("an app taken away is still read")
+	}
+}
+
+func TestDeployPreservesLocalEdits(t *testing.T) {
+	e := newShell(t)
+	rm := e.s.remote
+	rm.assistants["chat"] = &Assistant{ID: "chat", Approved: true, Manage: []string{"demo"}}
+	before := head(e.data, "demo")
+	page := filepath.Join(appDir(e.data, "demo"), "index.html")
+	backupWrite(t, page, "local edit")
+	if _, _, err := e.s.deploy("chat", "demo", false, nil, []string{"index.html"}, "invalid"); err == nil || head(e.data, "demo") != before {
+		t.Fatal("invalid deploy changed history")
+	}
+	if _, _, err := e.s.deploy("chat", "demo", false, []deployFile{{Path: "index.html", Text: "new"}}, nil, "changed"); err != nil {
+		t.Fatal(err)
+	}
+	list := e.revisions("demo")
+	if len(list) < 3 {
+		t.Fatalf("no revision for local edit in %d versions", len(list))
+	}
+	if _, err := restoreRevision(e.data, "demo", list[1].Hash, e.s, e.s.validateAppGraph); err != nil {
+		t.Fatal(err)
+	}
+	backupCheck(t, page, "local edit")
+}
+
+func TestAssistantRequestValidation(t *testing.T) {
+	r := newRemote(t)
+	for _, body := range []string{"{", strings.Repeat(" ", 1500) + "{}", `{} {}`, `null`} {
+		if res, _ := r.do("POST", "/shell/remote/assistants", body, nil); res.StatusCode != 400 {
+			t.Errorf("invalid body length %d returned %d", len(body), res.StatusCode)
+		}
+	}
+	rm := r.s.remote
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if len(rm.assistants) != 0 {
+		t.Error("created a chat on malformed input")
+	}
+}
+
+func TestAssistantChangesUnlockBeforeReply(t *testing.T) {
+	e := newRemote(t)
+	id, _ := e.addAssistant("demo")
+	rm := e.s.remote
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"POST", "/approve", `{"version":1,"code":"` + rm.assistantCode(id) + `"}`, 204},
+		{"POST", "/apps", `{"version":1,"manage":["demo"]}`, 200},
+		{"DELETE", "", "", 204},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), tc.method, e.base+"/shell/remote/assistants/"+id+tc.path, strings.NewReader(tc.body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+e.token)
+		w := checkedWriter{httptest.NewRecorder(), func() {
+			if !rm.mu.TryLock() {
+				t.Errorf("%s %s blocks devices during reply", tc.method, tc.path)
+				return
+			}
+			rm.mu.Unlock()
+		}}
+		e.h.ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Errorf("%s %s returned %d", tc.method, tc.path, w.Code)
+		}
 	}
 }

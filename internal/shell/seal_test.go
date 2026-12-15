@@ -51,10 +51,10 @@ func TestMakerKeepsItAsItIs(t *testing.T) {
 	if err := setMeta(e.data, "fixed", func(m *appMeta) { m.Source = &src }); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceable(e.data, "fixed", &source{From: "https://elsewhere.example.test/", ID: "fixed"}); !errors.Is(err, errMakerLocked) {
+	if err := metaOf(e.data, "fixed").replaceable(&source{From: "https://elsewhere.example.test/", ID: "fixed"}); !errors.Is(err, errMakerLocked) {
 		t.Fatalf("from elsewhere: %v", err)
 	}
-	if err := replaceable(e.data, "fixed", &src); err != nil {
+	if err := metaOf(e.data, "fixed").replaceable(&src); err != nil {
 		t.Fatalf("from where it came: %v", err)
 	}
 	// Changed outside WebApps: its page and the file refused, and the home says so.
@@ -70,7 +70,7 @@ func TestMakerKeepsItAsItIs(t *testing.T) {
 	}
 	// What comes after it where it came from: run again as it now is.
 	v2 := map[string]string{"app.json": `{"id":"fixed","name":"Fixed","version":"1.1.0","editable":false}`, "index.html": "<p>fixed 2</p>", "app.js": "go()"}
-	if _, err := installChecked(e.data, appFolder(t, v2), &src, nil); err != nil {
+	if _, err := (installation{kind: "catalogue", origin: &src}).install(e.data, appFolder(t, v2)); err != nil {
 		t.Fatal(err)
 	}
 	if st, b := e.page("fixed", ""); st != 200 || b != "<p>fixed 2</p>" {
@@ -97,7 +97,7 @@ func TestMakerKeepsItAsItIs(t *testing.T) {
 		t.Fatalf("one it never had: %d", st)
 	}
 	// Its maker no longer keeps it so: unlocked, and run as it is.
-	if _, err := installChecked(e.data, appFolder(t, map[string]string{"app.json": `{"id":"fixed","name":"Fixed","version":"2.0.0"}`, "index.html": "<p>open</p>"}), &src, nil); err != nil {
+	if _, err := (installation{kind: "catalogue", origin: &src}).install(e.data, appFolder(t, map[string]string{"app.json": `{"id":"fixed","name":"Fixed","version":"2.0.0"}`, "index.html": "<p>open</p>"})); err != nil {
 		t.Fatal(err)
 	}
 	if m := metaOf(e.data, "fixed"); m.Locked || m.Maker {

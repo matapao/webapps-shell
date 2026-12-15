@@ -5,6 +5,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -146,10 +148,13 @@ func TestDeviceSeat(t *testing.T) {
 	if st, b, _ := r.home("GET", "/shell/apps/demo/revisions", "", seat); st != 200 {
 		t.Fatalf("its app's versions: %d %s", st, b)
 	}
+	if st, _, _ := r.home("GET", "/shell/apps/demo/revisions", "", with(map[string]string{"X-WebApps-Installation": "old"})); st != 409 {
+		t.Fatalf("stale editor on a device: %d", st)
+	}
 	if err := setMeta(r.data, "demo", func(m *appMeta) { m.Storage = "private/path"; m.CopyOf = "other" }); err != nil {
 		t.Fatal(err)
 	}
-	if st, b, _ := r.home("GET", "/shell/apps", "", seat); st != 200 || strings.Contains(b, "private/path") || strings.Contains(b, "copyOf") {
+	if st, b, _ := r.home("GET", "/shell/apps", "", seat); st != 200 || !strings.Contains(b, `"edit":true`) || strings.Contains(b, "private/path") || strings.Contains(b, "copyOf") {
 		t.Fatalf("device metadata: %d %s", st, b)
 	}
 	if err := setMeta(r.data, "demo", func(m *appMeta) { m.Storage = ""; m.CopyOf = "" }); err != nil {
@@ -180,5 +185,65 @@ func TestDeviceSeat(t *testing.T) {
 	r.s.vmu.Unlock()
 	if len(left) != 1 || left[0].Device != "" {
 		t.Fatalf("views left: %+v", left)
+	}
+}
+
+func TestFailedCopyGrantRollsBack(t *testing.T) {
+	e := newShell(t)
+	rm := e.s.remote
+	rm.next = e.h
+	d := Device{ID: "phone", Approved: true, Apps: []string{"demo"}, Edit: true, Added: time.Now(), Revision: 1}
+	kept := d
+	rm.devices[d.ID] = &kept
+	if err := os.MkdirAll(filepath.Join(rm.dir, "state.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(t.Context(), "POST", "/shell/apps/demo/copy", strings.NewReader(`{"name":"Copied"}`))
+	w := httptest.NewRecorder()
+	rm.seatEdit(w, req, &d, req.URL.Path)
+	if w.Code != 500 {
+		t.Fatalf("copy returned %d", w.Code)
+	}
+	if _, ok := e.s.installed("demo-copy"); ok || kept.reaches("demo-copy") || kept.Revision != 1 || e.exists("revisions", "demo-copy") {
+		t.Error("copy or grant survived failed save")
+	}
+}
+
+// Revoke the device after admission, while the editor is still reading the change.
+type revokeBody struct {
+	*strings.Reader
+	revoke func()
+}
+
+func (b revokeBody) Read(p []byte) (int, error) {
+	b.revoke()
+	return b.Reader.Read(p)
+}
+
+func TestSeatEditRevokedDuringRead(t *testing.T) {
+	for _, tc := range []struct{ method, action, body string }{
+		{http.MethodPut, "lock", `{"locked":true}`},
+		{http.MethodPost, "restore", `{"hash":"old"}`},
+		{http.MethodPost, "copy", `{"name":"Copy"}`},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			e := newShell(t)
+			rm := e.s.remote
+			rm.next = e.h
+			d := Device{ID: "phone", Approved: true, Apps: []string{"demo"}, Edit: true, Added: time.Now(), Revision: 1}
+			current := d
+			rm.devices[d.ID] = &current
+			body := revokeBody{strings.NewReader(tc.body), func() {
+				rm.mu.Lock()
+				delete(rm.devices, d.ID)
+				rm.mu.Unlock()
+			}}
+			r := httptest.NewRequestWithContext(t.Context(), tc.method, "/shell/apps/demo/"+tc.action, body)
+			w := httptest.NewRecorder()
+			rm.seatEdit(w, r, &d, r.URL.Path)
+			if w.Code != 404 || metaOf(e.data, "demo").Locked {
+				t.Errorf("revoked edit returned %d", w.Code)
+			}
+		})
 	}
 }

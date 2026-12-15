@@ -52,7 +52,10 @@ func TestRuntimeBehindANode(t *testing.T) {
 	if r.Action != "Send for processing" || r.Payload["prompt"] != "Opinion on: refund 49 EUR?" || r.Payload["program"] != filepath.Join(dir, "claude") {
 		t.Fatalf("%+v", r.Payload)
 	}
-	out, err := r.Send()
+	// Mutating the display copy cannot change the approved command.
+	args, _ := r.Payload["args"].([]string)
+	args[0] = "changed"
+	out, err := r.SendContext(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

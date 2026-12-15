@@ -57,7 +57,18 @@ func TestEnroll(t *testing.T) {
 	tok, _ := jwt.NewUserClaims(upub).Encode(account)
 	seed, _ := ukp.Seed()
 	public, _ := jwt.FormatUserConfig(tok, seed)
-	e.s.enroll = &EnrollConf{Hub: ns.ClientURL(), Zone: "w.example", Creds: string(public)}
+	enrollFile := filepath.Join(e.data, "enroll.json")
+	raw, err := json.Marshal(EnrollConf{Hub: ns.ClientURL(), Zone: "W.Example", Creds: string(public)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(enrollFile, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.s.enroll, err = ReadEnroll(enrollFile)
+	if err != nil || e.s.enroll.Zone != "w.example" {
+		t.Fatal("mixed-case enrollment zone", err)
+	}
 	if v, _ := e.s.remoteView(); v["canJoin"] != true {
 		t.Fatalf("view: %v", v)
 	}
@@ -140,9 +151,23 @@ func TestJoinKeepsWorkingCredentials(t *testing.T) {
 	}
 	old, _, oldSeed := makeCredentials("firsthost")
 	next, token, nextSeed := makeCredentials("secondhost")
-	conf := RemoteConf{Hub: "nats://127.0.0.1:1", Zone: "test.example"}
+	conf := RemoteConf{Hub: "nats://127.0.0.1:1", Zone: "Test.Example"}
 	initial, err := joinWith(data, conf, old, nil)
+	if initial.Zone != "test.example" {
+		t.Error("zone not normalized")
+	}
 	if err != nil {
+		t.Fatal(err)
+	}
+	// A profile joined by an older version may still have mixed-case names.
+	config := filepath.Join(remoteDir(data), "remote.json")
+	legacy := initial
+	legacy.Zone = conf.Zone
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(config, raw); err != nil {
 		t.Fatal(err)
 	}
 	check := func(want RemoteConf, creds []byte) {
@@ -152,7 +177,7 @@ func TestJoinKeepsWorkingCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 		b, err := os.ReadFile(rm.conf.hubFile(rm.dir, "host.creds"))
-		if err != nil || !rm.joined || rm.conf.Host != want.Host || !bytes.Equal(b, creds) || rm.conf.Pinned != want.Pinned {
+		if err != nil || !rm.joined || rm.conf.Host != want.Host || rm.conf.Zone != want.Zone || !bytes.Equal(b, creds) || rm.conf.Pinned != want.Pinned {
 			t.Fatal("loaded an incomplete enrollment")
 		}
 	}

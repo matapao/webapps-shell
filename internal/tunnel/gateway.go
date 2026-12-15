@@ -65,12 +65,13 @@ func Gateway(ctx context.Context, ln net.Listener, nc *nats.Conn, conf GatewayCo
 	if conf.Zone != "" && conf.Cert != nil {
 		tc = &tls.Config{GetCertificate: conf.Cert, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
 	}
-	go func() { <-ctx.Done(); _ = ln.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stop()
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil //nolint:nilerr // the listener closed because ctx ended: that is the gateway stopping, not failing
+				return nil
 			}
 			return err
 		}
@@ -154,7 +155,7 @@ type replay struct {
 
 func (p replay) Read(b []byte) (int, error) { return p.r.Read(b) }
 
-// peek reads from r and writes nothing back: the device hears only its host.
+// peek silences TLS alerts but preserves Close so HandshakeContext can interrupt a pending read.
 type peek struct {
 	net.Conn
 	r io.Reader
@@ -162,7 +163,6 @@ type peek struct {
 
 func (p peek) Read(b []byte) (int, error)     { return p.r.Read(b) }
 func (peek) Write([]byte) (int, error)        { return 0, io.ErrClosedPipe }
-func (peek) Close() error                     { return nil }
 func (peek) SetDeadline(time.Time) error      { return nil }
 func (peek) SetWriteDeadline(time.Time) error { return nil }
 

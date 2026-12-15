@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,12 +36,29 @@ func (e *shellEnv) revisions(id string) []revision {
 	return got.Revisions
 }
 
+func TestEditorHistoryFollowsInstallation(t *testing.T) {
+	e := newShell(t)
+	const history = "/shell/apps/demo/revisions"
+	header := map[string]string{"X-WebApps-Installation": metaOf(e.data, "demo").Installation}
+	replaceFromFile(t, e, "demo")
+	hash := e.revisions("demo")[0].Hash // clients without the editor header still read the current app
+	for _, path := range []string{history, history + "/" + hash} {
+		if res, _ := e.do("GET", path, "", header); res.StatusCode != http.StatusConflict {
+			t.Errorf("stale editor reached %s: %d", path, res.StatusCode)
+		}
+		current := map[string]string{"X-WebApps-Installation": metaOf(e.data, "demo").Installation}
+		if res, _ := e.do("GET", path, "", current); res.StatusCode != 200 {
+			t.Errorf("current editor could not read %s: %d", path, res.StatusCode)
+		}
+	}
+}
+
 // Every install is a revision; what one changed is a diff of its files; going
 // back is a revision of its own; none of it is an app's to read.
 func TestRevisions(t *testing.T) {
 	e := newShell(t)
 	src := appFolder(t, map[string]string{"app.json": `{"id":"demo","name":"Demo","version":"1.1.0"}`, "index.html": "<p>demo 2</p>\n", "more.js": "x()\n"})
-	if _, err := Install(e.data, src); err != nil {
+	if _, err := installFolder(e.data, src, nil); err != nil {
 		t.Fatal(err)
 	}
 	revs := e.revisions("demo")
@@ -234,4 +252,131 @@ func (e *shellEnv) startTurn(spec string) <-chan sse {
 	ch := make(chan sse, 64)
 	go readEvents(res.Body, ch)
 	return ch
+}
+
+func TestCopyPreservesManifestNumbers(t *testing.T) {
+	dir := appFolder(t, map[string]string{"app.json": `{"id":"demo","extension":9007199254740993}`})
+	if err := rewriteManifest(dir, "another", "Another"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readAppFile(dir, "app.json")
+	if err != nil || !strings.Contains(string(got), "9007199254740993") {
+		t.Error("copy changed an unrelated number", err)
+	}
+}
+
+func TestAppNameLength(t *testing.T) {
+	for _, n := range []int{31, 60, 61} {
+		if _, err := prepareApp(t.TempDir(), "demo", strings.Repeat("ø", n)); (err == nil) != (n <= 60) {
+			t.Errorf("%d characters: %v", n, err)
+		}
+	}
+}
+
+func TestCopyRejectsInvalidName(t *testing.T) {
+	e := newShell(t)
+	for _, body := range []string{`{"name":"partial","name":42}`, `{"name":42}`, `{} {}`, `null`} {
+		if res, _ := e.do("POST", "/shell/apps/demo/copy", body, nil); res.StatusCode != 400 {
+			t.Errorf("invalid copy returned %d", res.StatusCode)
+		}
+	}
+	if _, ok := e.s.installed("demo-copy"); ok {
+		t.Error("created a copy on bad input")
+	}
+}
+
+type checkedReader struct {
+	*strings.Reader
+	onRead func()
+}
+
+func (r checkedReader) Read(b []byte) (int, error) {
+	r.onRead()
+	return r.Reader.Read(b)
+}
+
+func TestRequestsReadBeforeTurnLock(t *testing.T) {
+	e := newShell(t)
+	for _, action := range []string{"restore", "copy", "storage/back", "storage/review"} {
+		read := false
+		body := checkedReader{strings.NewReader("{"), func() {
+			read = true
+			if !e.s.turns.mu.TryLock() {
+				t.Errorf("%s is blocking other apps while reading the body", action)
+				return
+			}
+			e.s.turns.mu.Unlock()
+		}}
+		r := httptest.NewRequestWithContext(t.Context(), "POST", e.base+"/shell/apps/demo/"+action, body)
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Header.Set("Authorization", "Bearer "+e.token)
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, r)
+		if !read || w.Code != 400 {
+			t.Errorf("%s returned %d", action, w.Code)
+		}
+	}
+}
+
+func TestLocalCopyWithoutDeviceState(t *testing.T) {
+	e := newShell(t)
+	e.s.remote = nil
+	res, _ := e.do("POST", "/shell/apps/demo/copy", `{}`, nil)
+	if res.StatusCode != 200 || !e.exists("apps", "demo-copy", "index.html") {
+		t.Errorf("copy returned %d", res.StatusCode)
+	}
+}
+
+type checkedWriter struct {
+	*httptest.ResponseRecorder
+	onHeader func()
+}
+
+func (w checkedWriter) WriteHeader(code int) {
+	w.onHeader()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func TestEditsUnlockBeforeReply(t *testing.T) {
+	e := newShell(t)
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"POST", "restore", `{"hash":"absent"}`, 400},
+		{"POST", "copy", `{}`, 200},
+		{"PUT", "storage", `{"folder":""}`, 200},
+		{"POST", "storage/back", `{"name":"absent"}`, 400},
+		{"POST", "storage/review", `{"name":"absent"}`, 400},
+		{"PUT", "lock", `{"locked":true}`, 200},
+	} {
+		r := httptest.NewRequestWithContext(t.Context(), tc.method, e.base+"/shell/apps/demo/"+tc.path, strings.NewReader(tc.body))
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Header.Set("Authorization", "Bearer "+e.token)
+		w := checkedWriter{httptest.NewRecorder(), func() {
+			if e.s.turns.mu.TryLock() {
+				e.s.turns.mu.Unlock()
+			} else {
+				t.Errorf("%s blocks all turns during reply", tc.path)
+			}
+			if revMu.TryRLock() {
+				revMu.RUnlock()
+			} else {
+				t.Errorf("%s blocks revisions during reply", tc.path)
+			}
+		}}
+		e.h.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Errorf("%s returned %d", tc.path, w.Code)
+		}
+	}
+}
+
+func TestConflictingEditsDoNotChangeLock(t *testing.T) {
+	e := newShell(t)
+	for _, body := range []string{`{"locked":false,"locked":true}`, `{"locked":false,"Locked":true}`} {
+		if res, _ := e.do("PUT", "/shell/apps/demo/lock", body, nil); res.StatusCode != 400 || metaOf(e.data, "demo").Locked {
+			t.Errorf("conflicting edit %s returned %d", body, res.StatusCode)
+		}
+	}
 }

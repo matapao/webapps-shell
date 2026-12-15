@@ -11,8 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/matapao/webapps-shell/internal/gates"
 )
 
 type appTool struct {
@@ -55,28 +58,37 @@ func (s *shell) appTools() []appTool {
 				Description: "The web apps installed in WebApps: each one's id, name, version and description.",
 				InputSchema: map[string]any{"type": "object"}},
 			run: func(map[string]any) *mcp.CallToolResult {
-				out := ""
+				var out strings.Builder
 				for _, app := range s.Apps() {
-					out += fmt.Sprintf("%s: %s %s. %s\n", app.ID, app.Name, app.Version, app.Description)
+					fmt.Fprintf(&out, "%s: %s %s. %s\n", app.ID, app.Name, app.Version, app.Description)
 				}
-				if out == "" {
-					out = "No apps are installed."
+				if out.Len() == 0 {
+					return textResult("No apps are installed.")
 				}
-				return textResult(out)
+				return textResult(out.String())
 			},
 		},
 	}, s.connectorTools()...)
 }
 
-// addAppTools adds the shell's own tools to an MCP server.
-func (s *shell) addAppTools(srv interface {
+// Only run a local tool after decoding its entire argument object.
+func toolHandler(run func(context.Context, map[string]any) *mcp.CallToolResult) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, err := gates.DecodeArguments(req.Params.Arguments)
+		if err != nil {
+			return errorResult("%s", err), nil
+		}
+		return run(ctx, args), nil
+	}
+}
+
+type toolServer interface {
 	AddTool(*mcp.Tool, mcp.ToolHandler)
-},
-) {
+}
+
+func (s *shell) addAppTools(srv toolServer) {
 	for _, t := range s.appTools() {
-		srv.AddTool(t.tool, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return t.run(argsOf(req.Params.Arguments)), nil
-		})
+		srv.AddTool(t.tool, toolHandler(func(_ context.Context, args map[string]any) *mcp.CallToolResult { return t.run(args) }))
 	}
 }
 
@@ -134,6 +146,20 @@ Its connections: services the person's agent uses as tools, whose keys and sign-
 - POST /shell/connections {"app", "id", "kind": "mcp", "url", "title"?}: an MCP server.
 - POST /shell/connections/<id>/<connection>/<action>: enable, disable, remove, signin (gives the address to open),
   headers {"headers"}, inputs {"inputs"}.
+
+Optional resources for independent channels within this installation
+- GET /shell/apps/<id>/resources returns {resources:[{id,kind,name,target,method?}]} for all its pages.
+- POST there with {"kind":"connector","name":"work","target":"books_find"} using an available tool's graphName.
+  The returned id selects a private HTTP pool or MCP session on that connector, with its existing permissions and
+  account. Bind it in tools as {"name":"books_find","instance":id,"as":"work_find","mode":"ask"}. Use the optional
+  alias in graph exports. The same tool may have different aliases for different instances. Omitting instance uses
+  this app's default channel.
+- Or POST {"kind":"https","name":"work","target":"feedback","method":"POST"} for an exact app.json address.
+  Send the id as X-WebApps-Instance on that address's /https request. The header stays in WebApps.
+- Up to 64 named instances per app. Names are unique per kind. DELETE /shell/apps/<id>/resources/<instance> to
+  cancel and release. A restart, replacement or withdrawn grant ends the affected IDs. Never reuse an old ID.
+- For a call with an instance, show its name, keep cards separate by item ID and send the instance and displayed
+  digest with the person's decision. A standing approval for an instance ends when it does.
 
 Its calls waiting for the person: a tool's call in "ask" mode waits until the person decides
 - GET /boxes: those waiting. POST /boxes/<item>/approve or /reject.`

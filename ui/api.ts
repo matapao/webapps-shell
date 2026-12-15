@@ -1,7 +1,19 @@
 // The shell's API: the token, authorised requests, and Server-Sent Events read
 // from a fetch (EventSource cannot POST or send headers).
 
-const TOKEN_KEY = "webapps-shell-token";
+let prefix = "webapps-shell-";
+let held: string | undefined;
+
+/** A different data folder can later use the same home address. Choose the
+ * profile before reading this tab's credentials or resuming any conversation. */
+export function useProfile(id: string): void {
+  prefix = "webapps-shell-" + id + "-";
+  held = undefined;
+}
+
+export function profileKey(name: string): string {
+  return prefix + name;
+}
 
 /** Remove the launch credential before any network request. Keep the app or offer to open. */
 export async function takeToken(): Promise<string> {
@@ -27,7 +39,7 @@ export async function takeToken(): Promise<string> {
       }
     } else if (fresh) useToken(fresh);
   }
-  return sessionStorage.getItem(TOKEN_KEY) || "";
+  return token();
 }
 
 // A tab the person opens from this one (Cmd or Ctrl and click, the browser's
@@ -36,27 +48,32 @@ export async function takeToken(): Promise<string> {
 // other tabs in this browser for it, over a channel only this origin's pages
 // share (no app's page, each on an origin of its own, can hear it), and keeps
 // it for its own session as the first tab did.
-const PEERS = "webapps-shell-token";
+function peers(): BroadcastChannel | null {
+  try {
+    return new BroadcastChannel(profileKey("token"));
+  } catch {
+    return null; // unavailable or blocked by browser privacy settings
+  }
+}
 
 /** Answers the shell's other tabs that ask for the token, while this one holds it. */
 export function answerPeers(): void {
-  if (typeof BroadcastChannel === "undefined") return;
-  const ch = new BroadcastChannel(PEERS);
+  const ch = peers();
+  if (!ch) return;
   ch.onmessage = (e: MessageEvent) => {
-    const held = token();
-    if (isRecord(e.data) && e.data["ask"] === true && held) ch.postMessage({ token: held });
+    if (isRecord(e.data) && e.data["ask"] === true && token()) ch.postMessage({ token: token() });
   };
 }
 
 /** The token from another tab of the shell, or "" when none answers within `wait` ms. */
 export function askPeers(wait = 500): Promise<string> {
-  if (typeof BroadcastChannel === "undefined") return Promise.resolve("");
+  const ch = peers();
+  if (!ch) return Promise.resolve("");
   return new Promise((resolve) => {
-    const ch = new BroadcastChannel(PEERS);
     const done = (tok: string): void => {
       clearTimeout(timer);
       ch.close();
-      if (tok) sessionStorage.setItem(TOKEN_KEY, tok);
+      if (tok) useToken(tok);
       resolve(tok);
     };
     const timer = setTimeout(() => done(""), wait);
@@ -69,19 +86,25 @@ export function askPeers(wait = 500): Promise<string> {
 
 /** Keeps tok as this tab's token: a device's, which its home gives its own page alone (/shell/seat). */
 export function useToken(tok: string): void {
-  sessionStorage.setItem(TOKEN_KEY, tok);
+  held = tok;
+  try {
+    if (tok) sessionStorage.setItem(profileKey("token"), tok);
+    else sessionStorage.removeItem(profileKey("token"));
+  } catch {
+    // This page can still use the token when browser storage is unavailable.
+  }
 }
 
-export function token(): string {
-  return sessionStorage.getItem(TOKEN_KEY) || "";
-}
-
-export function forgetToken(): void {
-  sessionStorage.removeItem(TOKEN_KEY);
+function token(): string {
+  try {
+    return held ??= sessionStorage.getItem(profileKey("token")) || "";
+  } catch {
+    return "";
+  }
 }
 
 /** Thrown for a non-2xx answer; `status` is the HTTP status. */
-export class ApiError extends Error {
+class ApiError extends Error {
   readonly status: number;
 
   constructor(status: number, message: string) {
@@ -137,56 +160,72 @@ export function onUnauthorised(fn: () => void): void {
   unauthorisedListeners.add(fn);
 }
 
-function headers(extra: Record<string, string> = {}): Record<string, string> {
-  return { Authorization: "Bearer " + token(), ...extra };
-}
-
 async function failure(res: Response): Promise<ApiError> {
-  let message: unknown = res.status + " " + res.statusText;
+  let message = "";
   try {
-    const body = await res.text();
+    const body = (await res.text()).trim();
     if (body) {
       try {
         const parsed: unknown = JSON.parse(body);
-        message = isRecord(parsed) ? parsed.error || parsed.message || body : body;
+        message = isRecord(parsed) ? text(parsed.error).trim() || text(parsed.message).trim() : text(parsed).trim();
       } catch {
-        message = body;
+        if (!res.headers.get("Content-Type")?.includes("json")) message = body;
       }
     }
   } catch {
     // keep the status line
   }
   if (res.status === 401) unauthorisedListeners.forEach((fn) => fn());
-  return new ApiError(res.status, String(message).trim());
+  return new ApiError(res.status, message || (res.status + " " + res.statusText).trim());
 }
 
-/** The request a call sends: its method, headers and JSON body. */
-function request(method: string, body: unknown, signal: AbortSignal | undefined, extra?: Record<string, string>): RequestInit {
-  const init: RequestInit & { headers: Record<string, string> } = { method, headers: headers(extra), cache: "no-store", redirect: "error" };
-  if (signal) init.signal = signal;
-  if (body !== undefined) {
-    init.headers["Content-Type"] = "application/json";
-    init.body = JSON.stringify(body);
-  }
-  return init;
-}
-
-export interface ApiOptions {
+interface ApiOptions {
   method?: string;
   body?: unknown;
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
+  accept?: string;
   /** The installation at which the person opened the editor, even for a legacy app (""). */
   installation?: string;
 }
 
-/** GET or POST JSON; resolves to the parsed body (or null for an empty one). */
-export async function api(path: string, { method = "GET", body, signal, installation }: ApiOptions = {}): Promise<unknown> {
-  const check = installation === undefined ? undefined : { "X-WebApps-Installation": installation };
-  const res = await fetch(path, request(method, body, signal, check));
+/** One authenticated request path for JSON, event streams and packages. */
+export async function apiResponse(path: string, { method = "GET", body, signal, installation, accept }: ApiOptions = {}): Promise<Response> {
+  const headers: Record<string, string> = { Authorization: "Bearer " + token() };
+  const init: RequestInit = { method, headers, cache: "no-store", redirect: "error" };
+  if (signal) init.signal = signal;
+  if (accept) headers.Accept = accept;
+  if (installation !== undefined) headers["X-WebApps-Installation"] = installation;
+  if (body !== undefined) {
+    headers["Content-Type"] = body instanceof Blob ? "application/octet-stream" : "application/json";
+    init.body = body instanceof Blob ? body : JSON.stringify(body);
+  }
+  const res = await fetch(path, init);
   if (!res.ok) throw await failure(res);
+  return res;
+}
+
+/** Resolves to the parsed body, or null for an empty one. */
+export async function api(path: string, options?: ApiOptions): Promise<unknown> {
+  const res = await apiResponse(path, options);
   const answer = await res.text();
   return answer ? (JSON.parse(answer) as unknown) : null;
 }
+
+/** Keep the exact numbers in a request shown for review, including across JSON checkpoints. */
+export function parseReview(raw: string): unknown {
+  const { rawJSON } = JSON as JSON & { rawJSON?: (source: string) => unknown };
+  return JSON.parse(raw, (_key, value: unknown, context?: { source?: string }) => {
+    if (typeof value === "number" && context?.source && context.source !== String(value)) {
+      return rawJSON?.(context.source) ?? context.source;
+    }
+    return value;
+  });
+}
+
+// Older engines lack the reviver's source or JSON.rawJSON. Test both with
+// the first positive integer that a JavaScript number cannot represent.
+const sample = "9007199254740993";
+export const exactReviewNumbers = JSON.stringify(parseReview(sample)) === sample;
 
 /** One Server-Sent Event: its name, its id, and its data (parsed as JSON when it is). */
 export interface StreamEvent {
@@ -195,7 +234,7 @@ export interface StreamEvent {
   data: unknown;
 }
 
-export interface StreamOptions {
+interface StreamOptions {
   body?: unknown;
   signal?: AbortSignal;
   onEvent: (ev: StreamEvent) => void;
@@ -207,12 +246,19 @@ export interface StreamOptions {
  * Resolves when the stream ends.
  */
 export async function stream(path: string, { body, signal, onEvent }: StreamOptions): Promise<void> {
-  const init = request(body === undefined ? "GET" : "POST", body, signal, { Accept: "text/event-stream" });
-  const res = await fetch(path, init);
-  if (!res.ok) throw await failure(res);
+  const res = await apiResponse(path, { method: body === undefined ? "GET" : "POST", body, signal, accept: "text/event-stream" });
   if (!res.body) throw new ApiError(0, "The answer has no body to read.");
 
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    await readEvents(reader, onEvent);
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+async function readEvents(reader: ReadableStreamDefaultReader<string>, onEvent: StreamOptions["onEvent"]): Promise<void> {
   let buffer = "";
   let event: { event: string; id: string; data: string[] } = { event: "message", id: "", data: [] };
   const dispatch = (): void => {
@@ -221,6 +267,7 @@ export async function stream(path: string, { body, signal, onEvent }: StreamOpti
       let data: unknown = raw;
       try {
         data = JSON.parse(raw);
+        if (event.event === "call" && isRecord(data) && data.name === "permission") data = parseReview(raw);
       } catch {
         // plain text data
       }
@@ -230,11 +277,10 @@ export async function stream(path: string, { body, signal, onEvent }: StreamOpti
   };
   for (;;) {
     const { value, done } = await reader.read();
-    if (done) break;
-    buffer += value;
+    if (!done) buffer += value;
     let nl: number;
     while ((nl = buffer.search(/\r\n|\r|\n/)) !== -1) {
-      if (buffer[nl] === "\r" && nl === buffer.length - 1) break; // a \n may follow in the next chunk
+      if (!done && buffer[nl] === "\r" && nl === buffer.length - 1) break; // a \n may follow in the next chunk
       const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + (buffer.startsWith("\r\n", nl) ? 2 : 1));
       if (line === "") {
@@ -250,6 +296,6 @@ export async function stream(path: string, { body, signal, onEvent }: StreamOpti
       else if (field === "data") event.data.push(val);
       else if (field === "id") event.id = val;
     }
+    if (done) return; // Only a blank line commits an event. Replay a truncated one on reconnection.
   }
-  dispatch();
 }

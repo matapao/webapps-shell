@@ -92,43 +92,67 @@ type signIn struct {
 
 var errSignInFirst = errors.New("sign in to it first")
 
-// authHeaders are the headers a connection's calls carry now: its token, got
-// or refreshed first where it has to be.
-func (r *registry) authHeaders(ctx context.Context, key, gen string) (map[string]string, error) {
-	r.authMu.Lock()
-	defer r.authMu.Unlock()
+// Each connection shares one in-flight refresh. Waiting for an unrelated
+// provider must never hold up calls, or keep a cancelled caller waiting.
+func (r *registry) currentToken(ctx context.Context, key, gen string) (*authSpec, *token, error) {
 	r.mu.Lock()
-	c := r.conns[key]
-	if c == nil || c.Auth == nil || c.Generation != gen || !c.Enabled {
+	defer r.mu.Unlock()
+	for {
+		c := r.conns[key]
+		if c == nil || c.Auth == nil || c.Generation != gen || !c.Enabled {
+			return nil, nil, errNotFound
+		}
+		if c.Token.fresh() {
+			return c.Auth, c.Token, nil
+		}
+		pending := r.refreshing[key]
+		if pending == nil {
+			break
+		}
 		r.mu.Unlock()
-		return nil, errNotFound
+		select {
+		case <-ctx.Done():
+			r.mu.Lock()
+			return nil, nil, ctx.Err()
+		case <-pending:
+			r.mu.Lock()
+		}
 	}
-	snap := *c
-	tok := snap.Token
+	snap := *r.conns[key]
+	if r.refreshing == nil {
+		r.refreshing = make(map[string]chan struct{})
+	}
+	r.refreshing[key] = make(chan struct{})
 	r.mu.Unlock()
-	if !tok.fresh() {
-		got, err := r.fetchToken(ctx, &snap, tok)
-		if err != nil {
-			return nil, err
-		}
-		r.mu.Lock()
-		cur := r.conns[key]
-		if cur == nil || cur.Generation != gen || !cur.Enabled || cur.Token != tok {
-			r.mu.Unlock()
-			return nil, errChanged
-		}
-		next := *cur
-		next.Token = got
-		err = r.commit(key, &next, false)
-		r.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
-		tok = got
+	got, err := r.fetchToken(ctx, &snap, snap.Token)
+	r.mu.Lock()
+	close(r.refreshing[key])
+	delete(r.refreshing, key)
+	if err != nil {
+		return nil, nil, err
 	}
-	a := c.Auth
+	cur := r.conns[key]
+	if cur == nil || cur.Generation != gen || !cur.Enabled || cur.Token != snap.Token {
+		return nil, nil, errChanged
+	}
+	next := *cur
+	next.Token = got
+	if err := r.commit(key, &next, false); err != nil {
+		return nil, nil, err
+	}
+	return next.Auth, got, nil
+}
+
+// Bind rejection to the exact credential sent. A late failure for an old
+// token cannot invalidate a newer one, even in the same generation.
+func (r *registry) authHeaders(ctx context.Context, key, gen string) (map[string]string, func(), error) {
+	a, tok, err := r.currentToken(ctx, key, gen)
+	if err != nil {
+		return nil, nil, err
+	}
+	reject := func() { r.authFailed(key, gen, tok) }
 	if a.BasicUser != "" {
-		return map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(a.BasicUser+":"+tok.Access))}, nil
+		return map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte(a.BasicUser+":"+tok.Access))}, reject, nil
 	}
 	header, prefix := a.Header, a.Prefix
 	if header == "" {
@@ -140,14 +164,14 @@ func (r *registry) authHeaders(ctx context.Context, key, gen string) (map[string
 	if prefix != "" && !strings.HasSuffix(prefix, " ") {
 		prefix += " "
 	}
-	return map[string]string{header: prefix + tok.Access}, nil
+	return map[string]string{header: prefix + tok.Access}, reject, nil
 }
 
 // authFailed: the service refused the token; the next call gets one anew.
-func (r *registry) authFailed(key, gen string) {
+func (r *registry) authFailed(key, gen string, rejected *token) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c := r.conns[key]; c != nil && c.Generation == gen && c.Token != nil {
+	if c := r.conns[key]; c != nil && c.Generation == gen && c.Token == rejected {
 		tok := *c.Token
 		tok.Expiry = time.Unix(1, 0)
 		c.Token = &tok
@@ -259,27 +283,42 @@ func oauthOf(ctx context.Context, c *connection) (*oauth2.Config, url.Values, co
 		}
 		headers.Set(k, f)
 	}
-	client := authClient
-	if len(headers) > 0 {
-		client = &http.Client{Timeout: authClient.Timeout, CheckRedirect: stopRedirect, Transport: withHeaders{headers, authClient.Transport}}
+	client := newAuthClient()
+	if len(headers) > 0 || len(params) > 0 {
+		client.Transport = tokenTransport{headers, params, client.Transport}
 	}
 	return conf, params, context.WithValue(ctx, oauth2.HTTPClient, client), nil
 }
 
-// withHeaders puts a recipe's own headers on its token requests.
-type withHeaders struct {
-	h    http.Header
-	next http.RoundTripper
+// TokenSource constructs its own refresh form without the extra parameters
+// used by the code and client grants. Supply the same recipe on renewal.
+type tokenTransport struct {
+	headers http.Header
+	params  url.Values
+	next    http.RoundTripper
 }
 
-func (w withHeaders) RoundTrip(req *http.Request) (*http.Response, error) {
+func (w tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
-	maps.Copy(req.Header, w.h)
-	next := w.next
-	if next == nil {
-		next = http.DefaultTransport
+	maps.Copy(req.Header, w.headers)
+	if len(w.params) > 0 && req.Method == http.MethodPost && req.Body != nil {
+		err := req.ParseForm()
+		if err := errors.Join(err, req.Body.Close()); err != nil {
+			return nil, err
+		}
+		if req.PostForm.Get("grant_type") == "refresh_token" {
+			for k, v := range w.params {
+				if !req.PostForm.Has(k) {
+					req.PostForm[k] = v
+				}
+			}
+		}
+		body := req.PostForm.Encode()
+		req.Body = io.NopCloser(strings.NewReader(body))
+		req.GetBody = nil
+		req.ContentLength = int64(len(body))
 	}
-	return next.RoundTrip(req)
+	return w.next.RoundTrip(req)
 }
 
 // refreshed is a token got with a refresh token.
@@ -354,15 +393,26 @@ func (r *registry) login(ctx context.Context, c *connection) (*token, error) {
 	return &token{Access: access, Expiry: time.Now().Add(time.Duration(ttl) * time.Second)}, nil
 }
 
-// authClient is how the shell reaches token addresses (a test's own TLS).
 func stopRedirect(*http.Request, []*http.Request) error {
 	return errors.New("the sign-in address redirected")
 }
 
-var authClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: stopRedirect}
+// Share the credential and its in-flight refresh, never a connection to a
+// provider. Clone the transport settings (including a test's own TLS) for
+// each operation, without leaving an idle pool behind.
+var authTransport = http.DefaultTransport
+
+func newAuthClient() *http.Client {
+	tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if base, ok := authTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	}
+	tr.DisableKeepAlives = true
+	return &http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: stopRedirect}
+}
 
 func send(req *http.Request) ([]byte, int, error) {
-	res, err := authClient.Do(req)
+	res, err := newAuthClient().Do(req)
 	if err != nil {
 		return nil, 0, errors.New("the sign-in service was unreachable")
 	}
@@ -395,7 +445,11 @@ func browserFields(a *authSpec) error {
 	if err != nil {
 		return errors.New("invalid sign-in address")
 	}
-	for key := range u.Query() {
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return errors.New("invalid sign-in address")
+	}
+	for key := range query {
 		if reservedAuthParam(key) {
 			return errors.New("reserved sign-in parameter")
 		}
@@ -423,7 +477,19 @@ func (r *registry) SignIn(ctx context.Context, app, id string) (string, error) {
 	return r.signIn(ctx, app, id, nil)
 }
 
+// Finish closing the callback listeners before the profile lock is released.
+func (r *registry) closeSignIns() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key := range r.signIns {
+		r.cancelSignIn(key)
+	}
+}
+
 func (r *registry) signIn(ctx context.Context, app, id string, expected *int) (string, error) {
+	if err := r.ctx.Err(); err != nil {
+		return "", err
+	}
 	r.mu.Lock()
 	c := r.conns[app+"."+id]
 	if c == nil {
@@ -477,15 +543,51 @@ func (r *registry) signIn(ctx context.Context, app, id string, expected *int) (s
 	key := c.client()
 	mux := http.NewServeMux()
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	mux.HandleFunc("/callback", func(w http.ResponseWriter, req *http.Request) {
-		q := req.URL.Query()
-		if q.Get("state") != s.state {
+	mux.HandleFunc("/callback", r.callback(s, &snap))
+	r.mu.Lock()
+	if r.ctx.Err() != nil || r.conns[key] != c || r.signIns[key] != nil {
+		r.mu.Unlock()
+		_ = ln.Close()
+		return "", errChanged
+	}
+	r.signIns[key] = s
+	c.SignInError = ""
+	r.mu.Unlock()
+	timer := time.AfterFunc(10*time.Minute, func() {
+		r.mu.Lock()
+		if r.signIns[key] == s {
+			delete(r.signIns, key)
+			if cur := r.conns[key]; cur != nil && cur.Token == nil {
+				cur.SignInError = "the sign-in wasn't finished in ten minutes"
+			}
+		}
+		r.mu.Unlock()
+		_ = s.srv.Close()
+	})
+	go func() { _ = s.srv.Serve(ln); timer.Stop() }()
+	return page, nil
+}
+
+// A browser callback belongs to exactly one connection and sign-in. Check
+// both before exchanging the code and again after the provider answers.
+func (r *registry) callback(s *signIn, snap *connection) http.HandlerFunc {
+	key := snap.client()
+	current := func() *connection {
+		c := r.conns[key]
+		if r.ctx.Err() != nil || r.signIns[key] != s || c == nil || c.Generation != snap.Generation || c.Revision != snap.Revision {
+			return nil
+		}
+		return c
+	}
+	return func(w http.ResponseWriter, req *http.Request) {
+		q, err := url.ParseQuery(req.URL.RawQuery)
+		validResult := len(q["code"])+len(q["error"]) == 1 && (q.Get("code") != "" || q.Get("error") != "")
+		if err != nil || len(q["state"]) != 1 || q.Get("state") != s.state || !validResult {
 			http.Error(w, "This sign-in isn't the one under way.", http.StatusBadRequest)
 			return
 		}
 		r.mu.Lock()
-		cur := r.conns[key]
-		if s.used || r.signIns[key] != s || cur == nil || cur.Generation != snap.Generation || cur.Revision != snap.Revision {
+		if s.used || current() == nil {
 			r.mu.Unlock()
 			http.Error(w, "The sign-in changed.", http.StatusConflict)
 			return
@@ -494,17 +596,16 @@ func (r *registry) signIn(ctx context.Context, app, id string, expected *int) (s
 		r.mu.Unlock()
 		why := "the sign-in was refused"
 		var tok *token
-		if q.Get("error") == "" && q.Get("code") != "" {
+		if code := q.Get("code"); code != "" {
 			ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
 			defer cancel()
-			if got, err := r.exchange(ctx, &snap, s, q.Get("code")); err == nil {
+			if got, err := r.exchange(ctx, snap, s, code); err == nil {
 				tok = got
 				why = ""
 			}
 		}
 		r.mu.Lock()
-		cur = r.conns[key]
-		if r.signIns[key] != s || cur == nil || cur.Generation != snap.Generation || cur.Revision != snap.Revision {
+		if cur := current(); cur == nil {
 			why = "the connection changed"
 		} else {
 			delete(r.signIns, key)
@@ -532,31 +633,7 @@ func (r *registry) signIn(ctx context.Context, app, id string, expected *int) (s
 			_, _ = fmt.Fprint(w, "<!doctype html><title>Signed in</title><p>Signed in. You can close this tab.</p><script>window.close()</script>")
 		}
 		go func(ctx context.Context) { _ = s.srv.Shutdown(context.WithoutCancel(ctx)) }(req.Context())
-	})
-	r.mu.Lock()
-	if r.conns[key] != c || r.signIns[key] != nil {
-		r.mu.Unlock()
-		_ = ln.Close()
-		return "", errChanged
 	}
-	r.signIns[key] = s
-	if cur := r.conns[key]; cur != nil {
-		cur.SignInError = ""
-	}
-	r.mu.Unlock()
-	timer := time.AfterFunc(10*time.Minute, func() {
-		r.mu.Lock()
-		if r.signIns[key] == s {
-			delete(r.signIns, key)
-			if cur := r.conns[key]; cur != nil && cur.Token == nil {
-				cur.SignInError = "the sign-in wasn't finished in ten minutes"
-			}
-		}
-		r.mu.Unlock()
-		_ = s.srv.Close()
-	})
-	go func() { _ = s.srv.Serve(ln); timer.Stop() }()
-	return page, nil
 }
 
 // exchange takes the code the provider sent the person back with for a

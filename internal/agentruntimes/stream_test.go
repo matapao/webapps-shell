@@ -99,3 +99,21 @@ func TestRuntimeCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestLocateSkipsNonExecutable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix executable bits")
+	}
+	t.Setenv("PATH", t.TempDir())
+	rt := Runtime{Program: "fixture", Places: []string{t.TempDir(), t.TempDir()}}
+	first, second := filepath.Join(rt.Places[0], rt.Program), filepath.Join(rt.Places[1], rt.Program)
+	if err := os.WriteFile(first, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(second, nil, 0o700); err != nil { //nolint:gosec // empty executable lookup fixture
+		t.Fatal(err)
+	}
+	if got, err := rt.Locate(); err != nil || got != second {
+		t.Errorf("located %q, want %q: %v", got, second, err)
+	}
+}

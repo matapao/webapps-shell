@@ -12,10 +12,7 @@ package shell
 // device directly alone.
 
 import (
-	"context"
 	"errors"
-	"io"
-	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -23,7 +20,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const directFirstPort = 47100 // the home's and apps' ports are from here up, each kept once given
@@ -135,8 +131,8 @@ type directFront struct {
 // installed app a device opened before (on the ports they had, so their links
 // still work), and for nothing else. switching is held.
 func (rm *remote) syncDirect() {
-	if rm.next == nil {
-		return // not serving yet
+	if rm.next == nil || rm.ctx.Err() != nil {
+		return
 	}
 	want := map[string]bool{}
 	rm.mu.Lock()
@@ -181,13 +177,16 @@ func (rm *remote) syncDirect() {
 func (rm *remote) frontFor(key string) int {
 	rm.switching.Lock()
 	defer rm.switching.Unlock()
+	if rm.next == nil || rm.ctx.Err() != nil {
+		return 0
+	}
 	if f := rm.fronts[key]; f != nil {
 		return f.port
 	}
 	rm.mu.Lock()
 	on := rm.direct
 	rm.mu.Unlock()
-	if !on || rm.next == nil {
+	if !on {
 		return 0
 	}
 	f, err := rm.listenDirect(key)
@@ -232,20 +231,26 @@ func (rm *remote) listenDirect(key string) (*directFront, error) {
 	}
 	var ln net.Listener
 	err := errors.New("no free port")
-	if port != 0 {
+	if port != 0 && rm.ctx.Err() == nil {
 		ln, err = listen(port)
 	}
 	first := directFirstPort
 	if rm.directFirst != 0 {
 		first = rm.directFirst
 	}
-	for p := first; ln == nil && p <= 65535; p++ {
+	for p := first; ln == nil && p <= 65535 && rm.ctx.Err() == nil; p++ {
 		if taken[p] {
 			continue
 		}
 		if ln, err = listen(p); err == nil {
 			port = p
 		}
+	}
+	if err := rm.ctx.Err(); err != nil {
+		if ln != nil {
+			_ = ln.Close()
+		}
+		return nil, err
 	}
 	if ln == nil {
 		return nil, err
@@ -256,19 +261,12 @@ func (rm *remote) listenDirect(key string) (*directFront, error) {
 	}
 	rm.ports[key] = port
 	rm.mu.Unlock()
-	hs := &http.Server{Handler: rm.directHandler(key, port), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute,
-		ErrorLog:    log.New(io.Discard, "", 0),
-		ConnContext: func(ctx context.Context, c net.Conn) context.Context { return context.WithValue(ctx, connKey{}, c) },
-		ConnState: func(c net.Conn, st http.ConnState) {
-			if st == http.StateClosed {
-				rm.detach(c)
-			}
-		}}
-	go func() {
+	hs := rm.deviceServer(rm.ctx, rm.directHandler(key, port))
+	rm.work.Go(func() {
 		if err := hs.Serve(directListener{ln}); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Warn("direct", "err", err)
 		}
-	}()
+	})
 	return &directFront{port: port, hs: hs}, nil
 }
 

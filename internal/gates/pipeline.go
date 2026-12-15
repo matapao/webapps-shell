@@ -17,6 +17,7 @@ package gates
 // Calls that stay inside (opening nodes, internal zones) skip the gates.
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -24,8 +25,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -38,7 +39,7 @@ func (s *Server) run(req *mcp.CallToolRequest, n *graph.Node, args map[string]an
 	if st := req.Params.RequestState; st != "" {
 		return s.answer(req, n, args, st)
 	}
-	res, h := s.Dispatch(req, n, args, nil, "")
+	res, h, _ := s.Dispatch(req, n, args, nil, "")
 	if h == nil {
 		return res
 	}
@@ -47,22 +48,24 @@ func (s *Server) run(req *mcp.CallToolRequest, n *graph.Node, args map[string]an
 
 // Dispatch plans a call and sends it: at once when it stays inside, else
 // held in the gates (the held call). o names the app's turn that made it;
-// outboxBy, when set, approves its outbox up front.
-func (s *Server) Dispatch(req *mcp.CallToolRequest, n *graph.Node, args map[string]any, o *graph.Origin, outboxBy string) (*mcp.CallToolResult, *Held) {
+// outboxBy, when set, approves its outbox up front. The last result is the
+// display copy of the arguments, with private service fields removed.
+func (s *Server) Dispatch(req *mcp.CallToolRequest, n *graph.Node, args map[string]any, o *graph.Origin, outboxBy string) (*mcp.CallToolResult, *Held, map[string]any) {
 	if n == nil {
-		return ErrorResult("Tool unavailable"), nil
+		return ErrorResult("Tool unavailable"), nil, nil
 	}
 	r, err := s.g.Plan(n, args)
 	switch {
 	case err != nil:
-		return ErrorResult("%s: %v", n.Name, err), nil
+		return ErrorResult("%s: %v", n.Name, err), nil, nil
 	case r == nil:
-		return s.revealed(n, s.g.Children(n)), nil
+		visible, _ := graph.Redact(args).(map[string]any)
+		return s.revealed(n, s.g.Children(n)), nil, visible
 	case req.Params.Name == "graph_call" && r.Effect != "read":
-		return ErrorResult("%s may change data. Use graph_run or call it directly.", n.Name), nil
+		return ErrorResult("%s may change data. Use graph_run or call it directly.", n.Name), nil, nil
 	}
 	if refused := s.enter(req, n, r); refused != nil {
-		return refused, nil
+		return refused, nil, r.Arguments
 	}
 	r.AskedBy = askedBy(req)
 	if o == nil {
@@ -71,14 +74,15 @@ func (s *Server) Dispatch(req *mcp.CallToolRequest, n *graph.Node, args map[stri
 		r.Origin, r.AutoInbox = o, true
 		r.AskedBy = o.App + " (" + o.Folder + ")"
 	}
-	if !s.g.External(n) {
-		return s.direct(context.Background(), n, r), nil
+	// An operator's internal zone never exempts an app from its gates.
+	if o == nil && !s.g.External(n) {
+		return s.direct(context.Background(), n, r), nil, r.Arguments
 	}
 	h := s.Start(n, r, outboxBy)
 	if h.ID == "" {
-		return h.Final, nil
+		return h.Final, nil, r.Arguments
 	}
-	return nil, h
+	return nil, h, r.Arguments
 }
 
 // editOutbox puts a person's arguments in place of those of a call waiting
@@ -94,7 +98,7 @@ func (s *Server) editOutbox(cur BoxItem, args map[string]any) (*graph.Request, e
 	}
 	if r != nil {
 		r.Origin = old.Origin
-		r.BindCaller(cur.Borrowed)
+		r.BindCaller()
 	}
 	if r == nil || r.Target != old.Target || !old.Current() {
 		return nil, errors.New("the service changed")
@@ -118,21 +122,16 @@ func (s *Server) direct(ctx context.Context, n *graph.Node, r *graph.Request) *m
 // Start holds a call and moves it through the gates in the background.
 // outboxBy, when set, approves the outbox up front (operator configuration).
 func (s *Server) Start(n *graph.Node, r *graph.Request, outboxBy string) *Held {
-	r.BindCaller(borrowed(r))
-	if r.Caller == "" {
-		r.Caller = "operator"
-	}
+	r.BindCaller()
+	r.Caller = cmp.Or(r.Caller, "operator")
 	owner := r.Caller
 	if o := r.Origin; o != nil {
 		if o.App != "" {
 			r.Caller = "app:" + o.App
-		} else if o.Turn != "" {
-			r.Caller = o.Turn
+		} else {
+			r.Caller = cmp.Or(o.Turn, r.Caller)
 		}
-		owner = r.Caller
-		if o.Turn != "" {
-			owner = o.Turn
-		}
+		owner = cmp.Or(o.Turn, r.Caller)
 	}
 	h := s.boxes.newHeldFor(n.Name, owner, r.Caller, r.Owner)
 	if h.ID == "" {
@@ -151,11 +150,16 @@ func (s *Server) Start(n *graph.Node, r *graph.Request, outboxBy string) *Held {
 	if outboxBy != "" && !ob.Borrowed {
 		_, _ = s.boxes.Decide(ob.ID, true, outboxBy, "", nil)
 	}
-	go s.pipeline(h, n, r, ob.ID)
+	s.boxes.run(h, func() { s.pipeline(h, n, r, ob.ID) })
 	return h
 }
 
 func (s *Server) pipeline(h *Held, n *graph.Node, r *graph.Request, ob string) {
+	// Withdraw pending cards as well as calls already at the service.
+	stop := r.OnWithdrawal(func() {
+		s.boxes.cancelCall(h.ID, h.Owner, "WebApps", "The connector or its permission changed.")
+	})
+	defer stop()
 	if ok, _ := s.boxes.Wait(ob); !ok {
 		it, _ := s.boxes.Get(ob)
 		s.boxes.set(h, "declined in the outbox",
@@ -256,7 +260,13 @@ func (s *Server) answer(req *mcp.CallToolRequest, n *graph.Node, args map[string
 	// leaves the item to the approvers, and the call stays held.
 	if r != nil && r.Action == "accept" {
 		by := "user, in " + askedBy(req)
-		_, _ = s.boxes.Decide(iid, r.Content["approve"] == true, by, "", nil) // already decided elsewhere: that decision stands
+		if _, err := s.boxes.Decide(iid, r.Content["approve"] == true, by, "", nil); err != nil {
+			// A newly added denial leaves the call pending. Do not ask the
+			// same question again. A decision made elsewhere still stands.
+			if current, ok := s.boxes.Get(iid); ok && current.Status == "pending" {
+				return s.heldResult(h)
+			}
+		}
 		return s.view(req, n, args, hid)
 	}
 	return s.heldResult(h)
@@ -316,13 +326,12 @@ func askedBy(req *mcp.CallToolRequest) string {
 // them is the operator's choice, so the outbox is approved up front; what
 // they find (names, descriptions and schemas written elsewhere) waits in the
 // inbox like any other answer, unless the source is internal.
-func (s *Server) StartDiscoveries() {
+func (s *Server) StartDiscoveries(ctx context.Context) {
 	for _, n := range s.g.Snapshot() {
-		name := n.Name
-		if s.g.AppOf(n) != "" || n.Behind == nil || len(n.Behind.Discover) == 0 {
-			continue
+		if ctx.Err() != nil {
+			return
 		}
-		if _, own := s.ownDiscovery.Load(name); own {
+		if s.g.AppOf(n) != "" || n.Behind == nil || len(n.Behind.Discover) == 0 {
 			continue
 		}
 		r, err := s.g.Plan(n, nil)
@@ -330,7 +339,7 @@ func (s *Server) StartDiscoveries() {
 			continue
 		}
 		if !s.g.External(n) {
-			s.direct(context.Background(), n, r)
+			s.direct(ctx, n, r)
 			continue
 		}
 		r.AskedBy = "graph file (at startup)"
@@ -345,13 +354,8 @@ func foundResult(n *graph.Node, found []graph.Discovered) *mcp.CallToolResult {
 	fmt.Fprintf(&b, "Tools from %s (%d):\n", n.Name, len(found))
 	list := make([]map[string]any, 0, len(found))
 	for _, d := range found {
-		var params []string
-		if props, ok := d.Node.InputSchema["properties"].(map[string]any); ok {
-			for p := range props {
-				params = append(params, p)
-			}
-			sort.Strings(params)
-		}
+		props, _ := d.Node.InputSchema["properties"].(map[string]any)
+		params := slices.Sorted(maps.Keys(props))
 		fmt.Fprintf(&b, "\n%s(%s)\n%s\n", d.Name, strings.Join(params, ", "), d.Node.Description)
 		list = append(list, map[string]any{"name": d.Name, "definition": d.Node, "client": n.Behind.Client})
 	}
@@ -368,28 +372,21 @@ func flagText(f []Flag) string {
 	return b.String()
 }
 
-// stateFor signs (call, item, node, arguments) so an answer can only
-// continue the call it was asked about.
+// Sign the full call, but return only its IDs and the signature. Private
+// arguments must not reappear in an approver's continuation token.
 func (s *Server) stateFor(call, item string, n *graph.Node, args map[string]any) string {
-	argsJSON, _ := json.Marshal(args)
-	payload := base64.RawURLEncoding.EncodeToString([]byte(call + "|" + item + "|" + n.Name + "|" + string(argsJSON)))
 	mac := hmac.New(sha256.New, s.key)
-	mac.Write([]byte(payload))
-	return payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	if json.NewEncoder(mac).Encode([]any{call, item, n.Name, args}) != nil {
+		return ""
+	}
+	return call + "." + item + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func (s *Server) readState(state string, n *graph.Node, args map[string]any) (call, item string, ok bool) {
-	payload, _, found := strings.Cut(state, ".")
-	if !found {
+	call, tail, _ := strings.Cut(state, ".")
+	item, _, signed := strings.Cut(tail, ".")
+	if !signed || !hmac.Equal([]byte(s.stateFor(call, item, n, args)), []byte(state)) {
 		return "", "", false
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(payload)
-	if err != nil {
-		return "", "", false
-	}
-	parts := strings.SplitN(string(raw), "|", 3)
-	if len(parts) != 3 || !hmac.Equal([]byte(s.stateFor(parts[0], parts[1], n, args)), []byte(state)) {
-		return "", "", false
-	}
-	return parts[0], parts[1], true
+	return call, item, true
 }

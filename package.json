@@ -7,7 +7,8 @@
   },
   "scripts": {
     "build": "tsc -p ui && tsc -p ui/tsconfig.rooms.json",
-    "check": "tsc -p ui --noEmit && tsc -p ui/tsconfig.rooms.json --noEmit"
+    "check": "tsc -p ui --noEmit && tsc -p ui/tsconfig.rooms.json --noEmit",
+    "test": "node --test ui/tests/*.mjs"
   },
   "devDependencies": {
     "typescript": "7.0.2"

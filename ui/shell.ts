@@ -8,10 +8,12 @@
 
 import { w, lang } from "./words.js";
 import { setupRemote, showDeviceCode } from "./remote.js";
-import { api, errorMessage, errorStatus, isRecord, listIn, text, takeToken, useToken, forgetToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
-import { byId as $, h, icon, clear, timeEl, refreshTimes } from "./dom.js";
+import { api, errorMessage, errorStatus, isRecord, listIn, text, takeToken, useProfile, useToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
+import { byId as $, h, icon, withCode } from "./dom.js";
 import { icons } from "./icons.js";
-import { setupChat } from "./chat.js";
+import { forgetConversation, setupChat } from "./chat.js";
+import { setupActivity } from "./activity.js";
+import { savedArt, statusOf, tileFor, type App } from "./home.js";
 import { setupBoxes } from "./cards.js";
 import { LAYOUTS, MAX_PANES, hashOf, makeKey, makeOf, sizesFor, viewOf, type Layout, type View } from "./layout.js";
 import { setupStage, type Stage } from "./stage.js";
@@ -21,39 +23,6 @@ import { assistantFunctions, type SavedView } from "./assistant.js";
 import { openStorage } from "./storage.js";
 import { openAdd, sharePackage, type AddStart } from "./catalogue.js";
 import { showConnectors } from "./connectors.js";
-
-/** An installed app (shell.AppInfo). */
-interface App {
-  id: string;
-  installation?: string;
-  name: string;
-  version?: string;
-  icon?: string;
-  url: string;
-  /** What the shell keeps of it: the person's lock, and the app it is a copy of. */
-  locked?: boolean;
-  maker?: boolean;
-  changed?: boolean;
-  copyOf?: string;
-  /** What waits for the person, works or ended since they last opened it (the person's home only). */
-  status?: AppStatus;
-}
-
-interface AppStatus {
-  waiting?: number;
-  working?: number;
-  done?: boolean;
-  failed?: boolean;
-}
-
-/** Something that happened in the shell (shell.activity). */
-interface ActivityItem {
-  at: string;
-  kind: string; // turn | decision | call
-  app?: string;
-  folder?: string;
-  text: string;
-}
 
 const prefs = {
   /** The preference saved under key, or undefined when there is none. */
@@ -90,16 +59,27 @@ let seat: { label: string; edit: boolean } | null = null;
 const canEdit = (): boolean => !publicMode && seat === null;
 
 function showNoToken(): void {
+  if (stopped) return;
   stopped = true;
+  for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) d.close();
   stage?.hide();
   $("home").hidden = true;
   $("settings").hidden = true;
+  $("no-token-title").textContent = w("noTokenTitle");
+  $("no-token-why").replaceChildren(...withCode(w("noTokenWhy"), "webapps-shell"));
+  $("no-token-how").replaceChildren(...withCode(w("noTokenHow"), "webapps-shell open"));
   $("no-token").hidden = false;
+  window.addEventListener("hashchange", () => {
+    const params = new URLSearchParams(location.hash.slice(1));
+    if (params.has("token") || params.has("launch")) location.reload();
+  });
 }
 
 // ---------------------------------------------------------------- views ---
 
 let apps: App[] = [];
+let byID = new Map<string, App>();
+const appOf = (id: string): App | undefined => byID.get(id);
 let appsLoaded = false;
 /** Apps saved together, each a tile on the home after the apps'. */
 let saved: SavedView[] = [];
@@ -107,15 +87,23 @@ let view: View = { kind: "home" };
 let stage: Stage | null = null;
 const viewListeners: Array<() => void> = [];
 
-/** Goes to a view: a new entry in the browser's history, or (replace) this one changed, as a dragged line does. */
-function go(v: View, replace = false): void {
+function address(v: View, replace: boolean): void {
   const hash = hashOf(v);
   const url = location.pathname + location.search + (hash ? "#" + hash : "");
   if (url !== location.pathname + location.search + location.hash) {
     if (replace) history.replaceState(null, "", url);
     else history.pushState(null, "", url);
   }
+}
+
+function go(v: View, replace = false): void {
+  address(v, replace);
   route();
+}
+
+function resized(v: View): void {
+  view = v;
+  address(v, true);
 }
 
 function route(): void {
@@ -127,7 +115,7 @@ function route(): void {
       // A public home makes no app, nor a device that changes nothing.
       const made = makeOf(k);
       if (made && !canEdit() && !seat?.edit) return false;
-      return apps.some((a) => a.id === (made || k));
+      return byID.has(made || k);
     });
     if (known.length < v.panes.length) {
       if (!appsLoaded) return; // the list hasn't arrived yet
@@ -140,10 +128,11 @@ function route(): void {
   if (!canEdit() && v.kind === "home" && v.chat) v = { kind: "home" }; // a public home has no chat, nor a device that changes nothing
   const cameHome = v.kind === "home" && view.kind !== "home";
   // The chat opened from the home is closed by going back to it: so Back closes it too.
-  chatPushed = v.kind === "home" && v.chat === true && view.kind === "home" && !view.chat;
+  if (v.kind !== "home" || !v.chat) chatPushed = false;
+  else if (view.kind === "home" && !view.chat) chatPushed = !$("home").hidden;
   if (v.kind !== "home") setMode("none");
-  view = v;
   if (v.kind === "panes") markSeen(v.panes);
+  view = v;
   // Back on the home: the apps as they are now, one an agent installed meanwhile too.
   if (cameHome && appsLoaded) void loadApps();
   $("home").hidden = v.kind !== "home";
@@ -156,7 +145,9 @@ function route(): void {
   if (v.kind === "home" && !v.chat && tourDue()) tour?.start();
   else tour?.stop();
   if (v.kind === "settings") {
-    $("name-input", HTMLInputElement).value = shellName;
+    const input = $("name-input", HTMLInputElement);
+    input.setCustomValidity("");
+    input.value = shellName;
     $("name-saved").textContent = "";
     void showConnectors($("connectors"));
   }
@@ -164,7 +155,6 @@ function route(): void {
   for (const fn of viewListeners) fn();
 }
 
-/** The tab's title and icon: the app's own when one app fills the page. */
 /** What the person calls the shell on this computer (/shell/name), and whether they have named it yet. */
 let shellName = "WebApps";
 let named = true;
@@ -210,13 +200,15 @@ async function putName(name: string, errorEl: HTMLElement): Promise<boolean> {
 
 async function saveName(): Promise<void> {
   const input = $("name-input", HTMLInputElement);
+  const name = input.value;
   $("name-saved").textContent = "";
-  if (await putName(input.value, $("name-error"))) {
+  if (await putName(name, $("name-error")) && input.value === name) {
     input.value = shellName;
     $("name-saved").textContent = w("saved");
   }
 }
 
+/** The tab's title and icon: the app's own when one app fills the page. */
 function setTitle(): void {
   let base = shellName;
   let favicon = "/shell/icon.svg";
@@ -224,9 +216,10 @@ function setTitle(): void {
   else if (view.kind === "panes") {
     const panes = view.panes;
     base = panes.map(paneName).join(" · ");
-    const only = panes.length === 1 ? apps.find((a) => a.id === (makeOf(panes[0] ?? "") || panes[0])) : undefined;
+    const only = panes.length === 1 ? appOf(makeOf(panes[0] ?? "") || panes[0] || "") : undefined;
     if (only?.icon) favicon = only.icon;
   }
+  const pendingTotal = ownPending + appsPending;
   document.title = pendingTotal ? `(${pendingTotal}) ${base}` : base;
   const link = $("favicon", HTMLLinkElement);
   if (link.getAttribute("href") !== favicon) link.href = favicon;
@@ -235,22 +228,19 @@ function setTitle(): void {
 /** A pane's name: an app, or an app being made. */
 function paneName(k: string): string {
   const made = makeOf(k);
-  const name = (id: string): string => apps.find((a) => a.id === id)?.name || id;
-  return made ? w("making", name(made)) : name(k);
+  const name = appOf(made || k)?.name || made || k;
+  return made ? w("making", name) : name;
 }
 
 // The tab's count: the person's own calls waiting (the cards), and those of apps' turns (each tile's).
-let pendingTotal = 0;
 let ownPending = 0;
 let appsPending = 0;
 function setPendingTotal(n: number): void {
   ownPending = n;
-  pendingTotal = ownPending + appsPending;
   setTitle();
 }
-function setAppsPending(n: number): void {
-  appsPending = n;
-  pendingTotal = ownPending + appsPending;
+function updateAppsPending(): void {
+  appsPending = apps.reduce((n, a) => n + (a.status?.waiting ?? 0), 0);
   setTitle();
 }
 
@@ -266,6 +256,7 @@ function showChat(open: boolean): void {
   $("chat-scrim").hidden = !open;
   $("to-chat").setAttribute("aria-expanded", String(open));
   if (open) $("chat-input").focus();
+  else if (view.kind === "home") $("to-chat").focus();
 }
 
 function closeChat(): void {
@@ -280,62 +271,36 @@ const tourDue = (): boolean => !publicMode && named && prefs.get("tour") === und
 
 // ----------------------------------------------------------------- home ---
 
-/** An app's status on its tile: one mark, the most pressing first, its words for whoever doesn't see it. */
-function statusOf(app: App): HTMLElement | null {
-  const st = app.status;
-  if (!st) return null;
-  let kind = "";
-  let text = "";
-  let mark = "";
-  if (st.waiting) {
-    kind = "waiting";
-    text = w("statusWaiting").replace("{n}", String(st.waiting));
-    mark = String(st.waiting);
-  } else if (st.working) {
-    kind = "working";
-    text = w("statusWorking");
-  } else if (st.failed) {
-    kind = "failed";
-    text = w("statusFailed");
-    mark = "!";
-  } else if (st.done) {
-    kind = "done";
-    text = w("statusDone");
-  } else return null;
-  return h("span", { class: "app-status " + kind, title: text },
-    h("span", { "aria-hidden": "true", text: mark }),
-    h("span", { class: "visually-hidden", text: ", " + text }));
-}
-
 /** The home's tiles told how each app is now, in place: nothing else of them changes, nor where focus is. */
 function showStatus(): void {
-  let waiting = 0;
-  for (const app of apps) {
-    waiting += app.status?.waiting ?? 0;
-    const tile = $("app-grid").querySelector<HTMLElement>(`a.app-tile[data-app="${CSS.escape(app.id)}"]`);
-    if (!tile) continue;
+  for (const tile of $("app-grid").querySelectorAll<HTMLElement>("a.app-tile[data-app]")) {
+    const app = byID.get(tile.dataset.app ?? "");
+    if (!app) continue;
     tile.querySelector(".app-status")?.remove();
     const mark = statusOf(app);
     if (mark) tile.append(mark);
   }
-  setAppsPending(waiting);
+  updateAppsPending();
 }
 
 let statusTimer = 0;
+let statusBusy = false;
 /** Refresh status on the home and retire replaced frames even in an open editor. */
 async function pollStatus(): Promise<void> {
   clearTimeout(statusTimer);
-  if (stopped || publicMode || document.visibilityState !== "visible") return;
+  if (stopped || publicMode || statusBusy || document.visibilityState !== "visible") return;
   if (view.kind !== "settings" && appsLoaded) {
+    statusBusy = true;
     try {
       const before = apps;
-      const now = listIn<App>(await api("/shell/apps"), "apps");
+      const got = await api("/shell/apps");
+      const now = indexApps(listIn<App>(got, "apps"));
       if (before === apps) {
-        if (now.length !== apps.length || apps.some((a) => !now.some((b) => sameInstallation(a, b)))) {
+        if (editChanged(got) || now.size !== apps.length || apps.some((a) => !sameInstallation(a, now.get(a.id)))) {
           await loadApps();
         } else if (view.kind === "home") {
           for (const app of apps) {
-            const st = now.find((a) => a.id === app.id)?.status;
+            const st = now.get(app.id)?.status;
             if (st) app.status = st;
             else delete app.status;
           }
@@ -344,6 +309,8 @@ async function pollStatus(): Promise<void> {
       }
     } catch {
       // The next one tries again.
+    } finally {
+      statusBusy = false;
     }
   }
   statusTimer = window.setTimeout(() => void pollStatus(), 4000);
@@ -351,45 +318,18 @@ async function pollStatus(): Promise<void> {
 
 /** The person opened these apps: how their last turns ended is seen. */
 function markSeen(panes: string[]): void {
-  if (publicMode) return;
-  for (const k of panes) {
-    const id = makeOf(k) || k;
-    const app = apps.find((a) => a.id === id);
+  if (publicMode || seat) return;
+  const idOf = (k: string): string => makeOf(k) || k;
+  const previous = new Set(view.kind === "panes" ? view.panes.map(idOf) : []);
+  for (const id of new Set(panes.map(idOf))) {
+    if (previous.has(id)) continue;
+    const app = appOf(id);
     if (app?.status) {
       app.status.done = false;
       app.status.failed = false;
     }
     void api("/shell/apps/" + encodeURIComponent(id) + "/seen", { method: "POST" }).catch(() => undefined);
   }
-}
-
-function tileFor(app: App): HTMLElement {
-  const letter = h("span", { class: "app-letter", text: (app.name || app.id || "?").trim().charAt(0).toUpperCase() });
-  letter.style.setProperty("--hue", String(hue(app.id)));
-  const art = h("span", { class: "app-art", "aria-hidden": "true" }, letter);
-  if (app.icon) {
-    const img = h("img", { src: app.icon, alt: "", width: 64, height: 64, loading: "lazy", draggable: "false" });
-    img.addEventListener("load", () => art.classList.add("has-image"));
-    img.addEventListener("error", () => img.remove());
-    art.prepend(img);
-  }
-  return art;
-}
-
-/** A tile's picture of apps saved together: each one's icon, or its letter on its colour. */
-function savedArt(panes: readonly string[]): HTMLElement {
-  return h("span", { class: "app-art view-art", "aria-hidden": "true" },
-    panes.map((id) => {
-      const app = apps.find((a) => a.id === id);
-      const mini = h("span", { class: "view-mini", text: (app?.name || id).trim().charAt(0).toUpperCase() });
-      mini.style.setProperty("--hue", String(hue(id)));
-      if (app?.icon) {
-        const img = h("img", { src: app.icon, alt: "", loading: "lazy", draggable: "false" });
-        img.addEventListener("error", () => img.remove());
-        mini.append(img);
-      }
-      return mini;
-    }));
 }
 
 async function saveView(name: string, v: View): Promise<void> {
@@ -423,12 +363,6 @@ function openSaveDialog(v: View): void {
     );
   };
   dialog.showModal();
-}
-
-function hue(s: string): number {
-  let n = 0;
-  for (const c of String(s)) n = (n * 31 + c.charCodeAt(0)) % 360;
-  return n;
 }
 
 // What the home is doing: showing the apps, choosing some to show side by
@@ -478,7 +412,8 @@ function renderModeBar(): void {
     const layout = panes.length > 2 || pickLayout === "cols" || pickLayout === "rows" ? pickLayout : "cols";
     return { kind: "panes", layout, panes, sizes: sizesFor(layout, panes.length, []) };
   };
-  const save = h("button", { type: "button", class: "button", text: w("pickSave"), disabled: picked.length < 2, onclick: () => openSaveDialog(chosen()) });
+  // A public home keeps nothing of a visitor's: no arrangement saved.
+  const save = publicMode ? null : h("button", { type: "button", class: "button", text: w("pickSave"), disabled: picked.length < 2, onclick: () => openSaveDialog(chosen()) });
   const open = h("button", { type: "button", class: "button primary", text: w("pickOpen"), disabled: picked.length < 2, onclick: () => {
     const v = chosen();
     setMode("none");
@@ -492,7 +427,7 @@ function renderModeBar(): void {
 
 function renderApps(): void {
   const grid = $("app-grid");
-  clear(grid);
+  grid.replaceChildren();
   for (const app of apps) {
     // A plain link: a click opens the app in this tab, Cmd or Ctrl and click (or the middle button) in a new one,
     // and the browser's own menu offers a new window, copying the address, and the rest. Choosing, it is the choice.
@@ -502,7 +437,7 @@ function renderApps(): void {
       "a",
       { class: "app-tile" + (chosen >= 0 ? " picked" : ""), href, title: app.version ? `${app.name} ${app.version}` : app.name,
         "aria-pressed": mode === "split" ? String(chosen >= 0) : null, role: mode === "split" ? "button" : null },
-      tileFor(app),
+      tileFor(app, publicMode),
       h("span", { class: "app-name", text: app.name || app.id }),
       mode === "split" && chosen >= 0 ? h("span", { class: "pick-mark", "aria-hidden": "true", text: String(chosen + 1) }) : null,
       mode === "edit" ? h("span", { class: "edit-mark" }, icon(icons.pencil), w("changeShort")) : null,
@@ -527,11 +462,11 @@ function renderApps(): void {
   if (mode !== "split") {
     for (const s of saved) {
       const v = viewOf("#" + s.view);
-      if (v.kind !== "panes" || !v.panes.every((k) => apps.some((a) => a.id === k))) continue;
+      if (v.kind !== "panes" || !v.panes.every((k) => byID.has(makeOf(k) || k))) continue;
       const link = h(
         "a",
         { class: "app-tile view-tile", href: "#" + s.view, title: s.name },
-        savedArt(v.panes),
+        savedArt(v.panes, byID),
         h("span", { class: "app-name", text: s.name }),
         mode === "edit" ? h("span", { class: "edit-mark remove-mark" }, icon(icons.cross), w("viewRemove")) : null,
       );
@@ -560,19 +495,18 @@ function renderApps(): void {
     );
     grid.append(h("li", {}, make));
     // Beside it, adding an app from elsewhere: this computer's alone, as its settings are.
-    if (!seat) {
-      const add = h(
-        "button",
-        { class: "app-tile make-tile", type: "button", onclick: () => showAdd() },
-        h("span", { class: "app-art make-art", "aria-hidden": "true" }, icon(icons.download)),
-        h("span", { class: "app-name", text: w("addTitle") }),
-      );
-      grid.append(h("li", {}, add));
-    }
+    const add = h(
+      "button",
+      { class: "app-tile make-tile", type: "button", onclick: () => showAdd() },
+      h("span", { class: "app-art make-art", "aria-hidden": "true" }, icon(icons.download)),
+      h("span", { class: "app-name", text: w("addTitle") }),
+    );
+    grid.append(h("li", {}, add));
   }
   $("apps-empty").hidden = apps.length > 0;
   // Side by side takes two apps at least.
   $("to-split", HTMLButtonElement).disabled = apps.length < 2;
+  if (publicMode) $("to-split").hidden = apps.length < 2;
   renderModeBar();
 }
 
@@ -631,11 +565,11 @@ const makers = new Map<string, Maker>();
 function makerFor(id: string): HTMLElement {
   let m = makers.get(id);
   if (!m) {
-    const installation = apps.find((a) => a.id === id)?.installation ?? "";
+    const installation = appOf(id)?.installation ?? "";
     m = makeMaker(id, {
       agent: canEdit(),
-      app: () => apps.find((a) => a.id === id),
-      nameOf: (other) => apps.find((a) => a.id === other)?.name || other,
+      app: () => appOf(id),
+      nameOf: (other) => appOf(other)?.name || other,
       isStopped: () => stopped,
       appsChanged: loadApps,
       open: (hash) => go(viewOf(hash)),
@@ -644,9 +578,12 @@ function makerFor(id: string): HTMLElement {
         ? {}
         : {
             storage: () =>
-              openStorage(id, apps.find((a) => a.id === id)?.name ?? id, installation, () => {
-                stage?.reload(id);
-                makers.get(id)?.changed();
+              openStorage(id, appOf(id)?.name ?? id, installation, (copied) => {
+                if (!copied) {
+                  stage?.reload(id);
+                  makers.get(id)?.changed();
+                }
+                void loadApps();
               }),
             share: () => sharePackage(id),
           }),
@@ -656,8 +593,16 @@ function makerFor(id: string): HTMLElement {
   return m.el;
 }
 
-function sameInstallation(a: App, b: App): boolean {
-  return a.id === b.id && a.installation === b.installation;
+function indexApps(list: App[]): Map<string, App> {
+  return new Map(list.map((a) => [a.id, a]));
+}
+
+function sameInstallation(a: App, b: App | undefined): boolean {
+  return !!b && a.id === b.id && a.installation === b.installation && a.url === b.url;
+}
+
+function editChanged(got: unknown): got is { edit: boolean } {
+  return !!seat && isRecord(got) && typeof got.edit === "boolean" && got.edit !== seat.edit;
 }
 
 let loading = 0;
@@ -670,18 +615,29 @@ async function loadApps(): Promise<void> {
     ]);
     if (request !== loading) return;
     const next = listIn<App>(got, "apps");
+    const indexed = indexApps(next);
+    if (seat && editChanged(got)) {
+      seat.edit = got.edit;
+      $("to-edit").hidden = !seat.edit;
+      if (!seat.edit) {
+        if (mode === "edit") setMode("none");
+        for (const maker of makers.values()) maker.dispose();
+        makers.clear();
+      }
+    }
     for (const old of apps) {
-      if (next.some((a) => sameInstallation(a, old))) continue;
+      if (sameInstallation(old, indexed.get(old.id))) continue;
       stage?.forget(old.id);
       makers.get(old.id)?.dispose();
       makers.delete(old.id);
       picked = picked.filter((id) => id !== old.id);
-      sessionStorage.removeItem(makerKey(old.id, old.installation));
+      forgetConversation(makerKey(old.id, old.installation));
     }
     apps = next;
+    byID = indexed;
     if (views) saved = listIn<SavedView>(views, "views");
     appsLoaded = true;
-    setAppsPending(apps.reduce((n, a) => n + (a.status?.waiting ?? 0), 0));
+    updateAppsPending();
     $("apps-error").hidden = true;
   } catch (err) {
     if (request !== loading || errorStatus(err) === 401) return;
@@ -692,82 +648,21 @@ async function loadApps(): Promise<void> {
   route();
 }
 
-// -------------------------------------------------------------- activity ---
-
-const KIND_LABEL: Record<string, string> = { turn: w("kindTurn"), decision: w("kindDecision"), call: w("kindCall"), app: w("kindApp") };
-let activityTimer = 0;
-let activityBusy = false;
-
-async function pollActivity(): Promise<void> {
-  clearTimeout(activityTimer);
-  if (stopped || view.kind !== "settings" || document.visibilityState !== "visible") return;
-  if (!activityBusy) {
-    activityBusy = true;
-    try {
-      const got = await api("/shell/activity");
-      renderActivity(listIn<ActivityItem>(got, "items"));
-      $("activity-error").hidden = true;
-    } catch (err) {
-      if (errorStatus(err) !== 401) {
-        $("activity-error").textContent = "Couldn't read the activity: " + errorMessage(err);
-        $("activity-error").hidden = false;
-      }
-    } finally {
-      activityBusy = false;
-    }
-  }
-  activityTimer = setTimeout(pollActivity, 3000);
-}
-
-let activitySig = "";
-function renderActivity(items: readonly ActivityItem[]): void {
-  const sorted = [...items].sort((a, b) => ms(b.at) - ms(a.at));
-  const sig = JSON.stringify(sorted);
-  const list = $("activity-list");
-  if (sig !== activitySig) {
-    activitySig = sig;
-    clear(list);
-    for (const it of sorted) {
-      const where = [it.app, it.folder].filter(Boolean).join(" / ");
-      list.append(
-        h(
-          "li",
-          { class: "activity-item kind-" + (it.kind || "other") },
-          h("span", { class: "activity-dot", "aria-hidden": "true" }),
-          h(
-            "div",
-            { class: "activity-body" },
-            h("div", { class: "activity-text", text: it.text || "" }),
-            h(
-              "div",
-              { class: "activity-meta" },
-              h("span", { class: "kind", text: KIND_LABEL[it.kind] || it.kind || "" }),
-              where ? h("span", { class: "where", text: where }) : null,
-              timeEl(it.at),
-            ),
-          ),
-        ),
-      );
-    }
-  } else refreshTimes(list);
-  $("activity-empty").hidden = sorted.length > 0;
-  $("activity-updated").textContent = w("activityEvery");
-}
-
-function ms(iso: string): number {
-  const t = Date.parse(iso);
-  return Number.isNaN(t) ? 0 : t;
-}
-
 // ----------------------------------------------------------------- start ---
 
 async function start(): Promise<void> {
+  document.documentElement.lang = lang;
   onUnauthorised(() => {
-    forgetToken();
+    useToken("");
     showNoToken();
   });
   // A device at its home is given its token there, by its page alone.
-  seat = await deviceSeat();
+  const current = await deviceSeat();
+  if (current === undefined) {
+    showNoToken();
+    return;
+  }
+  seat = current;
   if (seat) {
     onUnauthorised(() => location.reload()); // forgotten, or no longer approved: its home says what to do
   }
@@ -776,11 +671,6 @@ async function start(): Promise<void> {
   if (!tok && (await startPublic())) return;
   if (!tok) {
     showNoToken();
-    // The shell's own address with its token, given to this tab after all (webapps-shell open): start again with it.
-    window.addEventListener("hashchange", () => {
-      const params = new URLSearchParams(location.hash.slice(1));
-      if (params.has("token") || params.has("launch")) location.reload();
-    });
     return;
   }
   answerPeers();
@@ -790,7 +680,6 @@ async function start(): Promise<void> {
     if (!seat.edit) $("to-edit").hidden = true;
   } else setupRemote();
 
-  document.documentElement.lang = lang;
   $("to-chat-label").textContent = w("chat");
   $("to-settings-label").textContent = w("settings");
   $("settings-home-label").textContent = w("apps");
@@ -803,8 +692,16 @@ async function start(): Promise<void> {
     ["activity-title", "activity"], ["activity-empty", "activityNone"], ["connectors-title", "connTitle"],
   ] as const) $(id).textContent = w(key);
   $("apps-none").textContent = w("appsNone");
-  const [before, after] = w("appsHow").split("{name}");
-  $("apps-how").replaceChildren(before ?? "", h("code", { text: "webapps-shell install <folder>" }), after ?? "");
+  $("apps-how").replaceChildren(...withCode(w("appsHow"), "webapps-shell install <folder>"));
+  // HTML maxlength counts UTF-16 units. The server accepts 60 Unicode code points.
+  for (const id of ["welcome-name", "name-input", "view-name", "make-name"]) {
+    const input = $(id, HTMLInputElement);
+    input.addEventListener("input", () => {
+      const length = [...input.value.trim()].length;
+      input.setCustomValidity(length > 0 && length <= 60 ? "" : w("makeNameLength"));
+    });
+    input.form?.closest("dialog")?.addEventListener("close", () => input.setCustomValidity(""));
+  }
   $("make-title").textContent = w("make");
   $("make-name-label").textContent = w("makeName");
   $("make-start").textContent = w("makeStart");
@@ -834,7 +731,6 @@ async function start(): Promise<void> {
   $("chat-close").setAttribute("aria-label", w("close"));
   $("chat-close").addEventListener("click", closeChat);
   $("chat-scrim").addEventListener("click", closeChat);
-  $("chat-drawer").setAttribute("aria-label", w("chat"));
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || e.defaultPrevented) return;
     if (view.kind === "home" && view.chat) closeChat();
@@ -853,7 +749,7 @@ async function start(): Promise<void> {
     void saveName();
   });
 
-  stage = setupStage({ apps: () => apps, go, maker: makerFor });
+  stage = setupStage({ app: appOf, resized, maker: makerFor });
   const chatVisible = (): boolean => !stopped && view.kind === "home" && view.chat === true && document.visibilityState === "visible";
   // The shell's own held calls are the computer's to decide: a device has none to show.
   const boxes = seat ? null : setupBoxes({ visible: chatVisible, onPending: setPendingTotal, isStopped: () => stopped });
@@ -873,6 +769,7 @@ async function start(): Promise<void> {
         functions: assistantFunctions({ apps: () => apps, views: () => saved, go, saveView, removeView, tour: showTour, ...computer }),
       })
     : null;
+  const pollActivity = setupActivity(() => !stopped && view.kind === "settings");
   viewListeners.push(() => {
     void pollActivity();
     boxes?.viewChanged();
@@ -886,7 +783,6 @@ async function start(): Promise<void> {
     }
   });
   window.addEventListener("hashchange", route);
-  window.addEventListener("popstate", route);
   window.addEventListener("focus", () => {
     if (view.kind !== "settings") void loadApps();
   });
@@ -907,25 +803,34 @@ async function start(): Promise<void> {
 
   route();
   if (adding) showAdd(adding);
+  const previous = shellName;
   void loadName().then(() => {
-    if (view.kind === "settings") $("name-input", HTMLInputElement).value = shellName;
+    const input = $("name-input", HTMLInputElement);
+    if (view.kind === "settings" && input.value === previous) input.value = shellName;
   });
   void loadApps().then(() => pollStatus());
   void boxes?.poll();
   chat?.start();
 }
 
-/** The device's seat at its home, when this page is one: its name, what it may do, and its token. */
-async function deviceSeat(): Promise<{ label: string; edit: boolean } | null> {
+/** Identify the home first. An unavailable home must never resume a previous profile's session. */
+async function deviceSeat(): Promise<typeof seat | undefined> {
   try {
-    const res = await fetch("/shell/seat", { credentials: "same-origin" });
-    if (!res.ok) return null;
+    const res = await fetch("/shell/seat", { credentials: "same-origin", cache: "no-store", redirect: "error" });
+    if (res.status === 404) return null; // Public home or an older shell.
+    if (res.status === 204) {
+      const id = res.headers.get("X-WebApps-Profile");
+      if (!id || !/^[a-f0-9]{32}$/.test(id)) return undefined;
+      useProfile(id);
+      return null;
+    }
+    if (!res.ok) return undefined;
     const got: unknown = await res.json();
-    if (!isRecord(got) || got.seat !== "device" || !text(got.token)) return null;
+    if (!isRecord(got) || got.seat !== "device" || !text(got.token)) return undefined;
     useToken(text(got.token));
     return { label: text(got.label), edit: got.edit === true };
   } catch {
-    return null;
+    return undefined;
   }
 }
 
@@ -939,6 +844,149 @@ function showTour(): void {
   go({ kind: "home" });
 }
 
+/** One of WebApps' own installers a public home offers: for a system, and the processors it runs on. */
+interface Installer {
+  system: string;
+  arch?: string;
+  url: string;
+}
+
+const SYSTEMS: Record<string, string> = { macos: "macOS", windows: "Windows", linux: "Linux" };
+
+/** The system this browser runs on, as the installers name it, or ios or android on a phone or tablet. */
+function systemHere(): string {
+  const ua = navigator.userAgent;
+  if (/iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return "ios";
+  if (/Android/.test(ua)) return "android";
+  if (/Windows/.test(ua)) return "windows";
+  if (/Macintosh|Mac OS X/.test(ua)) return "macos";
+  if (/Linux|X11/.test(ua) && !/CrOS/.test(ua)) return "linux";
+  return "";
+}
+
+/** A public home's dock, as a computer's: WebApps for each system, this one's first; on a phone, how to add this page
+ *  to its home screen, as an app of its own under any name. Opened as that app, the dock has nothing to offer. */
+function renderDock(installers: readonly Installer[]): void {
+  const dock = $("dock");
+  dock.replaceChildren();
+  if (steering()) {
+    dock.append(h("button", { class: "dock-item", type: "button" }, icon(icons.grid), h("span", { text: w("steerHome") })));
+    dock.hidden = false;
+    return;
+  }
+  const here = systemHere();
+  const standalone = matchMedia("(display-mode: standalone)").matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  if (here === "ios" || here === "android") {
+    if (!standalone) {
+      dock.append(h("button", { class: "dock-item", type: "button", onclick: () => openAddSheet(here) },
+        icon(icons.addHome), h("span", { text: w("addHome") })));
+    }
+  } else {
+    const systems = Object.keys(SYSTEMS).filter((k) => installers.some((i) => i.system === k && typeof i.url === "string"));
+    systems.sort((a, b) => Number(b === here) - Number(a === here));
+    for (const sys of systems) {
+      const of = installers.filter((i) => i.system === sys && typeof i.url === "string");
+      const label = [icon(icons.download), h("span", { text: SYSTEMS[sys] })];
+      const title = w("getFor").replace("{os}", SYSTEMS[sys] ?? sys);
+      const cls = "dock-item" + (sys === here ? " here" : "");
+      if (of.length === 1) {
+        dock.append(h("a", { class: cls, href: of[0]?.url, download: "", title }, ...label));
+        continue;
+      }
+      // Several, one for each kind of processor: a menu of them.
+      const menu = h("div", { class: "dock-menu", id: "dock-" + sys, popover: "" },
+        of.map((i) => h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
+      const button = h("button", { class: cls, type: "button", title, popovertarget: "dock-" + sys }, ...label);
+      // Over its button, as a dock's menus open.
+      menu.addEventListener("beforetoggle", (e) => {
+        if ((e as Event & { newState?: string }).newState !== "open") return;
+        const at = button.getBoundingClientRect();
+        menu.style.left = `${at.left + at.width / 2}px`;
+        menu.style.bottom = `${window.innerHeight - at.top + 10}px`;
+      });
+      dock.append(button, menu);
+    }
+    if (systems.length) dock.setAttribute("aria-label", w("getWebApps"));
+  }
+  dock.hidden = dock.childElementCount === 0;
+}
+
+/** A step's words, with what the screen shows (between asterisks) in bold. */
+function marked(words: string): (string | HTMLElement)[] {
+  return words.split("*").map((part, i) => (i % 2 ? h("strong", { text: part }) : part));
+}
+
+/** How to add this page to the home screen, on the phone's own system: a sheet from the foot of the screen. */
+function openAddSheet(here: string): void {
+  const sheet = $("add-sheet") as HTMLDialogElement;
+  sheet.replaceChildren();
+  const steps = here === "ios" ? ["addIos1", "addIos2", "addIos3"] as const : ["addAndroid1", "addAndroid2", "addAndroid3"] as const;
+  sheet.append(
+    h("h2", { class: "sheet-head", id: "add-title", text: w("addHome") }),
+    h("p", { class: "sheet-lead", text: w("addLead") }),
+    h("ol", { class: "sheet-steps" }, steps.map((k) => h("li", {}, h("span", {}, ...marked(w(k)))))),
+    h("p", { class: "sheet-other", text: w("addOther") }),
+    h("button", { class: "button primary sheet-done", type: "button", text: w("done"), onclick: () => sheet.close() }),
+  );
+  sheet.onclick = (e) => {
+    if (e.target === sheet) sheet.close();
+  };
+  sheet.showModal();
+}
+
+/** Where WebApps' own code is, open to read: the public home links to it. */
+const CODE = "https://github.com/matapao/webapps-shell";
+
+/** A phone that steers a public home's screen: it came by the screen's code (?steer). */
+const steering = (): boolean => new URLSearchParams(location.search).has("steer");
+
+/** A sign on the top line, as a computer's menu bar has: a small icon that shows what it does when chosen. */
+function barSign(id: string, glyph: string, label: string, ...body: HTMLElement[]): HTMLElement {
+  const pop = h("div", { class: "bar-pop", id: id + "-pop", popover: true }, ...body);
+  const button = h("button", { class: "pill bar-sign", id: "to-" + id, type: "button", title: label, "aria-label": label, popovertarget: id + "-pop" },
+    icon(glyph));
+  pop.addEventListener("beforetoggle", (e) => {
+    if ((e as ToggleEvent).newState !== "open") return;
+    const r = button.getBoundingClientRect();
+    pop.style.top = `${r.bottom + 8}px`;
+    pop.style.right = `${Math.max(12, innerWidth - r.right)}px`;
+  });
+  document.body.append(pop);
+  return button;
+}
+
+/** A public home's top line: no name and no words, only a few small signs on the right for what it does beyond
+ *  opening an app, each shown as it is chosen. Its name stays a heading for screen readers. A phone that steers the
+ *  screen says so on the left. */
+function renderTopLine(): void {
+  $("home-title").classList.add("visually-hidden");
+  if (steering()) {
+    $("home-title").after(h("p", { class: "bar-tagline", id: "bar-tagline" },
+      h("span", { class: "steer-dot", "aria-hidden": "true" }), w("steerReaching")));
+  }
+  const split = $("to-split");
+  split.classList.add("bar-sign");
+  split.title = w("sideBySide");
+  split.setAttribute("aria-label", w("sideBySide"));
+  $("to-split-label").textContent = w("sideBySide");
+  split.prepend(icon(icons.split));
+  split.addEventListener("click", () => setMode(mode === "split" ? "none" : "split"));
+  if (steering()) return;
+  const phone = ["ios", "android"].includes(systemHere());
+  const nav = $("home-nav");
+  if (!phone) {
+    nav.append(barSign("steer", icons.qr, w("steer"),
+      h("figure", { class: "steer-qr" }, h("img", { id: "steer-qr", alt: "", width: 168, height: 168 })),
+      h("h2", { text: w("steer") }),
+      h("p", { text: w("steerHow") }),
+      h("p", { class: "steer-state", id: "steer-state" }, h("span", { class: "steer-dot", "aria-hidden": "true" }), w("steerNone"))));
+  }
+  nav.append(barSign("assistant", icons.assistant, w("chat"), h("h2", { text: w("chat") }), h("p", { text: w("chatHow") })));
+  nav.append(h("a", { class: "pill bar-sign", id: "to-code", href: CODE, target: "_blank", rel: "noopener noreferrer", title: w("code"), "aria-label": w("code") },
+    icon(icons.github)));
+}
+
 /** A public home, when this is one (/shell/public answers): its apps' icons, each opening on the stage. */
 async function startPublic(): Promise<boolean> {
   let got: unknown;
@@ -950,19 +998,22 @@ async function startPublic(): Promise<boolean> {
     return false;
   }
   publicMode = true;
-  document.documentElement.lang = lang;
+  document.body.classList.add("public");
+  document.body.classList.toggle("steering", steering());
   for (const id of ["to-chat", "to-settings", "to-remote", "to-split", "to-edit", "welcome"]) $(id).hidden = true;
   const name = (got as { name?: unknown }).name;
   if (typeof name === "string" && name) shellName = name;
   $("home-title").textContent = shellName;
+  renderTopLine();
   $("apps-title").textContent = w("apps");
   $("apps-none").textContent = w("appsNone");
-  stage = setupStage({ apps: () => apps, go, maker: () => h("div", {}) });
+  stage = setupStage({ app: appOf, resized, maker: () => h("div", {}) });
   apps = listIn<App>(got, "apps");
+  byID = indexApps(apps);
   appsLoaded = true;
   renderApps();
+  renderDock(listIn<Installer>(got, "installers"));
   window.addEventListener("hashchange", route);
-  window.addEventListener("popstate", route);
   route();
   return true;
 }

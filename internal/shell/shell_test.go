@@ -55,7 +55,7 @@ func newShell(t *testing.T) *shellEnv {
 		}
 	}
 	data := t.TempDir()
-	if _, err := Install(data, src); err != nil {
+	if _, err := installFolder(data, src, nil); err != nil {
 		t.Fatal(err)
 	}
 	g, err := graph.Load("", []byte(`{"name":"test"}`))
@@ -83,7 +83,7 @@ func newShell(t *testing.T) *shellEnv {
 	srv.Config.Handler = s.hosts(mux)
 	srv.Start()
 	t.Cleanup(srv.Close)
-	t.Cleanup(func() { stop(); s.turns.running.Wait() })
+	t.Cleanup(func() { stop(); a.Close(); s.turns.running.Wait() })
 	return &shellEnv{t: t, s: s, base: srv.URL, token: "shell-token", data: data, h: srv.Config.Handler}
 }
 
@@ -548,7 +548,7 @@ func TestShellConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Send(); err != nil {
+	if _, err := r.SendContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got.Header.Get("X-Key") != "k-1" || strings.Contains(fmt.Sprint(got.Header), "leaked") || got.URL.Query().Get("$search") != "go" || got.URL.Query().Get("fixed") != "1" {
@@ -578,7 +578,7 @@ func TestShellConnectionDiscoveredOnce(t *testing.T) {
 	if res, body := e.do("POST", "/shell/connections", `{"app":"demo","id":"srv","kind":"mcp","url":"`+srv.URL+`","enabled":true}`, nil); res.StatusCode != 200 {
 		t.Fatalf("add: %d %s", res.StatusCode, body)
 	}
-	e.s.srv.StartDiscoveries()
+	e.s.srv.StartDiscoveries(t.Context())
 	_, body := e.do("GET", "/boxes?all=1", "", nil)
 	var items []gates.BoxItem
 	outbox := 0
@@ -605,7 +605,7 @@ func TestShellConnectionDiscoveredOnce(t *testing.T) {
 func TestShellChatIsTheirOwnAgent(t *testing.T) {
 	out := standIn(t)
 	e := newShell(t)
-	if _, err := e.s.g.PutNode("clock_now", &graph.Node{Description: "The time."}, ""); err != nil {
+	if err := e.s.g.Replace("fixture", nil, map[string]*graph.Node{"clock_now": {Description: "The time."}}); err != nil {
 		t.Fatal(err)
 	}
 	spec := `{"app":"shell","runtime":"claude-code","prompt":"Make me an app","folder":"chat",
@@ -711,7 +711,7 @@ func TestNoAppIsTheShell(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "app.json"), []byte(`{"id":"shell","name":"Mine now"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Install(t.TempDir(), src); err == nil {
+	if _, err := installFolder(t.TempDir(), src, nil); err == nil {
 		t.Fatal(`an app installed as "shell"`)
 	}
 }
@@ -733,10 +733,25 @@ func TestOwnToolsAtMCP(t *testing.T) {
 	}
 }
 
+func startupServer(t *testing.T) *gates.Server {
+	t.Helper()
+	g, err := graph.Load("", []byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := gates.NewServer(g, gates.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 // An app shipped beside the program is installed once at each version it is
 // shipped at, and a folder that isn't an app is passed over.
 func TestShippedApps(t *testing.T) {
 	shipped, data := t.TempDir(), t.TempDir()
+	srv := startupServer(t)
 	ship := func(version, page string) {
 		dir := filepath.Join(shipped, "desk")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -755,19 +770,19 @@ func TestShippedApps(t *testing.T) {
 		b, _ := os.ReadFile(filepath.Join(data, "apps", "desk", "index.html")) //nolint:gosec // the test's own temporary folder
 		return string(b)
 	}
-	if got, err := installFrom(data, filepath.Join(shipped, "none")); err != nil || len(got) != 0 {
+	if got, err := scanShipped(data, filepath.Join(shipped, "none"), srv, nil); err != nil || len(got) != 0 {
 		t.Fatalf("no shipped folder: %v %v", got, err)
 	}
 	ship("1.0.0", "one")
-	if got, err := installFrom(data, shipped); err != nil || len(got) != 1 || got[0].ID != "desk" || page() != "one" {
+	if got, err := scanShipped(data, shipped, srv, nil); err != nil || len(got) != 1 || got[0].ID != "desk" || page() != "one" {
 		t.Fatalf("first: %v %v %q", got, err, page())
 	}
 	ship("1.0.0", "changed, same version")
-	if got, _ := installFrom(data, shipped); len(got) != 0 || page() != "one" {
+	if got, _ := scanShipped(data, shipped, srv, nil); len(got) != 0 || page() != "one" {
 		t.Fatalf("same version installed again: %v %q", got, page())
 	}
 	ship("1.1.0", "two")
-	if got, _ := installFrom(data, shipped); len(got) != 1 || page() != "two" {
+	if got, _ := scanShipped(data, shipped, srv, nil); len(got) != 1 || page() != "two" {
 		t.Fatalf("new version: %v %q", got, page())
 	}
 }
@@ -778,6 +793,7 @@ func TestShippedApps(t *testing.T) {
 // stays the person's.
 func TestShippedStartsOverAppKeptBeforeRecords(t *testing.T) {
 	shipped, data, src := t.TempDir(), t.TempDir(), t.TempDir()
+	srv := startupServer(t)
 	write := func(dir, id, version, page string) {
 		backupWrite(t, filepath.Join(dir, id, "app.json"), `{"id":"`+id+`","name":"`+id+`","version":"`+version+`"}`)
 		backupWrite(t, filepath.Join(dir, id, "index.html"), page)
@@ -785,7 +801,7 @@ func TestShippedStartsOverAppKeptBeforeRecords(t *testing.T) {
 	write(src, "desk", "1.0.0", "kept")
 	write(src, "notes", "1.0.0", "the person's")
 	for _, id := range []string{"desk", "notes"} {
-		if _, err := Install(data, filepath.Join(src, id)); err != nil {
+		if _, err := installFolder(data, filepath.Join(src, id), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -803,15 +819,15 @@ func TestShippedStartsOverAppKeptBeforeRecords(t *testing.T) {
 	backupWrite(t, filepath.Join(data, "folders", "desk", "old.txt"), "old")
 
 	write(shipped, "desk", "1.0.0", "same version")
-	if pending, err := scanShipped(data, shipped, false, nil); err != nil || len(pending) != 0 {
+	if pending, err := scanShipped(data, shipped, nil, nil); err != nil || len(pending) != 0 {
 		t.Fatalf("same version pending: %v %v", pending, err)
 	}
 	write(shipped, "desk", "2.0.0", "shipped")
 	write(shipped, "notes", "2.0.0", "shipped notes")
-	if pending, err := scanShipped(data, shipped, false, nil); err != nil || len(pending) != 1 || pending[0].ID != "desk" {
+	if pending, err := scanShipped(data, shipped, nil, nil); err != nil || len(pending) != 1 || pending[0].ID != "desk" {
 		t.Fatalf("pending: %v %v", pending, err)
 	}
-	if got, err := installFrom(data, shipped); err != nil || len(got) != 1 || got[0].ID != "desk" {
+	if got, err := scanShipped(data, shipped, srv, nil); err != nil || len(got) != 1 || got[0].ID != "desk" {
 		t.Fatalf("installed: %v %v", got, err)
 	}
 	backupCheck(t, filepath.Join(appDir(data, "desk"), "index.html"), "shipped")
@@ -827,7 +843,7 @@ func TestShippedStartsOverAppKeptBeforeRecords(t *testing.T) {
 	// From then on it updates as shipped: in place, keeping what it has.
 	backupWrite(t, filepath.Join(data, "state", "desk.json"), `{"doc":"new"}`)
 	write(shipped, "desk", "2.1.0", "shipped again")
-	if got, err := installFrom(data, shipped); err != nil || len(got) != 1 {
+	if got, err := scanShipped(data, shipped, srv, nil); err != nil || len(got) != 1 {
 		t.Fatalf("update: %v %v", got, err)
 	}
 	backupCheck(t, filepath.Join(appDir(data, "desk"), "index.html"), "shipped again")
@@ -842,5 +858,5 @@ func (e *shellEnv) mcpTransport() *mcp.StreamableClientTransport {
 	}
 	h := http.Header{}
 	h.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
-	return &mcp.StreamableClientTransport{Endpoint: e.base + "/mcp", HTTPClient: &http.Client{Transport: withHeaders{h, http.DefaultTransport}}}
+	return &mcp.StreamableClientTransport{Endpoint: e.base + "/mcp", HTTPClient: &http.Client{Transport: tokenTransport{headers: h, next: http.DefaultTransport}}}
 }

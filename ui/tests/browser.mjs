@@ -2,7 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Rooms } from "../../internal/shell/page/js/rooms.js";
-import { takeToken } from "../../internal/shell/page/js/api.js";
+import { api, errorStatus, onUnauthorised, stream, takeToken, useToken } from "../../internal/shell/page/js/api.js";
+import { LAYOUTS, arrange, hashOf, sizesFor, viewOf } from "../../internal/shell/page/js/layout.js";
 import { Conversation } from "../../internal/shell/page/js/chat.js";
 import { w } from "../../internal/shell/page/js/words.js";
 
@@ -28,6 +29,30 @@ test("launch strips the ticket before exchange and keeps the offer", async (t) =
   assert.ok(!w("makeCopyOf", "example").includes("{name}"));
 });
 
+test("an upload still authenticates without storage and reports an expired session", async (t) => {
+  const file = new Blob(["test"]);
+  let expired = 0;
+  onUnauthorised(() => expired++);
+  t.mock.method(sessionStorage, "setItem", () => { throw new Error("private mode"); });
+  useToken("temporary");
+  t.mock.method(globalThis, "fetch", async (_path, init) => {
+    assert.equal(init.headers.Authorization, "Bearer temporary");
+    assert.equal(init.headers["Content-Type"], "application/octet-stream");
+    assert.equal(init.body, file);
+    assert.equal(init.redirect, "error");
+    return Response.json({ error: "expired" }, { status: 401 });
+  });
+  await assert.rejects(api("/upload", { method: "POST", body: file }), (err) => errorStatus(err) === 401);
+  assert.equal(expired, 1);
+});
+
+test("a malformed error object never exposes unrelated response fields", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ details: "private" }, { status: 409, statusText: "Conflict" }));
+  await assert.rejects(api("/local"), { message: "409 Conflict" });
+  fetch.mock.mockImplementationOnce(async () => Response.json({ error: {}, message: "Try again" }, { status: 400 }));
+  await assert.rejects(api("/local"), { message: "Try again" });
+});
+
 class Socket {
   static all = [];
   constructor() {
@@ -35,7 +60,7 @@ class Socket {
     this.readyState = WebSocket.OPEN;
   }
   close() {}
-  send(data) { this.sent = JSON.parse(data); }
+  send(data) { this.sent = typeof data === "string" ? JSON.parse(data) : data; }
   receive(data) { this.onmessage({ data: JSON.stringify(data) }); }
 }
 
@@ -47,6 +72,113 @@ async function connect() {
   await start;
   return { rooms, ws };
 }
+
+test("invalid recipients and channels never send, including bytes that would wrap to a broadcast", async () => {
+  const { rooms, ws } = await connect();
+  const bytes = Uint8Array.of(42);
+  for (const to of [0, -1, 1.5, 254, 255, 256, NaN, Infinity, null, "", "1", "unknown"]) {
+    assert.throws(() => rooms.sendBytes(bytes, { to }), /member/);
+    assert.throws(() => rooms.send("private", { to }), /member/);
+  }
+  for (const channel of [-1, 256, 1.5, NaN, Infinity, null]) {
+    assert.throws(() => rooms.sendBytes(bytes, { channel }), /channel/);
+    assert.throws(() => rooms.send("private", { channel }), /channel/);
+  }
+  assert.equal(ws.sent, undefined);
+  for (const [to, dest] of [["all", 0], [undefined, 0], ["leader", 255], [1, 1], [253, 253]]) {
+    assert.ok(rooms.sendBytes(bytes, { channel: 255, to, droppable: true }));
+    assert.deepEqual([...ws.sent], [255, dest, 1, 42]);
+    rooms.send("message", { channel: 0, to });
+    assert.equal(ws.sent.to, dest ? String(to) : undefined);
+  }
+  rooms.end();
+});
+
+test("room callbacks and page navigation do not interrupt the socket or pending replies", async (t) => {
+  const rooms = new Rooms("ws://127.0.0.1", Socket);
+  const seen = [];
+  rooms.on("connection", () => { throw new Error("page listener"); });
+  rooms.on("connection", (e) => seen.push(e.connected));
+  const start = rooms.start();
+  const ws = Socket.all.at(-1);
+  const timer = t.mock.method(globalThis, "setTimeout", () => 1);
+  ws.onopen();
+  await start;
+  const reply = rooms.open();
+  const path = location.pathname;
+  try {
+    location.pathname = "/settings";
+    ws.receive({ type: "webapps.room.opened", source: "/apps/demo/rooms", inreplyto: ws.sent.id, data: "opened" });
+    assert.equal(await reply, "opened");
+    ws.onclose({ code: 1006 });
+    assert.deepEqual(seen, [true, false]);
+    assert.ok(timer.mock.calls.some(({ arguments: [, ms] }) => ms === 250));
+  } finally {
+    location.pathname = path;
+    rooms.end();
+  }
+});
+
+test("a failed event handler cancels the underlying response", async (t) => {
+  let cancelled = false;
+  const events = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode("event: call\ndata: {}\n\n")); },
+    cancel() { cancelled = true; },
+  });
+  t.mock.method(globalThis, "fetch", async () => new Response(events));
+  await assert.rejects(stream("/local", { onEvent() { throw new Error("listener"); } }), /listener/);
+  assert.ok(cancelled);
+});
+
+test("a broken stream only commits complete events, including split CRLF lines", async (t) => {
+  const events = new ReadableStream({ start(c) {
+    for (const chunk of ['id: 1\r', '\nevent: turn\r\ndata: {"turn":"one"}\r', '\n\r', '\nid: 2\nevent: done\ndata: {"ok":true}\n']) {
+      c.enqueue(new TextEncoder().encode(chunk));
+    }
+    c.close();
+  } });
+  t.mock.method(globalThis, "fetch", async () => new Response(events));
+  const seen = [];
+  await stream("/local", { onEvent: (e) => seen.push(e) });
+  assert.deepEqual(seen, [{ event: "turn", id: "1", data: { turn: "one" } }]);
+});
+
+test("permission inputs keep the numbers the person is asked about, including after reload", async (t) => {
+  const input = '{"id":9007199254740993,"amount":1.234567890123456789,"large":1e400}';
+  const data = `{"name":"permission","arguments":{"input":${input}}}`;
+  t.mock.method(globalThis, "fetch", async () => new Response(`event: call\ndata: ${data}\n\n`));
+  const chat = conversation();
+  chat.o.key = "precision";
+  await stream("/local", { onEvent: ({ data }) => chat.state.asks.push(data.arguments) });
+  sessionStorage.setItem(chat.o.key, JSON.stringify(chat.state));
+  assert.equal(JSON.stringify(chat.load().asks[0].input), input);
+});
+
+test("views reject ambiguous routes and invalid combinations instead of opening a different pane", () => {
+  for (const hash of [
+    "?app=a", "&app=a", "app=a&", "split=rows&&p=a,b", "split=grid&p=a,b&s=50," + "0".repeat(1000) + "50",
+    "app=a&app=b", "app=a&split=rows&p=b,c", "app=a&settings", "split=cols&p=a,b&chat", "app=a&make=b",
+    "split=bad&p=a,b", "split=cols&p=a,a", "split=cols&p=a", "split=cols&p=a,b,c,d,e", "app=:make=a",
+    "split=cols&p=a,b&s=25,25", "split=main&p=a,b,c&s=60,90,90", "split=cols&p=a,,b", "app=Demo",
+  ]) assert.deepEqual(viewOf(hash), { kind: "home" }, hash);
+  assert.deepEqual(viewOf("#split=cols&p=a,:make=b").panes, ["a", ":make=b"]);
+  assert.deepEqual(viewOf("#make=a").panes, [":make=a"]);
+});
+
+test("resized and bookmarked layouts cover the whole stage for one to four panes", () => {
+  for (const layout of LAYOUTS) for (let n = 1; n <= 4; n++) {
+    const panes = ["a", "b", "c", "d"].slice(0, n);
+    const sizes = sizesFor(layout, n, []);
+    const { lines } = arrange(layout, n, sizes);
+    for (const moved of [sizes, ...lines.flatMap((l) => [-1, 35.36, 115].map(l.move))]) {
+      const view = viewOf(hashOf({ kind: "panes", layout, panes, sizes: moved }));
+      assert.deepEqual(view.panes, panes);
+      const { rects } = arrange(view.layout, n, view.sizes);
+      assert.ok(rects.every((r) => r.w >= 10 && r.h >= 10 && r.x + r.w <= 100.00001 && r.y + r.h <= 100.00001));
+      assert.ok(Math.abs(rects.reduce((sum, r) => sum + r.w * r.h, 0) - 10000) < 1e-6, hashOf(view));
+    }
+  }
+});
 
 test("a peer message cannot answer a room request, and terminal events fire once", async () => {
   const { rooms, ws } = await connect();
@@ -78,11 +210,27 @@ test("end cancels a queued room reconnect", async (t) => {
   assert.equal(Socket.all.length, previous);
 });
 
+test("a queued reconnect cannot displace a manually reopened room socket", async (t) => {
+  const { rooms, ws } = await connect();
+  const timeout = t.mock.method(globalThis, "setTimeout", () => 1);
+  ws.onclose({ code: 1006 });
+  const restart = rooms.start();
+  const current = Socket.all.at(-1);
+  current.onopen();
+  await restart;
+  timeout.mock.calls[0].arguments[0]();
+  await Promise.resolve();
+  await Promise.resolve();
+  rooms.send("new connection");
+  assert.equal(current.sent.data, "new connection");
+  rooms.end();
+});
+
 function conversation() {
   return Object.assign(Object.create(Conversation.prototype), {
     state: { running: { turn: "", runtime: "test" }, asks: [], sessions: {} },
     answering: new Set(), o: { isStopped: () => false },
-    save() {}, renderMessages() {}, add() {}, setBusy(on) { this.busy = on; },
+    save() { return true; }, renderMessages() {}, add() {}, setBusy(on) { this.busy = on; },
     status() {}, updateComposer() {},
   });
 }
@@ -115,6 +263,23 @@ test("a failed permission answer stays visible, then retries by ID without echoi
   assert.deepEqual(JSON.parse(fetch.mock.calls[1].arguments[1].body), { id: "permission", result: { behavior: "allow" } });
 });
 
+test("a late permission answer cannot update another turn or be sent twice", async (t) => {
+  const chat = conversation();
+  chat.add = t.mock.fn();
+  const ask = { id: "asked", tool: "test" };
+  chat.state.asks.push(ask);
+  const response = Promise.withResolvers();
+  const fetch = t.mock.method(globalThis, "fetch", () => response.promise);
+  const sent = chat.answerAsk(ask, true);
+  chat.state.running = { turn: "new" };
+  chat.state.asks = [];
+  response.resolve(new Response(null, { status: 204 }));
+  await sent;
+  await chat.answerAsk(ask, true);
+  assert.equal(chat.add.mock.callCount(), 0);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
 test("a synchronous page failure sends an answer and retries without repeating the handler", async (t) => {
   const chat = conversation();
   const run = t.mock.fn(() => { throw new Error("view deleted"); });
@@ -127,6 +292,20 @@ test("a synchronous page failure sends an answer and retries without repeating t
   assert.equal(fetch.mock.callCount(), 2);
   assert.deepEqual(JSON.parse(fetch.mock.calls[1].arguments[1].body), { id: "call", error: "view deleted" });
   assert.deepEqual(chat.state.running.replies, []);
+});
+
+test("a replayed event at the saved cursor cannot repeat a completed action", async (t) => {
+  const chat = conversation();
+  Object.assign(chat.state.running, { turn: "active", lastId: "3" });
+  const run = t.mock.fn();
+  chat.o.functions = [{ name: "remove_saved", run }];
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+  await chat.follow(async (hear) => {
+    hear({ id: "3", event: "call", data: { id: "done", name: "remove_saved" } });
+    hear({ id: "4", event: "done", data: { ok: true } });
+  });
+  assert.equal(run.mock.callCount(), 0);
+  assert.equal(fetch.mock.callCount(), 0);
 });
 
 test("a lost stream keeps Retry, Stop, the cursor and permission until a terminal event", async (t) => {
@@ -173,6 +352,24 @@ test("an authoritative missing turn ends a disconnected conversation", async (t)
   await chat.retry();
   assert.equal(chat.state.running, null);
   assert.equal(chat.busy, false);
+});
+
+test("a malformed event is retried, and each new event resets the reconnect allowance", async (t) => {
+  const chat = conversation();
+  const after = [];
+  t.mock.method(globalThis, "setTimeout", (fn) => fn());
+  t.mock.method(globalThis, "fetch", async (path) => {
+    const cursor = Number(new URL(path, location.origin).searchParams.get("after"));
+    after.push(cursor);
+    const event = cursor === 6 ? "done" : "activity";
+    return new Response(`id: ${cursor + 1}\nevent: ${event}\ndata: {"ok":true}\n\n`);
+  });
+  await chat.follow(async (hear) => {
+    hear({ id: "1", event: "turn", data: { turn: "active" } });
+    hear({ id: "2", event: "done", data: "{broken" });
+  });
+  assert.deepEqual(after, [1, 2, 3, 4, 5, 6]);
+  assert.equal(chat.state.running, null);
 });
 
 test("room events update the public roster first and leave clears it only after acknowledgement", async () => {

@@ -161,7 +161,7 @@ func TestBackupSafetyCorruptRestore(t *testing.T) {
 	backupWrite(t, page, "live")
 	check := func() {
 		t.Helper()
-		if _, err := st.bringBack("demo", list[0].Name); err == nil {
+		if _, err := st.restore("demo", restoreRequest{Name: list[0].Name}, false); err == nil {
 			t.Fatal("accepted invalid snapshot")
 		}
 		backupCheck(t, doc, `{"v":2}`)
@@ -287,7 +287,7 @@ func TestBackupSafetyPruning(t *testing.T) {
 		case 1:
 			owner = "another-profile"
 		}
-		k, _ := json.Marshal(keptApp{App: "demo", Owner: owner, Computer: computer, Files: map[string]string{}})
+		k, _ := json.Marshal(keptApp{App: "demo", Lineage: st.lineage("demo"), Owner: owner, Computer: computer, Files: map[string]string{}})
 		name := time.Date(2025, 1, 1, 0, 0, i, 0, time.UTC).Format("20060102T150405Z") + "-" + computer + ".json"
 		if err := p.write(base+"/kept/"+name, k); err != nil {
 			t.Fatal(err)

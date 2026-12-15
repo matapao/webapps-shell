@@ -208,6 +208,37 @@ for (const client of [modern, window.webappsRooms]) {
     a.rooms.end();
   });
 
+  test(build + ": a resumed controller ignores data still decrypting on the old socket", async t => {
+    const { rooms, ws } = await member(client.Rooms);
+    const key = "A".repeat(43);
+    await join({ rooms, ws }, { room: "r1", invite: "i", key });
+    const held = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    t.mock.method(crypto.subtle, "decrypt", () => {
+      started.resolve();
+      return held.promise;
+    });
+    const seen = [];
+    rooms.on("bytes", ({ bytes }) => seen.push(...bytes));
+    ws.onmessage({ data: new Uint8Array(32).buffer });
+    await started.promise;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    ws.onclose({ code: 1006 });
+    t.mock.timers.runAll();
+    const next = Socket.all.at(-1);
+    next.onopen();
+    await answer(next, "webapps.room.welcome", welcome(1));
+    assert.deepEqual(next.wire[0].data, { room: "r1", resume: "x" });
+    held.resolve(Uint8Array.of(7).buffer);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(rooms.key, key);
+    assert.deepEqual(seen, []);
+    next.onmessage({ data: new Uint8Array(32).buffer });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(seen, [7]);
+    rooms.end();
+  });
+
   test(build + ": sealed frames validate targets before encryption and preserve routing bytes", async () => {
     const a = await member(client.Rooms);
     await join(a, { room: "one", invite: "i", key: "A".repeat(43) });

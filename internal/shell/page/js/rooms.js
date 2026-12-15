@@ -395,7 +395,7 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakM
             setTimeout(() => { throw err; }, 0);
         }
     }
-}, _Rooms_resetWrites = function _Rooms_resetWrites(seal = __classPrivateFieldGet(this, _Rooms_active, "f")) {
+}, _Rooms_resetWrites = function _Rooms_resetWrites(seal) {
     __classPrivateFieldSet(this, _Rooms_active, seal, "f");
     __classPrivateFieldGet(this, _Rooms_out, "f").length = 0;
     __classPrivateFieldSet(this, _Rooms_queued, 0, "f");
@@ -544,7 +544,9 @@ _Rooms_url = new WeakMap(), _Rooms_WS = new WeakMap(), _Rooms_source = new WeakM
 }, _Rooms_lost = function _Rooms_lost(code, reason) {
     var _a, _b;
     __classPrivateFieldSet(this, _Rooms_ws, null, "f");
-    __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_resetWrites).call(this);
+    // An old socket's pending decryptions must never deliver controls into
+    // the resumed session. Keep the key, but give the next socket a new identity.
+    __classPrivateFieldGet(this, _Rooms_instances, "m", _Rooms_resetWrites).call(this, __classPrivateFieldGet(this, _Rooms_active, "f") && Object.assign({}, __classPrivateFieldGet(this, _Rooms_active, "f")));
     for (const p of __classPrivateFieldGet(this, _Rooms_pending, "f").values())
         p.reject(new RoomsError("disconnected", reason || "the connection went"));
     __classPrivateFieldGet(this, _Rooms_pending, "f").clear();

@@ -379,7 +379,7 @@ export class Rooms {
 
   // Leaving a room or losing a socket releases even writes behind a stalled
   // encryption. A reconnect keeps the key, never the writes.
-  #resetWrites(seal = this.#active): void {
+  #resetWrites(seal: Seal | null): void {
     this.#active = seal;
     this.#out.length = 0;
     this.#queued = 0;
@@ -525,7 +525,9 @@ export class Rooms {
   // page left, it connects again and takes its place back.
   #lost(code: number, reason: string): void {
     this.#ws = null;
-    this.#resetWrites();
+    // An old socket's pending decryptions must never deliver controls into
+    // the resumed session. Keep the key, but give the next socket a new identity.
+    this.#resetWrites(this.#active && { ...this.#active });
     for (const p of this.#pending.values()) p.reject(new RoomsError("disconnected", reason || "the connection went"));
     this.#pending.clear();
     if (code === 4001 || code === 4002 || code === 1008) this.#clearRoom();

@@ -135,3 +135,23 @@ func TestSealedDeviceRequiresTLS(t *testing.T) {
 		t.Fatalf("gateway-ended connection reached a sealed device name: %d", res.StatusCode)
 	}
 }
+
+// Only assigned names may add a leaf to the shell's certificate cache.
+func TestSealedDeviceRequiresAssignedName(t *testing.T) {
+	r := newRemoteOn(t, newOperatorHub(t), "h1testhost", RemoteConf{Own: true})
+	r.pairSealed(t, map[string]string{})
+	rm := r.s.remote
+	conf, _ := rm.confNow()
+	unknown := tunnel.NewSealedName(conf.Host, conf.Zone)
+	req, err := http.NewRequestWithContext(t.Context(), "GET", "https://"+unknown+"/", nil)
+	checkHubOperation(t, err)
+	if res, err := r.device.Do(req); err == nil {
+		_ = res.Body.Close()
+		t.Error("the handshake accepted an unassigned device name")
+	}
+	rm.own.mu.Lock()
+	defer rm.own.mu.Unlock()
+	if rm.own.leaves[unknown] != nil {
+		t.Error("cached a certificate for an unassigned device name")
+	}
+}

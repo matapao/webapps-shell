@@ -267,25 +267,17 @@ func (rm *remote) nameLocked(key string) {
 	}
 }
 
-// keyFor is what a random name reaches: deviceHome, or an app installed; ""
-// for nothing.
+// keyFor looks up an assigned name. Only HTTP requests need app file checks.
 func (rm *remote) keyFor(name string) string {
 	name = strings.ToLower(name)
 	rm.mu.Lock()
-	key := ""
-	for k, n := range rm.names {
+	defer rm.mu.Unlock()
+	for key, n := range rm.names {
 		if n == name {
-			key = k
+			return key
 		}
 	}
-	rm.mu.Unlock()
-	if key == "" || key == deviceHome {
-		return key
-	}
-	if _, ok := rm.s.verifiedApp(key); !ok {
-		return ""
-	}
-	return key
+	return ""
 }
 
 // publicFor is what a public name serves: the home, or an installed app.
@@ -393,6 +385,10 @@ func (rm *remote) connect(ctx context.Context) error {
 		tc.GetCertificate = func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			name := strings.ToLower(h.ServerName)
 			if rm.ours(name) {
+				// A matching suffix alone must not grow the certificate cache.
+				if rm.keyFor(name) == "" {
+					return nil, errors.New("unassigned device name")
+				}
 				return own.cert(name)
 			}
 			if public == nil {
@@ -598,6 +594,11 @@ func (rm *remote) relayHandler(next http.Handler) http.Handler {
 			rm.serveHome(w, r, way{origin: "https://" + name})
 			return
 		}
-		rm.serveApp(w, r, next, key, way{origin: "https://" + name})
+		app, ok := rm.s.verifiedApp(key)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		rm.serveApp(w, r, next, app.ID, way{origin: "https://" + name})
 	})
 }

@@ -622,7 +622,7 @@ function placeMenu(): void {
   const at = $("to-remote").getBoundingClientRect();
   const menu = $("remote-menu");
   menu.style.top = `${at.bottom + 8}px`;
-  menu.style.right = `${Math.max(8, window.innerWidth - at.right)}px`;
+  menu.style.right = `${Math.max(8, window.innerWidth - Math.max(348, at.right))}px`;
 }
 
 /** The top bar's sign of it, as a computer's Wi-Fi: on and connected, connecting, or off; and devices asking to connect. */
@@ -639,7 +639,6 @@ function renderStatus(r: Remote): void {
     + (r.on ? (r.assistants ?? []).filter((a) => a.asked && !a.approved).length : 0);
   pill.replaceChildren(
     icon(state === "off" ? icons.remoteOff : icons.remote),
-    h("span", { text: w("devices") }),
     h("span", { class: "badge", "aria-hidden": "true", text: String(asking), hidden: asking === 0 }),
   );
 }

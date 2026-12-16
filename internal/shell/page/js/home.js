@@ -40,7 +40,6 @@ function hue(s) {
 }
 export function tileFor(app, publicMode) {
     const letter = h("span", { class: "app-letter", text: initial(app.name || app.id) });
-    letter.style.setProperty("--hue", String(hue(app.id)));
     const art = h("span", { class: "app-art", "aria-hidden": "true" }, letter);
     // A public home shows each app by its letter alone.
     if (app.icon && !publicMode) {

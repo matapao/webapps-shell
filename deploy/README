@@ -89,3 +89,21 @@ file as Cert Spotter's watchlist. Send alerts for every matching certificate.
 Escalate any issuance under d.infra.example immediately. Compare other
 issuance against both local ACME order inventories. A public certificate
 alone cannot identify the ACME account that ordered it.
+
+Public downloads
+
+The public home reads remote/installers.json under its data directory. It
+can link to an HTTPS release or serve these files from remote/downloads/.
+Use the exact home name in each URL. A system with no URL shows its status.
+
+    [
+      {"system":"macos","arch":"universal","url":"https://apps.example/WebApps.dmg"},
+      {"system":"linux","arch":"amd64","url":"https://apps.example/WebApps-linux-amd64.run"},
+      {"system":"linux","arch":"arm64","url":"https://apps.example/WebApps-linux-arm64.run"},
+      {"system":"windows"}
+    ]
+
+Build WebApps.dmg on a Mac with Developer ID signing and notarization.
+Copy the verified builds under the filenames above as regular files readable
+by the service. Replace files atomically and publish the list last. Check the
+SHA-256 of each download against its build. Removing an entry stops serving it.

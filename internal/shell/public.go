@@ -2,7 +2,7 @@ package shell
 
 // Public names: the home and the apps this shell serves to anyone through the
 // gateway, as a web server does. Each public name gets its own files and
-// rooms. The person's API, an app's API, installation packages and device
+// rooms. The person's API, an app's API, app packages and device
 // pairing stay private.
 
 import (
@@ -14,8 +14,10 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 // publicApp is an app on the public home: its icon and where it opens.
@@ -93,6 +95,50 @@ func (rm *remote) publicInstallers() []publicInstaller {
 func downloadURL(s string) bool {
 	u, err := url.Parse(s)
 	return err == nil && len(s) <= 2048 && u.Scheme == "https" && u.Host != "" && u.User == nil
+}
+
+// Only WebApps' own installers, and only while the operator lists them for
+// this home. Match the original request target, never a cleaned path. Both
+// the filename on disk and the download name come from this fixed list.
+func (rm *remote) listedInstaller(r *http.Request, name string) (file, media string) {
+	for _, d := range [...]struct{ file, system, arch, media string }{
+		{"WebApps.dmg", "macos", "universal", "application/x-apple-diskimage"},
+		{"WebApps-linux-amd64.run", "linux", "amd64", "application/octet-stream"},
+		{"WebApps-linux-arm64.run", "linux", "arm64", "application/octet-stream"},
+	} {
+		if r.RequestURI != "/"+d.file {
+			continue
+		}
+		listing := publicInstaller{System: d.system, Arch: d.arch, URL: "https://" + name + "/" + d.file}
+		if r.Host == name && slices.Contains(rm.publicInstallers(), listing) {
+			return d.file, d.media
+		}
+	}
+	return "", ""
+}
+
+func (rm *remote) serveInstaller(w http.ResponseWriter, r *http.Request, name string) {
+	w.Header().Set("Cache-Control", "no-store")
+	file, media := rm.listedInstaller(r, name)
+	if file == "" {
+		http.NotFound(w, r)
+		return
+	}
+	root, err := confinedRoot(rm.dir)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer func() { _ = root.Close() }()
+	f, err := treeFile(root, "downloads/"+file)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	w.Header().Set("Content-Type", media)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+file+`"`)
+	http.ServeContent(w, r, file, time.Time{}, f)
 }
 
 // homeFile admits only the home page, its modules and its installable assets.
@@ -189,6 +235,9 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 	case home && homeFile(p):
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		local = rm.s.addr
+	case home:
+		rm.serveInstaller(w, r, name)
+		return
 	case !home && p == "/":
 		http.Redirect(w, r, "/apps/"+app+"/", http.StatusFound)
 		return

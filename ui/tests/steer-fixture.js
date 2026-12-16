@@ -49,7 +49,9 @@ export async function exerciseSteering(phone, { query, check, until }) {
   window.BroadcastChannel = undefined; // This public tab has no peer with a token.
   window.fetch = async (path, { method = "GET" } = {}) => {
     if (method === "GET" && path === "/shell/seat") return new Response(null, { status: 404 });
-    if (method === "GET" && path === "/shell/public") return Response.json({ apps: [app, other] });
+    if (method === "GET" && path === "/shell/public") return Response.json({
+      apps: [app, other], installers: [{ system: "macos", arch: "universal", url: location.origin + "/WebApps.dmg" }],
+    });
     unexpected.push(path);
     return new Response(null, { status: 404 });
   };
@@ -80,6 +82,7 @@ export async function exerciseSteering(phone, { query, check, until }) {
   const tools = !phone && publicControls({ query, check });
   await import("/shell/js/shell.js");
   await until(() => query("#app-grid a"), "public home did not load");
+  check(!query("#to-make, #to-add, #to-preview") && query("#to-settings").hidden, "private controls on public home");
   check(!query("#to-mcp, .mcp-guide"), "public home offered MCP setup");
   if (mobile) {
     check(query("#to-split").hidden && query("#to-split").disabled, "split offered on a phone");
@@ -87,6 +90,7 @@ export async function exerciseSteering(phone, { query, check, until }) {
     location.hash = "split=cols&p=a,b";
     await until(() => all(".app-frame").length === 2, "shared split link stopped working on a phone");
   } else if (!phone) {
+    check(query("#dock a[download]")?.pathname === "/WebApps.dmg", "missing direct Mac download");
     tools();
     const image = qrImage(link);
     await until(() => query("#steer-preview img")?.src === image, "missing local QR preview");

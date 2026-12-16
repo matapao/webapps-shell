@@ -104,6 +104,87 @@ class InstallerTests(unittest.TestCase):
                     smoke.check("fixture", root, root, "demo", Mock(**{"poll.return_value": None}), "127.0.0.1:4721")
 
     @unittest.skipIf(os.name == "nt", "POSIX installer script")
+    def test_macos_downloads(self):
+        # Run the build with an isolated PATH. Neither a signing identity nor a Mac is needed.
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            tools, dist, app = home / "bin", home / "out", home / "demo"
+            tools.mkdir()
+            app.mkdir()
+            (app / "app.json").write_text('{"id":"demo","version":"1"}')
+            (app / "index.html").write_text("demo")
+            (tools / "python3").symlink_to(sys.executable)
+            for name in "awk bash cp dirname grep ln ls mkdir mktemp mv readlink rm sort tail".split():
+                (tools / name).symlink_to(shutil.which(name))
+            mock = tools / "mock"
+            mock.write_text(r"""#!/bin/sh
+set -eu
+name=${0##*/}
+echo "$name $*" >> "$HOME/log"
+case "$name" in
+    security) echo "Application ID"; echo "Installer ID" ;;
+    otool) echo "minos 13.0" ;;
+    osacompile) mkdir -p "$2/Contents/Resources" ;;
+    lipo) : > "$3" ;;
+    hdiutil)
+        if [ "$1" = create ]; then
+            while [ "$1" != -srcfolder ]; do shift; done
+            test "$(ls -A "$2")" = "Applications
+WebApps.app"
+            test "$(readlink "$2/Applications")" = /Applications
+            test -f "$2/WebApps.app/Contents/Helpers/webapps-shell"
+            printf "disk image" > "$3"
+        fi ;;
+    pkgbuild)
+        if [ "$1" = --root ]; then
+            test ! -L "$2/Applications"
+            test -f "$2/WebApps.app/Contents/Resources/apps/demo/app.json"
+        fi ;;
+    productbuild) for output do :; done; : > "$output" ;;
+    xcrun)
+        if [ "$1 $2" = "notarytool submit" ]; then
+            printf '{"status":"%s"}' "${RESULT:-Accepted}"
+            exit "${SUBMIT_EXIT:-0}"
+        fi ;;
+esac
+""")
+            mock.chmod(0o700)
+            for name in ("go otool osacompile sips iconutil plutil xattr lipo codesign security hdiutil "
+                         "pkgbuild productbuild xcrun spctl").split():
+                (tools / name).symlink_to(mock)
+            env = dict(PATH=str(tools), HOME=tmp, SRC=tmp, TMPDIR=tmp, DIST=str(dist))
+
+            def build(expect=0, **options):
+                (home / "log").write_text("")
+                result = subprocess.run(["bash", Path(__file__).with_name("build.sh"), "macos"],
+                                        env=dict(env, **options), capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, expect, result.stderr)
+                return (home / "log").read_text()
+
+            signed = dict(MAC_SIGN="Application ID", MAC_NOTARY="profile")
+            build(2, MAC_NOTARY="profile")
+            build(2, APP=str(app), **signed)
+            build(1, RESULT="Invalid", **signed)
+            self.assertEqual(list(dist.iterdir()), [])
+            self.assertNotIn("security", build())
+            image = dist / "WebApps.dmg"
+            image.write_bytes(b"previous")
+            build(1, SUBMIT_EXIT="1", **signed)
+            self.assertEqual(image.read_bytes(), b"previous")
+            log = build(**signed)
+            self.assertEqual(image.read_bytes(), b"disk image")
+            self.assertEqual([p.name for p in dist.iterdir()], ["WebApps.dmg"])
+            self.assertIn("codesign --sign Application ID --timestamp", log)
+            self.assertIn("xcrun stapler validate", log)
+            self.assertIn("spctl --assess --type open --context context:primary-signature", log)
+            self.assertNotIn("pkgbuild", log)
+            log = build(APP=str(app), MAC_INSTALLER_SIGN="Installer ID", **signed)
+            self.assertTrue((dist / "demo-1-macos-universal.pkg").is_file())
+            self.assertIn("--sign Installer ID --timestamp", log)
+            self.assertIn("spctl --assess --type install", log)
+            self.assertNotIn("hdiutil", log)
+
+    @unittest.skipIf(os.name == "nt", "POSIX installer script")
     def test_linux_keeps_other_mime_associations(self):
         with TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()

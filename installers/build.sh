@@ -2,11 +2,12 @@
 # Builds the installers of WebApps, the shell, into dist/, or, with APP, an app's own installers. Each installs
 # WebApps, or updates the WebApps already there, the one app the person opens; an app's own installer carries the
 # app too, which WebApps adds to the apps it has as it starts, and opens it once installed where it can (Windows):
-#   <file>-<version>-macos-universal.pkg                    (pkgbuild + productbuild)
+#   WebApps.dmg                                            (macOS, drag WebApps.app to Applications)
+#   <file>-<version>-macos-universal.pkg                    (macOS with APP, pkgbuild + productbuild)
 #   <file>-<version>-windows-{x64,arm64}-setup.exe          (Inno Setup, run under wine in Docker)
 #   <file>-<version>-linux-{amd64,arm64}.run                (self-extracting shell script)
 # <file> and <version> are webapps-shell and VERSION, or the app's id and version. Runs on macOS with Go, python3, the Xcode command line tools (lipo,
-# pkgbuild, productbuild, iconutil, sips, codesign; osacompile is macOS's own) and Docker; windows and linux also run on Linux with Go, python3 and Docker,
+# hdiutil, pkgbuild, productbuild, iconutil, sips, codesign and osacompile) and Docker; windows and linux also run on Linux with Go, python3 and Docker,
 # with the icons made on macOS (the icons target).
 #
 #   installers/build.sh                    all three
@@ -18,13 +19,11 @@
 #   VERSION    WebApps' own (0.1.0); BUNDLE_ID (sh.webapps.shell)
 #   ICONS      a folder with icon.svg (macOS) or icon-256.png and icon.ico (without sips): installers/icon
 #   INNO_IMAGE (the Inno Setup image, pinned), SRC (the Go source to build, default: this repository), DIST (dist/)
-# A macOS package that opens where it is downloaded, as any other, is signed and notarized by Apple: give
-#   MAC_SIGN            a "Developer ID Application: …" identity in the keychain (its name or SHA-1): the app, with
-#                       the hardened runtime and a secure timestamp
-#   MAC_INSTALLER_SIGN  a "Developer ID Installer: …" identity: the package
-#   MAC_NOTARY          a notarytool profile in the keychain (xcrun notarytool store-credentials NAME …): the package
-#                       is notarized, the ticket stapled to it, and Gatekeeper asked whether it would open it
-# Without them it is signed ad hoc: it installs on the computer that built it, and a downloaded one is refused.
+# For a signed, notarized macOS download:
+#   MAC_SIGN            a "Developer ID Application: …" identity in the keychain (name or SHA-1) for the app and image
+#   MAC_INSTALLER_SIGN  a "Developer ID Installer: …" identity for the package (only with APP)
+#   MAC_NOTARY          a notarytool profile in the keychain (xcrun notarytool store-credentials NAME …)
+# Without these, the ad hoc app is for testing on the Mac that built it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -47,9 +46,12 @@ SVG="$ICONS/icon.svg"
 [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,62}$ && "$VERSION" != *. ]] || { echo "Invalid version" >&2; exit 2; }
 [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || { echo "Invalid bundle id" >&2; exit 2; }
 MAC_SIGN="${MAC_SIGN:-}" MAC_INSTALLER_SIGN="${MAC_INSTALLER_SIGN:-}" MAC_NOTARY="${MAC_NOTARY:-}"
-# Apple notarizes only what a Developer ID signed, the app and the package both.
-if [[ -n "$MAC_INSTALLER_SIGN" && -z "$MAC_SIGN" || -n "$MAC_NOTARY" && -z "$MAC_INSTALLER_SIGN" ]]; then
-	echo "MAC_INSTALLER_SIGN needs MAC_SIGN, and MAC_NOTARY needs both" >&2
+if [[ -z "$MAC_SIGN" && ( -n "$MAC_INSTALLER_SIGN" || -n "$MAC_NOTARY" ) ]]; then
+	echo "MAC_INSTALLER_SIGN and MAC_NOTARY require MAC_SIGN" >&2
+	exit 2
+fi
+if [[ -n "$APP" && -n "$MAC_NOTARY" && -z "$MAC_INSTALLER_SIGN" ]]; then
+	echo "Notarizing a package with APP also requires MAC_INSTALLER_SIGN" >&2
 	exit 2
 fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/webapps-shell-installers.XXXXXX")"
@@ -125,17 +127,50 @@ with target.open("wb") as out:
 EOF
 }
 
+mac_image() {
+	local root="$1" image="$2"
+	say "macOS: $NAME.dmg"
+	# The contents of root become the top level of the image. Add the link only after cleaning and signing the app.
+	ln -s /Applications "$root/Applications"
+	hdiutil create -volname "$NAME" -fs HFS+ -format UDZO -srcfolder "$root" "$image" >/dev/null
+	hdiutil verify "$image" >/dev/null
+	if [ -n "$MAC_SIGN" ]; then
+		codesign --sign "$MAC_SIGN" --timestamp --identifier "$BUNDLE_ID.dmg" "$image"
+		codesign --verify --strict "$image"
+	fi
+}
+
+mac_package() {
+	local root="$1" pkg="$2" page pkgsign=()
+	shift 2
+	local subs=("$@" "FILE=$FILE" "WITH=, with <b>$CARRIES</b> in it"
+		"ADDED=<p>$CARRIES is in it: open $NAME, then $CARRIES. If $NAME was already installed, it is updated and $CARRIES added to the apps it has.</p>")
+	say "macOS: package"
+	pkgbuild --analyze --root "$root" "$WORK/component.plist" >/dev/null
+	# An update goes where WebApps is, by its bundle id, whatever the person named it (its folder's name).
+	plutil -replace 0.BundleIsRelocatable -bool true "$WORK/component.plist"
+	# The installer puts its WebApps in place, with what it carries, even over a newer one.
+	plutil -replace 0.BundleIsVersionChecked -bool false "$WORK/component.plist"
+	mkdir -p "$WORK/mac-pkgs" "$WORK/mac-res"
+	pkgbuild --root "$root" --component-plist "$WORK/component.plist" --identifier "$BUNDLE_ID" \
+		--version "$VERSION" --install-location /Applications "$WORK/mac-pkgs/$FILE.pkg" >/dev/null
+	fill "$HERE/macos/distribution.xml" "$WORK/distribution.xml" "${subs[@]}"
+	for page in welcome conclusion; do fill "$HERE/macos/resources/$page.html" "$WORK/mac-res/$page.html" "${subs[@]}"; done
+	[ -z "$MAC_INSTALLER_SIGN" ] || pkgsign=(--sign "$MAC_INSTALLER_SIGN" --timestamp)
+	productbuild --distribution "$WORK/distribution.xml" --resources "$WORK/mac-res" \
+		--package-path "$WORK/mac-pkgs" ${pkgsign[@]+"${pkgsign[@]}"} "$pkg" >/dev/null
+}
+
 build_macos() {
 	# The identities and the notary's profile are checked before anything is built, so a release fails at once.
-	local sign=(--force --sign -) pkgsign=() id
+	local sign=(--force --sign -) id
 	if [ -n "$MAC_SIGN" ]; then
-		for id in "$MAC_SIGN" "$MAC_INSTALLER_SIGN"; do
+		for id in "$MAC_SIGN" "${APP:+$MAC_INSTALLER_SIGN}"; do
 			[ -z "$id" ] || security find-identity -v | grep -F -- "$id" >/dev/null ||
 				{ echo "No valid signing identity in the keychain: $id" >&2; exit 2; }
 		done
 		sign=(--force --options runtime --timestamp --sign "$MAC_SIGN")
 	fi
-	[ -z "$MAC_INSTALLER_SIGN" ] || pkgsign=(--sign "$MAC_INSTALLER_SIGN" --timestamp)
 	if [ -n "$MAC_NOTARY" ]; then
 		xcrun notarytool history --keychain-profile "$MAC_NOTARY" >/dev/null ||
 			{ echo "The notary profile $MAC_NOTARY doesn't sign in (xcrun notarytool store-credentials)" >&2; exit 2; }
@@ -149,7 +184,7 @@ build_macos() {
 
 	say "macOS: $NAME.app (macOS $min or later)"
 	local root="$WORK/mac-root" app="$WORK/mac-root/$NAME.app"
-	mkdir -p "$root" "$WORK/mac-res"
+	mkdir -p "$root"
 	# Its executable is an AppleScript droplet, the one kind of launcher that, without a program of its own, is given
 	# the .webapp files and webapps: links opened with it; it gives each to the program.
 	fill "$HERE/macos/launcher.applescript" "$WORK/launcher.applescript" "OPEN=$OPEN"
@@ -159,15 +194,10 @@ build_macos() {
 	lipo -create -output "$app/Contents/Helpers/webapps-shell" "$WORK/darwin-arm64" "$WORK/darwin-amd64"
 	# What it carries is in its Resources, where a signed bundle keeps files that aren't code.
 	ship "$app/Contents/Resources"
-	local with="" added=""
-	if [ -n "$CARRIES" ]; then
-		with=", with <b>$CARRIES</b> in it"
-		added="<p>$CARRIES is in it: open $NAME, then $CARRIES. If $NAME was already installed, it is updated and $CARRIES added to the apps it has.</p>"
-	fi
-	local subs=("NAME=$NAME" "BUNDLE_ID=$BUNDLE_ID" "VERSION=$VERSION" "MIN_MACOS=$min" "FILE=$FILE" "WITH=$with" "ADDED=$added")
+	local subs=("NAME=$NAME" "BUNDLE_ID=$BUNDLE_ID" "VERSION=$VERSION" "MIN_MACOS=$min")
 	fill "$HERE/macos/Info.plist" "$app/Contents/Info.plist" "${subs[@]}"
 	plutil -lint "$app/Contents/Info.plist" >/dev/null
-	local set="$WORK/AppIcon.iconset" s page
+	local set="$WORK/AppIcon.iconset" s
 	mkdir -p "$set"
 	for s in 16 32 128 256 512; do
 		png "$WORK/icon-1024.png" "$s" "$set/icon_${s}x${s}.png"
@@ -180,47 +210,44 @@ build_macos() {
 	codesign "${sign[@]}" "$app"
 	codesign --verify --strict --deep "$app"
 
-	say "macOS: package"
-	pkgbuild --analyze --root "$root" "$WORK/component.plist" >/dev/null
-	# An update goes where WebApps is, by its bundle id, whatever the person named it (its folder's name).
-	plutil -replace 0.BundleIsRelocatable -bool true "$WORK/component.plist"
-	# Whichever installer it is, it puts its WebApps in place, with what it carries, even over a newer one.
-	plutil -replace 0.BundleIsVersionChecked -bool false "$WORK/component.plist"
-	mkdir -p "$WORK/mac-pkgs"
-	pkgbuild --root "$root" --component-plist "$WORK/component.plist" --identifier "$BUNDLE_ID" \
-		--version "$VERSION" --install-location /Applications "$WORK/mac-pkgs/$FILE.pkg" >/dev/null
-	fill "$HERE/macos/distribution.xml" "$WORK/distribution.xml" "${subs[@]}"
-	for page in welcome conclusion; do fill "$HERE/macos/resources/$page.html" "$WORK/mac-res/$page.html" "${subs[@]}"; done
-	# Made in WORK and moved to DIST once done: a package that failed notarization is never left among the others.
-	local pkg="$WORK/$FILE-$FILE_VERSION-macos-universal.pkg"
-	productbuild --distribution "$WORK/distribution.xml" --resources "$WORK/mac-res" \
-		--package-path "$WORK/mac-pkgs" ${pkgsign[@]+"${pkgsign[@]}"} "$pkg" >/dev/null
+	# Keep the download in WORK until all signing and notarization checks pass.
+	local download
+	if [ -n "$APP" ]; then
+		download="$WORK/$FILE-$FILE_VERSION-macos-universal.pkg"
+		mac_package "$root" "$download" "${subs[@]}"
+	else
+		download="$WORK/$NAME.dmg"
+		mac_image "$root" "$download"
+	fi
 	if [ -n "$MAC_NOTARY" ]; then
-		say "macOS: notarized by Apple (this takes a few minutes)"
-		xcrun notarytool submit "$pkg" --keychain-profile "$MAC_NOTARY" --wait --output-format json \
-			>"$WORK/notary.json" || true
-		local result status submission
+		say "macOS: submitting to Apple for notarization (this takes a few minutes)"
+		local result status submission rc=0
+		xcrun notarytool submit "$download" --keychain-profile "$MAC_NOTARY" --wait --output-format json \
+			>"$WORK/notary.json" || rc=$?
 		result="$(python3 -c '
 import json, sys
 r = json.load(open(sys.argv[1]))
 print(r.get("status", "").replace(" ", "_"), r.get("id", ""))' "$WORK/notary.json" 2>/dev/null || true)"
 		status="${result%% *}" submission="${result#* }"
-		if [ "$status" != Accepted ]; then
-			echo "Notarization: ${status:-no answer}" >&2
+		if [ "$rc" -ne 0 ] || [ "$status" != Accepted ]; then
+			echo "Notarization failed (exit $rc, ${status:-no answer})" >&2
 			[ -z "$submission" ] || xcrun notarytool log "$submission" --keychain-profile "$MAC_NOTARY" >&2 || true
 			exit 1
 		fi
-		xcrun stapler staple "$pkg" >/dev/null
-		xcrun stapler validate "$pkg" >/dev/null
-		# What a person's Mac asks of a downloaded package before it opens it.
-		spctl --assess --type install --verbose=2 "$pkg"
+		xcrun stapler staple "$download" >/dev/null
+		xcrun stapler validate "$download" >/dev/null
+		if [ -n "$APP" ]; then
+			spctl --assess --type install --verbose=2 "$download"
+		else
+			spctl --assess --type open --context context:primary-signature --verbose=2 "$download"
+		fi
 	elif [ -n "$MAC_SIGN" ]; then
-		echo "Signed, not notarized (MAC_NOTARY): a downloaded copy is still refused by Gatekeeper" >&2
+		echo "App signed for local testing only. Set MAC_NOTARY for distribution." >&2
 	else
-		echo "Signed ad hoc: it installs on this computer, and a downloaded copy is refused (MAC_SIGN, MAC_INSTALLER_SIGN, MAC_NOTARY)" >&2
+		echo "App signed ad hoc for local testing only" >&2
 	fi
-	mv "$pkg" "$DIST/"
-	echo "$DIST/${pkg##*/}"
+	mv "$download" "$DIST/"
+	echo "$DIST/${download##*/}"
 }
 
 build_windows() {

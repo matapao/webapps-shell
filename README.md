@@ -36,18 +36,21 @@ inbox, and which can lead to more tools as they are used. An app uses what it ne
 
 ## Install
 
-The [latest release](https://github.com/matapao/webapps-shell/releases/latest) has an installer for each system; it
-installs and opens **WebApps**:
+Choose your system on [webapps.sh](https://webapps.sh/).
 
-- **macOS**: the `.pkg`
-- **Windows**: the `-setup.exe` (x64 or arm64)
-- **Linux**: the `.run` (amd64 or arm64), with `sh webapps-shell-*.run`
+- On **macOS**, open [WebApps.dmg](https://webapps.sh/WebApps.dmg) and drag **WebApps** onto **Applications**.
+  Eject the disk image and open WebApps from Applications. The same download works on Apple silicon and Intel.
+- On **Linux**, download the `.run` for your processor and run `sh WebApps-linux-amd64.run` or `sh WebApps-linux-arm64.run`.
+- On **Windows**, the installer is a `-setup.exe` for x64 or arm64. The site shows when it is available.
 
-On macOS it goes in Applications (the system asks for an administrator password once); on Windows and Linux it is
-installed for the signed-in user alone. The first time it opens, it asks for a name for the computer.
+The first time WebApps opens, it asks for a name for the computer. A Mac installer that comes with an app
+uses a `.pkg` to add it to the same WebApps installation.
 
 ### Updating an existing installation
 
+- On Mac, replace the existing app in Finder. If you renamed it, give it the name WebApps again before dragging
+  in the update. If it is inside a WebApps folder, move the app to Applications first. Keep one copy.
+  Your apps and data stay in `~/Library/Application Support/webapps-shell`.
 - Open WebApps again from its launcher. A WebApps still running steps down for the program that replaced it, or
   for the apps an installer brought, and the new one starts in its place; while a turn works, the update waits
   for the next start. An older WebApps still running can't be asked to step down: restart the computer, then open
@@ -144,7 +147,7 @@ put in its place is published only after another `remote join`.
 
 ## Make an app
 
-**Edit** on the home, then **Make an app**, asks for a name. The app fills the window, with a chat with the person's
+Choose **Make an app** at the bottom of the home screen and enter a name. The app fills the window, with a chat with the person's
 Claude Code or Codex on its right; the agent works in the app's own folder, and the app reloads as it finishes. Every
 change is kept as a version: **Changes** shows what changed in its files, and **History** goes back to any version.
 **Make a copy** makes an own copy of any app, its history and all, to change freely; **Lock** keeps an app as it is.
@@ -174,7 +177,7 @@ These clients can install apps and use local management tools. Give access only 
 Keep the separate `token` file private. Use `webapps-shell open` to open the home.
 
 Only the private installation accepts edits. Pair a phone with that installation in Settings
-and select which apps it can open. For a live preview, save your work and turn on **Live preview**
+and select which apps it can open. For a live preview, save your work and use the eye icon to turn on **Live preview**
 on each private home before opening the app. Each visible tab checks for published changes about
 every four seconds. A change reloads only that app. The setting starts off in every new tab.
 A server restart can also prompt a reload.
@@ -185,7 +188,7 @@ into the folder, and the app works offline.
 
 ## Add an app
 
-In **Edit**, **Add an app** shows the apps of the shell's own catalogue, when it has one (`serve -catalogue`), and takes
+**Add an app** at the bottom of the home screen shows the shell's catalogue, when it has one (`serve -catalogue`), and takes
 a site's address, a link to an app, or a `.webapp` file, picked or dropped on the home. Nothing is installed without
 the person's word: it shows the app, where it came from and what its page reaches without asking, and installs it, or
 keeps it beside an app with the same id. WebApps remembers where each app came from, and **Add an app** says when there

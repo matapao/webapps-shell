@@ -27,6 +27,20 @@
   --ok: #2b8a3e;
   --shadow: 0 1px 2px rgb(16 24 40 / 6%), 0 1px 3px rgb(16 24 40 / 8%);
   --shadow-lg: 0 8px 24px rgb(16 24 40 / 14%), 0 2px 6px rgb(16 24 40 / 8%);
+  --wall-ink: #15171b;
+  --wall-label: #23262c;
+  --qr-face: #dce5fa;
+  --wall:
+    radial-gradient(1100px 760px at 12% 4%, #dfe6ff 0%, transparent 62%),
+    radial-gradient(900px 640px at 88% 12%, #fde3d6 0%, transparent 58%),
+    radial-gradient(1200px 820px at 55% 112%, #dcefe7 0%, transparent 62%),
+    #f3f2f7;
+  --glass: rgb(255 255 255 / 52%);
+  --glass-strong: rgb(255 255 255 / 78%);
+  --glass-line: rgb(255 255 255 / 70%);
+  --glass-shadow: 0 18px 50px -18px rgb(20 24 40 / 35%), 0 1px 0 rgb(255 255 255 / 60%) inset;
+  --letter-bg: linear-gradient(155deg, #2c2f37, #101216);
+  --letter: #f6f6f3;
   --radius: 10px;
   --radius-sm: 7px;
   --bar-h: 44px;
@@ -56,6 +70,20 @@
     --danger: #ff7b6e;
     --danger-soft: #3a1f1d;
     --ok: #6fcf82;
+    --wall-ink: #eef0f3;
+    --wall-label: #e9ebef;
+    --qr-face: #b4c7ee;
+    --wall:
+      radial-gradient(1100px 760px at 12% 4%, #1d2654 0%, transparent 62%),
+      radial-gradient(900px 640px at 88% 12%, #3a1e30 0%, transparent 58%),
+      radial-gradient(1200px 820px at 55% 112%, #0f3129 0%, transparent 62%),
+      #0b0c10;
+    --glass: rgb(36 38 48 / 55%);
+    --glass-strong: rgb(52 55 68 / 80%);
+    --glass-line: rgb(255 255 255 / 10%);
+    --glass-shadow: 0 18px 50px -18px rgb(0 0 0 / 70%), 0 1px 0 rgb(255 255 255 / 8%) inset;
+    --letter-bg: linear-gradient(155deg, #f3f3f0, #d2d5da);
+    --letter: #111316;
     --shadow: 0 1px 2px rgb(0 0 0 / 40%);
     --shadow-lg: 0 10px 30px rgb(0 0 0 / 50%);
   }
@@ -79,6 +107,38 @@ body {
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
+}
+
+/* Paint behind the live viewport too as the mobile browser bars move. */
+body.public,
+body:has(.home:not([hidden])) {
+  height: 100dvh;
+  background: var(--wall);
+}
+
+/* The logo's ink in light mode and its blue screen in dark mode. */
+body.public,
+.home,
+.bar-pop,
+.stage-nav,
+.split-tools {
+  --accent: #1b1d22;
+  --accent-hover: #000;
+  --accent-text: #fff;
+  --accent-soft: rgb(27 29 34 / 8%);
+}
+
+@media (prefers-color-scheme: dark) {
+  body.public,
+  .home,
+  .bar-pop,
+  .stage-nav,
+  .split-tools {
+    --accent: #c7d2ff;
+    --accent-hover: #dde3ff;
+    --accent-text: #111316;
+    --accent-soft: rgb(199 210 255 / 14%);
+  }
 }
 
 [hidden] {
@@ -228,49 +288,114 @@ button.pill {
   cursor: pointer;
 }
 
-/* A mode the home is in (Side by side, Edit): pressed, in the accent. */
-.pill[aria-pressed="true"] {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
 .pill:disabled {
   opacity: 0.5;
   cursor: default;
-  background: var(--surface);
 }
 
 .pill svg {
   flex: none;
 }
 
-/* The home's bar: its name, what it does with the apps, then where it goes. */
+/* The local name yields space to the controls. A narrow home can wrap them onto a second line. */
+.home .bar {
+  flex: none;
+  flex-wrap: nowrap;
+  gap: 0;
+  max-width: none;
+  min-height: 56px;
+  padding: calc(10px + env(safe-area-inset-top)) var(--gutter) 6px;
+  color: var(--wall-ink);
+}
+
+.home .bar-title {
+  flex: 0 1 auto;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .home .bar-nav {
-  flex: 1 1 auto;
+  flex: 1 0 auto;
+  max-width: 100%;
   align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
-.bar-gap {
-  flex: 1;
+.home .pill {
+  justify-content: center;
+  width: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 13px;
+  background: none;
+  color: var(--wall-ink);
+  box-shadow: none;
 }
 
-/* What the home is choosing (side by side, or which app to change), and its buttons: under the bar, on the page's
-   width. */
+.home .pill .icon svg {
+  width: 24px;
+  height: 24px;
+}
+
+.home .pill:not(:disabled):hover,
+.home .pill[aria-pressed="true"] {
+  background: var(--glass);
+}
+
+body:not(.public) .home .pill[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+.public .bar {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 4;
+  gap: 10px;
+}
+
+.public .bar-nav {
+  flex-wrap: nowrap;
+}
+
+.bar-tagline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 450;
+  color: color-mix(in srgb, var(--wall-ink) 64%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The local picker has an extra save button. Keep it in the flow as its buttons wrap. */
 .mode-bar {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
   gap: 10px 16px;
-  width: calc(100% - 2 * var(--gutter));
-  max-width: calc(var(--page-w) - 2 * var(--gutter));
-  margin: 0 auto 16px;
-  padding: 10px 10px 10px 18px;
-  border: 1px solid var(--accent);
-  border-radius: var(--radius);
-  background: var(--accent-soft);
-  color: var(--text);
-  font-size: 15px;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  margin: 0 auto;
+  padding: 8px 8px 8px 18px;
+  font-size: 14px;
+}
+
+.public .mode-bar {
+  position: fixed;
+  top: calc(52px + env(safe-area-inset-top));
+  left: 50%;
+  z-index: 4;
+  width: auto;
+  transform: translateX(-50%);
 }
 
 .mode-bar p {
@@ -307,9 +432,17 @@ button.pill {
 /* --------------------------------------------------------------- home --- */
 
 .home {
+  --home-top: max(clamp(56px, 11dvh, 120px), calc(68px + env(safe-area-inset-top)));
   display: flex;
   flex-direction: column;
   overflow: auto;
+  color: var(--wall-ink);
+  background: var(--wall);
+  overscroll-behavior-y: contain;
+}
+
+.home:has(.dock:not([hidden])) {
+  scroll-padding-bottom: calc(120px + env(safe-area-inset-bottom));
 }
 
 .home-main {
@@ -318,9 +451,17 @@ button.pill {
   flex-direction: column;
   gap: 16px;
   width: 100%;
-  max-width: var(--page-w);
+  max-width: 1180px;
   margin: 0 auto;
-  padding: 0 var(--gutter);
+  padding: calc(var(--home-top) - 60px - env(safe-area-inset-top)) var(--gutter) calc(150px + env(safe-area-inset-bottom));
+}
+
+.public .home-main {
+  padding-top: var(--home-top);
+}
+
+.home-main:has(+ .dock[hidden]) {
+  padding-bottom: calc(48px + env(safe-area-inset-bottom));
 }
 
 .welcome {
@@ -328,11 +469,6 @@ button.pill {
   flex-direction: column;
   gap: 10px;
   padding: 20px 22px;
-  /* Set apart by a soft wash of the accent fading into the card, not a line. */
-  background: linear-gradient(120deg, var(--accent-soft), var(--surface) 75%);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
 }
 
 .welcome h2 {
@@ -344,33 +480,36 @@ button.pill {
   font-size: 15px;
 }
 
-/* The apps' sheet: from under the bar to the foot of the page. */
+.welcome .button {
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .home-apps {
-  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
   gap: 16px;
-  padding: clamp(20px, 4vw, 36px) clamp(12px, 3vw, 32px) 48px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-bottom: 0;
-  border-radius: 20px 20px 0 0;
 }
 
 .preview-option {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto 1fr;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
-  align-self: flex-start;
-  margin-top: auto;
   min-height: 44px;
-  font-size: 13px;
   cursor: pointer;
 }
 
-.preview-option input:not(:checked) ~ span {
-  display: none;
+.preview-option input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+
+.preview-option .muted {
+  grid-column: 1 / -1;
+  font-size: 13px;
 }
 
 .app-grid {
@@ -378,8 +517,9 @@ button.pill {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
-  gap: 8px;
+  --app-size: 88px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 34px 8px;
 }
 
 .app-grid li:has(.view-tile + button) {
@@ -393,6 +533,11 @@ button.pill {
   width: 100%;
 }
 
+.view-tile + .button {
+  max-width: 100%;
+  padding: 0 6px;
+}
+
 /* An app: its icon on a square with rounded corners, all the same size, and its whole name under it. The whole tile is
    the link. */
 .app-tile {
@@ -400,37 +545,38 @@ button.pill {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   height: 100%;
-  padding: 16px 8px 14px;
-  border-radius: 16px;
-  color: var(--text);
+  padding: 6px 4px;
+  border-radius: 14px;
+  color: var(--wall-label);
   text-decoration: none;
   transition: background-color 0.15s;
 }
 
-.app-tile:hover {
-  background: var(--surface-3);
+.app-tile:hover .app-art {
+  transform: translateY(-2px) scale(1.03);
 }
 
 .app-tile:active .app-art {
   transform: scale(0.96);
 }
 
-/* Choosing apps to show side by side: the chosen ones ringed, numbered in the order they will show. */
+/* A chosen app carries its position at the top right, clear of its status on the left. */
 .home[data-mode="split"] .app-tile {
   cursor: pointer;
 }
 
 .app-tile.picked {
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 2px var(--accent);
+  background: var(--glass);
+  box-shadow: 0 0 0 1px var(--glass-line);
 }
 
 .pick-mark {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: 0;
+  right: max(0px, calc(50% - var(--app-size) / 2 - 8px));
+  box-shadow: 0 2px 6px rgb(0 0 0 / 25%);
   display: grid;
   place-items: center;
   width: 24px;
@@ -449,6 +595,8 @@ button.pill {
   gap: 5px;
   margin-top: -2px;
   padding: 3px 9px 3px 7px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   line-height: 1;
   border-radius: 999px;
   background: var(--accent-soft);
@@ -504,17 +652,17 @@ button.pill {
 
 .app-art {
   position: relative;
+  isolation: isolate;
   flex: none;
-  width: 80px;
-  height: 80px;
-  border-radius: 20px;
+  width: var(--app-size);
+  height: var(--app-size);
+  border-radius: 22.5%;
   overflow: hidden;
   background: var(--surface);
-  box-shadow: var(--shadow);
-  transition: transform 0.1s;
+  box-shadow: 0 6px 18px -6px rgb(16 18 28 / 45%), 0 1px 2px rgb(16 18 28 / 18%);
+  transition: transform 0.18s;
 }
 
-/* A hairline round every icon, so a light one keeps its edge on the light sheet and a dark one on the dark. */
 .app-art::after {
   content: "";
   position: absolute;
@@ -534,16 +682,17 @@ button.pill {
   z-index: 1;
 }
 
-/* An app without an icon: its first letter, white on a dark colour of its own (at least 3:1). */
+/* A local app may supply its own icon in place of the initial. */
 .app-letter {
   position: absolute;
   inset: 0;
   display: grid;
   place-items: center;
-  font-size: 32px;
-  font-weight: 650;
-  color: #fff;
-  background: linear-gradient(145deg, hsl(var(--hue) 50% 38%), hsl(calc(var(--hue) + 30) 50% 28%));
+  font-size: 38px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--letter);
+  background: var(--letter-bg);
 }
 
 .app-art.has-image .app-letter {
@@ -551,11 +700,17 @@ button.pill {
 }
 
 .app-name {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 500;
   text-align: center;
   line-height: 1.3;
   overflow-wrap: anywhere;
+}
+
+@media (prefers-color-scheme: dark) {
+  .app-name {
+    text-shadow: 0 1px 2px rgb(0 0 0 / 50%);
+  }
 }
 
 .empty {
@@ -1620,6 +1775,7 @@ body.resizing .app-frame {
     transition: none !important;
   }
 
+  .app-tile:hover .app-art,
   .app-tile:active .app-art {
     transform: none;
   }
@@ -1980,11 +2136,6 @@ body.resizing .app-frame {
   max-height: calc(100vh - 90px);
   overflow: auto;
   padding: 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--text);
-  box-shadow: 0 8px 28px rgb(16 24 40 / 18%);
 }
 
 .remote-menu section {
@@ -2065,32 +2216,6 @@ body.resizing .app-frame {
 }
 
 /* --------------------------------------------------------------- make --- */
-
-/* The last tile on the home makes a new app: a button that looks as the apps do, its icon a plus on a dashed square. */
-.make-tile {
-  width: 100%;
-  border: 0;
-  background: none;
-  font: inherit;
-  cursor: pointer;
-}
-
-.make-art {
-  display: grid;
-  place-items: center;
-  color: var(--accent);
-  background: var(--accent-soft);
-  box-shadow: none;
-}
-
-.make-art::after {
-  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
-}
-
-.make-art .icon {
-  width: 36px;
-  height: 36px;
-}
 
 .make-dialog {
   width: min(440px, calc(100vw - 32px));
@@ -2564,10 +2689,6 @@ body.resizing .maker-frame {
   flex-direction: column;
   gap: 8px;
   padding: 16px 18px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
   font-size: 15px;
 }
 
@@ -2992,6 +3113,7 @@ body.resizing .maker-frame {
 /* A locked app changed outside WebApps: said under its name, as it isn't run. */
 .app-changed {
   max-width: 10rem;
+  overflow-wrap: anywhere;
   color: var(--danger);
   font-size: 0.75rem;
   line-height: 1.3;
@@ -3001,8 +3123,8 @@ body.resizing .maker-frame {
 /* An app's status on its tile: waiting for the person (a count), working (a ring), done (a dot), failed. */
 .app-status {
   position: absolute;
-  top: 8px;
-  left: calc(50% + 28px);
+  top: 0;
+  left: max(0px, calc(50% - var(--app-size) / 2 - 8px));
   display: grid;
   place-items: center;
   min-width: 22px;
@@ -3019,6 +3141,7 @@ body.resizing .maker-frame {
 
 .app-status.waiting {
   background: var(--accent);
+  color: var(--accent-text);
 }
 
 .app-status.failed {
@@ -3026,8 +3149,7 @@ body.resizing .maker-frame {
 }
 
 .app-status.done {
-  top: 12px;
-  left: calc(50% + 32px);
+  top: 4px;
   min-width: 12px;
   height: 12px;
   padding: 0;
@@ -3057,156 +3179,23 @@ body.resizing .maker-frame {
   }
 }
 
-/* -------------------------------------------------------- public home --- */
+/* -------------------------------------------------------- home menus --- */
 
-/* A public home (a name that serves its apps to anyone) shows them as a computer or a phone shows its own: icons with
-   their names on a quiet wallpaper, nothing written over them, and a dock at the foot. */
-body.public {
-  --wall-ink: #15171b;
-  --wall-label: #23262c;
-  --qr-face: #dce5fa;
-  --wall:
-    radial-gradient(1100px 760px at 12% 4%, #dfe6ff 0%, transparent 62%),
-    radial-gradient(900px 640px at 88% 12%, #fde3d6 0%, transparent 58%),
-    radial-gradient(1200px 820px at 55% 112%, #dcefe7 0%, transparent 62%),
-    #f3f2f7;
-  --glass: rgb(255 255 255 / 52%);
-  --glass-strong: rgb(255 255 255 / 78%);
-  --glass-line: rgb(255 255 255 / 70%);
-  --glass-shadow: 0 18px 50px -18px rgb(20 24 40 / 35%), 0 1px 0 rgb(255 255 255 / 60%) inset;
-  --letter-bg: linear-gradient(155deg, #2c2f37, #101216);
-  --letter: #f6f6f3;
-  /* The accent is the logo's own: its ink here, its blue screen on a dark page. */
-  --accent: #1b1d22;
-  --accent-hover: #000;
-  --accent-text: #fff;
-  --accent-soft: rgb(27 29 34 / 8%);
-  /* Also paint the canvas behind the live viewport as mobile browser bars move. */
-  height: 100dvh;
-  background: var(--wall);
-}
-
-@media (prefers-color-scheme: dark) {
-  body.public {
-    --wall-ink: #eef0f3;
-    --wall-label: #e9ebef;
-    --qr-face: #b4c7ee;
-    --wall:
-      radial-gradient(1100px 760px at 12% 4%, #1d2654 0%, transparent 62%),
-      radial-gradient(900px 640px at 88% 12%, #3a1e30 0%, transparent 58%),
-      radial-gradient(1200px 820px at 55% 112%, #0f3129 0%, transparent 62%),
-      #0b0c10;
-    --glass: rgb(36 38 48 / 55%);
-    --glass-strong: rgb(52 55 68 / 80%);
-    --glass-line: rgb(255 255 255 / 10%);
-    --glass-shadow: 0 18px 50px -18px rgb(0 0 0 / 70%), 0 1px 0 rgb(255 255 255 / 8%) inset;
-    --letter-bg: linear-gradient(155deg, #f3f3f0, #d2d5da);
-    --letter: #111316;
-    --accent: #c7d2ff;
-    --accent-hover: #dde3ff;
-    --accent-text: #111316;
-    --accent-soft: rgb(199 210 255 / 14%);
-  }
-}
-
-.public .home {
-  color: var(--wall-ink);
-  background: var(--wall);
-  overscroll-behavior-y: contain;
-}
-
-/* The top line, as a computer's menu bar: the name and three words on the left, a few small signs on the right, and
-   nothing written over the icons. */
-.public .bar {
-  position: fixed;
-  inset: 0 0 auto;
-  z-index: 4;
-  flex-wrap: nowrap;
-  gap: 10px;
-  max-width: none;
-  min-height: 56px;
-  padding: calc(10px + env(safe-area-inset-top)) var(--gutter) 6px;
-  color: var(--wall-ink);
-}
-
-.public .bar-title {
-  flex: none;
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: 0;
-}
-
-.bar-tagline {
-  display: none;
-}
-
-.public .bar-tagline {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  font-size: 14px;
-  font-weight: 450;
-  color: color-mix(in srgb, var(--wall-ink) 64%, transparent);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.public .bar-nav {
-  flex-wrap: nowrap;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.public .bar-gap {
-  display: none;
-}
-
-.public .bar-sign {
-  justify-content: center;
-  width: 44px;
-  min-height: 44px;
-  padding: 0;
-  border: 0;
-  border-radius: 13px;
-  background: none;
-  color: var(--wall-ink);
-  box-shadow: none;
-}
-
-.public .bar-sign > span:not(.icon) {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
-
-.public .bar-sign .icon svg {
-  width: 24px;
-  height: 24px;
-}
-
-.public a.bar-sign {
-  display: inline-flex;
-  align-items: center;
-  text-decoration: none;
-}
-
-.public .bar-sign:hover,
-.public .bar-sign[aria-pressed="true"] {
-  background: var(--glass);
-}
-
-/* What a sign shows: a small pane of glass under it. */
 .bar-pop {
   position: fixed;
   inset: auto;
   width: min(300px, calc(100vw - 24px));
   margin: 0;
   padding: 18px;
+}
+
+.bar-pop,
+.remote-menu,
+.mode-bar,
+.welcome,
+.tour,
+.stage-nav,
+.split-tools {
   border: 1px solid var(--glass-line);
   border-radius: 18px;
   color: var(--wall-ink);
@@ -3363,108 +3352,6 @@ body.public {
   .steer-live .steer-dot {
     background: #2fb36d;
     box-shadow: 0 0 0 3px rgb(47 179 109 / 22%);
-  }
-}
-
-/* Choosing apps to show side by side: the same glass, under the top line. */
-.public .mode-bar {
-  position: fixed;
-  top: calc(52px + env(safe-area-inset-top));
-  left: 50%;
-  z-index: 4;
-  width: auto;
-  max-width: calc(100% - 24px);
-  transform: translateX(-50%);
-  margin: 0;
-  padding: 8px 8px 8px 18px;
-  border: 1px solid var(--glass-line);
-  border-radius: 18px;
-  color: var(--wall-ink);
-  background: var(--glass-strong);
-  box-shadow: var(--glass-shadow);
-  backdrop-filter: blur(28px) saturate(170%);
-  -webkit-backdrop-filter: blur(28px) saturate(170%);
-  font-size: 14px;
-}
-
-.public .home-main {
-  max-width: 1180px;
-  padding: max(clamp(56px, 11dvh, 120px), calc(68px + env(safe-area-inset-top))) var(--gutter) calc(150px + env(safe-area-inset-bottom));
-}
-
-.public .home-main:has(+ .dock[hidden]) {
-  padding-bottom: calc(48px + env(safe-area-inset-bottom));
-}
-
-.public .home-apps {
-  padding: 0;
-  background: none;
-  border: 0;
-  border-radius: 0;
-}
-
-/* As a computer's launcher: seven icons to a row, each over its name. */
-.public .app-grid {
-  grid-template-columns: repeat(7, 1fr);
-  gap: 34px 8px;
-}
-
-.public .app-tile {
-  gap: 9px;
-  padding: 6px 4px;
-  border-radius: 14px;
-  background: none;
-}
-
-.public .app-tile:hover {
-  background: none;
-}
-
-/* Chosen to show side by side: a quiet pane of glass behind the icon, and its place in the row as a number. */
-.public .app-tile.picked {
-  background: var(--glass);
-  box-shadow: 0 0 0 1px var(--glass-line);
-}
-
-.public .pick-mark {
-  top: 0;
-  right: calc(50% - 52px);
-  box-shadow: 0 2px 6px rgb(0 0 0 / 25%);
-}
-
-.public .app-art {
-  width: 88px;
-  height: 88px;
-  border-radius: 22.5%;
-  box-shadow: 0 6px 18px -6px rgb(16 18 28 / 45%), 0 1px 2px rgb(16 18 28 / 18%);
-  transition: transform 0.18s;
-}
-
-.public .app-tile:hover .app-art {
-  transform: translateY(-2px) scale(1.03);
-}
-
-.public .app-tile:active .app-art {
-  transform: scale(0.96);
-}
-
-.public .app-letter {
-  font-size: 38px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  color: var(--letter);
-  background: var(--letter-bg);
-}
-
-.public .app-name {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--wall-label);
-}
-
-@media (prefers-color-scheme: dark) {
-  .public .app-name {
-    text-shadow: 0 1px 2px rgb(0 0 0 / 50%);
   }
 }
 
@@ -3720,34 +3607,55 @@ body.license-page {
 }
 
 @media (max-width: 960px) {
-  .public .app-grid {
-    grid-template-columns: repeat(5, 1fr);
+  .app-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }
 
 /* A phone: its home screen, four icons to a row. */
 @media (max-width: 600px) {
-  .public .home-main {
-    padding: calc(76px + env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) calc(140px + env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  .home {
+    --home-top: calc(76px + env(safe-area-inset-top));
   }
 
-  .public .app-grid {
-    grid-template-columns: repeat(4, 1fr);
-    justify-content: stretch;
+  .home-main {
+    padding-right: max(18px, env(safe-area-inset-right));
+    padding-bottom: calc(140px + env(safe-area-inset-bottom));
+    padding-left: max(18px, env(safe-area-inset-left));
+  }
+
+  .app-grid {
+    --app-size: 62px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 24px 6px;
   }
 
-  .public .app-art {
-    width: 62px;
-    height: 62px;
-  }
-
-  .public .app-letter {
+  .app-letter {
     font-size: 28px;
   }
 
-  .public .app-name {
+  .app-name {
     font-size: 12px;
+  }
+
+  body:not(.public) .home .bar-nav {
+    gap: 2px;
+  }
+
+  body:not(.public) .mode-actions .button {
+    height: 44px;
+    padding: 0 10px;
+  }
+
+  body:not(.public) .mode-actions .icon-button {
+    width: 44px;
+    height: 44px;
+  }
+
+  body:not(.public) .dock-item {
+    min-width: 0;
+    padding: 0 6px;
+    overflow-wrap: anywhere;
   }
 
   .dock {
@@ -3768,15 +3676,10 @@ body.license-page {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .public .app-art,
-  .dock-item {
-    transition: none;
-  }
-
-  .public .app-tile:hover .app-art,
-  .public .app-tile:active .app-art {
-    transform: none;
+/* Keep the full name in the tab and heading when only the controls fit. */
+@media (max-width: 430px) {
+  .home .bar-title {
+    flex-basis: 0;
   }
 }
 
@@ -3812,12 +3715,7 @@ body.license-page {
 
 .stage-nav, .split-tools {
   margin: auto auto auto max(12px, env(safe-area-inset-left));
-  border: 1px solid var(--border);
-  border-radius: 16px;
   padding: 5px;
-  color: var(--text);
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
 }
 
 .stage-nav[open], .stage-nav button, .split-tools button {

@@ -490,7 +490,8 @@ async function welcome() {
   const code = query("#apps-how code");
   check(code.nextSibling?.textContent.trim() && !query("#apps-how").textContent.includes("{code}"), "installation hint in wrong order");
   query("#to-edit").click();
-  query(".make-tile").click();
+  query("#to-make").click();
+  check(query("#make-dialog").open, "Make an app did not open");
   const name = query("#make-name");
   name.value = "🚀".repeat(60);
   name.dispatchEvent(new Event("input"));
@@ -532,9 +533,13 @@ async function resize() {
   const seen = () => requests.filter((r) => r.path.endsWith("/seen")).length;
   const preview = query("#live-preview");
   check(!preview.checked, "live preview must start off");
+  query("#to-preview").click();
+  check(query("#preview-pop:popover-open .muted")?.getClientRects().length, "preview warning hidden");
   preview.click();
+  check(query("#to-preview").getAttribute("aria-pressed") === "true", "preview status missing");
   location.hash = "split=cols&p=a,b";
   await until(() => query("#stage .line"), "no divider");
+  check(!query("#preview-pop:popover-open"), "preview menu stayed over the apps");
   const first = seen();
   check(first === (seat ? 0 : 2), "wrong /seen count");
   const [a, b] = document.querySelectorAll("#stage .app-frame");
@@ -659,6 +664,20 @@ async function exercise() {
     return;
   }
   await until(() => query('[data-app="a"]'), "home not ready");
+  check(getComputedStyle(query("#home")).backgroundImage.includes("radial-gradient"), "missing home wallpaper");
+  check(!query("#steer-preview, #to-code, #dock a[download]"), "public controls in private home");
+  check(!!query("#to-fullscreen") === (role !== "pwa"), "unexpected fullscreen controls");
+  for (const control of document.querySelectorAll("#home-nav .pill:not([hidden])")) {
+    check(control.title && control.getAttribute("aria-label") === control.title, "unnamed home control");
+  }
+  if (seat) {
+    check(query("#dock").hidden && !query("#to-make, #to-add"), "device received the computer's dock");
+  } else {
+    check(!query("#dock").hidden && query("#dock #to-make") && query("#dock #to-add"), "missing app controls");
+    query("#to-add").click();
+    check(query(".add-dialog")?.open, "Add an app did not open");
+    query(".add-dialog").close();
+  }
   check(requests.find((r) => r.path === "/shell/apps")?.headers.Authorization === "Bearer fixture", "sent another profile's token");
   if (role === "pwa") return installedWindow();
   check(!query(".stage-edge"), "browser tab got a second Back button");

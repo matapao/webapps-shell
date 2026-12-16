@@ -27,14 +27,13 @@
           <h1 class="bar-title" id="home-title">WebApps</h1>
           <nav class="bar-nav" id="home-nav">
             <!-- What the person does with the apps, here and nowhere over an app: several side by side, or changing one. -->
-            <button class="pill" id="to-split" type="button" aria-pressed="false"><span id="to-split-label">Side by side</span></button>
-            <button class="pill" id="to-edit" type="button" aria-pressed="false"><span id="to-edit-label">Edit</span></button>
-            <span class="bar-gap" aria-hidden="true"></span>
-            <a class="pill" id="to-chat" href="#chat"><span id="to-chat-label">Assistant</span><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
+            <button class="pill" id="to-split" type="button" aria-pressed="false"></button>
+            <button class="pill" id="to-edit" type="button" aria-pressed="false"></button>
+            <a class="pill" id="to-chat" href="#chat"><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
             <!-- Other devices, as a computer's Wi-Fi menu: its sign here, and a click opens its menu (remote.ts). -->
             <button class="pill remote-pill" id="to-remote" type="button" popovertarget="remote-menu" aria-haspopup="true" hidden></button>
             <div class="remote-menu" id="remote-menu" popover></div>
-            <a class="pill" id="to-settings" href="#settings"><span id="to-settings-label">Settings</span></a>
+            <a class="pill" id="to-settings" href="#settings"></a>
           </nav>
         </header>
         <!-- Side by side or Edit: what to do, and its buttons (shell.ts). -->
@@ -51,8 +50,7 @@
             </span>
           </form>
           <p class="error-line" id="welcome-error" role="alert" hidden></p>
-          <!-- The apps' sheet reaches the foot of the page, however few apps there are. Its heading, as the page's, is
-               for screen readers: the page shows the name in its tab, and the computer on its icon. -->
+          <!-- Each tile opens one app or a saved group. -->
           <section class="home-apps" aria-labelledby="apps-title">
             <h2 class="visually-hidden" id="apps-title">Apps</h2>
             <ul class="app-grid" id="app-grid" aria-labelledby="apps-title"></ul>
@@ -63,9 +61,9 @@
             <p class="error-line" id="apps-error" role="alert" hidden></p>
           </section>
         </main>
-        <!-- A public home's dock: WebApps for this computer, or, on a phone, how to add this page as an app (shell.ts). -->
+        <!-- The computer's dock makes and adds apps. A public home offers WebApps itself. -->
         <nav class="dock" id="dock" hidden></nav>
-        <dialog class="add-sheet" id="add-sheet" aria-labelledby="add-title"></dialog>
+        <dialog class="add-sheet" id="add-sheet" aria-labelledby="sheet-title"></dialog>
         <!-- The assistant: over the icons, from the right, and never over an app. -->
         <div class="chat-scrim" id="chat-scrim" hidden></div>
         <aside class="chat-drawer" id="chat-drawer" aria-labelledby="chat-title" hidden>

@@ -8,19 +8,19 @@ import { w } from "./words.js";
 type Word = Parameters<typeof w>[0];
 
 interface Step {
-  /** What it points at: the first of these selectors that finds something shown. */
-  at: string[];
+  at: string;
   title: Word;
   text: Word;
 }
 
 const STEPS: Step[] = [
-  { at: ["#app-grid > li:first-child", "#app-grid"], title: "tourAppsTitle", text: "tourApps" },
-  { at: ["#to-split"], title: "tourSplitTitle", text: "tourSplit" },
-  { at: ["#to-edit"], title: "tourEditTitle", text: "tourEdit" },
-  { at: ["#to-chat"], title: "tourChatTitle", text: "tourChat" },
-  { at: ["#to-remote"], title: "tourDevicesTitle", text: "tourDevices" },
-  { at: ["#to-settings"], title: "tourSettingsTitle", text: "tourSettings" },
+  { at: "#app-grid > li:first-child", title: "tourAppsTitle", text: "tourApps" },
+  { at: "#to-make", title: "make", text: "tourMake" },
+  { at: "#to-split", title: "tourSplitTitle", text: "tourSplit" },
+  { at: "#to-edit", title: "tourEditTitle", text: "tourEdit" },
+  { at: "#to-chat", title: "tourChatTitle", text: "tourChat" },
+  { at: "#to-remote", title: "tourDevicesTitle", text: "tourDevices" },
+  { at: "#to-settings", title: "tourSettingsTitle", text: "tourSettings" },
 ];
 
 export interface Tour {
@@ -38,7 +38,7 @@ export function setupTour(done: () => void): Tour {
 
   const shown = (sel: string): HTMLElement | null => {
     const el = document.querySelector<HTMLElement>(sel);
-    return el && el.getClientRects().length > 0 ? el : null;
+    return el && !el.matches(":disabled") && el.getClientRects().length > 0 ? el : null;
   };
 
   function place(): void {
@@ -61,14 +61,14 @@ export function setupTour(done: () => void): Tour {
       return;
     }
     at = i;
-    target = step.at.map(shown).find((el) => el !== null) ?? null;
+    target = shown(step.at);
     if (!target) {
       show(i + 1); // what it names isn't here (a public home has no chat): the next
       return;
     }
     target.classList.add("tour-target");
     // Counted over the steps whose button is here: Devices shows only once a way for them is on.
-    const here = STEPS.filter((s) => s.at.some((sel) => shown(sel) !== null));
+    const here = STEPS.filter((s) => shown(s.at));
     const n = here.indexOf(step) + 1;
     const last = n === here.length;
     const next = h("button", { type: "button", class: "button primary", text: last ? w("tourDone") : w("tourNext"), onclick: () => show(i + 1) });

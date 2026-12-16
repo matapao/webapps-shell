@@ -58,11 +58,16 @@ let seat: { label: string; edit: boolean } | null = null;
 // The device home has no maker agent. Individual apps can run their own tasks there.
 const canEdit = (): boolean => !publicMode && seat === null;
 
+function closeHomeMenus(): void {
+  for (const menu of document.querySelectorAll<HTMLElement>("#home [popover]")) menu.hidePopover?.();
+}
+
 function showNoToken(): void {
   if (stopped) return;
   stopped = true;
   for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) d.close();
   stage?.hide();
+  closeHomeMenus();
   $("home").hidden = true;
   $("settings").hidden = true;
   $("no-token-title").textContent = w("noTokenTitle");
@@ -130,7 +135,10 @@ function route(): void {
   // The chat opened from the home is closed by going back to it: so Back closes it too.
   if (v.kind !== "home" || !v.chat) chatPushed = false;
   else if (view.kind === "home" && !view.chat) chatPushed = !$("home").hidden;
-  if (v.kind !== "home") setMode("none");
+  if (v.kind !== "home") {
+    closeHomeMenus();
+    setMode("none");
+  }
   if (v.kind === "panes") markSeen(v.panes);
   view = v;
   // Back on the home: the apps as they are now, one an agent installed meanwhile too.
@@ -142,8 +150,7 @@ function route(): void {
     stage?.show(v);
     for (const k of v.panes) if (makeOf(k)) makers.get(makeOf(k))?.shown();
   } else stage?.hide();
-  if (v.kind === "home" && !v.chat && tourDue()) tour?.start();
-  else tour?.stop();
+  updateTour();
   if (v.kind === "settings") {
     const input = $("name-input", HTMLInputElement);
     input.setCustomValidity("");
@@ -157,13 +164,14 @@ function route(): void {
 
 /** What the person calls the shell on this computer (/shell/name), and whether they have named it yet. */
 let shellName = "WebApps";
-let named = true;
+let named = false;
 
 function showName(): void {
   $("home-title").textContent = shellName;
-  $("welcome").hidden = named;
+  $("welcome").hidden = named || seat !== null;
   $("welcome-keep").textContent = w("keep", shellName);
   setTitle();
+  updateTour();
 }
 
 async function loadName(): Promise<void> {
@@ -174,6 +182,7 @@ async function loadName(): Promise<void> {
     $("welcome-name", HTMLInputElement).value = shellName;
   } catch {
     // The name stays WebApps until it can be read.
+    named = true;
   }
   showName();
 }
@@ -267,7 +276,11 @@ function closeChat(): void {
 // ----------------------------------------------------------------- tour ---
 
 let tour: Tour | null = null;
-const tourDue = (): boolean => !publicMode && named && prefs.get("tour") === undefined && appsLoaded;
+function updateTour(): void {
+  if (!tour) return;
+  if (!stopped && view.kind === "home" && !view.chat && named && appsLoaded && prefs.get("tour") === undefined) tour.start();
+  else tour.stop();
+}
 
 // ----------------------------------------------------------------- home ---
 
@@ -498,25 +511,7 @@ function renderApps(): void {
       grid.append(h("li", {}, link, button));
     }
   }
-  // The last tile makes a new app, with the person's own agent: in Edit, or on a home with no app yet. Never on a public
-  // home, which has no agent.
-  if (canEdit() && (mode === "edit" || (mode === "none" && apps.length === 0))) {
-    const make = h(
-      "button",
-      { class: "app-tile make-tile", type: "button", onclick: openMake },
-      h("span", { class: "app-art make-art", "aria-hidden": "true" }, icon(icons.newChat)),
-      h("span", { class: "app-name", text: w("make") }),
-    );
-    grid.append(h("li", {}, make));
-    // Beside it, adding an app from elsewhere: this computer's alone, as its settings are.
-    const add = h(
-      "button",
-      { class: "app-tile make-tile", type: "button", onclick: () => showAdd() },
-      h("span", { class: "app-art make-art", "aria-hidden": "true" }, icon(icons.download)),
-      h("span", { class: "app-name", text: w("addTitle") }),
-    );
-    grid.append(h("li", {}, add));
-  }
+  if (canEdit()) $("dock").hidden = mode === "split";
   $("apps-empty").hidden = apps.length > 0;
   // Side by side takes two apps at least.
   const split = $("to-split", HTMLButtonElement);
@@ -690,25 +685,26 @@ async function start(): Promise<void> {
     return;
   }
   answerPeers();
-  const preview = h("input", { type: "checkbox", id: "live-preview", autocomplete: "off" });
-  preview.onchange = () => { livePreview = preview.checked; };
-  $("app-grid").after(h("label", { class: "preview-option" }, preview, w("livePreview"),
-    h("span", { class: "muted", text: w("previewWarning") })));
+  renderTopLine();
   if (seat) {
-    for (const id of ["to-settings", "to-remote", "welcome"]) $(id).hidden = true;
-    $("to-chat").hidden = true;
+    for (const id of ["to-settings", "to-remote", "to-chat", "welcome"]) $(id).hidden = true;
     if (!seat.edit) $("to-edit").hidden = true;
-  } else setupRemote();
+  } else {
+    setupRemote();
+    const dock = $("dock");
+    dock.setAttribute("aria-label", w("apps"));
+    dock.append(
+      h("button", { class: "dock-item", id: "to-make", type: "button", onclick: openMake }, icon(icons.newChat), w("make")),
+      h("button", { class: "dock-item", id: "to-add", type: "button", onclick: () => showAdd() }, icon(icons.download), w("addTitle")),
+    );
+  }
 
-  $("to-chat-label").textContent = w("chat");
-  $("to-settings-label").textContent = w("settings");
   $("settings-home-label").textContent = w("apps");
   $("settings-title").textContent = w("settings");
   $("apps-title").textContent = w("apps");
   for (const [id, key] of [
     ["name-title", "nameTitle"], ["name-label", "nameLabel"], ["name-help", "nameHelp"], ["name-save", "save"],
     ["tour-again-title", "tourAgainTitle"], ["tour-again-help", "tourAgainHelp"], ["tour-again", "tourAgain"],
-    ["to-split-label", "sideBySide"], ["to-edit-label", "edit"],
     ["activity-title", "activity"], ["activity-empty", "activityNone"], ["connectors-title", "connTitle"],
   ] as const) $(id).textContent = w(key);
   $("apps-none").textContent = w("appsNone");
@@ -740,12 +736,6 @@ async function start(): Promise<void> {
   $("welcome-title").textContent = w("welcome");
   $("welcome-text").textContent = w("nameIt");
   $("welcome-save").textContent = w("save");
-  $("to-chat").prepend(icon(icons.assistant));
-  $("to-settings").prepend(icon(icons.settings));
-  $("to-split").prepend(icon(icons.split));
-  $("to-edit").prepend(icon(icons.pencil));
-  $("to-split").addEventListener("click", () => setMode(mode === "split" ? "none" : "split"));
-  $("to-edit").addEventListener("click", () => setMode(mode === "edit" ? "none" : "edit"));
   $("chat-close").append(icon(icons.cross));
   $("chat-close").title = w("close");
   $("chat-close").setAttribute("aria-label", w("close"));
@@ -963,7 +953,7 @@ function openAddSheet(here: string, lead = w("addLead")): void {
 function openSheet(title: string, lead: string, ...body: HTMLElement[]): void {
   const sheet = $("add-sheet") as HTMLDialogElement;
   sheet.replaceChildren(
-    h("h2", { class: "sheet-head", id: "add-title", text: title }),
+    h("h2", { class: "sheet-head", id: "sheet-title", text: title }),
     h("p", { class: "sheet-lead", text: lead }),
     ...body,
     h("button", { class: "button primary sheet-done", type: "button", text: w("done"), onclick: () => sheet.close() }),
@@ -987,7 +977,7 @@ function fullscreenButton(): HTMLButtonElement | null {
   const standard = doc.fullscreenEnabled && typeof root.requestFullscreen === "function" && typeof doc.exitFullscreen === "function";
   const prefixed = !standard && doc.webkitFullscreenEnabled !== false &&
     typeof root.webkitRequestFullscreen === "function" && typeof doc.webkitExitFullscreen === "function";
-  const button = h("button", { class: "pill bar-sign", id: "to-fullscreen", type: "button" });
+  const button = h("button", { class: "pill", id: "to-fullscreen", type: "button" });
   const active = () => (standard ? doc.fullscreenElement : doc.webkitFullscreenElement) === root;
   const update = () => {
     const on = active();
@@ -1026,15 +1016,15 @@ const steering = (): boolean => new URLSearchParams(location.search).has("steer"
 /** A sign on the top line, as a computer's menu bar has: a small icon that shows what it does when chosen. */
 function barSign(id: string, glyph: string, label: string, ...body: HTMLElement[]): HTMLElement {
   const pop = h("div", { class: "bar-pop", id: id + "-pop", popover: true }, ...body);
-  const button = h("button", { class: "pill bar-sign", id: "to-" + id, type: "button", title: label, "aria-label": label, popovertarget: id + "-pop" },
+  const button = h("button", { class: "pill", id: "to-" + id, type: "button", title: label, "aria-label": label, popovertarget: id + "-pop" },
     icon(glyph));
   pop.addEventListener("beforetoggle", (e) => {
     if ((e as ToggleEvent).newState !== "open") return;
     const r = button.getBoundingClientRect();
     pop.style.top = `${r.bottom + 8}px`;
-    pop.style.right = `${Math.max(12, innerWidth - r.right)}px`;
+    pop.style.right = `${Math.max(12, innerWidth - Math.max(312, r.right))}px`;
   });
-  document.body.append(pop);
+  $("home").append(pop);
   return button;
 }
 
@@ -1044,37 +1034,53 @@ const phoneScreen = /iPhone|iPod|Android.*Mobile/.test(navigator.userAgent) ||
   (navigator.maxTouchPoints > 0 && shortSide <= 600);
 const displayTools = !standalone && !phoneScreen;
 
-/** A public home's top line: no name and no words, only a few small signs on the right for what it does beyond
- *  opening an app, each shown as it is chosen. Its name stays a heading for screen readers. A phone that steers the
- *  screen says so on the left. */
+/** Both homes share the split and fullscreen controls. Only a public home offers steering. */
 function renderTopLine(): void {
-  $("home-title").classList.add("visually-hidden");
-  if (steering()) {
-    $("home-title").after(h("p", { class: "bar-tagline", id: "bar-tagline" },
-      h("span", { class: "steer-dot", "aria-hidden": "true" }), w("steerReaching")));
-  }
-  const split = $("to-split");
-  split.classList.add("bar-sign");
-  split.title = w("sideBySide");
-  split.setAttribute("aria-label", w("sideBySide"));
-  $("to-split-label").textContent = w("sideBySide");
-  split.prepend(icon(icons.split));
-  split.addEventListener("click", () => setMode(mode === "split" ? "none" : "split"));
-  if (steering()) return;
   const nav = $("home-nav");
-  if (displayTools) {
-    nav.append(barSign("steer", icons.qr, w("steer"),
-      h("figure", { class: "steer-qr", hidden: true }, h("img", { id: "steer-qr", alt: "", width: 228, height: 228 })),
-      h("h2", { text: w("steer") }),
-      h("p", { text: w("steerHow") }),
-      h("p", { class: "steer-state", id: "steer-state", role: "status" }),
-      h("button", { class: "button", id: "steer-stop", type: "button", hidden: true, text: w("steerStop") })));
-    nav.append(barSign("assistant", icons.assistant, w("chat"), h("h2", { text: w("chat") }), h("p", { text: w("chatHow") })));
-    nav.append(h("a", { class: "pill bar-sign", id: "to-code", href: CODE, target: "_blank", rel: "noopener noreferrer", title: w("code"), "aria-label": w("code") },
-      icon(icons.github)));
+  const sign = (id: string, glyph: string, label: string) => {
+    const button = $(id);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.prepend(icon(glyph));
+    return button;
+  };
+  sign("to-split", icons.split, w("sideBySide")).onclick = () => setMode(mode === "split" ? "none" : "split");
+  if (publicMode) {
+    $("home-title").classList.add("visually-hidden");
+    if (steering()) {
+      $("home-title").after(h("p", { class: "bar-tagline", id: "bar-tagline" },
+        h("span", { class: "steer-dot", "aria-hidden": "true" }), w("steerReaching")));
+      return;
+    }
+    if (displayTools) publicTools(nav);
+  } else {
+    sign("to-chat", icons.assistant, w("chat"));
+    sign("to-settings", icons.settings, w("settings"));
+    sign("to-edit", icons.pencil, w("edit")).onclick = () => setMode(mode === "edit" ? "none" : "edit");
+    const preview = h("input", { type: "checkbox", id: "live-preview", autocomplete: "off" });
+    const button = barSign("preview", icons.preview, w("livePreview"),
+      h("label", { class: "preview-option" }, preview, w("livePreview"), h("span", { class: "muted", text: w("previewWarning") })));
+    button.setAttribute("aria-pressed", "false");
+    preview.onchange = () => {
+      livePreview = preview.checked;
+      button.setAttribute("aria-pressed", String(livePreview));
+    };
+    nav.append(button);
   }
   const fullscreen = fullscreenButton();
   if (fullscreen) nav.append(fullscreen);
+}
+
+function publicTools(nav: HTMLElement): void {
+  nav.append(barSign("steer", icons.qr, w("steer"),
+    h("figure", { class: "steer-qr", hidden: true }, h("img", { id: "steer-qr", alt: "", width: 228, height: 228 })),
+    h("h2", { text: w("steer") }),
+    h("p", { text: w("steerHow") }),
+    h("p", { class: "steer-state", id: "steer-state", role: "status" }),
+    h("button", { class: "button", id: "steer-stop", type: "button", hidden: true, text: w("steerStop") })));
+  nav.append(barSign("assistant", icons.assistant, w("chat"), h("h2", { text: w("chat") }), h("p", { text: w("chatHow") })));
+  nav.append(h("a", { class: "pill", id: "to-code", href: CODE, target: "_blank", rel: "noopener noreferrer", title: w("code"), "aria-label": w("code") },
+    icon(icons.github)));
 }
 
 /** A public home, when this is one (/shell/public answers): its apps' icons, each opening on the stage. */

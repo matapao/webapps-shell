@@ -99,7 +99,7 @@ func downloadURL(s string) bool {
 func homeFile(p string) bool {
 	switch p {
 	case "/", "/shell/shell.css", "/shell/icon.svg", "/shell/manifest.json", "/shell/apple-touch-icon.png",
-		"/shell/icon-192.png", "/shell/icon-512.png", "/shell/icon-maskable-512.png":
+		"/shell/icon-192.png", "/shell/icon-512.png", "/shell/icon-maskable-512.png", "/shell/license.html":
 		return true
 	}
 	return strings.HasPrefix(p, "/shell/js/") && strings.HasSuffix(p, ".js")

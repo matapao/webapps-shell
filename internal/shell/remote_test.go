@@ -993,7 +993,7 @@ func TestRemotePublic(t *testing.T) {
 		h.Get("Content-Security-Policy") != "frame-ancestors 'none'" {
 		t.Fatalf("the home: %d %v", st, h)
 	}
-	for _, file := range []string{"shell.css", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png"} {
+	for _, file := range []string{"shell.css", "manifest.json", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "license.html", "js/license.js"} {
 		if st, body, _ := r.fetch("GET", homeName, "/shell/"+file); st != 200 || body == "" {
 			t.Errorf("home asset %s: %d", file, st)
 		}

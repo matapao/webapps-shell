@@ -923,18 +923,9 @@ function aboveIt(button, menu) {
         menu.style.bottom = `${window.innerHeight - at.top + 10}px`;
     });
 }
-/** WebApps' license, at the foot of a public home: what it is, and that it comes as it is, without warranty. */
+/** WebApps' license, at the foot of a public home: a link to its page (license.html). */
 function renderLicense() {
-    const pop = h("div", { class: "bar-pop license-pop", id: "license-pop", popover: "" }, h("h2", { text: w("licenseTitle") }), h("p", { text: w("licenseWhat") }), h("p", { text: w("licenseAsIs") }), h("p", { text: w("licenseParts") }), h("p", {}, h("a", { href: CODE + "/blob/main/LICENSE", target: "_blank", rel: "noopener noreferrer", text: w("licenseRead") })));
-    const line = h("button", { class: "license-line", id: "license-line", type: "button", popovertarget: "license-pop" }, w("licenseLine"));
-    pop.addEventListener("beforetoggle", (e) => {
-        if (e.newState !== "open")
-            return;
-        const r = line.getBoundingClientRect(), width = Math.min(340, innerWidth - 24); // as .license-pop is
-        pop.style.left = `${Math.max(12, Math.min(innerWidth - 12 - width, r.left + r.width / 2 - width / 2))}px`;
-        pop.style.bottom = `${innerHeight - r.top + 8}px`;
-    });
-    $("home").append(line, pop);
+    $("home").append(h("a", { class: "license-line", id: "license-line", href: "/shell/license.html" }, w("licenseLine")));
 }
 /** A step's words, with what the screen shows (between asterisks) in bold. */
 function marked(words) {

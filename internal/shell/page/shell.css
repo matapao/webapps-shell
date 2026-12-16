@@ -3122,8 +3122,8 @@ body.public {
   flex-wrap: nowrap;
   gap: 10px;
   max-width: none;
-  min-height: 44px;
-  padding: calc(6px + env(safe-area-inset-top)) var(--gutter) 6px;
+  min-height: 56px;
+  padding: calc(10px + env(safe-area-inset-top)) var(--gutter) 6px;
   color: var(--wall-ink);
 }
 
@@ -3154,7 +3154,7 @@ body.public {
 .public .bar-nav {
   flex-wrap: nowrap;
   justify-content: flex-end;
-  gap: 2px;
+  gap: 6px;
 }
 
 .public .bar-gap {
@@ -3163,11 +3163,11 @@ body.public {
 
 .public .bar-sign {
   justify-content: center;
-  width: 34px;
-  min-height: 32px;
+  width: 44px;
+  min-height: 44px;
   padding: 0;
   border: 0;
-  border-radius: 9px;
+  border-radius: 13px;
   background: none;
   color: var(--wall-ink);
   box-shadow: none;
@@ -3183,8 +3183,8 @@ body.public {
 }
 
 .public .bar-sign .icon svg {
-  width: 19px;
-  height: 19px;
+  width: 24px;
+  height: 24px;
 }
 
 #to-mcp {
@@ -3196,14 +3196,6 @@ body.public {
   display: inline-flex;
   align-items: center;
   text-decoration: none;
-}
-
-/* On a touch screen, a finger's size. */
-@media (pointer: coarse) {
-  .public .bar-sign {
-    width: 44px;
-    min-height: 44px;
-  }
 }
 
 .public .bar-sign:hover,
@@ -3278,10 +3270,12 @@ body.public {
   background: var(--glass);
 }
 
+/* The QR code to steer from a phone, its foot level with the dock's. */
 #steer-preview {
   position: fixed;
   right: var(--gutter);
   bottom: calc(18px + env(safe-area-inset-bottom));
+  z-index: 5;
   display: grid;
   justify-items: center;
   gap: 12px;
@@ -3295,6 +3289,11 @@ body.public {
   -webkit-backdrop-filter: blur(28px) saturate(170%);
   font: 550 13px/1.4 var(--font);
   cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.public:not(.steering) #steer-preview {
+  bottom: calc(40px + env(safe-area-inset-bottom));
 }
 
 #steer-preview:is(:hover, :focus-visible),
@@ -3589,22 +3588,53 @@ body.public {
   text-overflow: ellipsis;
   color: var(--wall-label);
   background: transparent;
-  cursor: pointer;
+  text-decoration: none;
 }
 
 .license-line:hover {
   text-decoration: underline;
 }
 
-.bar-pop.license-pop {
-  width: min(340px, calc(100vw - 24px));
-  max-height: calc(100dvh - 120px);
+/* The license's own page: plain reading, the license's text as it is. */
+body.license-page {
+  height: auto;
   overflow: auto;
 }
 
-.license-pop a {
+.license-main {
+  max-width: 800px;
+  margin: 0 auto;
+  padding: calc(32px + env(safe-area-inset-top)) var(--gutter) calc(48px + env(safe-area-inset-bottom));
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+.license-main h1 {
+  margin: 18px 0 12px;
+  font-size: 28px;
+}
+
+.license-main h2 {
+  margin: 32px 0 12px;
+  font-size: 17px;
+}
+
+.license-main p {
+  margin-top: 10px;
+}
+
+.license-back {
   color: inherit;
   font-weight: 600;
+}
+
+.license-text {
+  padding: 18px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
 }
 
 /* How to add the page as an app: a sheet from the foot of the screen, as a phone's own. */

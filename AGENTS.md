@@ -19,7 +19,8 @@ actionlint && zizmor --persona=auditor .github/workflows   # when a workflow cha
 
 - Tests reach nothing beyond 127.0.0.1, call no model, never sleep for time to pass, and set up what they read.
 - A change to how a call is held, sent or answered gets a test beside the existing ones.
-- Installers: `installers/build.sh windows linux`, then `installers/smoke.sh`; the macOS package on a Mac.
+- Installers: `installers/build.sh windows linux`, then `installers/smoke.sh`; the macOS package on a Mac, signed and
+  notarized there for a release (`MAC_SIGN`, `MAC_INSTALLER_SIGN`, `MAC_NOTARY`: see `installers/build.sh`), never in CI.
 
 ## Try it
 

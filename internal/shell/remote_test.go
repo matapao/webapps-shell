@@ -1027,6 +1027,53 @@ func TestRemotePublic(t *testing.T) {
 	}
 }
 
+// A public home offers WebApps' installers its operator lists, in their order,
+// one without an address as coming soon; a list with anything else offers none.
+func TestRemotePublicInstallers(t *testing.T) {
+	r := newRemote(t)
+	installers := func() string {
+		t.Helper()
+		st, b, _ := r.fetch("GET", homeName, "/shell/public")
+		if st != 200 {
+			t.Fatalf("the home's list: %d", st)
+		}
+		var got struct {
+			Installers json.RawMessage `json:"installers"`
+		}
+		if err := json.Unmarshal([]byte(b), &got); err != nil {
+			t.Fatal(err)
+		}
+		return string(got.Installers)
+	}
+	if got := installers(); got != "[]" {
+		t.Fatalf("with no list: %s", got)
+	}
+	file := filepath.Join(r.s.remote.dir, "installers.json")
+	good := `[{"system":"macos","arch":"universal","url":"https://example.com/webapps.pkg"},{"system":"linux","arch":"arm64"},{"system":"windows"}]`
+	if err := os.WriteFile(file, []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := installers(); got != good {
+		t.Fatalf("the operator's list: %s", got)
+	}
+	for _, bad := range []string{
+		`{"system":"macos"}`,
+		`[{"system":"ios"}]`,
+		`[{"system":"linux","arch":"riscv64"}]`,
+		`[{"system":"macos","url":"http://example.com/webapps.pkg"}]`,
+		`[{"system":"macos","url":"https://user:secret@example.com/webapps.pkg"}]`,
+		`[{"system":"macos","url":"javascript:alert(1)"}]`,
+		`[{"system":"macos","url":"https://example.com/a.pkg"},{"system":"windows","url":"/setup.exe"}]`,
+	} {
+		if err := os.WriteFile(file, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := installers(); got != "[]" {
+			t.Errorf("%s offered %s", bad, got)
+		}
+	}
+}
+
 // The devices' home gets a random name under the zone as the first code is
 // made, and an app as a device first opens it, routed to this shell; each
 // keeps it through a restart. A name kept for another host is dropped.

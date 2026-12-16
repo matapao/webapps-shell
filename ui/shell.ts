@@ -844,11 +844,12 @@ function showTour(): void {
   go({ kind: "home" });
 }
 
-/** One of WebApps' own installers a public home offers: for a system, and the processors it runs on. */
+/** One of WebApps' own installers a public home offers: for a system, and the processors it runs on; without an
+ *  address, the system is coming soon. */
 interface Installer {
   system: string;
   arch?: string;
-  url: string;
+  url?: string; // none: coming soon
 }
 
 const SYSTEMS: Record<string, string> = { macos: "macOS", windows: "Windows", linux: "Linux" };
@@ -876,13 +877,25 @@ function renderDock(installers: readonly Installer[]): void {
         icon(icons.addHome), h("span", { text: w("addHome") })));
     }
   } else {
-    const systems = Object.keys(SYSTEMS).filter((k) => installers.some((i) => i.system === k && typeof i.url === "string"));
+    // Each system the home lists, this one's first: one without an installer yet is grayed, and says so when chosen.
+    const systems = Object.keys(SYSTEMS).filter((k) => installers.some((i) => i.system === k));
     systems.sort((a, b) => Number(b === here) - Number(a === here));
     for (const sys of systems) {
-      const of = installers.filter((i) => i.system === sys && typeof i.url === "string");
-      const label = [icon(icons.download), h("span", { text: SYSTEMS[sys] })];
-      const title = w("getFor").replace("{os}", SYSTEMS[sys] ?? sys);
+      const name = SYSTEMS[sys] ?? sys;
+      const of = installers.filter((i) => i.system === sys && typeof i.url === "string" && i.url !== "");
       const cls = "dock-item" + (sys === here ? " here" : "");
+      if (of.length === 0) {
+        const soon = w("soonFor").replace("{os}", name);
+        const note = h("div", { class: "dock-menu dock-note", id: "dock-" + sys, popover: "" },
+          h("strong", { text: w("soon") }), h("p", { text: soon }));
+        const button = h("button", { class: "dock-item soon", type: "button", title: soon, "aria-label": soon, popovertarget: "dock-" + sys },
+          icon(icons.info), h("span", { text: name }));
+        aboveIt(button, note);
+        dock.append(button, note);
+        continue;
+      }
+      const label = [icon(icons.download), h("span", { text: name })];
+      const title = w("getFor").replace("{os}", name);
       if (of.length === 1) {
         dock.append(h("a", { class: cls, href: of[0]?.url, download: "", title }, ...label));
         continue;
@@ -891,18 +904,40 @@ function renderDock(installers: readonly Installer[]): void {
       const menu = h("div", { class: "dock-menu", id: "dock-" + sys, popover: "" },
         of.map((i) => h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
       const button = h("button", { class: cls, type: "button", title, popovertarget: "dock-" + sys }, ...label);
-      // Over its button, as a dock's menus open.
-      menu.addEventListener("beforetoggle", (e) => {
-        if ((e as Event & { newState?: string }).newState !== "open") return;
-        const at = button.getBoundingClientRect();
-        menu.style.left = `${at.left + at.width / 2}px`;
-        menu.style.bottom = `${window.innerHeight - at.top + 10}px`;
-      });
+      aboveIt(button, menu);
       dock.append(button, menu);
     }
     if (systems.length) dock.setAttribute("aria-label", w("getWebApps"));
   }
   dock.hidden = dock.childElementCount === 0;
+}
+
+/** A dock's menu or note opens over its button, as a dock's menus do. */
+function aboveIt(button: HTMLElement, menu: HTMLElement): void {
+  menu.addEventListener("beforetoggle", (e) => {
+    if ((e as Event & { newState?: string }).newState !== "open") return;
+    const at = button.getBoundingClientRect();
+    menu.style.left = `${at.left + at.width / 2}px`;
+    menu.style.bottom = `${window.innerHeight - at.top + 10}px`;
+  });
+}
+
+/** WebApps' license, at the foot of a public home: what it is, and that it comes as it is, without warranty. */
+function renderLicense(): void {
+  const pop = h("div", { class: "bar-pop license-pop", id: "license-pop", popover: "" },
+    h("h2", { text: w("licenseTitle") }),
+    h("p", { text: w("licenseWhat") }),
+    h("p", { text: w("licenseAsIs") }),
+    h("p", { text: w("licenseParts") }),
+    h("p", {}, h("a", { href: CODE + "/blob/main/LICENSE", target: "_blank", rel: "noopener noreferrer", text: w("licenseRead") })));
+  const line = h("button", { class: "license-line", id: "license-line", type: "button", popovertarget: "license-pop" }, w("licenseLine"));
+  pop.addEventListener("beforetoggle", (e) => {
+    if ((e as ToggleEvent).newState !== "open") return;
+    const r = line.getBoundingClientRect(), width = Math.min(340, innerWidth - 24); // as .license-pop is
+    pop.style.left = `${Math.max(12, Math.min(innerWidth - 12 - width, r.left + r.width / 2 - width / 2))}px`;
+    pop.style.bottom = `${innerHeight - r.top + 8}px`;
+  });
+  $("home").append(line, pop);
 }
 
 /** A step's words, with what the screen shows (between asterisks) in bold. */
@@ -1009,6 +1044,7 @@ async function startPublic(): Promise<boolean> {
     return true;
   }
   renderDock(listIn<Installer>(got, "installers"));
+  if (!steering()) renderLicense();
   viewListeners.push(screen(appOf, () => view.kind === "panes" ? view.panes : [], id =>
     go(id ? { kind: "panes", layout: "cols", panes: [id], sizes: [100] } : { kind: "home" })));
   window.addEventListener("hashchange", route);

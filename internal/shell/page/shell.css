@@ -3356,7 +3356,7 @@ body.public {
 
 .public .home-main {
   max-width: 1180px;
-  padding: max(clamp(56px, 11vh, 120px), calc(68px + env(safe-area-inset-top))) var(--gutter) calc(120px + env(safe-area-inset-bottom));
+  padding: max(clamp(56px, 11vh, 120px), calc(68px + env(safe-area-inset-top))) var(--gutter) calc(150px + env(safe-area-inset-bottom));
 }
 
 .public .home-apps {
@@ -3505,6 +3505,67 @@ body.public {
   background: var(--glass);
 }
 
+/* A system WebApps isn't ready for yet: grayed, and it says so when chosen. */
+.dock-item.soon {
+  color: color-mix(in srgb, var(--wall-ink) 48%, transparent);
+}
+
+.dock-item.soon:hover {
+  background: var(--glass);
+}
+
+.dock-note {
+  max-width: min(260px, calc(100vw - 24px));
+  padding: 12px 14px;
+}
+
+.dock-note p {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--wall-ink) 72%, transparent);
+}
+
+/* WebApps' license, in small type at the very foot, under the dock: the whole of it when chosen. */
+.public:not(.steering) .dock {
+  bottom: calc(40px + env(safe-area-inset-bottom));
+}
+
+.license-line {
+  position: fixed;
+  left: 50%;
+  bottom: calc(10px + env(safe-area-inset-bottom));
+  z-index: 5;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--wall-label);
+  background: transparent;
+  cursor: pointer;
+}
+
+.license-line:hover {
+  text-decoration: underline;
+}
+
+.bar-pop.license-pop {
+  width: min(340px, calc(100vw - 24px));
+  max-height: calc(100dvh - 120px);
+  overflow: auto;
+}
+
+.license-pop a {
+  color: inherit;
+  font-weight: 600;
+}
+
 /* How to add the page as an app: a sheet from the foot of the screen, as a phone's own. */
 .add-sheet {
   margin: auto auto 0;
@@ -3596,7 +3657,7 @@ body.public {
 /* A phone: its home screen, four icons to a row. */
 @media (max-width: 600px) {
   .public .home-main {
-    padding: calc(76px + env(safe-area-inset-top)) 18px calc(110px + env(safe-area-inset-bottom));
+    padding: calc(76px + env(safe-area-inset-top)) 18px calc(140px + env(safe-area-inset-bottom));
   }
 
   .public .app-grid {

@@ -7,9 +7,13 @@ package shell
 
 import (
 	"context"
+	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -44,6 +48,51 @@ func (rm *remote) publicApps() []publicApp {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// publicInstaller is one of WebApps' own installers the public home offers:
+// for a system and a kind of processor, and where it is downloaded. Without a
+// URL, the system is shown as coming soon.
+type publicInstaller struct {
+	System string `json:"system"`
+	Arch   string `json:"arch,omitempty"`
+	URL    string `json:"url,omitempty"`
+}
+
+// The systems and processors an installer is for, as installers/build.sh names them.
+var (
+	installerSystems = map[string]bool{"macos": true, "windows": true, "linux": true}
+	installerArchs   = map[string]bool{"": true, "universal": true, "x64": true, "amd64": true, "arm64": true}
+)
+
+// publicInstallers are the installers the home's operator lists in
+// installers.json beside remote.json, in its order. A list that isn't one, or
+// an entry that isn't as above with an https address or none, offers none.
+func (rm *remote) publicInstallers() []publicInstaller {
+	out := []publicInstaller{}
+	b, err := readStored(filepath.Join(rm.dir, "installers.json"), 64<<10)
+	if err != nil {
+		return out
+	}
+	var list []publicInstaller
+	if err := json.Unmarshal(b, &list); err != nil || len(list) > 16 {
+		slog.Warn("installers.json is not a list of at most 16 installers", "err", err)
+		return out
+	}
+	for _, in := range list {
+		if !installerSystems[in.System] || !installerArchs[in.Arch] || in.URL != "" && !downloadURL(in.URL) {
+			slog.Warn("installers.json has an installer it can't offer", "system", in.System, "arch", in.Arch)
+			return []publicInstaller{}
+		}
+	}
+	return append(out, list...)
+}
+
+// downloadURL is an address a visitor's browser may download from: https, with
+// a host and nothing of anyone's sign-in.
+func downloadURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && len(s) <= 2048 && u.Scheme == "https" && u.Host != "" && u.User == nil
 }
 
 // homeFile admits only the home page, its modules and its installable assets.
@@ -135,7 +184,7 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 	case home && p == "/shell/public":
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		h.Set("Cache-Control", "no-cache")
-		writeJSON(w, 200, map[string]any{"name": rm.s.namer.Name(), "apps": rm.publicApps()})
+		writeJSON(w, 200, map[string]any{"name": rm.s.namer.Name(), "apps": rm.publicApps(), "installers": rm.publicInstallers()})
 		return
 	case home && homeFile(p):
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")

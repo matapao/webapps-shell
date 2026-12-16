@@ -15,9 +15,16 @@
 # Environment:
 #   APP        an app's folder, as `webapps-shell install` takes it: the installers carry it in apps/ beside the
 #              program and are named after it, at its version
-#   VERSION    WebApps' own (0.1.0); BUNDLE_ID (local.webapps-shell)
+#   VERSION    WebApps' own (0.1.0); BUNDLE_ID (sh.webapps.shell)
 #   ICONS      a folder with icon.svg (macOS) or icon-256.png and icon.ico (without sips): installers/icon
 #   INNO_IMAGE (the Inno Setup image, pinned), SRC (the Go source to build, default: this repository), DIST (dist/)
+# A macOS package that opens where it is downloaded, as any other, is signed and notarized by Apple: give
+#   MAC_SIGN            a "Developer ID Application: …" identity in the keychain (its name or SHA-1): the app, with
+#                       the hardened runtime and a secure timestamp
+#   MAC_INSTALLER_SIGN  a "Developer ID Installer: …" identity: the package
+#   MAC_NOTARY          a notarytool profile in the keychain (xcrun notarytool store-credentials NAME …): the package
+#                       is notarized, the ticket stapled to it, and Gatekeeper asked whether it would open it
+# Without them it is signed ad hoc: it installs on the computer that built it, and a downloaded one is refused.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,11 +41,17 @@ TARGETS=("$@")
 # opens the app in it once installed (FIRST). CARRIES says in the installers' words what it carries.
 NAME=WebApps OPEN=open VERSION="${VERSION:-0.1.0}"
 FILE=webapps-shell FILE_VERSION="$VERSION" FIRST=open CARRIES="" APP_NAME=WebApps
-BUNDLE_ID="${BUNDLE_ID:-local.webapps-shell}"
+BUNDLE_ID="${BUNDLE_ID:-sh.webapps.shell}"
 ICONS="${ICONS:-$HERE/icon}"
 SVG="$ICONS/icon.svg"
 [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,62}$ && "$VERSION" != *. ]] || { echo "Invalid version" >&2; exit 2; }
 [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]] || { echo "Invalid bundle id" >&2; exit 2; }
+MAC_SIGN="${MAC_SIGN:-}" MAC_INSTALLER_SIGN="${MAC_INSTALLER_SIGN:-}" MAC_NOTARY="${MAC_NOTARY:-}"
+# Apple notarizes only what a Developer ID signed, the app and the package both.
+if [[ -n "$MAC_INSTALLER_SIGN" && -z "$MAC_SIGN" || -n "$MAC_NOTARY" && -z "$MAC_INSTALLER_SIGN" ]]; then
+	echo "MAC_INSTALLER_SIGN needs MAC_SIGN, and MAC_NOTARY needs both" >&2
+	exit 2
+fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/webapps-shell-installers.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 if [ -n "$APP" ]; then
@@ -111,6 +124,21 @@ EOF
 }
 
 build_macos() {
+	# The identities and the notary's profile are checked before anything is built, so a release fails at once.
+	local sign=(--force --sign -) pkgsign=() id
+	if [ -n "$MAC_SIGN" ]; then
+		for id in "$MAC_SIGN" "$MAC_INSTALLER_SIGN"; do
+			[ -z "$id" ] || security find-identity -v | grep -F -- "$id" >/dev/null ||
+				{ echo "No valid signing identity in the keychain: $id" >&2; exit 2; }
+		done
+		sign=(--force --options runtime --timestamp --sign "$MAC_SIGN")
+	fi
+	[ -z "$MAC_INSTALLER_SIGN" ] || pkgsign=(--sign "$MAC_INSTALLER_SIGN" --timestamp)
+	if [ -n "$MAC_NOTARY" ]; then
+		xcrun notarytool history --keychain-profile "$MAC_NOTARY" >/dev/null ||
+			{ echo "The notary profile $MAC_NOTARY doesn't sign in (xcrun notarytool store-credentials)" >&2; exit 2; }
+	fi
+
 	say "macOS: universal binary"
 	gobuild darwin arm64 "$WORK/darwin-arm64"
 	gobuild darwin amd64 "$WORK/darwin-amd64"
@@ -145,9 +173,10 @@ build_macos() {
 	done
 	iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$set"
 	xattr -cr "$root"
-	# Signed anew for itself (ad hoc), as its Info.plist and files are now: the program first, then the app.
-	codesign --force --sign - "$app/Contents/Helpers/webapps-shell"
-	codesign --force --sign - "$app"
+	# Signed anew for itself, as its Info.plist and files are now: the program first, then the app (never --deep).
+	codesign "${sign[@]}" "$app/Contents/Helpers/webapps-shell"
+	codesign "${sign[@]}" "$app"
+	codesign --verify --strict --deep "$app"
 
 	say "macOS: package"
 	pkgbuild --analyze --root "$root" "$WORK/component.plist" >/dev/null
@@ -160,9 +189,36 @@ build_macos() {
 		--version "$VERSION" --install-location /Applications "$WORK/mac-pkgs/$FILE.pkg" >/dev/null
 	fill "$HERE/macos/distribution.xml" "$WORK/distribution.xml" "${subs[@]}"
 	for page in welcome conclusion; do fill "$HERE/macos/resources/$page.html" "$WORK/mac-res/$page.html" "${subs[@]}"; done
+	# Made in WORK and moved to DIST once done: a package that failed notarization is never left among the others.
+	local pkg="$WORK/$FILE-$FILE_VERSION-macos-universal.pkg"
 	productbuild --distribution "$WORK/distribution.xml" --resources "$WORK/mac-res" \
-		--package-path "$WORK/mac-pkgs" "$DIST/$FILE-$FILE_VERSION-macos-universal.pkg" >/dev/null
-	echo "$DIST/$FILE-$FILE_VERSION-macos-universal.pkg"
+		--package-path "$WORK/mac-pkgs" ${pkgsign[@]+"${pkgsign[@]}"} "$pkg" >/dev/null
+	if [ -n "$MAC_NOTARY" ]; then
+		say "macOS: notarized by Apple (this takes a few minutes)"
+		xcrun notarytool submit "$pkg" --keychain-profile "$MAC_NOTARY" --wait --output-format json \
+			>"$WORK/notary.json" || true
+		local result status submission
+		result="$(python3 -c '
+import json, sys
+r = json.load(open(sys.argv[1]))
+print(r.get("status", "").replace(" ", "_"), r.get("id", ""))' "$WORK/notary.json" 2>/dev/null || true)"
+		status="${result%% *}" submission="${result#* }"
+		if [ "$status" != Accepted ]; then
+			echo "Notarization: ${status:-no answer}" >&2
+			[ -z "$submission" ] || xcrun notarytool log "$submission" --keychain-profile "$MAC_NOTARY" >&2 || true
+			exit 1
+		fi
+		xcrun stapler staple "$pkg" >/dev/null
+		xcrun stapler validate "$pkg" >/dev/null
+		# What a person's Mac asks of a downloaded package before it opens it.
+		spctl --assess --type install --verbose=2 "$pkg"
+	elif [ -n "$MAC_SIGN" ]; then
+		echo "Signed, not notarized (MAC_NOTARY): a downloaded copy is still refused by Gatekeeper" >&2
+	else
+		echo "Signed ad hoc: it installs on this computer, and a downloaded copy is refused (MAC_SIGN, MAC_INSTALLER_SIGN, MAC_NOTARY)" >&2
+	fi
+	mv "$pkg" "$DIST/"
+	echo "$DIST/${pkg##*/}"
 }
 
 build_windows() {

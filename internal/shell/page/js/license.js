@@ -12,4 +12,5 @@ put("license-title", w("licenseTitle"));
 put("license-what", w("licenseWhat"));
 put("license-as-is", w("licenseAsIs"));
 put("license-parts", w("licenseParts"));
+put("license-notices", w("licenseNotices"));
 put("license-text-title", w("licenseText"));

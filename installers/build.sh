@@ -62,6 +62,8 @@ if [ -n "$APP" ]; then
 	CARRIES="$FILE"
 	APP_NAME="$FILE"
 fi
+# The program carries the licenses of what it is built from (internal/shell/page/notices.txt): never an old list.
+if [ "$SRC" = "$ROOT" ]; then python3 -I "$HERE/notices.py" --check; fi
 mkdir -p "$DIST"
 
 say() { printf '\n== %s\n' "$*"; }

@@ -947,12 +947,6 @@ function openSheet(title, lead, ...body) {
     sheet.showModal();
     sheet.scrollTop = 0;
 }
-/** Static instructions only. The public home never contacts a local server or asks for a credential. */
-function openMCP() {
-    const more = (label, ...body) => h("details", {}, h("summary", { text: label }), ...body);
-    const settings = (...labels) => h("p", {}, h("strong", { text: [w("settings"), w("remoteTitle"), ...labels].join(" → ") }));
-    openSheet(w("mcpSetup"), w("mcpIntro"), h("div", { class: "mcp-guide" }, h("ol", { class: "sheet-steps" }, h("li", {}, h("span", {}, ...withCode(w("mcpLocal"), "http://127.0.0.1:8099/mcp"))), h("li", {}, h("span", {}, ...withCode(w("mcpSecret"), "mcp-tokens"))), h("li", {}, h("span", {}, ...marked(w("mcpCheck"))))), more(w("mcpFiles"), h("code", { text: "macOS  ~/Library/Application Support/webapps-shell/" }), h("code", { text: "Windows  %LOCALAPPDATA%\\webapps-shell\\" }), h("code", { text: "Linux  ~/.config/webapps-shell/" }), h("p", { text: w("mcpRevoke") })), more(w("mcpChat"), settings(w("aiTitle"), w("aiConnect")), h("p", { text: w("mcpChatHow") })), more(w("mcpDevice"), settings(w("remoteAdd")), h("p", { text: w("mcpDeviceHow") }), h("p", { text: w("mcpPreview") }))));
-}
 /** Older iPads expose the prefixed API. Follow the browser's state, including Escape and system gestures. */
 function fullscreenButton() {
     if (standalone)
@@ -1045,8 +1039,6 @@ function renderTopLine() {
         nav.append(barSign("assistant", icons.assistant, w("chat"), h("h2", { text: w("chat") }), h("p", { text: w("chatHow") })));
         nav.append(h("a", { class: "pill bar-sign", id: "to-code", href: CODE, target: "_blank", rel: "noopener noreferrer", title: w("code"), "aria-label": w("code") }, icon(icons.github)));
     }
-    nav.append(h("button", { class: "pill bar-sign", id: "to-mcp", type: "button", title: w("mcpSetup"), text: "MCP",
-        "aria-label": w("mcpSetup"), "aria-haspopup": "dialog", onclick: openMCP }));
     const fullscreen = fullscreenButton();
     if (fullscreen)
         nav.append(fullscreen);

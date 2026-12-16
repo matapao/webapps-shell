@@ -173,11 +173,11 @@ Deleting a line revokes that credential. Existing HTTP clients need this setting
 These clients can install apps and use local management tools. Give access only to trusted clients.
 Keep the separate `token` file private. Use `webapps-shell open` to open the home.
 
-Choose **MCP** on the public home for setup instructions. Only the private installation accepts
-edits. Pair a phone with that installation in Settings and select which apps it can open. For a
-live preview, save your work and turn on **Live preview** on each private home before opening
-the app. Each visible tab checks for published changes about every four seconds. A change reloads
-only that app. The setting starts off in every new tab. A server restart can also prompt a reload.
+Only the private installation accepts edits. Pair a phone with that installation in Settings
+and select which apps it can open. For a live preview, save your work and turn on **Live preview**
+on each private home before opening the app. Each visible tab checks for published changes about
+every four seconds. A change reloads only that app. The setting starts off in every new tab.
+A server restart can also prompt a reload.
 
 The agent reads what an app can use with the `app_api` tool, writes the app's folder and installs it with `install_app`.
 WebApps asks one thing of an app: its folder holds all of it, so any framework or library it uses is copied or built

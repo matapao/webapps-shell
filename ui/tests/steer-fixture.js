@@ -15,11 +15,6 @@ function publicControls({ query, check }) {
   });
   document.documentElement.requestFullscreen = () => changed(document.documentElement);
   return () => {
-    query("#to-mcp").click();
-    const guide = query("#add-sheet[open] .mcp-guide");
-    check(guide?.querySelector("code")?.textContent === "http://127.0.0.1:8099/mcp" &&
-      guide.textContent.includes("mcp-tokens") && !guide.querySelector("a, input, form"), "MCP guide must stay local and read-only");
-    query("#add-sheet .sheet-done").click();
     const toggle = query("#to-fullscreen");
     const enter = toggle.getAttribute("aria-label");
     toggle.click();
@@ -85,6 +80,7 @@ export async function exerciseSteering(phone, { query, check, until }) {
   const tools = !phone && publicControls({ query, check });
   await import("/shell/js/shell.js");
   await until(() => query("#app-grid a"), "public home did not load");
+  check(!query("#to-mcp, .mcp-guide"), "public home offered MCP setup");
   if (mobile) {
     check(query("#to-split").hidden && query("#to-split").disabled, "split offered on a phone");
     check(!query("#steer-preview, #steer-pop, #to-steer") && !opened && !joined, "phone offered a QR code");

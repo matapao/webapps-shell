@@ -3189,11 +3189,6 @@ body.public {
   height: 24px;
 }
 
-#to-mcp {
-  font-size: 12px;
-  font-weight: 700;
-}
-
 .public a.bar-sign {
   display: inline-flex;
   align-items: center;
@@ -3715,29 +3710,6 @@ body.license-page {
   margin-top: 16px;
   font-size: 13px;
   color: var(--muted);
-}
-
-.mcp-guide {
-  overflow-wrap: anywhere;
-}
-
-.mcp-guide .sheet-steps {
-  margin-bottom: 18px;
-}
-
-.mcp-guide details {
-  border-top: 1px solid var(--border);
-}
-
-.mcp-guide summary {
-  padding: 12px 0;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.mcp-guide details > :is(p, code) {
-  display: block;
-  margin-bottom: 10px;
 }
 
 .sheet-done {

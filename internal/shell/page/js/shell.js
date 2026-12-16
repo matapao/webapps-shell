@@ -497,9 +497,10 @@ function renderApps() {
     }
     $("apps-empty").hidden = apps.length > 0;
     // Side by side takes two apps at least.
-    $("to-split", HTMLButtonElement).disabled = apps.length < 2;
+    const split = $("to-split", HTMLButtonElement);
+    split.disabled = apps.length < 2 || (publicMode && phoneScreen);
     if (publicMode)
-        $("to-split").hidden = apps.length < 2;
+        split.hidden = split.disabled;
     renderModeBar();
 }
 // ------------------------------------------------------------------ add ---
@@ -1017,12 +1018,10 @@ function barSign(id, glyph, label, ...body) {
     return button;
 }
 /** A phone stays a phone in landscape. A narrow pane on a tablet can still be a display. */
-function displayTools() {
-    const size = window.screen;
-    const short = Math.min(size.width, size.height) || Math.min(innerWidth, innerHeight);
-    return !standalone && !/iPhone|iPod|Android.*Mobile/.test(navigator.userAgent) &&
-        !(navigator.maxTouchPoints > 0 && short <= 600);
-}
+const shortSide = Math.min(window.screen.width, window.screen.height) || Math.min(innerWidth, innerHeight);
+const phoneScreen = /iPhone|iPod|Android.*Mobile/.test(navigator.userAgent) ||
+    (navigator.maxTouchPoints > 0 && shortSide <= 600);
+const displayTools = !standalone && !phoneScreen;
 /** A public home's top line: no name and no words, only a few small signs on the right for what it does beyond
  *  opening an app, each shown as it is chosen. Its name stays a heading for screen readers. A phone that steers the
  *  screen says so on the left. */
@@ -1041,7 +1040,7 @@ function renderTopLine() {
     if (steering())
         return;
     const nav = $("home-nav");
-    if (displayTools()) {
+    if (displayTools) {
         nav.append(barSign("steer", icons.qr, w("steer"), h("figure", { class: "steer-qr", hidden: true }, h("img", { id: "steer-qr", alt: "", width: 228, height: 228 })), h("h2", { text: w("steer") }), h("p", { text: w("steerHow") }), h("p", { class: "steer-state", id: "steer-state", role: "status" }), h("button", { class: "button", id: "steer-stop", type: "button", hidden: true, text: w("steerStop") })));
         nav.append(barSign("assistant", icons.assistant, w("chat"), h("h2", { text: w("chat") }), h("p", { text: w("chatHow") })));
         nav.append(h("a", { class: "pill bar-sign", id: "to-code", href: CODE, target: "_blank", rel: "noopener noreferrer", title: w("code"), "aria-label": w("code") }, icon(icons.github)));
@@ -1088,7 +1087,7 @@ async function startPublic() {
     }
     renderDock(listIn(got, "installers"));
     renderLicense();
-    if (displayTools())
+    if (displayTools)
         viewListeners.push(screen(appOf, () => view.kind === "panes" ? view.panes : [], id => go(id ? { kind: "panes", layout: "cols", panes: [id], sizes: [100] } : { kind: "home" })));
     window.addEventListener("hashchange", route);
     route();

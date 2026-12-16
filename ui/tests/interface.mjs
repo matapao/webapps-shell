@@ -42,7 +42,7 @@ test("device access, approvals, connectors, offers and installation changes in t
     const [type, body] = files.get(req.url.split("?")[0]) ?? [];
     if (!type) return res.writeHead(404).end();
     // The controller URL belongs to another origin. Check the requested frame without loading it.
-    const steering = req.url === "/?en&display" || req.url === "/?en&steer";
+    const steering = ["/?en&display", "/?en&steer", "/?en&mobile"].includes(req.url);
     res.writeHead(200, {
       "Content-Type": type + ";charset=utf-8",
       "Content-Security-Policy": "default-src 'self'; connect-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'" +
@@ -53,7 +53,7 @@ test("device access, approvals, connectors, offers and installation changes in t
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
   const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa"];
-  if (process.env.CI) cases.push("en&display", "en&steer");
+  if (process.env.CI) cases.push("en&display", "en&steer", "en&mobile");
   for (const lang of cases) {
     await t.test(lang, async () => {
       // Headless Chrome has no cutout. Give the installed phone profile a 48px status area.
@@ -65,6 +65,7 @@ test("device access, approvals, connectors, offers and installation changes in t
           "--headless", "--disable-background-networking", "--disable-extensions", "--disable-component-update",
           "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-default-apps", "--no-proxy-server",
           "--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1", "--user-data-dir=" + profile,
+          ...(lang === "en&mobile" ? ["--window-size=852,393"] : []),
           ...(lang === "en&display" ? ["--window-size=1280,900"] : []),
           ...(pwa || lang === "en&steer" ? ["--window-size=393,852"] : []),
           "--dump-dom", "--virtual-time-budget=3000", "http://127.0.0.1:" + server.address().port + "/?" + lang,

@@ -640,7 +640,7 @@ async function installedWindow() {
 
 async function exercise() {
   check(lang === locale, "wrong language");
-  if (role === "display" || role === "steer") {
+  if (role === "display" || role === "steer" || role === "mobile") {
     const { exerciseSteering } = await import("/steer-fixture.js");
     return exerciseSteering(role === "steer", { query, check, until });
   }

@@ -519,8 +519,9 @@ function renderApps(): void {
   }
   $("apps-empty").hidden = apps.length > 0;
   // Side by side takes two apps at least.
-  $("to-split", HTMLButtonElement).disabled = apps.length < 2;
-  if (publicMode) $("to-split").hidden = apps.length < 2;
+  const split = $("to-split", HTMLButtonElement);
+  split.disabled = apps.length < 2 || (publicMode && phoneScreen);
+  if (publicMode) split.hidden = split.disabled;
   renderModeBar();
 }
 
@@ -1057,12 +1058,10 @@ function barSign(id: string, glyph: string, label: string, ...body: HTMLElement[
 }
 
 /** A phone stays a phone in landscape. A narrow pane on a tablet can still be a display. */
-function displayTools(): boolean {
-  const size = window.screen;
-  const short = Math.min(size.width, size.height) || Math.min(innerWidth, innerHeight);
-  return !standalone && !/iPhone|iPod|Android.*Mobile/.test(navigator.userAgent) &&
-    !(navigator.maxTouchPoints > 0 && short <= 600);
-}
+const shortSide = Math.min(window.screen.width, window.screen.height) || Math.min(innerWidth, innerHeight);
+const phoneScreen = /iPhone|iPod|Android.*Mobile/.test(navigator.userAgent) ||
+  (navigator.maxTouchPoints > 0 && shortSide <= 600);
+const displayTools = !standalone && !phoneScreen;
 
 /** A public home's top line: no name and no words, only a few small signs on the right for what it does beyond
  *  opening an app, each shown as it is chosen. Its name stays a heading for screen readers. A phone that steers the
@@ -1082,7 +1081,7 @@ function renderTopLine(): void {
   split.addEventListener("click", () => setMode(mode === "split" ? "none" : "split"));
   if (steering()) return;
   const nav = $("home-nav");
-  if (displayTools()) {
+  if (displayTools) {
     nav.append(barSign("steer", icons.qr, w("steer"),
       h("figure", { class: "steer-qr", hidden: true }, h("img", { id: "steer-qr", alt: "", width: 228, height: 228 })),
       h("h2", { text: w("steer") }),
@@ -1131,7 +1130,7 @@ async function startPublic(): Promise<boolean> {
   }
   renderDock(listIn<Installer>(got, "installers"));
   renderLicense();
-  if (displayTools()) viewListeners.push(screen(appOf, () => view.kind === "panes" ? view.panes : [], id =>
+  if (displayTools) viewListeners.push(screen(appOf, () => view.kind === "panes" ? view.panes : [], id =>
     go(id ? { kind: "panes", layout: "cols", panes: [id], sizes: [100] } : { kind: "home" })));
   window.addEventListener("hashchange", route);
   route();

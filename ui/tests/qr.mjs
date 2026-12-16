@@ -12,9 +12,9 @@ function image(text) {
 test("a 240-byte invite uses a version 11 QR at level M with four clear modules on each edge", () => {
   const link = "https://example.test/?game=demo#join.key=".padEnd(240, "x");
   const svg = image(link);
-  // Version 11 has 61 modules. The white border adds eight.
+  // Version 11 has 61 modules. The clear border adds eight.
   assert.match(svg, /viewBox="0 0 69 69"/);
-  assert.match(svg, /<rect fill="white" width="69" height="69"\/>/);
+  assert.match(svg, /<rect fill="none" width="69" height="69"\/>/);
   assert.match(svg, /M4,4h1v1h-1z/);
   for (const [, x, y] of svg.matchAll(/M(\d+),(\d+)/g)) {
     assert.ok(Number(x) >= 4 && Number(x) < 65 && Number(y) >= 4 && Number(y) < 65);

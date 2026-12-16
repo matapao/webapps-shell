@@ -48,6 +48,8 @@ export async function exerciseSteering(phone, { query, check, until }) {
   const sent = [], unexpected = [];
   const events = new Map();
   let opened, joined, active;
+  const mobile = location.search.endsWith("&mobile");
+  if (mobile) Object.defineProperty(navigator, "userAgent", { value: "Android Mobile" });
   history.replaceState(null, "", phone ? link : "/");
   window.BroadcastChannel = undefined; // This public tab has no peer with a token.
   window.fetch = async (path, { method = "GET" } = {}) => {
@@ -83,7 +85,12 @@ export async function exerciseSteering(phone, { query, check, until }) {
   const tools = !phone && publicControls({ query, check });
   await import("/shell/js/shell.js");
   await until(() => query("#app-grid a"), "public home did not load");
-  if (!phone) {
+  if (mobile) {
+    check(query("#to-split").hidden && query("#to-split").disabled, "split offered on a phone");
+    check(!query("#steer-preview, #steer-pop, #to-steer") && !opened && !joined, "phone offered a QR code");
+    location.hash = "split=cols&p=a,b";
+    await until(() => all(".app-frame").length === 2, "shared split link stopped working on a phone");
+  } else if (!phone) {
     tools();
     const image = qrImage(link);
     await until(() => query("#steer-preview img")?.src === image, "missing local QR preview");

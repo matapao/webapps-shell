@@ -3064,6 +3064,7 @@ body.resizing .maker-frame {
 body.public {
   --wall-ink: #15171b;
   --wall-label: #23262c;
+  --qr-face: #dce5fa;
   --wall:
     radial-gradient(1100px 760px at 12% 4%, #dfe6ff 0%, transparent 62%),
     radial-gradient(900px 640px at 88% 12%, #fde3d6 0%, transparent 58%),
@@ -3089,6 +3090,7 @@ body.public {
   body.public {
     --wall-ink: #eef0f3;
     --wall-label: #e9ebef;
+    --qr-face: #b4c7ee;
     --wall:
       radial-gradient(1100px 760px at 12% 4%, #1d2654 0%, transparent 62%),
       radial-gradient(900px 640px at 88% 12%, #3a1e30 0%, transparent 58%),
@@ -3236,12 +3238,12 @@ body.public {
   background: linear-gradient(145deg, var(--glass), var(--accent-soft)), var(--glass);
 }
 
-/* Keep the entire four-module margin white, including the rounded corners. */
+/* One solid tint under the transparent code and its four-module quiet zone. */
 #steer-preview img,
 .steer-qr img {
-  background: #fff;
+  background: var(--qr-face);
   border-radius: 8px;
-  box-shadow: 0 0 0 4px #fff, 0 5px 16px rgb(16 18 28 / 16%);
+  box-shadow: 0 0 0 4px var(--qr-face);
   image-rendering: pixelated;
 }
 

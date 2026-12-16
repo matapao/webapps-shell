@@ -38,13 +38,30 @@ func TestNotices(t *testing.T) {
 			t.Errorf("%s is compiled in, and its license isn't in notices.txt: run python3 -I installers/notices.py", m)
 		}
 	}
+	// go.mod requires every module the build uses (indirect ones too): a
+	// module named at another version, or no longer used, is out of date.
+	mod, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
 	required := map[string]bool{}
-	for _, m := range list("list", "-m", "-f", "{{if not .Main}}{{.Path}} {{.Version}}{{end}}", "all") {
-		required[strings.Replace(m, "@", " ", 1)] = true
+	block := false
+	for line := range strings.SplitSeq(string(mod), "\n") {
+		f := strings.Fields(line)
+		switch {
+		case len(f) >= 2 && f[0] == "require" && f[1] == "(":
+			block = true
+		case block && len(f) > 0 && f[0] == ")":
+			block = false
+		case block && len(f) >= 2:
+			required[f[0]+" "+f[1]] = true
+		case len(f) >= 3 && f[0] == "require":
+			required[f[1]+" "+f[2]] = true
+		}
 	}
 	for m := range named {
 		if !required[m] {
-			t.Errorf("notices.txt names %s, which isn't a dependency at that version: run python3 -I installers/notices.py", m)
+			t.Errorf("notices.txt names %s, which go.mod doesn't require: run python3 -I installers/notices.py", m)
 		}
 	}
 }

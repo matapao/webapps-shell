@@ -252,7 +252,23 @@ func (m appMeta) host(id string) string {
 	return id
 }
 
-func (s *shell) appAccess(id string) *sync.RWMutex {
-	lock, _ := s.access.LoadOrStore(id, &sync.RWMutex{})
-	return lock.(*sync.RWMutex) //nolint:forcetypeassert // appAccess is the only writer and stores only *sync.RWMutex values
+type appAccess struct {
+	sync.RWMutex        // protects requests across installation replacement
+	build        string // protected by revMu, independent of the app's installation and token
+}
+
+func (s *shell) appAccess(id string) *appAccess {
+	entry, ok := s.access.Load(id)
+	if !ok {
+		entry, _ = s.access.LoadOrStore(id, &appAccess{build: randID()})
+	}
+	return entry.(*appAccess) //nolint:forcetypeassert // appAccess is the only writer and stores only *appAccess values
+}
+
+// Under revMu, mark only a published change to the app's files. The two
+// homes can compare builds without reading history or exposing commit IDs.
+func (s *shell) published(id, revision string, err error) {
+	if s != nil && err == nil && revision != "" {
+		s.appAccess(id).build = randID()
+	}
 }

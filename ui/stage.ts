@@ -22,6 +22,7 @@ interface StageOptions {
 export interface Stage {
   show: (v: Panes) => void;
   hide: () => void;
+  fullscreen: (active: boolean) => void;
   /** Remove every frame of an app that was replaced, including its maker. */
   forget: (app: string) => void;
   /** Loads an app's pane anew: it changed under it. */
@@ -37,9 +38,9 @@ export const standalone = matchMedia("(display-mode: standalone)").matches ||
 
 /** Back steps through the browser's joint history, including cross-origin frames.
  *  All apps always goes directly to the overview. No child message grants navigation. */
-function navigation(stage: HTMLElement, home: () => void): HTMLDialogElement {
+function navigation(stage: HTMLElement, home: () => void): { menu: HTMLDialogElement; edge: HTMLButtonElement } {
   // A standalone deep link may have no earlier entry. Add the overview once.
-  if (viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
+  if (standalone && viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
     const target = location.href;
     history.replaceState(null, "", location.pathname + location.search);
     history.pushState({ fromHome: true }, "", target);
@@ -77,12 +78,12 @@ function navigation(stage: HTMLElement, home: () => void): HTMLDialogElement {
   edge.onclick = (e) => {
     if (!dragged || e.detail === 0) menu.showModal();
   };
-  return menu;
+  return { menu, edge };
 }
 
 export function setupStage(o: StageOptions): Stage {
   const stage = $("stage");
-  const menu = standalone ? navigation(stage, o.home) : null;
+  let nav = standalone ? navigation(stage, o.home) : null;
   const slots = new Map<string, HTMLElement>();
   let lineEls: HTMLElement[] = [];
   let lines: Line[] = [];
@@ -252,9 +253,17 @@ export function setupStage(o: StageOptions): Stage {
   }
 
   const shown: Stage = {
+    // The home entered fullscreen, hiding the browser's Back button.
+    fullscreen(active) {
+      if (standalone || active === !!nav) return;
+      nav?.menu.close();
+      nav?.menu.remove();
+      nav?.edge.remove();
+      nav = active ? navigation(stage, o.home) : null;
+    },
     show(v) {
       cancelDrag?.();
-      if (menu && !history.state?.fromHome) history.replaceState({ fromHome: true }, "");
+      if (nav && !history.state?.fromHome) history.replaceState({ fromHome: true }, "");
       if (v.panes.length !== 2 || view?.panes.join() !== v.panes.join()) {
         manualColumns = false;
         tools.close();
@@ -272,7 +281,7 @@ export function setupStage(o: StageOptions): Stage {
     },
     hide() {
       cancelDrag?.();
-      menu?.close();
+      nav?.menu.close();
       tools.close();
       handle.hidden = true;
       handle.onpointerdown = null;
@@ -284,7 +293,7 @@ export function setupStage(o: StageOptions): Stage {
       lineEls = [];
     },
     forget(app) {
-      menu?.close();
+      nav?.menu.close();
       tools.close();
       for (const [key, slot] of slots) {
         if ((makeOf(key) || key) !== app) continue;

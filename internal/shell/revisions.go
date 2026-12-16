@@ -358,6 +358,7 @@ func restoreRevision(data, id, hash string, live *shell, check func(AppInfo) err
 		rev, e = commitLocked(data, id, "Back to: "+textutil.FirstLine(c.Message))
 		return e
 	}, nil)
+	live.published(id, rev, err)
 	return rev, err
 }
 

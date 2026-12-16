@@ -1,12 +1,12 @@
-// One public screen leads a sealed room. Each phone joins as an observer with a single-use ticket.
+// A screen keeps each phone in its own sealed room, with a single-use ticket.
 // Only the active app supplies its controller. The home never handles the controller's input.
 import { byId as $, h, icon } from "./dom.js";
 import { icons } from "./icons.js";
 import { MAX_PANES } from "./layout.js";
 import { qrImage } from "./qr.js";
-import { joinFromLocation, Rooms } from "./rooms.js";
+import { joinFromLocation } from "./rooms.js";
+import { pairing, socket } from "./pair.js";
 import { w } from "./words.js";
-const socket = () => new Rooms("wss://" + location.host + "/shell/steer");
 const dot = () => h("span", { class: "steer-dot", "aria-hidden": "true" });
 const record = (x) => typeof x === "object" && x !== null;
 // Check the exact installed public origin and directory on BOTH devices. Only a fragment
@@ -49,16 +49,11 @@ export function screen(app, panes, open) {
     $("home").append(preview);
     const wide = matchMedia("(min-width: 760px) and (min-height: 530px)");
     const controllers = new WeakMap();
-    let room;
-    let opened;
-    let last = "";
-    let phones = 0;
-    let renew = 0;
-    let issuing = false;
-    let ready = false;
     let paused = false;
+    let nextAction = 0;
     const frameFor = (a) => [...$("stage").querySelectorAll("iframe.app-frame")].find(f => f.src === a.url);
-    function picture(src) {
+    function picture(url) {
+        const src = url && qrImage(url);
         for (const image of [large, small]) {
             if (src)
                 image.src = src;
@@ -70,49 +65,48 @@ export function screen(app, panes, open) {
         if (large.parentElement)
             large.parentElement.hidden = !src;
     }
-    function status(label) {
-        state.replaceChildren(dot(), label);
-        caption.textContent = phones ? label : w("steer");
-        document.body.classList.toggle("steer-live", !!phones);
-        stop.hidden = !room;
+    function confirm(digits, decide) {
+        pop.hidePopover?.();
+        const dialog = h("dialog", { class: "pair-card", "aria-labelledby": "pair-title", oncancel: () => decide(false) }, h("h2", { id: "pair-title", text: w("pairTitle") }), number(digits), h("p", { text: w("pairAccess") }), h("div", {}, h("button", { class: "button", id: "pair-deny", text: w("deny"), autofocus: true, onclick: () => decide(false) }), h("button", { class: "button primary", id: "pair-allow", text: w("allow"), onclick: () => decide(true) })));
+        document.body.append(dialog);
+        dialog.showModal();
+        return () => {
+            dialog.close();
+            dialog.remove();
+        };
     }
-    function end(failed = false) {
-        const old = room;
-        room = undefined;
-        clearTimeout(renew);
-        if (old && opened)
-            void old.close(opened.room, opened.owner).catch(() => { });
-        old?.end();
-        opened = undefined;
-        ready = issuing = false;
-        last = "";
-        phones = 0;
-        picture();
-        status(w(failed ? "steerUnavailable" : "steerNone"));
-    }
-    function publish() {
-        if (!room || !ready || !room.sealed || !room.leading)
-            return;
+    function update() {
         const pads = panes().flatMap(id => {
             const a = app(id);
             const frame = a && frameFor(a);
             return frame ? [{ id, url: controllers.get(frame) ?? "" }] : [];
         });
-        const data = pads.length > 1 ? { pads } : pads[0] ?? { id: "", url: "" };
-        const json = JSON.stringify(data);
-        if (last === json)
-            return;
-        try {
-            room.state(data);
-            last = json;
-        }
-        catch {
-            last = "";
-        }
+        return pads.length > 1 ? { pads } : pads[0] ?? { id: "", url: "" };
     }
+    const sessions = pairing({
+        picture, confirm, update,
+        status(phones, failed) {
+            const label = w(phones === 1 ? "steerOne" : phones ? "steerMany" : failed ? "steerUnavailable" : "steerNone")
+                .replace("{n}", String(phones));
+            state.replaceChildren(dot(), label);
+            caption.textContent = phones ? label : w("steer");
+            document.body.classList.toggle("steer-live", !!phones);
+            stop.hidden = !phones && !large.hasAttribute("src");
+        },
+        receive(data, r, from) {
+            if (performance.now() < nextAction)
+                return;
+            const id = command(data, r.members.find(m => m.n === from), app);
+            if (id === undefined || (id && panes().length))
+                return;
+            nextAction = performance.now() + 200;
+            if (id || panes().length)
+                open(id);
+        },
+    });
     window.addEventListener("message", (event) => {
         // The home and opaque sandboxed game frames cannot be an app's public origin.
-        if (!room || event.origin === location.origin || event.origin === "null")
+        if (event.origin === location.origin || event.origin === "null")
             return;
         for (const id of panes()) {
             const a = app(id);
@@ -123,119 +117,34 @@ export function screen(app, panes, open) {
             if (url === undefined)
                 continue;
             controllers.set(frame, url);
-            publish();
+            sessions.publish();
             return;
         }
     });
-    async function issue(r) {
-        if (issuing || !ready || document.hidden || r !== room || !r.sealed || !r.leading || panes().length)
-            return;
-        issuing = true;
-        clearTimeout(renew);
-        try {
-            const link = await r.link({ page: "/?steer", observer: true, ttl: 120 });
-            if (r !== room || !ready || document.hidden || panes().length)
-                return;
-            picture(qrImage(link.url));
-            renew = window.setTimeout(() => void issue(r), 105_000);
-        }
-        catch {
-            if (r === room && ready)
-                end(true);
-        }
-        finally {
-            if (r === room)
-                issuing = false;
-        }
-    }
-    async function begin() {
-        if (room || panes().length)
-            return;
-        const r = room = socket();
-        status(w("steerReaching"));
-        let nextAction = 0;
-        const members = () => {
-            if (room !== r || !r.sealed || !r.leading || r.you?.observer)
-                return;
-            ready = true;
-            const count = r.members.filter(m => m.observer && m.connected).length;
-            if (count > phones)
-                picture();
-            phones = count;
-            last = ""; // Recover an update missed during a disconnect or a busy room.
-            status(w(count === 1 ? "steerOne" : count ? "steerMany" : "steerNone").replace("{n}", String(count)));
-            publish();
-            if (!large.hasAttribute("src"))
-                void issue(r);
-        };
-        r.on("message", ({ from, data }) => {
-            if (room !== r || !ready || !r.sealed || !r.leading || performance.now() < nextAction)
-                return;
-            const id = command(data, r.members.find(m => m.n === from), app);
-            if (id === undefined || (id && panes().length))
-                return;
-            nextAction = performance.now() + 200;
-            if (id || panes().length)
-                open(id);
-        });
-        r.on("members", members);
-        r.on("closed", () => { if (room === r)
-            end(true); });
-        r.on("connection", e => {
-            if (room !== r || e.connected)
-                return;
-            if (!r.room)
-                return end(true);
-            ready = false;
-            last = "";
-            picture();
-            status(w("steerReaching"));
-        });
-        try {
-            await r.start();
-            const o = await r.open({ sealed: true, participants: 1, observers: 8, grace: 20 });
-            if (room !== r)
-                return;
-            opened = o;
-            await r.join({ room: o.room, owner: o.owner });
-            if (!r.sealed || !r.leading)
-                throw new Error();
-            members();
-        }
-        catch {
-            if (room === r)
-                end(true);
-        }
-    }
     function changed() {
-        if (panes().length || document.hidden) {
+        const home = !panes().length && !document.hidden;
+        if (!home)
             pop.hidePopover?.();
-            picture();
-            clearTimeout(renew);
-            if (!phones && !room?.members.some(m => m.observer))
-                end();
-        }
-        else if (room) {
-            preview.hidden = !wide.matches || !large.hasAttribute("src");
-            if (!large.hasAttribute("src"))
-                void issue(room);
-        }
-        else if (wide.matches && !paused)
-            void begin();
-        publish();
+        sessions.show(home && !paused && (wide.matches || (typeof pop.showPopover === "function" && pop.matches(":popover-open"))));
+        preview.hidden = !wide.matches || !large.hasAttribute("src");
+        sessions.publish();
     }
     stop.onclick = () => {
         paused = true;
-        end();
+        sessions.stop();
         pop.hidePopover?.();
     };
     pop.addEventListener("beforetoggle", e => {
         if (e.newState === "open") {
             paused = false;
-            void begin();
+            sessions.show(true);
         }
     });
-    window.addEventListener("pagehide", () => end());
+    pop.addEventListener("toggle", () => {
+        if (!wide.matches && !document.querySelector(".pair-card"))
+            changed();
+    });
+    window.addEventListener("pagehide", () => sessions.stop());
     window.addEventListener("pageshow", e => { if (e.persisted)
         changed(); });
     document.addEventListener("visibilitychange", changed);
@@ -270,11 +179,16 @@ export function controls(data, app) {
     }
     return pads;
 }
+function number(digits) {
+    return h("strong", { class: "pair-number", dir: "ltr", text: digits });
+}
 export async function phone(app) {
     const join = invitation();
     const r = socket();
     const grid = $("app-grid");
     const status = $("bar-tagline");
+    const match = h("div", { class: "pair-card", role: "status", hidden: true });
+    grid.before(match);
     let panel;
     const choose = h("div", { id: "steer-choose" });
     const home = h("button", { type: "button", id: "steer-home", class: "dock-item", onclick: () => send("") }, icon(icons.grid), w("steerHome"));
@@ -296,7 +210,7 @@ export async function phone(app) {
                     "aria-pressed": String(p === pad), onclick: () => show(pads, p.id) }));
             }
         status.replaceChildren(dot(), pad && !pad.url ? app(pad.id)?.name ?? pad.id : w("steering"));
-        grid.hidden = !!pad;
+        grid.hidden = !!pad || !live;
         if ((pad?.url ?? "") === current)
             return;
         current = pad?.url ?? "";
@@ -312,6 +226,7 @@ export async function phone(app) {
     }
     function wait(ended) {
         live = false;
+        match.hidden = true;
         grid.inert = true;
         document.body.classList.remove("steer-live");
         if (ended)
@@ -343,7 +258,15 @@ export async function phone(app) {
             return wait(true);
         if (!screen.connected || leader !== r.leader)
             return wait(false);
-        const pads = controls(data ?? screen.state, app);
+        const value = data ?? screen.state;
+        if (!live && record(value) && typeof value.compare === "string" && /^[0-9]{6}$/.test(value.compare)) {
+            match.replaceChildren(h("h2", { text: w("pairTitle") }), number(value.compare), h("p", { text: w("pairWait") }));
+            match.hidden = false;
+            status.replaceChildren(dot(), w("pairPending"));
+            return;
+        }
+        match.hidden = true;
+        const pads = controls(value, app);
         if (!pads)
             return wait(false);
         live = true;
@@ -362,7 +285,11 @@ export async function phone(app) {
     r.on("closed", () => wait(true));
     r.on("connection", e => { if (!e.connected)
         wait(!r.room); });
-    window.addEventListener("pagehide", () => wait(true));
+    window.addEventListener("pagehide", () => {
+        if (r.you?.observer)
+            void r.leave().catch(() => { });
+        wait(true);
+    });
     try {
         await r.start();
         const joined = await r.join({ ...join, observer: true });

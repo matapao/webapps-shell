@@ -47,7 +47,7 @@ window.BroadcastChannel = class extends BroadcastChannel {
   constructor(name) { super(name); channels.push(name); }
 };
 let edit = false;
-const app = (id, installation) => ({ id, installation, name: id.toUpperCase(), url: "/frame?" + installation });
+const app = (id, installation) => ({ id, installation, build: "original", name: id.toUpperCase(), url: "/frame?" + installation });
 let apps = [app("a", "first"), app("b", "second")];
 let views = [];
 const requests = [];
@@ -530,10 +530,20 @@ async function settings() {
 
 async function resize() {
   const seen = () => requests.filter((r) => r.path.endsWith("/seen")).length;
+  const preview = query("#live-preview");
+  check(!preview.checked, "live preview must start off");
+  preview.click();
   location.hash = "split=cols&p=a,b";
   await until(() => query("#stage .line"), "no divider");
   const first = seen();
   check(first === (seat ? 0 : 2), "wrong /seen count");
+  const [a, b] = document.querySelectorAll("#stage .app-frame");
+  const before = b.src;
+  apps[0].build = "edited";
+  window.dispatchEvent(new Event("focus"));
+  await until(() => new URL(a.src).searchParams.has("v"), "preview missed the published change");
+  check(b.isConnected && before === b.src, "preview refreshed the other app");
+  preview.click();
   const divider = query("#stage .line");
   divider.focus();
   divider.dispatchEvent(new KeyboardEvent("keydown", { key: divider.classList.contains("line-v") ? "ArrowRight" : "ArrowDown" }));

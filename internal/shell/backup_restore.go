@@ -225,6 +225,7 @@ func (st *storage) publishBackup(app AppInfo, k keptApp, folder string, foreign 
 		}
 		return err
 	}, nil)
+	s.published(app.ID, result.revision, err)
 	return result, err
 }
 

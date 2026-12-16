@@ -14,7 +14,7 @@ export const standalone = matchMedia("(display-mode: standalone)").matches ||
  *  All apps always goes directly to the overview. No child message grants navigation. */
 function navigation(stage, home) {
     // A standalone deep link may have no earlier entry. Add the overview once.
-    if (viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
+    if (standalone && viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
         const target = location.href;
         history.replaceState(null, "", location.pathname + location.search);
         history.pushState({ fromHome: true }, "", target);
@@ -53,11 +53,11 @@ function navigation(stage, home) {
         if (!dragged || e.detail === 0)
             menu.showModal();
     };
-    return menu;
+    return { menu, edge };
 }
 export function setupStage(o) {
     const stage = $("stage");
-    const menu = standalone ? navigation(stage, o.home) : null;
+    let nav = standalone ? navigation(stage, o.home) : null;
     const slots = new Map();
     let lineEls = [];
     let lines = [];
@@ -242,9 +242,18 @@ export function setupStage(o) {
         return el;
     }
     const shown = {
+        // The home entered fullscreen, hiding the browser's Back button.
+        fullscreen(active) {
+            if (standalone || active === !!nav)
+                return;
+            nav?.menu.close();
+            nav?.menu.remove();
+            nav?.edge.remove();
+            nav = active ? navigation(stage, o.home) : null;
+        },
         show(v) {
             cancelDrag?.();
-            if (menu && !history.state?.fromHome)
+            if (nav && !history.state?.fromHome)
                 history.replaceState({ fromHome: true }, "");
             if (v.panes.length !== 2 || view?.panes.join() !== v.panes.join()) {
                 manualColumns = false;
@@ -266,7 +275,7 @@ export function setupStage(o) {
         },
         hide() {
             cancelDrag?.();
-            menu?.close();
+            nav?.menu.close();
             tools.close();
             handle.hidden = true;
             handle.onpointerdown = null;
@@ -280,7 +289,7 @@ export function setupStage(o) {
             lineEls = [];
         },
         forget(app) {
-            menu?.close();
+            nav?.menu.close();
             tools.close();
             for (const [key, slot] of slots) {
                 if ((makeOf(key) || key) !== app)

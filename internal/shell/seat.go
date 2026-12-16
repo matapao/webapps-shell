@@ -94,6 +94,7 @@ func seesView(d *Device, view string) bool {
 type seatApp struct {
 	ID           string `json:"id"`
 	Installation string `json:"installation"`
+	Build        string `json:"build"`
 	Name         string `json:"name"`
 	Version      string `json:"version,omitempty"`
 	Icon         string `json:"icon,omitempty"`
@@ -126,7 +127,8 @@ func (rm *remote) seatApps(w http.ResponseWriter, d *Device, wy way) {
 		if !rm.s.validApp(a, m) {
 			continue
 		}
-		sa := seatApp{ID: a.ID, Name: a.Name, Version: a.Version, URL: wy.origin + openPath + a.ID, Installation: m.Installation}
+		sa := seatApp{ID: a.ID, Name: a.Name, Version: a.Version, URL: wy.origin + openPath + a.ID,
+			Installation: m.Installation, Build: rm.s.appAccess(a.ID).build}
 		if d.Edit {
 			sa.Locked, sa.Maker = m.Locked, m.Maker
 		}

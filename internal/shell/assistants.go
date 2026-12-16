@@ -749,6 +749,7 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 		}
 		return fail(err)
 	}
+	s.published(id, rev, nil)
 	return after, rev, nil
 }
 

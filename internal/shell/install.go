@@ -148,16 +148,18 @@ func (p installation) install(data, src string) (AppInfo, error) {
 		return app, err
 	}
 	if mode == installHere {
-		if _, err := commitLocked(data, id, "Installed "+app.Name+" "+app.Version); err != nil {
+		rev, err := commitLocked(data, id, "Installed "+app.Name+" "+app.Version)
+		if err != nil {
 			return app, err
 		}
 		if err := sealAsMade(data, app); err != nil {
 			return app, err
 		}
 		if p.live != nil {
-			return app, p.live.placeApp(app)
+			err = p.live.placeApp(app)
+			p.live.published(id, rev, err)
 		}
-		return app, nil
+		return app, err
 	}
 	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".installing-")
 	if err != nil {
@@ -256,8 +258,11 @@ func (p installation) publish(data, tmp string, app AppInfo, m appMeta, mode ins
 		}
 	}
 	m.Source, m.Kind = p.origin, p.kind
+	var rev string
 	err := publishApp(data, app, p.live, files, func() error {
-		if _, err := commitLocked(data, id, "Installed "+app.Name+" "+app.Version); err != nil {
+		var err error
+		rev, err = commitLocked(data, id, "Installed "+app.Name+" "+app.Version)
+		if err != nil {
 			return err
 		}
 		if mode == installReset {
@@ -275,6 +280,7 @@ func (p installation) publish(data, tmp string, app AppInfo, m appMeta, mode ins
 		}
 		return sealAsMade(data, app)
 	}, retire)
+	p.live.published(id, rev, err)
 	if err == nil && old != nil {
 		p.live.wires.Forget(oldHost)
 		p.live.clearInstallation(id, old)

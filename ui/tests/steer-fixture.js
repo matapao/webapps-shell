@@ -2,6 +2,40 @@
 import { Rooms } from "/shell/js/rooms.js";
 import { qrImage } from "/shell/js/qr.js";
 
+function publicControls({ query, check }) {
+  let element = null;
+  const changed = next => {
+    element = next;
+    document.dispatchEvent(new Event("fullscreenchange"));
+  };
+  Object.defineProperties(document, {
+    fullscreenEnabled: { value: true },
+    fullscreenElement: { get: () => element },
+    exitFullscreen: { value: () => changed(null) },
+  });
+  document.documentElement.requestFullscreen = () => changed(document.documentElement);
+  return () => {
+    query("#to-mcp").click();
+    const guide = query("#add-sheet[open] .mcp-guide");
+    check(guide?.querySelector("code")?.textContent === "http://127.0.0.1:8099/mcp" &&
+      guide.textContent.includes("mcp-tokens") && !guide.querySelector("a, input, form"), "MCP guide must stay local and read-only");
+    query("#add-sheet .sheet-done").click();
+    const toggle = query("#to-fullscreen");
+    const enter = toggle.getAttribute("aria-label");
+    toggle.click();
+    check(enter && toggle.getAttribute("aria-label") !== enter && query("#stage .stage-edge"), "no way home in fullscreen");
+    toggle.click();
+    check(!element && !query("#stage .stage-edge"), "could not exit fullscreen");
+    toggle.click();
+    changed(null); // Escape or a browser gesture.
+    check(toggle.getAttribute("aria-label") === enter && !query("#stage .stage-edge"), "stale fullscreen state");
+    document.documentElement.requestFullscreen = () => { throw new Error("blocked"); };
+    toggle.click();
+    check(query("#add-sheet[open] .sheet-lead"), "missing manual fullscreen help");
+    query("#add-sheet .sheet-done").click();
+  };
+}
+
 export async function exerciseSteering(phone, { query, check, until }) {
   const room = "0123456789ab", ticket = "b".repeat(36), key = "A".repeat(43);
   const link = `${location.origin}/?steer#webapps.room=${room}&webapps.ticket=${ticket}&webapps.key=${key}`;
@@ -9,11 +43,11 @@ export async function exerciseSteering(phone, { query, check, until }) {
   const other = { id: "b", name: "Birch", url: "https://b.example/apps/b/" };
   const all = selector => [...document.querySelectorAll(selector)];
   const home = { id: "", url: "" };
-  const leader = { n: 1, name: "", connected: true, observer: false, state: home };
+  const leader = { n: 1, name: "", connected: true, observer: false, state: phone ? { compare: "072816" } : null };
   const observer = { n: 2, name: "", connected: true, observer: true };
   const sent = [], unexpected = [];
   const events = new Map();
-  let opened, joined;
+  let opened, joined, active;
   history.replaceState(null, "", phone ? link : "/");
   window.BroadcastChannel = undefined; // This public tab has no peer with a token.
   window.fetch = async (path, { method = "GET" } = {}) => {
@@ -32,6 +66,7 @@ export async function exerciseSteering(phone, { query, check, until }) {
     },
     async join(options) {
       joined = options;
+      active = this;
       this.room = room;
       this.leader = leader.n;
       this.you = phone ? observer : leader;
@@ -45,16 +80,30 @@ export async function exerciseSteering(phone, { query, check, until }) {
     async close() {},
     async leave() {},
   });
+  const tools = !phone && publicControls({ query, check });
   await import("/shell/js/shell.js");
   await until(() => query("#app-grid a"), "public home did not load");
   if (!phone) {
+    tools();
     const image = qrImage(link);
     await until(() => query("#steer-preview img")?.src === image, "missing local QR preview");
     check(opened?.sealed && joined?.room === room, "home opened an unsealed room");
     query("#steer-preview").click();
     await until(() => query("#steer-pop:popover-open"), "QR preview did not open");
     check(query("#steer-qr").src === image && query("#steer-stop"), "missing invitation or stop control");
-    query("#steer-pop").hidePopover();
+    check(opened.observers === 1 && !leader.state, "controller state shared before pairing");
+    active.members.push(observer);
+    events.get("members")();
+    const digits = query("dialog.pair-card[open] .pair-number")?.textContent;
+    check(/^\d{6}$/.test(digits) && digits === leader.state.compare, "missing comparison number");
+    events.get("message")({ from: observer.n, data: { id: app.id } });
+    check(!location.hash && !query("#steer-qr").hasAttribute("src"), "unapproved command or reusable QR");
+    query("#pair-deny").click();
+    await until(() => query("#steer-preview img")?.src === image, "QR did not renew on denial");
+    active.members.push(observer);
+    events.get("members")();
+    query("#pair-allow").click();
+    check(!query("dialog.pair-card") && leader.state.id === "", "approval did not open the home");
 
     // Pick in reverse catalogue order. Each choice redraws the tiles and the mode bar.
     const order = [other, app];
@@ -111,6 +160,11 @@ export async function exerciseSteering(phone, { query, check, until }) {
       leader.state = data;
       events.get("state")({ from: leader.n, data });
     };
+    check(query(".pair-number")?.textContent === "072816" && query("#app-grid").inert, "phone skipped verification");
+    query('#app-grid a[data-app="a"]').click();
+    check(!sent.length, "unapproved phone sent a command");
+    publish(home);
+    check(query(".pair-card").hidden && !query("#app-grid").inert, "phone stayed on the number");
     const request = async (button, id) => {
       query(button).click();
       await until(() => sent.length, "missing steering command");

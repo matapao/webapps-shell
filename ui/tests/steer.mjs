@@ -80,3 +80,86 @@ test("home rooms match only home replies and keep the QR key out of requests and
   assert.equal(client.key, key);
   client.end();
 });
+
+test("every phone needs its own timely approval before state or commands cross the room", async t => {
+  const { pairing } = await import("../../internal/shell/page/js/pair.js");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  globalThis.window = globalThis;
+  globalThis.document = { hidden: false };
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  const clients = [], messages = [], admitted = [];
+  let decide, image;
+  t.mock.method(Rooms.prototype, "start", async function () { clients.push(this); });
+  t.mock.method(Rooms.prototype, "open", async options => {
+    assert.deepEqual(options, { sealed: true, participants: 1, observers: 1, grace: 20 });
+    return { room: "r" + clients.length, owner: "owner" };
+  });
+  t.mock.method(Rooms.prototype, "join", async function (o) {
+    this.room = o.room;
+    this.leader = 1;
+    this.you = { n: 1, connected: true };
+    this.members = [this.you];
+    Object.defineProperty(this, "sealed", { value: true });
+  });
+  t.mock.method(Rooms.prototype, "on", function (type, fn) { this[type + "Event"] = fn; });
+  t.mock.method(Rooms.prototype, "close", async function () { this.closed = true; });
+  t.mock.method(Rooms.prototype, "link", async function (options) {
+    assert.deepEqual(options, { page: "/?steer", observer: true, ttl: 120 });
+    return { url: this.room };
+  });
+  t.mock.method(Rooms.prototype, "state", function (data) { this.sent = data; });
+  const sessions = pairing({
+    picture(url) { image = url; },
+    status(phones) { admitted.push(phones); },
+    confirm(digits, choose) {
+      assert.match(digits, /^\d{6}$/);
+      decide = choose;
+      return () => { decide = undefined; };
+    },
+    update: () => ({ id: "a", url }),
+    receive: data => messages.push(data),
+  });
+  async function scan() {
+    await new Promise(resolve => setImmediate(resolve));
+    const r = clients.at(-1);
+    assert.equal(image, r.room);
+    assert.equal(r.sent, undefined);
+    r.members.push({ n: 2, observer: true, connected: true });
+    r.membersEvent();
+    assert.equal(image, undefined);
+    sessions.publish();
+    assert.match(r.sent.compare, /^\d{6}$/);
+    assert.deepEqual(Object.keys(r.sent), ["compare"]);
+    r.messageEvent({ from: 2, data: "too early" });
+    assert.deepEqual(messages, []);
+    return r;
+  }
+  sessions.show(true);
+  const refused = await scan();
+  const stale = decide;
+  decide(false);
+  const expired = await scan();
+  stale(true);
+  t.mock.timers.tick(60_000);
+  assert.ok(refused.closed && expired.closed);
+  const abandoned = await scan();
+  sessions.show(false);
+  assert.ok(abandoned.closed);
+  sessions.show(true);
+  for (let i = 1; i <= 8; i++) {
+    const r = await scan();
+    decide(true);
+    assert.deepEqual(r.sent, { id: "a", url });
+    assert.equal(admitted.at(-1), i);
+  }
+  assert.equal(image, undefined);
+  assert.equal(clients.length, 11);
+  const last = clients.at(-1);
+  last.messageEvent({ from: 3, data: "wrong observer" });
+  last.messageEvent({ from: 2, data: "approved" });
+  sessions.stop();
+  last.messageEvent({ from: 2, data: "stopped" });
+  assert.deepEqual(messages, ["approved"]);
+  assert.equal(admitted.at(-1), 0);
+  assert.ok(clients.every(r => r.closed));
+});

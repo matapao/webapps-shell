@@ -46,7 +46,7 @@ var pageFiles embed.FS
 
 // shell is the shell's state beside the graph's.
 type shell struct {
-	access   sync.Map // app id -> *sync.RWMutex guarding requests across replacement
+	access   sync.Map // app id -> *appAccess
 	exports  packageCache
 	launches launches
 	srv      *gates.Server
@@ -683,6 +683,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		type appView struct {
 			AppInfo
 			appMeta
+			Build   string     `json:"build,omitempty"`
 			Changed bool       `json:"changed,omitempty"` // locked, and changed outside WebApps since (seal.go)
 			Status  *appStatus `json:"status,omitempty"`  // what waits for the person, works or ended since they last looked
 		}
@@ -716,6 +717,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			v := appView{AppInfo: app}
 			if who == "" {
 				v.URL += "#token=" + token
+				v.Build = s.appAccess(app.ID).build
 				settings.Source = nil // the listing address is private to the update check
 				v.appMeta = settings
 				v.Changed = s.filesChanged(app.ID, settings)

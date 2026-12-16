@@ -173,6 +173,12 @@ Deleting a line revokes that credential. Existing HTTP clients need this setting
 These clients can install apps and use local management tools. Give access only to trusted clients.
 Keep the separate `token` file private. Use `webapps-shell open` to open the home.
 
+Choose **MCP** on the public home for setup instructions. Only the private installation accepts
+edits. Pair a phone with that installation in Settings and select which apps it can open. For a
+live preview, save your work and turn on **Live preview** on each private home before opening
+the app. Each visible tab checks for published changes about every four seconds. A change reloads
+only that app. The setting starts off in every new tab. A server restart can also prompt a reload.
+
 The agent reads what an app can use with the `app_api` tool, writes the app's folder and installs it with `install_app`.
 WebApps asks one thing of an app: its folder holds all of it, so any framework or library it uses is copied or built
 into the folder, and the app works offline.
@@ -264,11 +270,19 @@ touches sign-ins and keys: those are the person's alone. On a device it renames 
 
 ## Steer a public screen
 
-Scan the code on the public home. On a small screen, tap the QR icon to show it. Each scan pairs one
-phone with this screen. The code changes after a scan and expires after two minutes. Pick an app on
-the phone or the screen. The phone follows the app and shows its controls where available. With apps
-side by side, choose which one to control on the phone. **Home** brings the screen back to WebApps.
-Use the QR icon and **Disconnect phones** to end the session. Anyone who sees the code can pair.
+On a computer or tablet, open the public home in a browser and scan its QR code with a phone.
+Compare the six digits on both screens. Choose **Allow** on the display only for a phone you
+recognise. A QR code works once for up to two minutes. The approval expires after one minute.
+Each phone has its own sealed room. Before approval it gets only the comparison number.
+
+Up to eight phones can open public apps and follow the display. With apps side by side,
+choose which one to control on the phone. **Home** brings the display back to WebApps.
+Use the QR icon and **Disconnect phones** to stop steering. Each app manages any controller
+links it has already shared. Phones and installed windows omit the display's QR, chat and code links.
+
+On a shared tablet, tap the middle of the divider between two apps to switch direction
+or turn one pane toward the opposite edge. The fullscreen button on the overview uses the
+browser's fullscreen mode where available. Tap the edge handle to get back to the overview.
 
 A public app can offer a controller from its own directory. Read the exact HTTPS origin from the
 `WebApps-Home` header on a response for one of the app's files. Use it as the target origin for

@@ -283,6 +283,19 @@ function showStatus(): void {
   updateAppsPending();
 }
 
+// A preview is local to this tab. Reuse the private app list poll. A code
+// change reloads just that frame, never an editor, document change or replacement.
+let livePreview = false;
+
+function previewUpdates(next: Map<string, App>): void {
+  for (const app of apps) {
+    const update = next.get(app.id);
+    if (!update?.build || !sameInstallation(app, update) || app.build === update.build) continue;
+    if (app.build && livePreview) stage?.reload(app.id);
+    app.build = update.build;
+  }
+}
+
 let statusTimer = 0;
 let statusBusy = false;
 /** Refresh status on the home and retire replaced frames even in an open editor. */
@@ -296,6 +309,7 @@ async function pollStatus(): Promise<void> {
       const got = await api("/shell/apps");
       const now = indexApps(listIn<App>(got, "apps"));
       if (before === apps) {
+        previewUpdates(now);
         if (editChanged(got) || now.size !== apps.length || apps.some((a) => !sameInstallation(a, now.get(a.id)))) {
           await loadApps();
         } else if (view.kind === "home") {
@@ -625,6 +639,7 @@ async function loadApps(): Promise<void> {
         makers.clear();
       }
     }
+    previewUpdates(indexed);
     for (const old of apps) {
       if (sameInstallation(old, indexed.get(old.id))) continue;
       stage?.forget(old.id);
@@ -674,6 +689,10 @@ async function start(): Promise<void> {
     return;
   }
   answerPeers();
+  const preview = h("input", { type: "checkbox", id: "live-preview", autocomplete: "off" });
+  preview.onchange = () => { livePreview = preview.checked; };
+  $("app-grid").after(h("label", { class: "preview-option" }, preview, w("livePreview"),
+    h("span", { class: "muted", text: w("previewWarning") })));
   if (seat) {
     for (const id of ["to-settings", "to-remote", "welcome"]) $(id).hidden = true;
     $("to-chat").hidden = true;
@@ -946,21 +965,87 @@ function marked(words: string): (string | HTMLElement)[] {
 }
 
 /** How to add this page to the home screen, on the phone's own system: a sheet from the foot of the screen. */
-function openAddSheet(here: string): void {
-  const sheet = $("add-sheet") as HTMLDialogElement;
-  sheet.replaceChildren();
+function openAddSheet(here: string, lead = w("addLead")): void {
   const steps = here === "ios" ? ["addIos1", "addIos2", "addIos3"] as const : ["addAndroid1", "addAndroid2", "addAndroid3"] as const;
-  sheet.append(
-    h("h2", { class: "sheet-head", id: "add-title", text: w("addHome") }),
-    h("p", { class: "sheet-lead", text: w("addLead") }),
+  openSheet(w("addHome"), lead,
     h("ol", { class: "sheet-steps" }, steps.map((k) => h("li", {}, h("span", {}, ...marked(w(k)))))),
-    h("p", { class: "sheet-other", text: w("addOther") }),
+    h("p", { class: "sheet-other", text: w("addOther") }));
+}
+
+function openSheet(title: string, lead: string, ...body: HTMLElement[]): void {
+  const sheet = $("add-sheet") as HTMLDialogElement;
+  sheet.replaceChildren(
+    h("h2", { class: "sheet-head", id: "add-title", text: title }),
+    h("p", { class: "sheet-lead", text: lead }),
+    ...body,
     h("button", { class: "button primary sheet-done", type: "button", text: w("done"), onclick: () => sheet.close() }),
   );
   sheet.onclick = (e) => {
     if (e.target === sheet) sheet.close();
   };
   sheet.showModal();
+  sheet.scrollTop = 0;
+}
+
+/** Static instructions only. The public home never contacts a local server or asks for a credential. */
+function openMCP(): void {
+  const more = (label: string, ...body: HTMLElement[]) => h("details", {}, h("summary", { text: label }), ...body);
+  const settings = (...labels: string[]) => h("p", {}, h("strong", { text: [w("settings"), w("remoteTitle"), ...labels].join(" → ") }));
+  openSheet(w("mcpSetup"), w("mcpIntro"),
+    h("div", { class: "mcp-guide" },
+      h("ol", { class: "sheet-steps" },
+        h("li", {}, h("span", {}, ...withCode(w("mcpLocal"), "http://127.0.0.1:8099/mcp"))),
+        h("li", {}, h("span", {}, ...withCode(w("mcpSecret"), "mcp-tokens"))),
+        h("li", {}, h("span", {}, ...marked(w("mcpCheck"))))),
+      more(w("mcpFiles"),
+        h("code", { text: "macOS  ~/Library/Application Support/webapps-shell/" }),
+        h("code", { text: "Windows  %LOCALAPPDATA%\\webapps-shell\\" }),
+        h("code", { text: "Linux  ~/.config/webapps-shell/" }),
+        h("p", { text: w("mcpRevoke") })),
+      more(w("mcpChat"), settings(w("aiTitle"), w("aiConnect")), h("p", { text: w("mcpChatHow") })),
+      more(w("mcpDevice"), settings(w("remoteAdd")), h("p", { text: w("mcpDeviceHow") }), h("p", { text: w("mcpPreview") }))));
+}
+
+/** Older iPads expose the prefixed API. Follow the browser's state, including Escape and system gestures. */
+function fullscreenButton(): HTMLButtonElement | null {
+  if (standalone) return null;
+  const root = document.documentElement as HTMLElement & { webkitRequestFullscreen?(): void };
+  const doc = document as Document & {
+    webkitFullscreenEnabled?: boolean;
+    webkitFullscreenElement?: Element;
+    webkitExitFullscreen?(): void;
+  };
+  const standard = doc.fullscreenEnabled && typeof root.requestFullscreen === "function" && typeof doc.exitFullscreen === "function";
+  const prefixed = !standard && doc.webkitFullscreenEnabled !== false &&
+    typeof root.webkitRequestFullscreen === "function" && typeof doc.webkitExitFullscreen === "function";
+  const button = h("button", { class: "pill bar-sign", id: "to-fullscreen", type: "button" });
+  const active = () => (standard ? doc.fullscreenElement : doc.webkitFullscreenElement) === root;
+  const update = () => {
+    const on = active();
+    button.title = w(on ? "exitFullscreen" : "fullscreen");
+    button.setAttribute("aria-label", button.title);
+    button.replaceChildren(icon(on ? icons.exitFullscreen : icons.fullscreen));
+    stage?.fullscreen(on);
+  };
+  const help = () => {
+    const here = systemHere();
+    if (!active() && (here === "ios" || here === "android")) openAddSheet(here, w("fullscreenHome"));
+    else openSheet(w("fullscreen"), w("fullscreenManual"));
+  };
+  button.onclick = async () => {
+    try {
+      if (standard) await (active() ? doc.exitFullscreen() : root.requestFullscreen());
+      else if (!prefixed) help();
+      else if (active()) doc.webkitExitFullscreen?.();
+      else root.webkitRequestFullscreen?.();
+    } catch {
+      help();
+    }
+  };
+  doc.addEventListener(prefixed ? "webkitfullscreenchange" : "fullscreenchange", update);
+  if (prefixed) doc.addEventListener("webkitfullscreenerror", help);
+  update();
+  return button;
 }
 
 /** Where WebApps' own code is, open to read: the public home links to it. */
@@ -984,6 +1069,14 @@ function barSign(id: string, glyph: string, label: string, ...body: HTMLElement[
   return button;
 }
 
+/** A phone stays a phone in landscape. A narrow pane on a tablet can still be a display. */
+function displayTools(): boolean {
+  const size = window.screen;
+  const short = Math.min(size.width, size.height) || Math.min(innerWidth, innerHeight);
+  return !standalone && !/iPhone|iPod|Android.*Mobile/.test(navigator.userAgent) &&
+    !(navigator.maxTouchPoints > 0 && short <= 600);
+}
+
 /** A public home's top line: no name and no words, only a few small signs on the right for what it does beyond
  *  opening an app, each shown as it is chosen. Its name stays a heading for screen readers. A phone that steers the
  *  screen says so on the left. */
@@ -1002,15 +1095,21 @@ function renderTopLine(): void {
   split.addEventListener("click", () => setMode(mode === "split" ? "none" : "split"));
   if (steering()) return;
   const nav = $("home-nav");
-  nav.append(barSign("steer", icons.qr, w("steer"),
-    h("figure", { class: "steer-qr", hidden: true }, h("img", { id: "steer-qr", alt: "", width: 228, height: 228 })),
-    h("h2", { text: w("steer") }),
-    h("p", { text: w("steerHow") }),
-    h("p", { class: "steer-state", id: "steer-state", role: "status" }),
-    h("button", { class: "button", id: "steer-stop", type: "button", hidden: true, text: w("steerStop") })));
-  nav.append(barSign("assistant", icons.assistant, w("chat"), h("h2", { text: w("chat") }), h("p", { text: w("chatHow") })));
-  nav.append(h("a", { class: "pill bar-sign", id: "to-code", href: CODE, target: "_blank", rel: "noopener noreferrer", title: w("code"), "aria-label": w("code") },
-    icon(icons.github)));
+  if (displayTools()) {
+    nav.append(barSign("steer", icons.qr, w("steer"),
+      h("figure", { class: "steer-qr", hidden: true }, h("img", { id: "steer-qr", alt: "", width: 228, height: 228 })),
+      h("h2", { text: w("steer") }),
+      h("p", { text: w("steerHow") }),
+      h("p", { class: "steer-state", id: "steer-state", role: "status" }),
+      h("button", { class: "button", id: "steer-stop", type: "button", hidden: true, text: w("steerStop") })));
+    nav.append(barSign("assistant", icons.assistant, w("chat"), h("h2", { text: w("chat") }), h("p", { text: w("chatHow") })));
+    nav.append(h("a", { class: "pill bar-sign", id: "to-code", href: CODE, target: "_blank", rel: "noopener noreferrer", title: w("code"), "aria-label": w("code") },
+      icon(icons.github)));
+  }
+  nav.append(h("button", { class: "pill bar-sign", id: "to-mcp", type: "button", title: w("mcpSetup"), text: "MCP",
+    "aria-label": w("mcpSetup"), "aria-haspopup": "dialog", onclick: openMCP }));
+  const fullscreen = fullscreenButton();
+  if (fullscreen) nav.append(fullscreen);
 }
 
 /** A public home, when this is one (/shell/public answers): its apps' icons, each opening on the stage. */
@@ -1044,8 +1143,8 @@ async function startPublic(): Promise<boolean> {
     return true;
   }
   renderDock(listIn<Installer>(got, "installers"));
-  if (!steering()) renderLicense();
-  viewListeners.push(screen(appOf, () => view.kind === "panes" ? view.panes : [], id =>
+  renderLicense();
+  if (displayTools()) viewListeners.push(screen(appOf, () => view.kind === "panes" ? view.panes : [], id =>
     go(id ? { kind: "panes", layout: "cols", panes: [id], sizes: [100] } : { kind: "home" })));
   window.addEventListener("hashchange", route);
   route();

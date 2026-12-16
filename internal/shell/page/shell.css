@@ -357,6 +357,22 @@ button.pill {
   border-radius: 20px 20px 0 0;
 }
 
+.preview-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-self: flex-start;
+  margin-top: auto;
+  min-height: 44px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.preview-option input:not(:checked) ~ span {
+  display: none;
+}
+
 .app-grid {
   list-style: none;
   margin: 0;
@@ -3064,7 +3080,9 @@ body.public {
   --accent-hover: #000;
   --accent-text: #fff;
   --accent-soft: rgb(27 29 34 / 8%);
-  background: #f3f2f7;
+  /* Also paint the canvas behind the live viewport as mobile browser bars move. */
+  height: 100dvh;
+  background: var(--wall);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -3086,14 +3104,13 @@ body.public {
     --accent-hover: #dde3ff;
     --accent-text: #111316;
     --accent-soft: rgb(199 210 255 / 14%);
-    background: #0b0c10;
   }
 }
 
 .public .home {
   color: var(--wall-ink);
   background: var(--wall);
-  background-attachment: fixed;
+  overscroll-behavior-y: contain;
 }
 
 /* The top line, as a computer's menu bar: the name and three words on the left, a few small signs on the right, and
@@ -3170,6 +3187,11 @@ body.public {
   height: 19px;
 }
 
+#to-mcp {
+  font-size: 12px;
+  font-weight: 700;
+}
+
 .public a.bar-sign {
   display: inline-flex;
   align-items: center;
@@ -3217,20 +3239,31 @@ body.public {
   color: color-mix(in srgb, var(--wall-ink) 72%, transparent);
 }
 
+#steer-preview,
+#steer-pop {
+  background: linear-gradient(145deg, var(--glass), var(--accent-soft)), var(--glass);
+}
+
+/* Keep the entire four-module margin white, including the rounded corners. */
+#steer-preview img,
+.steer-qr img {
+  background: #fff;
+  border-radius: 8px;
+  box-shadow: 0 0 0 4px #fff, 0 5px 16px rgb(16 18 28 / 16%);
+  image-rendering: pixelated;
+}
+
 .steer-qr {
   display: grid;
   place-items: center;
   width: min(100%, 244px, 44dvh);
   aspect-ratio: 1;
-  margin: 2px auto 14px;
-  border-radius: 14px;
-  background: #fff;
+  margin: 2px auto 16px;
 }
 
 .steer-qr img {
   width: 94%;
   height: auto;
-  image-rendering: pixelated;
 }
 
 #steer-pop {
@@ -3240,6 +3273,9 @@ body.public {
 
 #steer-stop {
   margin-top: 12px;
+  color: var(--wall-ink);
+  border-color: var(--glass-line);
+  background: var(--glass);
 }
 
 #steer-preview {
@@ -3248,21 +3284,22 @@ body.public {
   bottom: calc(18px + env(safe-area-inset-bottom));
   display: grid;
   justify-items: center;
-  gap: 8px;
-  width: 166px;
-  padding: 10px;
+  gap: 12px;
+  width: 174px;
+  padding: 14px 14px 12px;
   color: var(--wall-ink);
-  background: var(--glass-strong);
   border: 1px solid var(--glass-line);
-  border-radius: 18px;
+  border-radius: 22px;
   box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(28px) saturate(170%);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
   font: 550 13px/1.4 var(--font);
   cursor: pointer;
 }
 
-#steer-preview img {
-  border-radius: 9px;
-  image-rendering: pixelated;
+#steer-preview:is(:hover, :focus-visible),
+#steer-stop:is(:hover, :focus-visible) {
+  background-color: var(--glass-strong);
 }
 
 .public .home:has(#steer-preview:not([hidden])) .home-main {
@@ -3356,7 +3393,11 @@ body.public {
 
 .public .home-main {
   max-width: 1180px;
-  padding: max(clamp(56px, 11vh, 120px), calc(68px + env(safe-area-inset-top))) var(--gutter) calc(150px + env(safe-area-inset-bottom));
+  padding: max(clamp(56px, 11dvh, 120px), calc(68px + env(safe-area-inset-top))) var(--gutter) calc(150px + env(safe-area-inset-bottom));
+}
+
+.public .home-main:has(+ .dock[hidden]) {
+  padding-bottom: calc(48px + env(safe-area-inset-bottom));
 }
 
 .public .home-apps {
@@ -3571,7 +3612,10 @@ body.public {
   margin: auto auto 0;
   width: 100%;
   max-width: 520px;
-  padding: 22px 22px calc(18px + env(safe-area-inset-bottom));
+  max-height: calc(100dvh - 16px - env(safe-area-inset-top));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 22px max(22px, env(safe-area-inset-right)) calc(18px + env(safe-area-inset-bottom)) max(22px, env(safe-area-inset-left));
   border: 0;
   border-radius: 26px 26px 0 0;
   color: var(--text);
@@ -3641,6 +3685,29 @@ body.public {
   color: var(--muted);
 }
 
+.mcp-guide {
+  overflow-wrap: anywhere;
+}
+
+.mcp-guide .sheet-steps {
+  margin-bottom: 18px;
+}
+
+.mcp-guide details {
+  border-top: 1px solid var(--border);
+}
+
+.mcp-guide summary {
+  padding: 12px 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mcp-guide details > :is(p, code) {
+  display: block;
+  margin-bottom: 10px;
+}
+
 .sheet-done {
   justify-content: center;
   width: 100%;
@@ -3657,7 +3724,7 @@ body.public {
 /* A phone: its home screen, four icons to a row. */
 @media (max-width: 600px) {
   .public .home-main {
-    padding: calc(76px + env(safe-area-inset-top)) 18px calc(140px + env(safe-area-inset-bottom));
+    padding: calc(76px + env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) calc(140px + env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
   }
 
   .public .app-grid {
@@ -3680,8 +3747,8 @@ body.public {
   }
 
   .dock {
-    left: 12px;
-    right: 12px;
+    left: max(12px, env(safe-area-inset-left));
+    right: max(12px, env(safe-area-inset-right));
     transform: none;
     justify-content: center;
     border-radius: 28px;
@@ -3834,4 +3901,46 @@ body.public {
 .split-tools button.split-close {
   justify-content: center;
   color: var(--accent);
+}
+
+.pair-card {
+  width: min(350px, calc(100% - 32px));
+  margin: auto;
+  padding: 24px;
+  background: var(--glass-strong);
+  backdrop-filter: blur(28px) saturate(160%);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  box-shadow: var(--glass-shadow);
+  border: 1px solid var(--glass-line);
+  border-radius: 22px;
+  color: var(--wall-ink);
+  text-align: center;
+}
+
+.pair-card h2 {
+  font-size: 18px;
+}
+
+.pair-card p {
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.pair-number {
+  display: block;
+  margin: 16px 0;
+  font-size: clamp(26px, 9vw, 40px);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.1em;
+}
+
+.pair-card div {
+  display: flex;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.pair-card button {
+  min-height: 44px;
+  flex: 1;
 }

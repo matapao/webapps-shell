@@ -50,7 +50,11 @@ export async function exerciseSteering(phone, { query, check, until }) {
   window.fetch = async (path, { method = "GET" } = {}) => {
     if (method === "GET" && path === "/shell/seat") return new Response(null, { status: 404 });
     if (method === "GET" && path === "/shell/public") return Response.json({
-      apps: [app, other], installers: [{ system: "macos", arch: "universal", url: location.origin + "/WebApps.dmg" }],
+      apps: [app, other], installers: [
+        { system: "macos", arch: "universal", url: location.origin + "/WebApps.dmg", signing: "notarized" },
+        { system: "linux", arch: "amd64", url: location.origin + "/linux.run", signing: "unsigned" },
+        { system: "windows" },
+      ],
     });
     unexpected.push(path);
     return new Response(null, { status: 404 });
@@ -90,7 +94,11 @@ export async function exerciseSteering(phone, { query, check, until }) {
     location.hash = "split=cols&p=a,b";
     await until(() => all(".app-frame").length === 2, "shared split link stopped working on a phone");
   } else if (!phone) {
-    check(query("#dock a[download]")?.pathname === "/WebApps.dmg", "missing direct Mac download");
+    check(query('#dock a[download][href$="/WebApps.dmg"]'), "missing direct Mac download");
+    check(query("#dock .soon")?.textContent === "Windows Coming soon" && !query("#dock .soon:is(a,button)"),
+      "Windows availability should be visible without a download action");
+    check(!query("#dock .dock-item:not(.soon) small, #dock .dock-note") &&
+      query('#dock a[href$="/linux.run"][download]'), "download labels should only name the platform");
     tools();
     const image = qrImage(link);
     await until(() => query("#steer-preview img")?.src === image, "missing local QR preview");

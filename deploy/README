@@ -100,11 +100,13 @@ Keep private installers out of both this list and the public downloads folder.
     [
       {"system":"macos","arch":"universal","url":"https://apps.example/WebApps.dmg","signing":"notarized"},
       {"system":"linux","arch":"amd64","url":"https://apps.example/WebApps-linux-amd64.run","signing":"unsigned"},
-      {"system":"linux","arch":"arm64","url":"https://apps.example/WebApps-linux-arm64.run","signing":"unsigned"}
+      {"system":"linux","arch":"arm64","url":"https://apps.example/WebApps-linux-arm64.run","signing":"unsigned"},
+      {"system":"windows"}
     ]
 
 Set version on each entry to identify the build. Set signing to unsigned
-for an unsigned build. The home shows its status before download.
+for an unsigned build. The list keeps this metadata. The dock shows the system name.
+An entry without a URL shows its availability without a download link.
 Use notarized only after verifying the Developer ID signature and Apple
 notarization of WebApps.dmg on a Mac.
 Copy the verified builds under the filenames above as regular files readable

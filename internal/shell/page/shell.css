@@ -4333,7 +4333,7 @@ body.resizing .maker-frame { pointer-events: none; }
   font-weight: 450;
 }
 
-.dock-item:hover,
+.dock-item:not(.soon):hover,
 .dock-item.here {
   background: var(--glass-strong);
 }
@@ -4373,25 +4373,10 @@ body.resizing .maker-frame { pointer-events: none; }
   background: var(--glass);
 }
 
-/* A system WebApps isn't ready for yet: grayed, and it says so when chosen. */
 .dock-item.soon {
-  color: color-mix(in srgb, var(--wall-ink) 48%, transparent);
-}
-
-.dock-item.soon:hover {
-  background: var(--glass);
-}
-
-.dock-note {
-  --menu-width: min(260px, 100vw - 24px);
-  padding: 12px 14px;
-}
-
-.dock-note p {
-  margin-top: 4px;
-  font-size: 13px;
-  line-height: 1.45;
-  color: color-mix(in srgb, var(--wall-ink) 72%, transparent);
+  cursor: default;
+  text-align: center;
+  color: color-mix(in srgb, var(--wall-ink) 78%, transparent);
 }
 
 /* WebApps' license, in small type at the very foot, under the dock: the whole of it when chosen. */
@@ -4621,11 +4606,13 @@ body.license-page {
 }
 
 @media (max-width: 500px) {
-  .dock-item:has(small) {
+  .public .dock-item {
+    min-width: 0;
     padding-inline: 4px;
+    overflow-wrap: anywhere;
   }
 
-  .dock-item:has(small) .icon {
+  .public .dock-item .icon {
     display: none;
   }
 }

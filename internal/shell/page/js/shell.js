@@ -990,36 +990,27 @@ function renderDock(installers) {
         }
     }
     else {
-        // Each system the home lists, this one's first: one without an installer yet is grayed, and says so when chosen.
+        // Only an available download moves to the front on its own platform.
         const systems = Object.keys(SYSTEMS).filter((k) => installers.some((i) => i.system === k));
-        systems.sort((a, b) => Number(b === here) - Number(a === here));
+        if (installers.some((i) => i.system === here && i.url)) {
+            systems.sort((a, b) => Number(b === here) - Number(a === here));
+        }
         for (const sys of systems) {
             const name = SYSTEMS[sys] ?? sys;
             const of = installers.filter((i) => i.system === sys && typeof i.url === "string" && i.url !== "");
             const cls = "dock-item" + (sys === here ? " here" : "");
             if (of.length === 0) {
-                const soon = w("soonFor").replace("{os}", name);
-                const note = h("div", { class: "dock-menu dock-note", id: "dock-" + sys, popover: "" }, h("strong", { text: w("soon") }), h("p", { text: soon }));
-                const button = h("button", { class: "dock-item soon", type: "button", title: soon, "aria-label": soon, popovertarget: "dock-" + sys }, icon(icons.info), h("span", { text: name }));
-                aboveIt(button, note);
-                dock.append(button, note);
+                dock.append(h("span", { class: "dock-item soon" }, h("span", {}, name + " ", h("small", { text: w("soon") }))));
                 continue;
             }
-            const unsigned = of.some((i) => i.signing === "unsigned");
-            const status = unsigned ? w("unsigned") : of.every((i) => i.signing === "notarized") ? w("notarized") : "";
-            const label = [icon(icons.download), h("span", {}, name, status && h("small", { text: status }))];
+            const label = [icon(icons.download), h("span", { text: name })];
             const version = of[0]?.version;
             const title = w("getFor").replace("{os}", name) + (version ? " · " + version : "");
-            if (of.length === 1 && !unsigned) {
+            if (of.length === 1) {
                 dock.append(h("a", { class: cls, href: of[0]?.url, download: "", title }, ...label));
                 continue;
             }
-            // Show signing information before a download, even for a single build.
             const menu = h("div", { class: "dock-menu", id: "dock-" + sys, popover: "" }, of.map((i) => h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
-            if (unsigned) {
-                menu.classList.add("dock-note");
-                menu.prepend(h("p", { text: w("unsignedInstaller") }));
-            }
             const button = h("button", { class: cls, type: "button", title, popovertarget: "dock-" + sys }, ...label);
             aboveIt(button, menu);
             dock.append(button, menu);
@@ -1029,7 +1020,7 @@ function renderDock(installers) {
     }
     dock.hidden = dock.childElementCount === 0;
 }
-/** A dock's menu or note opens over its button, as a dock's menus do. */
+/** A dock's menu opens over its button, as a dock's menus do. */
 function aboveIt(button, menu) {
     menu.addEventListener("beforetoggle", (e) => {
         if (e.newState !== "open")

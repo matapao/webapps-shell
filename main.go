@@ -263,18 +263,26 @@ func enrollService(args []string) error {
 	creds := fs.String("creds", "", "the service's own NATS credentials: it hears on webapps.enroll")
 	signer := fs.String("signer", "", "the file with the account's key, or one of its signing keys, that signs each host's credentials")
 	account := fs.String("account", "", "the account's public key, when -signer is a signing key")
+	operatorJWT := fs.String("operator-jwt", "", "trusted operator JWT for scoped enrollment")
+	accountJWT := fs.String("account-jwt", "", "deployed account JWT with the scoped host signer, requires -operator-jwt")
 	ca := fs.String("ca", "", "the hub's own CA (PEM)")
 	_ = fs.Parse(reorder(args))
 	if fs.NArg() != 0 || *hub == "" || *creds == "" || *signer == "" {
-		return fmt.Errorf("usage: webapps-shell enroll-service -hub URL -creds FILE -signer FILE [-account KEY] [-ca FILE]")
+		return fmt.Errorf("usage: webapps-shell enroll-service -hub URL -creds FILE -signer FILE [-account KEY] [-operator-jwt FILE -account-jwt FILE] [-ca FILE]")
 	}
 	seed, err := os.ReadFile(*signer)
 	if err != nil {
 		return err
 	}
 	kp, err := nkeys.FromSeed([]byte(strings.TrimSpace(string(seed))))
+	clear(seed)
 	if err != nil {
 		return fmt.Errorf("the signer: %w", err)
+	}
+	defer kp.Wipe()
+	service, err := shell.NewEnrollmentSigner(kp, *account, *operatorJWT, *accountJWT)
+	if err != nil {
+		return err
 	}
 	opts := []nats.Option{nats.UserCredentials(*creds), nats.MaxReconnects(-1), nats.Name("enroll"), nats.RetryOnFailedConnect(true)}
 	if *ca != "" {
@@ -287,7 +295,7 @@ func enrollService(args []string) error {
 	defer nc.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return shell.ServeEnroll(ctx, nc, kp, *account)
+	return service.Serve(ctx, nc)
 }
 
 // remoteJoin keeps the hub and this shell's credentials, for remote devices.

@@ -69,7 +69,12 @@ func TestEnroll(t *testing.T) {
 	if err != nil || e.s.enroll.Zone != "w.example" {
 		t.Fatal("mixed-case enrollment zone", err)
 	}
-	if v, _ := e.s.remoteView(); v["canJoin"] != true {
+	e.s.enroll.Own = true
+	if v, _ := e.s.remoteView(); v["canJoin"] != true || v["sealedRelay"] != true || v["on"] != false {
+		t.Fatal("the first switch must describe the configured encrypted relay while off")
+	}
+	e.s.enroll.Own = false
+	if v, _ := e.s.remoteView(); v["canJoin"] != true || v["sealedRelay"] != false {
 		t.Fatalf("view: %v", v)
 	}
 
@@ -118,6 +123,16 @@ func TestEnroll(t *testing.T) {
 	var kept RemoteConf
 	if json.Unmarshal(b, &kept) != nil || kept.Host != h {
 		t.Fatalf("remote.json: %s", b)
+	}
+
+	// Both toggles keep this computer's identity. Turning it on again does not enroll a second time.
+	for _, state := range []string{"false", "true"} {
+		if res, _ := e.do("PUT", "/shell/remote", `{"on":`+state+`}`, nil); res.StatusCode != 204 {
+			t.Fatalf("set relay %s: %d", state, res.StatusCode)
+		}
+		if view, _ := e.s.remoteView(); view["on"] != (state == "true") || view["host"] != h || view["canJoin"] != false {
+			t.Fatal("toggle changed enrollment or failed to change access")
+		}
 	}
 
 	// The service refuses what isn't a user's key.

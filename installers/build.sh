@@ -16,6 +16,7 @@
 # Environment:
 #   EDITION    browser (default) or desktop (Electron, standalone macOS and Windows only)
 #   ELECTRON_CACHE  optional offline directory containing the ZIPs in desktop/SHA256SUMS
+#   ENROLL_FILE     optional absolute external path to public installer enrollment settings
 #   APP        an app's folder, as `webapps-shell install` takes it: the installers carry it in apps/ beside the
 #              program and are named after it, at its version
 #   VERSION    WebApps' own (0.1.0); BUNDLE_ID (sh.webapps.shell)
@@ -69,6 +70,15 @@ if [[ -n "$APP" && -n "$MAC_NOTARY" && -z "$MAC_INSTALLER_SIGN" ]]; then
 fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/webapps-shell-installers.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+OVERLAY=()
+if [ -n "${ENROLL_FILE:-}" ]; then
+	# Validate and snapshot once for all architectures before staging or signing anything.
+	app="$APP"
+	if [[ -n "$app" && "$app" != /* ]]; then app="$PWD/$app"; fi
+	(cd "$SRC" && go run ./installers/enroll.go "$WORK" "$ROOT" "$app")
+	unset ENROLL_FILE
+	OVERLAY=("-overlay=$WORK/overlay.json")
+fi
 if [ -n "$APP" ]; then
 	# Only the checked id and version enter filenames or executable templates. The display name stays in app.json.
 	python3 "$HERE/stage.py" "$APP" "$WORK" >"$WORK/metadata"
@@ -98,7 +108,7 @@ EOF
 
 # gobuild GOOS GOARCH OUT
 gobuild() {
-	(cd "$SRC" && CGO_ENABLED=0 GOOS="$1" GOARCH="$2" go build -trimpath -ldflags "-s -w" -o "$3" .)
+	(cd "$SRC" && CGO_ENABLED=0 GOOS="$1" GOARCH="$2" go build ${OVERLAY[@]+"${OVERLAY[@]}"} -trimpath -ldflags "-s -w" -o "$3" .)
 }
 
 # ship DIR: the app, in DIR/apps/<its id>, where the program installs it from when it opens.

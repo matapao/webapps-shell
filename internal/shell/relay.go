@@ -111,6 +111,9 @@ func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error
 	if !transport.ValidHost(uc.Name) {
 		return conf, errors.New("credentials: the user is no host's name (8 to 32 of a-z and 0-9)")
 	}
+	if conf.HostSigner != "" && !scopedHost(uc, uc.Name, conf.HostSigner) {
+		return conf, errors.New("the hub returned unexpected host credentials")
+	}
 	conf.Host = uc.Name
 	dir := remoteDir(data)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

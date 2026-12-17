@@ -126,12 +126,13 @@ ways, each with its own switch:
   new fingerprint, remove the old certificate and trust the new one. At a new address, pair again.
   Older profiles with direct HTTP already on stay on HTTP until you turn it off. Turning it back on retires
   the old direct pairings. Pair those devices again over HTTPS.
-- **Through the hub**, from anywhere. Turning it on joins the hub by itself the first time, when the shell knows one
-  (`serve -enroll FILE`, which an installer can set): the computer makes a key of its own and gets a random name at the
-  hub, which may take only what is sent to that name; only the key's public half is sent. The home and each app get a
-  random name under the gateway's zone. By default the gateway ends the device's TLS and forwards the traffic
-  through a NATS hub to this computer. Each hop is encrypted, but both the gateway and the hub can read the
-  traffic. Only use trusted operators. With `-own`, the device's TLS reaches this computer through both of them.
+- **Through the hub**, from anywhere. In **Settings → Other devices**, turn on **Through the WebApps hub**.
+  On a configured installation this computer creates a key and sends its public half to request a random name
+  the first time. Turn the switch off to disconnect. Turning it on again keeps the same identity. The hub
+  switch does not approve devices or change direct access. Use **Add device** to choose what to share.
+  With a sealed relay, each device's TLS connection ends on this computer. Follow the certificate steps on
+  the pairing screen. For other hubs the gateway and hub can read relayed traffic. The switch describes
+  the configured mode before it connects.
 
 Both ways are off until turned on. A device paired one way reaches the computer that way alone. The icon in the top
 bar shows whether devices can reach the computer now.
@@ -144,7 +145,12 @@ webapps-shell enroll-service -hub tls://HUB:4222 -ca hub-ca.pem -creds enroll.cr
   -signer account.nk                                                                            # credentials for new shells
 ```
 
-`-enroll FILE` on `serve` is a JSON file, `{"hub", "zone", "creds", "ca"}`: its `creds` may ask the enrollment
+For custom builds, set `ENROLL_FILE` to the absolute path of the operator's public `installer/enroll.json`
+outside the checkout before running `installers/build.sh`. The installer packages a validated enrollment-only
+credential and hub settings. Anyone with the installer can recover that public credential. Keep signing keys
+and gateway credentials separate. No hub connection starts on a new installation until the switch is turned on.
+
+`-enroll FILE` on `serve` overrides the installer configuration with a JSON file, `{"hub", "zone", "creds", "ca"}`: its `creds` may ask the enrollment
 service (`webapps.enroll`) and nothing else. The service signs each new shell's credentials with the account's key
 (or a signing key, with `-account`) and keeps nothing of an ask.
 

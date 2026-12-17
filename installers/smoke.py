@@ -93,17 +93,19 @@ def check(program, work, data, app, child, addr):
     if sys.platform.startswith("linux"):
         # Check desktop launches without opening a browser or reading a catalogue.
         opener = work / "xdg-open"
-        opener.write_text('''#!/bin/sh
+        for link in ([], ["webapps:example"]):
+            opener.write_text(f'''#!/bin/sh
+test -z "$ANTHROPIC_API_KEY" && test "$BROWSER" = preferred || exit 1
+linked={"yes" if link else "no"}
 case "$1" in
-    "http://$SMOKE_ADDR/#launch="*"&add=webapps%3Aexample") test "$SMOKE_LINK" = yes ;;
-    "http://$SMOKE_ADDR/#launch="*) test "$SMOKE_LINK" = no ;;
+    "http://{addr}/#launch="*"&add=webapps%3Aexample") test "$linked" = yes ;;
+    "http://{addr}/#launch="*) test "$linked" = no ;;
     *) exit 1 ;;
 esac
 ''')
-        opener.chmod(0o700)
-        for link in ([], ["webapps:example"]):
+            opener.chmod(0o700)
             env = dict(os.environ, PATH=str(work) + ":" + os.environ["PATH"],
-                       SMOKE_ADDR=addr, SMOKE_LINK="yes" if link else "no")
+                       BROWSER="preferred", ANTHROPIC_API_KEY="not-for-browser")
             subprocess.run([program, "open", "-browser", "-data", data, "-addr", addr, *link],
                            check=True, timeout=30, env=env)
 

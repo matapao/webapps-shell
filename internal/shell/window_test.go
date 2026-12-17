@@ -72,6 +72,34 @@ func TestWindowSelection(t *testing.T) {
 	}
 }
 
+func TestWindowBrowserFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake system opener is a shell script")
+	}
+	dir := t.TempDir()
+	name := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		name = "open"
+	}
+	const opener = `#!/bin/sh
+test "$1" = "http://127.0.0.1:37621/#app=notes" &&
+test "$HOME" = "$PATH" && test "$DISPLAY" = ":5" &&
+test -z "$WEBAPPS_SHELL_APPROVER_TOKEN$OPENAI_API_KEY$CODEX_HOME"
+`
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(opener), 0700); err != nil { //nolint:gosec // executable stand-in for the system opener
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("DISPLAY", ":5")
+	for _, key := range []string{"WEBAPPS_SHELL_APPROVER_TOKEN", "OPENAI_API_KEY", "CODEX_HOME"} {
+		t.Setenv(key, "not-for-browser")
+	}
+	if err := browse(t.Context(), "http://127.0.0.1:37621/#app=notes"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWindowIsolation(t *testing.T) {
 	data := filepath.Join(t.TempDir(), "My WebApps")
 	if err := os.Mkdir(data, 0700); err != nil {

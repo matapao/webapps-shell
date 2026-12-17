@@ -67,8 +67,10 @@ const (
 
 // RemoteConf is how this shell is reached remotely, as `remote join` wrote it.
 type RemoteConf struct {
-	Hub  string `json:"hub"`  // the NATS hub's URL
-	Host string `json:"host"` // this shell's name at the hub (its credentials'), random
+	// HostSigner pins the allowed issuer of scoped host credentials at enrollment.
+	HostSigner string `json:"hostSigner,omitempty"`
+	Hub        string `json:"hub"`  // the NATS hub's URL
+	Host       string `json:"host"` // this shell's name at the hub (its credentials'), random
 	// Zone: the domain the gateway ends TLS for, which apps' and the
 	// connector's random names are made under; "" for none.
 	Zone   string `json:"zone,omitempty"`
@@ -1450,6 +1452,8 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 	if rm.joined {
 		v["host"] = rm.conf.Host
 		v["sealedRelay"] = rm.conf.Own
+	} else if s.enroll != nil {
+		v["sealedRelay"] = s.enroll.Own
 	}
 	ring := rm.ring
 	rm.mu.Unlock()

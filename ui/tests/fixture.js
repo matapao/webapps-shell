@@ -67,6 +67,7 @@ let discovery = {};
 let cards = [];
 let deciding;
 let savingDevice;
+let switchingHub;
 let directCert;
 let directLink;
 let renaming;
@@ -135,6 +136,7 @@ window.fetch = async (path, { method, body, headers } = {}) => {
       if (method === "DELETE") views = [];
       return json({});
     case "/shell/remote/events": return new Response(events);
+    case "/shell/remote": return switchingHub.promise;
     case "/shell/remote/devices/d": return savingDevice?.promise ?? json({});
     case "/shell/remote/devices/d/approve": return json({ error: "refused" }, 409);
     case "/shell/remote/code": {
@@ -161,6 +163,47 @@ window.fetch = async (path, { method, body, headers } = {}) => {
     default: return json({});
   }
 };
+
+async function hubSwitch() {
+  const on = query("#remote-on"), status = query("#remote-status"), error = query("#remote-error");
+  const menu = () => query('#remote-menu [data-key="on"]');
+  const changes = () => requests.filter(r => r.path === "/shell/remote" && r.method === "PUT").map(r => r.body.on);
+  const ready = { direct: false, joined: false, canJoin: true, sealedRelay: true };
+  push({ direct: false, joined: false });
+  await until(() => on.disabled && status.textContent === w("remoteNotJoined"), "missing unconfigured hub hint");
+  check(!status.textContent.includes("webapps-shell"), "settings required a command");
+  push(ready);
+  await until(() => !on.disabled && status.textContent === w("remoteCanJoin"), "hub switch unavailable");
+  check(!query("#remote-master").hidden && query("#remote-on-label").textContent === w("remoteSwitchSealed"),
+    "missing privacy information before joining");
+  switchingHub = Promise.withResolvers();
+  on.click();
+  push({ ...ready, direct: true });
+  await until(() => query("#remote-direct").checked, "missing update during enrollment");
+  on.click();
+  check(on.disabled && on.checked && status.textContent === w("remoteJoining") && changes().length === 1,
+    "state update permitted a duplicate join");
+  switchingHub.resolve(json({ error: "private connection detail" }, 502));
+  await until(() => !on.disabled && !on.checked, "could not retry enrollment");
+  check(!error.hidden && error.textContent === w("remoteHubFailed"), "missing safe hub error");
+  switchingHub = Promise.withResolvers();
+  on.click();
+  const joined = { direct: true, joined: true, sealedRelay: true };
+  push({ ...joined, on: true, connected: true });
+  await until(() => menu(), "joined hub missing from menu");
+  menu().click();
+  check(on.disabled && menu().disabled && changes().length === 2, "menu bypassed pending switch");
+  switchingHub.resolve(new Response(null, { status: 204 }));
+  await until(() => !on.disabled && status.textContent === w("remoteConnectedSealed"), "hub retry failed");
+  check(error.hidden && on.checked && menu().checked, "hub did not reflect successful enrollment");
+  switchingHub = Promise.withResolvers();
+  menu().click();
+  check(on.disabled && !on.checked && status.textContent === w("remoteDisconnecting"), "disconnect not reflected");
+  push({ ...joined, on: false });
+  switchingHub.resolve(new Response(null, { status: 204 }));
+  await until(() => !on.disabled && status.textContent === w("remoteSwitchedOff"), "hub did not turn off");
+  check(changes().join() === "true,true,false" && query("#remote-direct").checked, "unexpected switch changes");
+}
 
 async function device() {
   const state = (ids, revision, approved = true) => ({
@@ -1376,6 +1419,7 @@ async function exercise() {
     check(channels[0] === prefix + "token", "unscoped token channel");
     check(query("#messages").textContent.includes("current") && !requests.some((r) => r.path.startsWith("/shell/turns")),
       "restored another profile's conversation");
+    await hubSwitch();
     await device();
     await directPairing();
     await chatSignIn();

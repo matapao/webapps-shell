@@ -112,10 +112,8 @@ func Serve(ctx context.Context, o Options) error {
 	if o.Catalogue != "" {
 		s.catalogue = o.Catalogue
 	}
-	if o.Enroll != "" {
-		if s.enroll, err = ReadEnroll(o.Enroll); err != nil {
-			return err
-		}
+	if err := s.loadEnrollment(o.Enroll, installerEnrollment); err != nil {
+		return err
 	}
 	// The person's name for it, given again to what an installer made anew.
 	if err := s.namer.Apply(); err != nil {
@@ -374,14 +372,24 @@ func offerFile(ctx context.Context, client *http.Client, addr, tok, file string)
 }
 
 func browse(ctx context.Context, page string) error {
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.CommandContext(ctx, "open", page).Run() //nolint:gosec // the shell's own address, opened in the person's browser
+		cmd = exec.CommandContext(ctx, "open", page) //nolint:gosec // the shell's own address, opened in the person's browser
 	case "windows":
-		return exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", page).Run() //nolint:gosec // the shell's own address, as above
+		cmd = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", page) //nolint:gosec // the shell's own address, as above
 	default:
-		return exec.CommandContext(ctx, "xdg-open", page).Run() //nolint:gosec // the shell's own address, as above
+		cmd = exec.CommandContext(ctx, "xdg-open", page) //nolint:gosec // the shell's own address, as above
 	}
+	// System openers may need to find the person's preferred browser.
+	cmd.Env = windowEnv(os.Environ())
+	if path, ok := os.LookupEnv("PATH"); ok {
+		cmd.Env = append(cmd.Env, "PATH="+path)
+	}
+	if browser := os.Getenv("BROWSER"); browser != "" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		cmd.Env = append(cmd.Env, "BROWSER="+browser)
+	}
+	return cmd.Run()
 }
 
 // The kernel releases the profile on close, including after a crash. Never

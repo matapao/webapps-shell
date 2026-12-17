@@ -92,6 +92,7 @@ interface Code<T = Blob> {
 
 let last: Remote = { joined: false };
 let listening: AbortController | null = null;
+let switchingHub: boolean | undefined;
 
 /** An AI chat just added: its address, shown here once, until the person is done with it. */
 let made: { id: string; url: string; listed?: boolean } | null = null;
@@ -645,13 +646,29 @@ function switchDirect(on: boolean): void {
   void act("/shell/remote/direct", "PUT", { on });
 }
 
+// Joining can publish several updates before the switch request completes.
+async function switchHub(on: boolean): Promise<void> {
+  if (switchingHub !== undefined || !(last.joined || last.canJoin)) return;
+  switchingHub = on;
+  showError();
+  render(last);
+  try {
+    await api("/shell/remote", { method: "PUT", body: { on } });
+  } catch {
+    showError(w("remoteHubFailed"));
+  } finally {
+    switchingHub = undefined;
+    render(last);
+  }
+}
+
 /** A switch of the menu's: its words, checked or not, and what flipping it does. */
-function menuSwitch(key: string, label: string, sub: string, checked: boolean, flip: (on: boolean) => void): HTMLElement {
+function menuSwitch(key: string, label: string, sub: string, checked: boolean, flip: (on: boolean) => void, disabled = false): HTMLElement {
   return h(
     "label",
     { class: "remote-menu-switch" },
     h("span", null, h("strong", { text: label }), sub ? h("span", { class: "muted small", text: sub }) : null),
-    h("input", { type: "checkbox", role: "switch", checked, "data-key": key, onchange: (e: Event) => flip((e.target as HTMLInputElement).checked) }),
+    h("input", { type: "checkbox", role: "switch", checked, disabled, "data-key": key, onchange: (e: Event) => flip((e.target as HTMLInputElement).checked) }),
   );
 }
 
@@ -663,14 +680,16 @@ function renderMenu(r: Remote): void {
     return;
   }
   const devices = r.devices ?? [];
-  const relay = !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteStatusOn") : w("remoteStatusOffline");
+  const relay = switchingHub !== undefined ? w(switchingHub ? "remoteJoining" : "remoteDisconnecting")
+    : !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteStatusOn") : w("remoteStatusOffline");
   const asking = devices.filter((d) => !d.approved);
   const live = devices.filter((d) => d.approved && d.connected);
   const error = errors.stream || errors.change;
   const parts: (HTMLElement | null)[] = [
     menuSwitch("direct", w("directSwitch"), directStatus(r), r.direct === true, switchDirect),
     r.joined
-      ? menuSwitch("on", w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch"), relay.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on }))
+      ? menuSwitch("on", w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch"), relay.split(": ").pop() ?? "",
+          switchingHub ?? r.on === true, switchHub, switchingHub !== undefined)
       : null,
     asking.length
       ? h("section", null, h("h3", { text: w("remoteAsking") }),
@@ -753,10 +772,11 @@ function render(r: Remote): void {
   const usable = r.joined || r.canJoin === true;
   $("remote-master").hidden = r.direct === undefined && !usable;
   $("remote-master").classList.toggle("disabled", !usable);
-  $("remote-on", HTMLInputElement).disabled = !usable;
-  $("remote-on", HTMLInputElement).checked = r.on === true;
+  $("remote-on", HTMLInputElement).disabled = !usable || switchingHub !== undefined;
+  $("remote-on", HTMLInputElement).checked = switchingHub ?? r.on === true;
   $("remote-on-label").textContent = w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch");
-  $("remote-status").textContent = !r.joined ? w(r.canJoin ? "remoteCanJoin" : "remoteNotJoined")
+  $("remote-status").textContent = switchingHub !== undefined ? w(switchingHub ? "remoteJoining" : "remoteDisconnecting")
+    : !r.joined ? w(r.canJoin ? "remoteCanJoin" : "remoteNotJoined")
     : !r.on ? w("remoteSwitchedOff") : !r.connected ? w("remoteOffline")
     : w(r.sealedRelay ? "remoteConnectedSealed" : "remoteConnected");
   const devices = r.devices ?? [];
@@ -838,11 +858,8 @@ export function setupRemote(): void {
   dialog.addEventListener("close", () => {
     if (!dialog.open) step = null;
   });
-  $("remote-on").addEventListener("change", (e) => {
-    const on = (e.target as HTMLInputElement).checked;
-    if (on && !last.joined) $("remote-status").textContent = w("remoteJoining");
-    void act("/shell/remote", "PUT", { on });
-  });
+  $("remote-status").setAttribute("aria-live", "polite");
+  $("remote-on").addEventListener("change", (e) => void switchHub((e.target as HTMLInputElement).checked));
   $("remote-direct").addEventListener("change", (e) => switchDirect((e.target as HTMLInputElement).checked));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void listen();

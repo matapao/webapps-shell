@@ -36,12 +36,12 @@ inbox, and which can lead to more tools as they are used. An app uses what it ne
 
 ## Install
 
-Choose your system on [webapps.sh](https://webapps.sh/).
+Get WebApps for Mac or Linux from [webapps.sh](https://webapps.sh/). Windows downloads are available by private invitation.
 
 - On **macOS**, open [WebApps.dmg](https://webapps.sh/WebApps.dmg) and drag **WebApps** onto **Applications**.
   Eject the disk image and open WebApps from Applications. The same download works on Apple silicon and Intel.
 - On **Linux**, download the `.run` for your processor and run `sh WebApps-linux-amd64.run` or `sh WebApps-linux-arm64.run`.
-- On **Windows**, the installer is a `-setup.exe` for x64 or arm64. Choose the version for your processor.
+- On **Windows**, open the private invitation and choose **Windows x64** or **Windows ARM64** for your processor. Run the downloaded `-setup.exe`.
 
 The macOS download is signed with Developer ID and notarized by Apple. The Windows and Linux
 installers for 0.1.3 are unsigned. System policy may block them.

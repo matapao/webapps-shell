@@ -95,13 +95,12 @@ Public downloads
 The public home reads remote/installers.json under its data directory. It
 can link to an HTTPS release or serve these files from remote/downloads/.
 Use the exact home name in each URL. A system with no URL shows its status.
+Keep private installers out of both this list and the public downloads folder.
 
     [
       {"system":"macos","arch":"universal","url":"https://apps.example/WebApps.dmg","signing":"notarized"},
       {"system":"linux","arch":"amd64","url":"https://apps.example/WebApps-linux-amd64.run","signing":"unsigned"},
-      {"system":"linux","arch":"arm64","url":"https://apps.example/WebApps-linux-arm64.run","signing":"unsigned"},
-      {"system":"windows","arch":"x64","url":"https://apps.example/WebApps-windows-x64-setup.exe","signing":"unsigned"},
-      {"system":"windows","arch":"arm64","url":"https://apps.example/WebApps-windows-arm64-setup.exe","signing":"unsigned"}
+      {"system":"linux","arch":"arm64","url":"https://apps.example/WebApps-linux-arm64.run","signing":"unsigned"}
     ]
 
 Set version on each entry to identify the build. Set signing to unsigned

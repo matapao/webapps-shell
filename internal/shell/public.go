@@ -55,11 +55,11 @@ func (rm *remote) publicApps() []publicApp {
 // for a system and a kind of processor, and where it is downloaded. Without a
 // URL, the system is shown as coming soon.
 type publicInstaller struct {
-	System   string `json:"system"`
-	Arch     string `json:"arch,omitempty"`
-	URL      string `json:"url,omitempty"`
-	Version  string `json:"version,omitempty"`
-	Unsigned bool   `json:"unsigned,omitempty"`
+	System  string `json:"system"`
+	Arch    string `json:"arch,omitempty"`
+	URL     string `json:"url,omitempty"`
+	Version string `json:"version,omitempty"`
+	Signing string `json:"signing,omitempty"`
 }
 
 // The systems and processors an installer is for, as installers/build.sh names them.
@@ -83,7 +83,8 @@ func (rm *remote) publicInstallers() []publicInstaller {
 		return out
 	}
 	for _, in := range list {
-		if !installerSystems[in.System] || !installerArchs[in.Arch] || in.URL != "" && !downloadURL(in.URL) {
+		signingOK := in.Signing == "" || in.Signing == "unsigned" || in.Signing == "notarized" && in.System == "macos"
+		if !signingOK || !installerSystems[in.System] || !installerArchs[in.Arch] || in.URL != "" && !downloadURL(in.URL) {
 			slog.Warn("installers.json has an installer it can't offer", "system", in.System, "arch", in.Arch)
 			return []publicInstaller{}
 		}

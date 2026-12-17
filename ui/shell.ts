@@ -957,7 +957,7 @@ interface Installer {
   arch?: string;
   url?: string; // none: coming soon
   version?: string;
-  unsigned?: boolean;
+  signing?: "unsigned" | "notarized";
 }
 
 const SYSTEMS: Record<string, string> = { macos: "macOS", windows: "Windows", linux: "Linux" };
@@ -1002,10 +1002,11 @@ function renderDock(installers: readonly Installer[]): void {
         dock.append(button, note);
         continue;
       }
-      const label = [icon(icons.download), h("span", { text: name })];
+      const unsigned = of.some((i) => i.signing === "unsigned");
+      const status = unsigned ? w("unsigned") : of.every((i) => i.signing === "notarized") ? w("notarized") : "";
+      const label = [icon(icons.download), h("span", {}, name, status && h("small", { text: status }))];
       const version = of[0]?.version;
       const title = w("getFor").replace("{os}", name) + (version ? " · " + version : "");
-      const unsigned = of.some((i) => i.unsigned);
       if (of.length === 1 && !unsigned) {
         dock.append(h("a", { class: cls, href: of[0]?.url, download: "", title }, ...label));
         continue;
@@ -1031,7 +1032,7 @@ function aboveIt(button: HTMLElement, menu: HTMLElement): void {
   menu.addEventListener("beforetoggle", (e) => {
     if ((e as Event & { newState?: string }).newState !== "open") return;
     const at = button.getBoundingClientRect();
-    menu.style.left = `${at.left + at.width / 2}px`;
+    menu.style.setProperty("--button-center", `${at.left + at.width / 2}px`);
     menu.style.bottom = `${window.innerHeight - at.top + 10}px`;
   });
 }

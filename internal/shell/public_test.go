@@ -21,12 +21,17 @@ func TestRemotePublicDownloads(t *testing.T) {
 		}
 	}
 	const mac = "/WebApps.dmg"
-	const list = `[{"system":"macos","arch":"universal","url":"https://` + homeName + mac + `"},
-		{"system":"linux","arch":"amd64","url":"https://` + homeName + `/WebApps-linux-amd64.run"},
-		{"system":"linux","arch":"arm64","url":"https://` + homeName + `/WebApps-linux-arm64.run"},
-		{"system":"windows","arch":"x64","url":"https://` + homeName + `/WebApps-windows-x64-setup.exe","version":"0.1.3","unsigned":true},
-		{"system":"windows","arch":"arm64","url":"https://` + homeName + `/WebApps-windows-arm64-setup.exe","version":"0.1.3","unsigned":true}]`
+	const list = `[{"system":"macos","arch":"universal","url":"https://` + homeName + mac + `","version":"0.1.3","signing":"notarized"},
+		{"system":"linux","arch":"amd64","url":"https://` + homeName + `/WebApps-linux-amd64.run","version":"0.1.3","signing":"unsigned"},
+		{"system":"linux","arch":"arm64","url":"https://` + homeName + `/WebApps-linux-arm64.run","version":"0.1.3","signing":"unsigned"},
+		{"system":"windows","arch":"x64","url":"https://` + homeName + `/WebApps-windows-x64-setup.exe","version":"0.1.3","signing":"unsigned"},
+		{"system":"windows","arch":"arm64","url":"https://` + homeName + `/WebApps-windows-arm64-setup.exe","version":"0.1.3","signing":"unsigned"}]`
 	write("installers.json", list)
+	if status, body, _ := r.fetch("GET", homeName, "/shell/public"); status != 200 ||
+		strings.Count(body, `"signing":"notarized"`) != 1 || strings.Count(body, `"signing":"unsigned"`) != 4 ||
+		strings.Count(body, `"version":"0.1.3"`) != 5 {
+		t.Errorf("installer versions and signing status: %d %s", status, body)
+	}
 	if st, _, _ := r.fetch("GET", homeName, mac); st != 404 {
 		t.Fatalf("missing file: %d", st)
 	}
@@ -74,6 +79,8 @@ func TestRemotePublicDownloads(t *testing.T) {
 	}
 	for _, other := range []string{
 		strings.Replace(list, "macos", "windows", 1),
+		strings.Replace(list, "notarized", "unknown", 1),
+		strings.Replace(list, "unsigned", "notarized", 1),
 		strings.Replace(list, "universal", "arm64", 1),
 		strings.Replace(list, homeName, pubName, 1),
 		strings.Replace(list, mac, mac+"?old", 1),

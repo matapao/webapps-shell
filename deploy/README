@@ -97,16 +97,17 @@ can link to an HTTPS release or serve these files from remote/downloads/.
 Use the exact home name in each URL. A system with no URL shows its status.
 
     [
-      {"system":"macos","arch":"universal","url":"https://apps.example/WebApps.dmg"},
-      {"system":"linux","arch":"amd64","url":"https://apps.example/WebApps-linux-amd64.run"},
-      {"system":"linux","arch":"arm64","url":"https://apps.example/WebApps-linux-arm64.run"},
-      {"system":"windows","arch":"x64","url":"https://apps.example/WebApps-windows-x64-setup.exe","unsigned":true},
-      {"system":"windows","arch":"arm64","url":"https://apps.example/WebApps-windows-arm64-setup.exe","unsigned":true}
+      {"system":"macos","arch":"universal","url":"https://apps.example/WebApps.dmg","signing":"notarized"},
+      {"system":"linux","arch":"amd64","url":"https://apps.example/WebApps-linux-amd64.run","signing":"unsigned"},
+      {"system":"linux","arch":"arm64","url":"https://apps.example/WebApps-linux-arm64.run","signing":"unsigned"},
+      {"system":"windows","arch":"x64","url":"https://apps.example/WebApps-windows-x64-setup.exe","signing":"unsigned"},
+      {"system":"windows","arch":"arm64","url":"https://apps.example/WebApps-windows-arm64-setup.exe","signing":"unsigned"}
     ]
 
-Set version on each entry to identify the build. Set unsigned to true
-for unsigned Windows builds so the download menu warns before saving.
-Build WebApps.dmg on a Mac with Developer ID signing and notarization.
+Set version on each entry to identify the build. Set signing to unsigned
+for an unsigned build. The home shows its status before download.
+Use notarized only after verifying the Developer ID signature and Apple
+notarization of WebApps.dmg on a Mac.
 Copy the verified builds under the filenames above as regular files readable
 by the service. Replace files atomically and publish the list last. Check the
 SHA-256 of each download against its build. Removing an entry stops serving it.

@@ -4327,6 +4327,12 @@ body.resizing .maker-frame { pointer-events: none; }
   transition: background-color 0.15s;
 }
 
+.dock-item small {
+  display: block;
+  font-size: 12px;
+  font-weight: 450;
+}
+
 .dock-item:hover,
 .dock-item.here {
   background: var(--glass-strong);
@@ -4340,8 +4346,11 @@ body.resizing .maker-frame { pointer-events: none; }
   position: fixed;
   margin: 0;
   inset: auto;
+  --menu-width: min(180px, 100vw - 24px);
+  --edge: calc(12px + var(--menu-width) / 2);
+  width: var(--menu-width);
+  left: clamp(var(--edge), var(--button-center), 100% - var(--edge));
   transform: translateX(-50%);
-  min-width: 180px;
   padding: 6px;
   border-radius: 14px;
   color: var(--wall-ink);
@@ -4374,7 +4383,7 @@ body.resizing .maker-frame { pointer-events: none; }
 }
 
 .dock-note {
-  max-width: min(260px, calc(100vw - 24px));
+  --menu-width: min(260px, 100vw - 24px);
   padding: 12px 14px;
 }
 
@@ -4608,6 +4617,16 @@ body.license-page {
     min-height: 52px;
     border-radius: 21px;
     font-size: 15px;
+  }
+}
+
+@media (max-width: 500px) {
+  .dock-item:has(small) {
+    padding-inline: 4px;
+  }
+
+  .dock-item:has(small) .icon {
+    display: none;
   }
 }
 

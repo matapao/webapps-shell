@@ -2,8 +2,10 @@ package shell
 
 import (
 	"encoding/binary"
+	"io"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -19,11 +21,44 @@ func TestWindowsBrowserPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	client, _ := conn.LocalAddr().(*net.TCPAddr)
-	server, _ := conn.RemoteAddr().(*net.TCPAddr)
-	pid, bound := windowsTCPPeer(windowsConnections(), client.Port, server.Port)
-	if int(pid) != os.Getpid() || !sameWindowsOwner(pid, bound) {
-		t.Fatal("Windows did not identify the loopback client and its account")
+	// The browser handler looks up an accepted connection after reading a request.
+	peer, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = peer.Close() }()
+	if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	var request [1]byte
+	if _, err := io.ReadFull(peer, request[:]); err != nil {
+		t.Fatal(err)
+	}
+	client, clientOK := peer.RemoteAddr().(*net.TCPAddr)
+	server, serverOK := peer.LocalAddr().(*net.TCPAddr)
+	if !clientOK || !serverOK {
+		t.Fatal("expected a TCP connection")
+	}
+	table := windowsConnections()
+	pid, bound := windowsTCPPeer(table, client.Port, server.Port)
+	if int(pid) != os.Getpid() {
+		t.Fatalf("loopback client PID mismatch (table bytes %d, missing %t)", len(table), pid == 0)
+	}
+	if bound == 0 {
+		t.Fatal("missing TCP bind time")
+	}
+	self, err := syscall.GetCurrentProcess()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sid, _ := windowsAccount(self); sid == "" {
+		t.Fatal("could not read the current process account and session")
+	}
+	if !sameWindowsOwner(pid, bound) {
+		t.Fatal("process identity or start time did not match the established connection")
 	}
 	if sameWindowsOwner(pid, 1) {
 		t.Fatal("accepted a process newer than the socket")

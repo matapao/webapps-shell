@@ -942,8 +942,24 @@ async function focusedWork() {
   const frame = (id) => query('iframe.app-frame[data-app="' + id + '"]');
   const launcher = (id) => frame(id)?.parentElement.querySelector("#open-work");
   const drawer = query("#chat-drawer");
-  // A cross-origin document and its modules can take longer to load than
-  // the queued tasks used by until(). Wait for that frame's registration.
+  // Local tasks can all finish before the other renderer replies over
+  // its port. Observe the resulting UI, including changes of focus target.
+  function changed(condition, why) {
+    if (condition()) return;
+    return new Promise((resolve, reject) => {
+      const observer = new MutationObserver(() => {
+        if (!condition()) return;
+        observer.disconnect();
+        clearTimeout(deadline);
+        resolve();
+      });
+      const deadline = setTimeout(() => {
+        observer.disconnect();
+        reject(new Error(why));
+      }, 5000);
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+    });
+  }
   function open(hash, id) {
     return new Promise((resolve) => {
       function ready(e) {
@@ -958,30 +974,30 @@ async function focusedWork() {
     });
   }
   await open("app=a", "a");
-  await until(() => launcher("a"), "single app actions unavailable");
+  await changed(() => launcher("a"), "single app actions unavailable");
   // Focus the child window, not the iframe element. A change between child
   // windows does not dispatch a focusin event to the parent.
   frame("a").contentWindow.focus();
   await open("split=cols&p=a,b", "b");
   check(launcher("a"), "background registration stole the launcher");
   frame("b").contentWindow.focus();
-  await until(() => launcher("b"), "launcher did not follow focus");
+  await changed(() => launcher("b"), "launcher did not follow focus");
   launcher("b").focus();
   launcher("b").click();
   check(drawer.open && query("#chat-title").textContent.includes("B") && query("#pane-chat").hidden &&
     !query(".work-target"), "app drawer offered another destination");
   query(".work-bar [aria-controls=work-form]").click();
   query("#work-form [type=submit]").click();
-  await until(() => query("#work-form [role=status]")?.textContent === '"b.localhost"', "wrong app handled the action");
+  await changed(() => query("#work-form [role=status]")?.textContent === '"b.localhost"', "wrong app handled the action");
   query("#chat-close").click();
   check(document.activeElement === launcher("b"), "launcher did not regain focus");
   launcher("b").click();
   frame("b").contentWindow.postMessage("retire", new URL(frame("b").src).origin);
-  await until(() => !drawer.open && !query("#open-work"), "retired app left the drawer or switched to another app");
+  await changed(() => !drawer.open && !query("#open-work"), "retired app left the drawer or switched to another app");
   frame("a").contentWindow.focus();
-  await until(() => launcher("a"), "other app lost its registration");
+  await changed(() => launcher("a"), "other app lost its registration");
   frame("b").contentWindow.focus();
-  await until(() => !query("#open-work"), "unregistered app offered the other app's actions");
+  await changed(() => !query("#open-work"), "unregistered app offered the other app's actions");
   check(!body("/shell/turns"), "opening an app drawer started an agent");
 }
 

@@ -47,9 +47,10 @@ func windowsAccount(process syscall.Handle) (string, uint32) {
 		return "", 0
 	}
 	defer func() { _ = token.Close() }()
-	var session [4]byte
-	var n uint32
-	if syscall.GetTokenInformation(token, syscall.TokenSessionId, &session[0], 4, &n) != nil || n != 4 {
+	// Windows writes a DWORD, which must be naturally aligned on ARM64.
+	var session, n uint32
+	buf := (*byte)(unsafe.Pointer(&session)) //nolint:gosec // G103: the API writes exactly one aligned DWORD.
+	if syscall.GetTokenInformation(token, syscall.TokenSessionId, buf, 4, &n) != nil || n != 4 {
 		return "", 0
 	}
 	user, err := token.GetTokenUser()
@@ -60,7 +61,7 @@ func windowsAccount(process syscall.Handle) (string, uint32) {
 	if err != nil {
 		return "", 0
 	}
-	return sid, binary.LittleEndian.Uint32(session[:])
+	return sid, session
 }
 
 func windowsConnections() []byte {
@@ -68,17 +69,20 @@ func windowsConnections() []byte {
 		return nil
 	}
 	const ownerModuleConnections = 7 // TCP_TABLE_OWNER_MODULE_CONNECTIONS includes the bind time.
+	const limit = 8 << 20
 	size := uint32(32 << 10)
-	for range 2 {
+	for range 3 {
 		buf := make([]byte, size)
 		status, _, _ := getTCPTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), //nolint:gosec // G103: Windows fills this buffer synchronously, bounded by size.
 			0, syscall.AF_INET, ownerModuleConnections, 0)
 		if status == 0 && int(size) <= len(buf) {
 			return buf[:size]
 		}
-		if status != uintptr(syscall.ERROR_INSUFFICIENT_BUFFER) || size == 0 || size > 8<<20 {
+		if status != uintptr(syscall.ERROR_INSUFFICIENT_BUFFER) || size == 0 || size > limit {
 			break
 		}
+		// Other connections can appear between measurement and retry.
+		size = min(size+(16<<10), limit)
 	}
 	return nil
 }

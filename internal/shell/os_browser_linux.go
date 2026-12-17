@@ -13,17 +13,16 @@ import (
 )
 
 func browserPeer(_ *http.Request, client, server *net.TCPAddr) bool {
-	f, err := os.Open("/proc/net/tcp")
-	if err != nil {
-		return false
-	}
-	defer f.Close()
 	uid := os.Geteuid()
 	if uid == 65534 { // Unmapped identities can all appear as the overflow UID.
 		return false
 	}
+	f, err := os.Open("/proc/net/tcp")
+	if err != nil {
+		return false
+	}
 	socket := clientSocket(f, client.Port, server.Port, strconv.Itoa(uid))
-	if socket == "" {
+	if f.Close() != nil || socket == "" {
 		return false
 	}
 	// Never vouch for a request from this process (e.g. an HTTP connector).

@@ -21,26 +21,47 @@ export async function takeToken() {
         params.delete("token");
         const rest = params.toString();
         history.replaceState(null, "", location.pathname + location.search + (rest ? "#" + rest : ""));
-        if (launch) {
-            try {
-                const res = await fetch("/shell/launch", {
-                    method: "POST", redirect: "error", cache: "no-store", headers: { Authorization: "Bearer " + launch },
-                });
-                if (!res.ok)
-                    return "";
-                const got = await res.json();
-                if (!isRecord(got) || !text(got.token))
-                    return "";
-                useToken(text(got.token));
-            }
-            catch {
-                return "";
-            }
-        }
-        else if (fresh)
+        if (launch)
+            return redeemLaunch(launch);
+        if (fresh)
             useToken(fresh);
     }
     return token();
+}
+/** Exchange a one-time launch ticket without putting it in history or storage. */
+export async function redeemLaunch(launch) {
+    try {
+        const res = await fetch("/shell/launch", {
+            method: "POST", redirect: "error", cache: "no-store", headers: { Authorization: "Bearer " + launch },
+        });
+        if (!res.ok)
+            return "";
+        const got = await res.json();
+        if (!isRecord(got) || !text(got.token))
+            return "";
+        useToken(text(got.token));
+    }
+    catch {
+        return "";
+    }
+    return token();
+}
+/** These 401s can mean an expired code. They must not end the owner's session. */
+export async function browserAccess(body) {
+    const headers = { "Content-Type": "application/json", "X-WebApps-Browser": "1" };
+    if (body.op === "approve" || body.op === "forget")
+        headers.Authorization = "Bearer " + token();
+    const res = await fetch("/shell/browser", {
+        method: "POST", credentials: "omit", redirect: "error", cache: "no-store", headers, body: JSON.stringify(body),
+    });
+    if (res.status === 401)
+        return null;
+    if (!res.ok)
+        throw new ApiError(res.status, res.statusText);
+    const got = await res.json();
+    if (!isRecord(got))
+        throw new Error();
+    return got;
 }
 // A tab the person opens from this one (Cmd or Ctrl and click, the browser's
 // "Open in new tab") starts without the token: the fragment that brought it

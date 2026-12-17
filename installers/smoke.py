@@ -69,6 +69,22 @@ def check(program, work, data, app, child, addr):
     if b"claude-code" not in request("/shell/runtimes", auth=True):
         raise SystemExit("Missing runtime")
     request("/shell/apps", denied=True)
+    # Desktop and Browser use the same installed helper. Only the private
+    # pipe gets a launch URL, which must work once on this exact listener.
+    launch = subprocess.run([program, "open", "-desktop", "-data", data, "-addr", addr, "-app", app],
+                            check=True, capture_output=True, text=True, timeout=30)
+    match = re.fullmatch(re.escape("http://" + addr + "/#launch=") + "([0-9a-f]{64})&app=" + re.escape(app) + "\n",
+                         launch.stdout)
+    if not match:
+        raise SystemExit("Invalid desktop launch response.")
+    for status in (200, 401):
+        conn = HTTPConnection(addr, timeout=10)
+        try:
+            conn.request("POST", "/shell/launch", headers={"Authorization": "Bearer " + match[1]})
+            if conn.getresponse().status != status:
+                raise SystemExit("The desktop ticket did not work exactly once.")
+        finally:
+            conn.close()
     name = os.getenv("NAME")
     if name:
         result = json.loads(request("/shell/name", auth=True, body={"name": name}))

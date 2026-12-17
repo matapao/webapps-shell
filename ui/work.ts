@@ -52,24 +52,23 @@ export function actionFields(action: Action, proposal?: Arguments) {
   return { el, read: () => Object.fromEntries(inputs.map((field, i) => [action.fields[i]!, field.value])) };
 }
 
-export function setupWork(appFor: (id: string) => App | undefined, stopped: () => boolean, open: () => void) {
+export function setupWork(appFor: (id: string) => App | undefined, stopped: () => boolean, open: () => void, close: () => void) {
   const drawer = $("chat-drawer", HTMLDialogElement);
   const home = $("pane-chat");
   const stage = $("stage");
   const targets = new Map<string, Target>();
-  const choose = h("select", { "aria-label": w("destination"), class: "work-target" });
   const activity = h("button", { type: "button", class: "work-activity", "aria-controls": "work-feed" });
   const actions = h("button", { type: "button", text: w("actions"), hidden: true, "aria-controls": "work-form" });
   const feed = h("div", { id: "work-feed", hidden: true });
   const runs = h("div", { class: "work-runs" });
   const review = h("form", { id: "work-form", hidden: true, tabindex: -1, "aria-label": w("actions") });
   const title = $("chat-title");
-  const toolbar = h("div", { class: "work-bar" }, title, choose, actions, activity, $("chat-close"));
+  const toolbar = h("div", { class: "work-bar" }, title, actions, activity, $("chat-close"));
   drawer.prepend(toolbar, review, feed);
   feed.append($("held"), h("h3", { text: w("processing") }), runs);
-  const quick = h("button", { id: "open-work", type: "button", title: w("chat"),
-    "aria-label": w("chat"), "aria-haspopup": "dialog", "aria-controls": drawer.id }, icon(icons.assistant));
-  stage.append(quick);
+  const quick = h("button", { id: "open-work", type: "button", "aria-expanded": "false",
+    "aria-haspopup": "dialog", "aria-controls": drawer.id }, icon(icons.assistant));
+  let launcher: Target | undefined;
   let selected: Target | undefined;
   let serial = 0;
   let cancel: (() => void) | undefined;
@@ -90,8 +89,32 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
     activity.textContent = w("activity") + (requests + running ? " " + (requests + running) : "");
     activity.classList.toggle("waiting", requests > 0);
     quick.classList.toggle("waiting", requests > 0);
-    quick.setAttribute("aria-label", w("chat") + (requests ? ", " + w("waiting", String(requests)) : ""));
+    quick.title = w("chat") + (launcher ? " · " + appName(launcher.app) : "");
+    quick.setAttribute("aria-label", quick.title + (requests ? ", " + w("waiting", String(requests)) : ""));
   }
+
+  // Only a single pane is implicit. In a split the browser identifies the
+  // focused cross-origin frame, even when its document has the actual focus.
+  function focused(): Target | undefined {
+    const slots = stage.querySelectorAll(":scope > .slot:not([hidden])");
+    const frame = slots.length === 1 ? slots[0]?.querySelector("iframe.app-frame")
+      : document.activeElement === quick ? launcher?.frame : document.activeElement;
+    if (!(frame instanceof HTMLIFrameElement)) return;
+    const t = targets.get(frame.dataset.app ?? "");
+    return t?.frame === frame && t.actions.length && current(t) ? t : undefined;
+  }
+
+  function syncLauncher() {
+    if (drawer.open) return;
+    const t = focused();
+    if (t === launcher) return;
+    launcher = t;
+    if (t) t.frame.after(quick);
+    else quick.remove();
+    badge();
+  }
+  stage.addEventListener("focusin", syncLauncher);
+  window.addEventListener("blur", () => requestAnimationFrame(syncLauncher));
 
   function closeForm() {
     cancel?.();
@@ -223,12 +246,12 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
   }
 
   function select(t?: Target, showFeed = false) {
-    if (t && (!current(t) || !t.actions.length)) t = undefined;
+    if (t && (!current(t) || !t.actions.length)) return close();
     closeForm();
     if (!showFeed) stopRows();
     if (selected?.root) selected.root.hidden = true;
     selected = t;
-    choose.value = t?.app.id ?? "";
+    title.textContent = t ? appName(t.app) : w("chat");
     home.hidden = !!t || showFeed;
     feed.hidden = !showFeed;
     actions.hidden = !t || showFeed;
@@ -241,25 +264,15 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
     if (showFeed) void refresh();
   }
 
-  function options() {
-    const target = selected?.app.id;
-    choose.replaceChildren(h("option", { value: "", text: "WebApps" }),
-      ...Array.from(targets.values()).filter((t) => t.actions.length).map(({ app }) =>
-        h("option", { value: app.id, text: appName(app) })));
-    choose.value = target ?? "";
-    choose.hidden = choose.options.length <= 1;
-    title.classList.toggle("visually-hidden", !choose.hidden);
-  }
-
   function release(t: Target) {
     if (targets.get(t.app.id) !== t) return;
     targets.delete(t.app.id);
-    if (t === selected) select(undefined, !feed.hidden);
+    if (t === selected) close();
     t.channel.close();
     t.chat?.dispose();
     t.root?.remove();
     for (const reply of t.pending.values()) reply();
-    options();
+    syncLauncher();
   }
 
   function bind(frame: HTMLIFrameElement, app: App, origin: string) {
@@ -274,7 +287,9 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
       if (!t.actions.length) {
         if (Object.keys(data).length !== 1) return release(t);
         try { t.actions = definitions(data.actions); } catch { return release(t); }
-        options();
+        syncLauncher();
+      } else if (data.focusChanged === true) {
+        syncLauncher();
       } else if (typeof data.id === "number" && t.pending.has(data.id)) {
         const value = text(data.value);
         let ok = Object.keys(data).length === 2 && !!value && value.length <= 65536;
@@ -350,12 +365,7 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
 
   async function refresh() {
     for (const t of targets.values()) if (!current(t)) release(t);
-    const pane = stage.querySelector(".slot:not([hidden]) > .app-frame:not([hidden])")?.parentElement ??
-      stage.querySelector(".slot.starter:not([hidden])");
-    const editing = stage.querySelector(".slot:not([hidden]) > :is(.maker, .creator-start):not([hidden])");
-    const parent = pane && editing ? pane : stage;
-    if (quick.parentElement !== parent) parent.append(quick);
-    quick.hidden = stage.hidden || !pane;
+    syncLauncher();
     if (!drawer.open || polling || stopped()) return;
     const request = polling = new AbortController();
     try {
@@ -391,26 +401,28 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
   }
 
   quick.onclick = () => {
-    const only = targets.size === 1 ? targets.values().next().value : undefined;
-    select(only?.actions.length ? only : undefined, !!requests);
+    if (!launcher || drawer.open || focused() !== launcher) return;
+    select(launcher);
+    quick.setAttribute("aria-expanded", "true");
     open();
   };
-  choose.onchange = () => select(targets.get(choose.value));
   activity.onclick = () => select(selected, !!feed.hidden);
   actions.onclick = () => {
     if (selected && review.hidden) void form(selected).catch(() => {});
     else closeForm();
   };
-  options();
   badge();
   select();
   return {
-    refresh, quick,
+    refresh,
     pending(n: number) { requests = n; badge(); },
     close() {
       polling?.abort();
       polling = undefined;
+      if (selected && current(selected)) quick.focus({ preventScroll: true });
+      quick.setAttribute("aria-expanded", "false");
       select();
+      syncLauncher();
     },
     shown() {
       void refresh();

@@ -34,25 +34,35 @@ test("device access, approvals, connectors, offers and installation changes in t
     ["/steer-fixture.js", ["text/javascript", await readFile(new URL("steer-fixture.js", import.meta.url))]],
     ["/shell/icon.svg", ["image/svg+xml", await readFile(new URL("icon.svg", page))]],
     ["/frame", ["text/html", "<!doctype html><title>fixture</title>"]],
+    ["/work-app", ["text/html", '<button>App</button><script type="module" src="/work-app.js"></script>']],
+    ["/work-app.js", ["text/javascript", `
+      import { registerActions } from "/shell/js/actions.js";
+      const retire = registerActions([{ name: "identify", fields: [], description: "Return this app's name.",
+        run: async () => location.hostname }]);
+      addEventListener("message", ({ source, data }) => { if (source === parent && data === "retire") retire(); });
+    `]],
   ]);
   for (const file of await readdir(new URL("js/", page))) {
     files.set("/shell/js/" + file, ["text/javascript", await readFile(new URL("js/" + file, page))]);
   }
   const server = createServer((req, res) => {
+    // The fixture cancels this image after writing the result for --dump-dom.
+    if (req.url === "/work-pending") return;
     const [type, body] = files.get(req.url.split("?")[0]) ?? [];
     if (!type) return res.writeHead(404).end();
     // The controller URL belongs to another origin. Check the requested frame without loading it.
     const steering = ["/?en&display", "/?en&steer", "/?en&mobile"].includes(req.url);
+    const work = req.url === "/?en&work";
     res.writeHead(200, {
       "Content-Type": type + ";charset=utf-8",
       "Content-Security-Policy": "default-src 'self'; connect-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'" +
-        (steering ? "; frame-src 'none'" : ""),
+        (steering ? "; frame-src 'none'" : work ? `; frame-src http://a.localhost:${server.address().port} http://b.localhost:${server.address().port}` : ""),
     });
     res.end(body);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
-  const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa"];
+  const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa", "en&desktop", "en&work", "en&pair"];
   if (process.env.CI) cases.push("en&display", "en&steer", "en&mobile");
   for (const lang of cases) {
     await t.test(lang, async () => {
@@ -62,13 +72,14 @@ test("device access, approvals, connectors, offers and installation changes in t
       const profile = await mkdtemp(join(tmpdir(), "webapps-page-"));
       try {
         const { stdout } = await promisify(execFile)(browser, [
-          "--headless", "--disable-background-networking", "--disable-extensions", "--disable-component-update",
+          "--headless", "--use-mock-keychain", "--disable-background-networking", "--disable-extensions", "--disable-component-update",
           "--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-default-apps", "--no-proxy-server",
-          "--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE 127.0.0.1", "--user-data-dir=" + profile,
+          "--host-resolver-rules=MAP a.localhost 127.0.0.1,MAP b.localhost 127.0.0.1,MAP * ~NOTFOUND,EXCLUDE 127.0.0.1", "--user-data-dir=" + profile,
           ...(lang === "en&mobile" ? ["--window-size=852,393"] : []),
-          ...(lang === "en&display" ? ["--window-size=1280,900"] : []),
+          ...(lang === "en&desktop" || lang === "en&display" ? ["--window-size=1280,900"] : []),
           ...(pwa || lang === "en&steer" ? ["--window-size=393,852"] : []),
-          "--dump-dom", "--virtual-time-budget=3000", "http://127.0.0.1:" + server.address().port + "/?" + lang,
+          "--dump-dom", ...(lang === "en&work" ? [] : ["--virtual-time-budget=3000"]),
+          "http://127.0.0.1:" + server.address().port + "/?" + lang,
         ], { timeout: 30000 });
         assert.equal(stdout.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1], "passed");
       } finally {

@@ -91,11 +91,13 @@ class InstallerTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.dict("os.environ", NAME="Office", SHIPPED=""):
             root = Path(tmp)
             (root / "token").write_text("fixture")
-            with patch.object(smoke, "HTTPConnection") as request:
+            ticket = "http://127.0.0.1:4721/#launch=" + "a" * 64 + "&app=demo\n"
+            with patch.object(smoke, "HTTPConnection") as request, \
+                    patch.object(subprocess, "run", return_value=Mock(stdout=ticket)):
                 responses = [
                     (200, b""), (200, b'{"apps":[{"id":"demo","url":"http://demo.localhost:4721/"}]}'),
                     (200, b"demo page"), (404, b""), (200, b"claude-code"), (401, b""),
-                    (200, b'{"name":"Office","error":"rename failed"}'),
+                    (200, b""), (401, b""), (200, b'{"name":"Office","error":"rename failed"}'),
                 ]
                 request.return_value.getresponse.side_effect = [
                     Mock(status=status, read=Mock(return_value=body)) for status, body in responses

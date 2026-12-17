@@ -1,6 +1,6 @@
 // The stage: one app (or an app's maker) filling the page, or apps side by
 // side with thin lines between, which drag. Browser tabs keep their own
-// navigation. Installed windows share one small handle across all panes.
+// navigation. Installed windows share navigation across all panes.
 import { byId as $, h, icon, reloadFrame } from "./dom.js";
 import { starterPreview } from "./creator.js";
 import { icons } from "./icons.js";
@@ -18,12 +18,14 @@ export function paneLabel(key, app) {
 const narrow = matchMedia("(max-width: 640px)");
 // Capture the launch mode before an app enters native fullscreen.
 export const standalone = matchMedia("(display-mode: standalone)").matches ||
+    matchMedia("(display-mode: window-controls-overlay)").matches ||
     navigator.standalone === true;
+const windowed = standalone || /\bElectron\/\d/.test(navigator.userAgent);
 /** Back steps through the browser's joint history, including cross-origin frames.
  *  All apps always goes directly to the overview. No child message grants navigation. */
 function navigation(stage, home, creator) {
     // A standalone deep link may have no earlier entry. Add the overview once.
-    if (standalone && viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
+    if (windowed && viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
         const target = location.href;
         history.replaceState(null, "", location.pathname + location.search);
         history.pushState({ fromHome: true }, "", target);
@@ -31,12 +33,32 @@ function navigation(stage, home, creator) {
     const label = w("stageNavigation");
     const edge = h("button", { type: "button", class: "stage-edge", title: label,
         "aria-label": label, "aria-haspopup": "dialog" });
-    const menu = h("dialog", { class: "stage-nav", "aria-label": label }, h("button", { type: "button", class: "stage-back", text: w("stageBack"),
+    const close = h("button", { type: "button", "aria-label": w("close"), onclick: () => menu.close() }, icon(icons.cross));
+    const menu = h("dialog", { class: "stage-nav", "aria-label": label });
+    const title = h("span", { class: "stage-title", dir: "auto" });
+    const controls = h("nav", { class: "stage-controls", "aria-label": label }, h("button", { type: "button", class: "stage-back", text: w("stageBack"),
         onclick: () => { menu.close(); history.back(); } }), h("button", { type: "button", class: "stage-home",
-        onclick: () => { menu.close(); home(); } }, icon(icons.grid), w("stageHome")), creator, h("button", { type: "button", "aria-label": w("close"), onclick: () => menu.close() }, icon(icons.cross)));
+        onclick: () => { menu.close(); home(); } }, icon(icons.grid), w("stageHome")), title, creator, close);
     menu.onclick = (e) => { if (e.target === menu)
         menu.close(); };
     stage.append(edge, menu);
+    // One set of controls, in the window bar on desktop and a swipe menu
+    // on smaller displays. Moving them never reloads a running app.
+    function arrangeControls() {
+        const bar = windowed && !narrow.matches;
+        menu.close();
+        edge.hidden = bar;
+        close.hidden = bar;
+        title.hidden = !bar;
+        stage.classList.toggle("with-nav", bar);
+        if (bar)
+            stage.prepend(controls);
+        else
+            menu.append(controls);
+    }
+    arrangeControls();
+    if (windowed)
+        narrow.addEventListener("change", arrangeControls);
     // Listen only on this small target. The app keeps its gestures everywhere else.
     let start;
     let dragged = false;
@@ -62,14 +84,14 @@ function navigation(stage, home, creator) {
         if (!dragged || e.detail === 0)
             menu.showModal();
     };
-    return { menu, edge };
+    return { menu, edge, title };
 }
 export function setupStage(o) {
     const stage = $("stage");
     const creator = o.creator && o.openCreator
         ? h("button", { type: "button", class: "stage-creator", hidden: true }, icon(icons.creator), w("openCreator"))
         : null;
-    let nav = standalone ? navigation(stage, o.home, creator) : null;
+    let nav = windowed ? navigation(stage, o.home, creator) : null;
     const slots = new Map();
     let lineEls = [];
     let lines = [];
@@ -82,7 +104,7 @@ export function setupStage(o) {
     if (creator)
         creator.onclick = () => {
             const app = singleApp();
-            if (!app || !nav?.menu.open)
+            if (!app || !nav || (!nav.edge.hidden && !nav.menu.open))
                 return;
             nav.menu.close();
             o.openCreator?.(app);
@@ -336,7 +358,7 @@ export function setupStage(o) {
     const shown = {
         // The home entered fullscreen, hiding the browser's Back button.
         fullscreen(active) {
-            if (standalone || active === !!nav)
+            if (windowed || active === !!nav)
                 return;
             nav?.menu.close();
             nav?.menu.remove();
@@ -358,6 +380,8 @@ export function setupStage(o) {
             view = v;
             if (creator)
                 creator.hidden = !singleApp();
+            if (nav)
+                nav.title.textContent = v.panes.map((key) => paneLabel(key, o.app)).join(" · ");
             stage.hidden = false;
             for (const [key, slot] of slots) {
                 if (v.panes.includes(key))

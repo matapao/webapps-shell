@@ -5,6 +5,7 @@
 // history, tabs, windows and bookmarks do the rest. Installed windows have
 // their own navigation handle because the browser toolbar is absent.
 import { w, lang } from "./words.js";
+import { openLocalBrowser, setupBrowsers } from "./browser.js";
 import { setupRemote, showDeviceCode } from "./remote.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, text, takeToken, useProfile, useToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
 import { byId as $, h, icon, withCode } from "./dom.js";
@@ -292,8 +293,6 @@ function showChat(open) {
         work?.close();
         if (view.kind === "home")
             $("to-chat").focus();
-        else if (view.kind === "panes")
-            work?.quick.focus();
     }
 }
 function closeChat() {
@@ -752,11 +751,15 @@ async function start() {
         onUnauthorised(() => location.reload()); // forgotten, or no longer approved: its home says what to do
     }
     // A tab opened from another (Cmd or Ctrl and click) asks that one for the token.
+    // A failed or replayed launch must not silently become a fresh owner session.
+    const params = new URLSearchParams(location.hash.slice(1));
+    const local = !seat && location.protocol === "http:" && location.hostname === "127.0.0.1";
     const tok = (await takeToken()) || (await askPeers());
     if (!tok && (await startPublic()))
         return;
-    if (!tok) {
-        showNoToken();
+    if (!tok && !(local && !params.has("launch") && !params.has("token") && await openLocalBrowser())) {
+        if ($("no-token").hidden)
+            showNoToken();
         return;
     }
     answerPeers();
@@ -768,6 +771,8 @@ async function start() {
             $("to-edit").hidden = true;
     }
     else {
+        if (local)
+            setupBrowsers();
         setupRemote();
         const dock = $("dock");
         dock.setAttribute("aria-label", w("apps"));
@@ -878,7 +883,7 @@ async function start() {
             showChat(true);
             boxes?.viewChanged();
             chat.shown();
-        });
+        }, closeChat);
     const pollActivity = setupActivity(() => !stopped && view.kind === "settings");
     viewListeners.push(() => {
         void pollActivity();
@@ -962,7 +967,9 @@ function showTour() {
     }
     go({ kind: "home" });
 }
-const SYSTEMS = { macos: "macOS", windows: "Windows", linux: "Linux" };
+const SYSTEMS = { macos: "macOS", linux: "Linux", windows: "Windows" };
+// Both Mac editions are universal. Only processor choices belong in a menu.
+const desktopMac = (i) => i.system === "macos" && i.url?.endsWith("/WebApps-Desktop.dmg");
 /** The system this browser runs on, as the installers name it, or ios or android on a phone or tablet. */
 function systemHere() {
     const ua = navigator.userAgent;
@@ -1003,17 +1010,24 @@ function renderDock(installers) {
                 dock.append(h("span", { class: "dock-item soon" }, h("span", {}, name + " ", h("small", { text: w("soon") }))));
                 continue;
             }
-            const label = [icon(icons.download), h("span", { text: name })];
-            const version = of[0]?.version;
-            const title = w("getFor").replace("{os}", name) + (version ? " · " + version : "");
-            if (of.length === 1) {
-                dock.append(h("a", { class: cls, href: of[0]?.url, download: "", title }, ...label));
-                continue;
+            for (const builds of [of.filter(i => !desktopMac(i)), of.filter(desktopMac)]) {
+                const first = builds[0];
+                if (!first)
+                    continue;
+                const desktop = desktopMac(first);
+                const edition = desktop ? w("desktopEdition") : w("browserEdition");
+                const label = [icon(icons.download), h("span", {}, name + " ", h("span", { class: "dock-edition", text: edition }))];
+                const title = [w("getFor").replace("{os}", name), first.version, desktop ? w("desktopHint") : w("browserHint")]
+                    .filter(Boolean).join(" · ");
+                if (builds.length === 1) {
+                    dock.append(h("a", { class: cls, href: first.url, download: "", title }, ...label));
+                    continue;
+                }
+                const menu = h("div", { class: "dock-menu", id: "dock-" + sys, popover: "" }, builds.map((i) => h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
+                const button = h("button", { class: cls, type: "button", title, popovertarget: "dock-" + sys }, ...label);
+                aboveIt(button, menu);
+                dock.append(button, menu);
             }
-            const menu = h("div", { class: "dock-menu", id: "dock-" + sys, popover: "" }, of.map((i) => h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
-            const button = h("button", { class: cls, type: "button", title, popovertarget: "dock-" + sys }, ...label);
-            aboveIt(button, menu);
-            dock.append(button, menu);
         }
         if (systems.length)
             dock.setAttribute("aria-label", w("getWebApps"));

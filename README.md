@@ -4,10 +4,10 @@
 [![Installers](https://github.com/matapao/webapps-shell/actions/workflows/installers.yml/badge.svg)](https://github.com/matapao/webapps-shell/actions/workflows/installers.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/matapao/webapps-shell/badge)](https://scorecard.dev/viewer/?uri=github.com/matapao/webapps-shell)
 
-WebApps runs local apps in the browser. Claude Code and Codex are optional.
+WebApps runs local apps in a browser or its own desktop window. Claude Code and Codex are optional.
 Calls through a connector wait for the person's OK unless a rule allows them. An installed app's page can use its
 approved HTTPS addresses without asking each time. Install apps and accept changes only from sources you trust.
-The Assistant makes, changes and arranges apps when asked.
+Creator makes and changes apps. The Assistant can arrange open apps and use their registered actions.
 
 ## What it offers
 
@@ -21,8 +21,9 @@ The Assistant makes, changes and arranges apps when asked.
   by its address, by describing it to the Assistant, or from those Claude Code or Codex already reaches.
 - **An OK on what leaves**: every call to a service waits in the **outbox** until it is let go, and what comes back
   waits in the **inbox** when WebApps finds something in it to ask about. Rules let a tool through for good.
-- **Assistant** opens on the right. Choose WebApps to arrange a workspace, or choose an open app to use
-  the actions it offers. **Activity** brings together current work and requests for approval.
+- **Assistant** opens on the right. At home it can arrange a workspace. Inside an app, its button appears
+  only when the app offers actions. In a split, select a pane first. Its conversation and actions belong to
+  that app alone. **Activity** brings together current work and requests for approval.
 - **AI chats**: Claude's or ChatGPT's chat in a browser makes and changes the apps it is allowed, through the hub. It
   never uses an app or reads its data.
 - **Other devices**: any browser reaches the chosen apps, directly on this network or through the hub.
@@ -38,16 +39,29 @@ inbox, and which can lead to more tools as they are used. An app uses what it ne
 
 Get WebApps for Mac or Linux from [webapps.sh](https://webapps.sh/). Windows downloads are available by private invitation.
 
-- On **macOS**, open [WebApps.dmg](https://webapps.sh/WebApps.dmg) and drag **WebApps** onto **Applications**.
-  Eject the disk image and open WebApps from Applications. The same download works on Apple silicon and Intel.
+- On **macOS**, choose [Browser](https://webapps.sh/WebApps.dmg) to use the default browser or
+  [Desktop](https://webapps.sh/WebApps-Desktop.dmg) for a separate window. Open the disk image and drag
+  **WebApps** onto **Applications**. Eject the image and open WebApps. Both editions support Apple silicon and Intel.
 - On **Linux**, download the `.run` for your processor and run `sh WebApps-linux-amd64.run` or `sh WebApps-linux-arm64.run`.
-- On **Windows**, open the private invitation and choose **Windows x64** or **Windows ARM64** for your processor. Run the downloaded `-setup.exe`.
+- On **Windows**, open the private invitation and choose **Browser** or **Desktop**, then **x64** or **ARM64** for your processor. Run the downloaded `-setup.exe`.
 
-The macOS download is signed with Developer ID and notarized by Apple. The Windows 0.1.4 and Linux 0.1.3
+The public macOS downloads use Developer ID signing and Apple notarization. The Windows and Linux
 installers are unsigned. System policy may block them.
 
 The first time WebApps opens, it asks for a name for the computer. A Mac installer that comes with an app
 uses a `.pkg` to add it to the same WebApps installation.
+
+### Opening WebApps
+
+Open the WebApps icon to start the local service. To use another browser on this computer,
+open `http://127.0.0.1:8099/` or `http://localhost:8099/` while WebApps is running.
+WebApps checks the account that owns the local connection. A process running under that account
+can open the home with full access. Use a separate OS account for anyone who should not have access.
+
+If the account cannot be verified, the browser shows an eight-digit code. In an existing WebApps window,
+open **Settings → Pair a browser** and enter the code within five minutes. Only use a code from your
+own browser. Pairing lasts up to 90 days on that profile. **Forget paired browsers** cancels pending
+codes and stops future sign-ins using saved pairings. Open tabs keep their current session.
 
 ### Updating an existing installation
 
@@ -295,9 +309,10 @@ For people who need separate access to files or programs, use separate operating
 
 ## Arrange apps
 
-An app fills the window. Back follows its pages, then returns to the overview. In an installed WebApps
-window, swipe right on the small handle at the left edge to go back one step. Tap the handle and choose
-**All apps** to return directly to the overview. Exit native fullscreen first if the app is using it.
+**Back** follows the window's history, including pages inside an app. **All apps** returns directly to
+the overview. Desktop and installed WebApps windows show both controls above the panes. On narrow
+screens, tap the left handle to see them or swipe right on the handle to go back. Exit native fullscreen
+first if the app is using it. A regular browser tab uses the browser's own navigation.
 From the overview, **Side by side** picks two to four apps and a layout: **Open** shows them, and **Save together** keeps them as
 one tile on the home, with a name. In **Edit**, a tile's **Remove** takes it away again.
 
@@ -513,7 +528,17 @@ npm ci --ignore-scripts && npm run build && npm test
 go build .
 go test ./...
 installers/build.sh                 # the installers (APP=./some-app: an app's own)
+EDITION=desktop installers/build.sh macos windows
 ```
+
+The default Browser edition opens the system browser. Desktop includes Electron and opens WebApps
+in its own window. Both editions use the same Go service, installed apps and shell data. Each browser
+keeps its own local storage. Closing a window leaves the service running. Use **File → Open in Browser**
+to open the same installation in the system browser.
+
+Desktop builds a universal `WebApps-Desktop.dmg` and separate Windows x64 and ARM64 setups.
+Install one edition at a time. The build verifies Electron against `installers/desktop/SHA256SUMS`
+before extracting it. For offline builds, point `ELECTRON_CACHE` at a directory containing those ZIP files.
 
 `go.mod` pins the Indre dependency. To develop both projects side by side, run `go work init . ../indre`
 in this directory and keep the workspace local. Run `GOWORK=off go test ./...` to check the pinned version.

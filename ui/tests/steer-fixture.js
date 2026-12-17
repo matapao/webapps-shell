@@ -51,8 +51,10 @@ export async function exerciseSteering(phone, { query, check, until }) {
     if (method === "GET" && path === "/shell/seat") return new Response(null, { status: 404 });
     if (method === "GET" && path === "/shell/public") return Response.json({
       apps: [app, other], installers: [
-        { system: "macos", arch: "universal", url: location.origin + "/WebApps.dmg", signing: "notarized" },
-        { system: "linux", arch: "amd64", url: location.origin + "/linux.run", signing: "unsigned" },
+        { system: "macos", arch: "universal", url: location.origin + "/WebApps-Desktop.dmg", version: "0.1.5", signing: "notarized" },
+        { system: "macos", arch: "universal", url: location.origin + "/WebApps.dmg", version: "0.1.5", signing: "notarized" },
+        { system: "linux", arch: "amd64", url: location.origin + "/WebApps-linux-amd64.run", signing: "unsigned" },
+        { system: "linux", arch: "arm64", url: location.origin + "/WebApps-linux-arm64.run", signing: "unsigned" },
         { system: "windows" },
       ],
     });
@@ -89,16 +91,23 @@ export async function exerciseSteering(phone, { query, check, until }) {
   check(!query("#to-make, #to-add, #to-preview") && query("#to-settings").hidden, "private controls on public home");
   check(!query("#to-mcp, .mcp-guide"), "public home offered MCP setup");
   if (mobile) {
+    check(!query("#dock a[download]"), "desktop downloads on a phone");
     check(query("#to-split").hidden && query("#to-split").disabled, "split offered on a phone");
     check(!query("#steer-preview, #steer-pop, #to-steer") && !opened && !joined, "phone offered a QR code");
     location.hash = "split=cols&p=a,b";
     await until(() => all(".app-frame").length === 2, "shared split link stopped working on a phone");
   } else if (!phone) {
-    check(query('#dock a[download][href$="/WebApps.dmg"]'), "missing direct Mac download");
+    for (const [file, edition] of [["WebApps.dmg", "Browser"], ["WebApps-Desktop.dmg", "Desktop"]]) {
+      const link = query(`#dock a[download][href$="/${file}"]`);
+      check(link?.textContent === "macOS " + edition && link.title.includes("0.1.5") && link.offsetWidth,
+        "missing direct Mac " + edition + " download");
+    }
     check(query("#dock .soon")?.textContent === "Windows Coming soon" && !query("#dock .soon:is(a,button)"),
       "Windows availability should be visible without a download action");
-    check(!query("#dock .dock-item:not(.soon) small, #dock .dock-note") &&
-      query('#dock a[href$="/linux.run"][download]'), "download labels should only name the platform");
+    check(!/Notarized|Unsigned/i.test(query("#dock").textContent), "unexpected signing labels");
+    check(query('#dock button[popovertarget="dock-linux"]')?.textContent === "Linux Browser" &&
+      query('#dock-linux [href$="/WebApps-linux-amd64.run"][download]')?.textContent === "Intel or AMD" &&
+      query('#dock-linux [href$="/WebApps-linux-arm64.run"][download]')?.textContent === "Arm", "Linux processor menu");
     tools();
     const image = qrImage(link);
     await until(() => query("#steer-preview img")?.src === image, "missing local QR preview");

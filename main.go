@@ -62,15 +62,19 @@ func main() {
 		addr := fs.String("addr", "127.0.0.1:8099", "the shell's address")
 		data := fs.String("data", shell.DefaultData(), "the shell's data folder")
 		app := fs.String("app", "", "the id of an installed app to open, in place of the shell's first page")
+		desktop := fs.Bool("desktop", false, "give the desktop window its launch address through a private stdout pipe")
 		_ = fs.Parse(reorder(args))
 		if fs.NArg() > 1 {
 			fatal("usage: webapps-shell open [flags] [file or link]")
 		}
-		if err := os.MkdirAll(*data, 0o700); err != nil {
-			fatal(cmd+" failed", "err", err)
-		}
 		// A package file or an address opened with WebApps (a .webapp, a webapps: link): offered to install.
-		if err := shell.Open(context.Background(), *addr, *data, *app, fs.Arg(0)); err != nil {
+		var err error
+		if *desktop {
+			err = shell.OpenDesktop(context.Background(), *addr, *data, *app, fs.Arg(0), os.Stdout)
+		} else {
+			err = shell.Open(context.Background(), *addr, *data, *app, fs.Arg(0))
+		}
+		if err != nil {
 			fatal(cmd+" failed", "err", err)
 		}
 		return

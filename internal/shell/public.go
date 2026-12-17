@@ -105,6 +105,7 @@ func downloadURL(s string) bool {
 func (rm *remote) listedInstaller(r *http.Request, name string) (file, media string) {
 	for _, d := range [...]struct{ file, system, arch, media string }{
 		{"WebApps.dmg", "macos", "universal", "application/x-apple-diskimage"},
+		{"WebApps-Desktop.dmg", "macos", "universal", "application/x-apple-diskimage"},
 		{"WebApps-linux-amd64.run", "linux", "amd64", "application/octet-stream"},
 		{"WebApps-linux-arm64.run", "linux", "arm64", "application/octet-stream"},
 		{"WebApps-windows-x64-setup.exe", "windows", "x64", "application/octet-stream"},

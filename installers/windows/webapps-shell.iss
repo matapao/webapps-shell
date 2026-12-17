@@ -5,6 +5,7 @@
 ; Stage: the folder with webapps-shell.exe, icon.ico and, for an app, apps\<its id>, which WebApps adds to the apps it
 ; has as it starts. Stem and FileVersion: the setup's file name (webapps-shell, or the app's id and version). FirstArgs
 ; and FirstTitle: what the Finished page opens (open, or open -app <its id>), and its name.
+; /DDesktop=1 stages the standalone desktop\ runtime and its desktop-files receipt instead of carrying an app.
 ; Steps: Welcome, Select Destination, Ready, Installing, Finished (with "Open <FirstTitle>").
 
 #ifndef Arch
@@ -29,6 +30,16 @@
   #define FirstTitle "WebApps"
 #endif
 #define Title "WebApps"
+#ifdef Desktop
+  #if FirstArgs != "open"
+    #error Desktop cannot carry an app
+  #endif
+  #define Launcher "desktop\WebApps.exe"
+  #define OpenArg "--"
+#else
+  #define Launcher "webapps-shell.exe"
+  #define OpenArg "open"
+#endif
 #if Arch == "arm64"
   #define Allowed "arm64"
 #else
@@ -37,6 +48,8 @@
 
 [Setup]
 AppId=webapps-shell
+; Supersede older uninstall logs that delete file associations unconditionally.
+UninstallLogMode=overwrite
 AppName={#Title}
 AppVersion={#Version}
 AppVerName={#Title} {#Version}
@@ -57,7 +70,12 @@ UninstallDisplayName={#Title}
 CloseApplications=no
 ; A .webapp file and a webapps: link open with WebApps (the [Registry] entries, the user's own).
 ChangesAssociations=yes
+#ifdef Desktop
+; The Chromium payload is large. Keep cross-builds practical under emulation.
+Compression=zip/6
+#else
 Compression=lzma2/max
+#endif
 SolidCompression=yes
 OutputDir=out
 OutputBaseFilename={#Stem}-{#FileVersion}-windows-{#Arch}-setup
@@ -65,29 +83,40 @@ OutputBaseFilename={#Stem}-{#FileVersion}-windows-{#Arch}-setup
 [Files]
 Source: "{#Stage}\webapps-shell.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef Desktop
+Source: "{#Stage}\desktop-files"; DestDir: "{app}\.webapps-update\new"; Flags: ignoreversion uninsneveruninstall
+Source: "{#Stage}\desktop\*"; DestDir: "{app}\.webapps-update\new\desktop"; Flags: ignoreversion recursesubdirs uninsneveruninstall
+#else
 ; The app it carries, which the program installs when it opens.
 Source: "{#Stage}\carried-files"; DestDir: "{app}\.webapps-update\new"; Flags: ignoreversion uninsneveruninstall skipifsourcedoesntexist
 Source: "{#Stage}\apps\*"; DestDir: "{app}\.webapps-update\new\apps"; Flags: ignoreversion recursesubdirs uninsneveruninstall skipifsourcedoesntexist
+#endif
 
 [Icons]
-; The shortcut runs "webapps-shell.exe open": start WebApps if it isn't running, then open it in the browser. Its
-; console window starts minimized, since it only waits for WebApps to answer.
-Name: "{autoprograms}\{#Title}"; Filename: "{app}\webapps-shell.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized uninsneveruninstall; Check: NeedShortcut; AfterInstall: PinShortcut
+; Keep the verified shortcut's name when switching between Browser and Desktop.
+#ifdef Desktop
+Name: "{autoprograms}\{code:ShortcutName}"; Filename: "{app}\{#Launcher}"; WorkingDir: "{app}\desktop"; IconFilename: "{app}\icon.ico"; Flags: uninsneveruninstall; AfterInstall: PinShortcut
+#else
+Name: "{autoprograms}\{code:ShortcutName}"; Filename: "{app}\{#Launcher}"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized uninsneveruninstall; AfterInstall: PinShortcut
+#endif
 
 [Registry]
-; A .webapp file (an app's package) and a webapps: link (an app to install, on a site) open with WebApps, which offers
-; the app to install: "webapps-shell.exe open <the file or the link>". The user's own classes, gone with WebApps.
-Root: HKCU; Subkey: "Software\Classes\.webapp"; ValueType: string; ValueName: ""; ValueData: "WebApps.App"; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Classes\WebApps.App"; ValueType: string; ValueName: ""; ValueData: "WebApps app"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\WebApps.App\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"
-Root: HKCU; Subkey: "Software\Classes\WebApps.App\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\webapps-shell.exe"" open ""%1"""
-Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: ""; ValueData: "URL:WebApps link"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\webapps\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"
-Root: HKCU; Subkey: "Software\Classes\webapps\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\webapps-shell.exe"" open ""%1"""
+; Leave any other application's handlers alone.
+Root: HKCU; Subkey: "Software\Classes\.webapp"; ValueType: string; ValueName: ""; ValueData: "WebApps.App"; Check: RegisterExtension
+Root: HKCU; Subkey: "Software\Classes\WebApps.App"; ValueType: string; ValueName: ""; ValueData: "WebApps app"; Check: RegisterPackages
+Root: HKCU; Subkey: "Software\Classes\WebApps.App\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"; Check: RegisterPackages
+Root: HKCU; Subkey: "Software\Classes\WebApps.App\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#Launcher}"" {#OpenArg} ""%1"""; Check: RegisterPackages
+Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: ""; ValueData: "URL:WebApps link"; Check: RegisterLinks
+Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Check: RegisterLinks
+Root: HKCU; Subkey: "Software\Classes\webapps\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"; Check: RegisterLinks
+Root: HKCU; Subkey: "Software\Classes\webapps\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#Launcher}"" {#OpenArg} ""%1"""; Check: RegisterLinks
 
 [Run]
+#ifdef Desktop
+Filename: "{app}\{#Launcher}"; WorkingDir: "{app}\desktop"; Description: "Open WebApps"; Flags: postinstall nowait skipifsilent
+#else
 Filename: "{app}\webapps-shell.exe"; Parameters: "{#FirstArgs}"; Description: "Open {#FirstTitle}"; Flags: postinstall nowait skipifsilent runminimized
+#endif
 
 [UninstallDelete]
 Type: files; Name: "{app}\start-menu-name"
@@ -95,8 +124,15 @@ Type: files; Name: "{app}\start-menu-sha256"
 Type: files; Name: "{app}\.webapps-install"
 
 [Code]
+const
+  PackageKey = 'Software\Classes\WebApps.App';
+  ExtensionKey = 'Software\Classes\.webapp';
+  LinkKey = 'Software\Classes\webapps';
+  CommandKey = '\shell\open\command';
+  BusyMessage = 'Finish any work and close WebApps. If it is still running in the background, restart Windows and try again before opening WebApps.';
 var
-  SetupComplete: Boolean;
+  SetupComplete, Packages, Links: Boolean;
+  Shortcut: String;
 
 function IsLink(const Path: String): Boolean;
 var
@@ -109,9 +145,9 @@ begin
   end;
 end;
 
-// Only visit real directories. Every carried file must match our earlier receipt.
+// Only visit real directories. Every file must match our earlier receipt.
 // Consume each receipt entry exactly once. Staging never creates empty directories.
-function CheckCarried(const Dir, Prefix: String; Receipt: TStringList; Remove: Boolean): Boolean;
+function CheckFiles(const Dir, Prefix: String; Receipt: TStringList; Remove: Boolean): Boolean;
 var
   Entry: TFindRec;
   Path, Rel: String;
@@ -128,7 +164,7 @@ begin
           Path := Dir + '\' + Entry.Name;
           Rel := Prefix + Entry.Name;
           if (Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then begin
-            if not CheckCarried(Path, Rel + '/', Receipt, Remove) then Exit;
+            if not CheckFiles(Path, Rel + '/', Receipt, Remove) then Exit;
             if Remove then
               if not RemoveDir(Path) then Exit;
           end else begin
@@ -147,15 +183,15 @@ begin
   Result := Receipt.Count < Before;
 end;
 
-function Carried(const Base: String; Remove: Boolean): Boolean;
+function Payload(const Base, Folder, Manifest: String; Remove: Boolean): Boolean;
 var
   Dir, List: String;
   Receipt: TStringList;
   Data: AnsiString;
 begin
   Result := False;
-  Dir := Base + '\apps';
-  List := Base + '\carried-files';
+  Dir := Base + '\' + Folder;
+  List := Base + '\' + Manifest;
   if IsLink(Dir) or IsLink(List) or FileExists(Dir) or DirExists(List) then Exit;
   if not DirExists(Dir) then begin
     Result := not FileExists(List);
@@ -166,7 +202,7 @@ begin
   try
     if not LoadStringFromFile(List, Data) then Exit;
     Receipt.Text := UTF8Decode(Data);
-    if not CheckCarried(Dir, '', Receipt, Remove) or (Receipt.Count <> 0) then Exit;
+    if not CheckFiles(Dir, '', Receipt, Remove) or (Receipt.Count <> 0) then Exit;
     if Remove then
       if not (RemoveDir(Dir) and DeleteFile(List)) then Exit;
     Result := True;
@@ -175,16 +211,36 @@ begin
   end;
 end;
 
+function Payloads(const Base: String; Remove: Boolean): Boolean;
+begin
+  Result := Payload(Base, 'apps', 'carried-files', Remove) and
+            Payload(Base, 'desktop', 'desktop-files', Remove);
+end;
+
 // The payload and receipt move together via a journal in the installation.
 // A restart can finish undoing either rename, even after a partial rollback.
-function MoveCarried(const FromDir, ToDir: String): Boolean;
+function MovePayload(const FromDir, ToDir, Folder, Manifest: String): Boolean;
+var
+  Source, Target, List: String;
 begin
   Result := False;
-  if IsLink(FromDir + '\apps') or IsLink(FromDir + '\carried-files') then Exit;
-  if DirExists(FromDir + '\apps') and not RenameFile(FromDir + '\apps', ToDir + '\apps') then Exit;
-  if FileExists(FromDir + '\carried-files') and
-      not RenameFile(FromDir + '\carried-files', ToDir + '\carried-files') then Exit;
+  Source := FromDir + '\' + Folder;
+  Target := ToDir + '\' + Folder;
+  List := FromDir + '\' + Manifest;
+  if IsLink(Source) or IsLink(List) then Exit;
+  // A move interrupted between the two renames left the receipt at the destination.
+  if DirExists(Source) then begin
+    if not FileExists(List) and not FileExists(ToDir + '\' + Manifest) then Exit;
+    if not RenameFile(Source, Target) then Exit;
+  end;
+  if FileExists(List) and not RenameFile(List, ToDir + '\' + Manifest) then Exit;
   Result := True;
+end;
+
+function MovePayloads(const FromDir, ToDir: String): Boolean;
+begin
+  Result := MovePayload(FromDir, ToDir, 'apps', 'carried-files') and
+            MovePayload(FromDir, ToDir, 'desktop', 'desktop-files');
 end;
 
 function RecoverUpdate(const Dir: String): Boolean;
@@ -209,10 +265,10 @@ begin
   if not LoadStringFromFile(Tx + '\path', Marker) or (UTF8Decode(Marker) <> Dir) then Exit;
   if not FileExists(Tx + '\committed') then begin
     if FileExists(Tx + '\publishing') then begin
-      if not MoveCarried(Dir, Tx + '\new') then Exit;
+      if not MovePayloads(Dir, Tx + '\new') then Exit;
       if not DeleteFile(Tx + '\publishing') then Exit;
     end;
-    if not MoveCarried(Tx + '\old', Dir) then Exit;
+    if not MovePayloads(Tx + '\old', Dir) then Exit;
   end;
   // Keep the commit marker until the old payload is gone. A restart while
   // cleaning up must never restore a partially deleted previous version.
@@ -228,10 +284,14 @@ var
 begin
   Result := False;
   Tx := Dir + '\.webapps-update';
-  if not Carried(Dir, False) or not Carried(Tx + '\new', False) then Exit;
-  if not MoveCarried(Dir, Tx + '\old') then Exit;
+  if not Payloads(Dir, False) or not Payloads(Tx + '\new', False) then Exit;
+#ifdef Desktop
+  if not FileExists(Tx + '\new\desktop\WebApps.exe') or
+     not FileExists(Tx + '\new\desktop\resources\app\package.json') then Exit;
+#endif
+  if not MovePayloads(Dir, Tx + '\old') then Exit;
   if not SaveStringToFile(Tx + '\publishing', '1', False) then Exit;
-  if not MoveCarried(Tx + '\new', Dir) then Exit;
+  if not MovePayloads(Tx + '\new', Dir) then Exit;
   Result := RenameFile(Tx + '\publishing', Tx + '\committed');
 end;
 
@@ -254,8 +314,10 @@ begin
   try
     Wsh := CreateOleObject('WScript.Shell');
     Link := Wsh.CreateShortcut(Path);
-    Result := (CompareText(Link.TargetPath, ExpandConstant('{app}\webapps-shell.exe')) = 0) and
-              (CompareText(Link.Arguments, 'open') = 0);
+    Result := ((CompareText(Link.TargetPath, ExpandConstant('{app}\webapps-shell.exe')) = 0) and
+               (CompareText(Link.Arguments, 'open') = 0)) or
+              ((CompareText(Link.TargetPath, ExpandConstant('{app}\desktop\WebApps.exe')) = 0) and
+               (CompareText(Link.Arguments, '') = 0));
   except
     Result := False;
   end;
@@ -266,14 +328,19 @@ begin
   Result := ExpandConstant('{autoprograms}\WebApps.lnk');
 end;
 
+function ShortcutName(Param: String): String;
+begin
+  Result := ChangeFileExt(ExtractFileName(Shortcut), '');
+end;
+
 // Pin the exact link made by the [Icons] entry for renames by the program.
 procedure PinShortcut;
 var
   Receipt: String;
 begin
   Receipt := ExpandConstant('{app}\start-menu-sha256');
-  if IsLink(Receipt) or IsLink(MenuPath) or not FileExists(MenuPath) or
-      not SaveStringToFile(Receipt, GetSHA256OfFile(MenuPath), False) then
+  if IsLink(Receipt) or IsLink(Shortcut) or not FileExists(Shortcut) or
+      not SaveStringToFile(Receipt, GetSHA256OfFile(Shortcut), False) then
     RaiseException('Could not record the Start menu shortcut.');
 end;
 
@@ -293,9 +360,76 @@ begin
   Result := ExpandConstant('{autoprograms}\') + Name + '.lnk';
 end;
 
-function NeedShortcut: Boolean;
+function HasValue(const Key, Name, Expected: String): Boolean;
+var
+  Value: String;
 begin
-  Result := not OwnLink(RecordedPath);
+  Result := RegQueryStringValue(HKCU, Key, Name, Value) and (CompareText(Value, Expected) = 0);
+end;
+
+function OwnHandler(const Key: String): Boolean;
+begin
+  Result := HasValue(Key + CommandKey, '', ExpandConstant('"{app}\webapps-shell.exe" open "%1"')) or
+            HasValue(Key + CommandKey, '', ExpandConstant('"{app}\desktop\WebApps.exe" -- "%1"'));
+end;
+
+function RegisterPackages: Boolean;
+begin
+  Result := Packages;
+end;
+
+function RegisterExtension: Boolean;
+begin
+  Result := Packages and (not RegValueExists(HKCU, ExtensionKey, '') or
+                         HasValue(ExtensionKey, '', 'WebApps.App'));
+end;
+
+function RegisterLinks: Boolean;
+begin
+  Result := Links;
+end;
+
+procedure RemoveHandler(const Key, Title: String);
+begin
+  if not OwnHandler(Key) then Exit;
+  RegDeleteValue(HKCU, Key + CommandKey, '');
+  RegDeleteKeyIfEmpty(HKCU, Key + CommandKey);
+  RegDeleteKeyIfEmpty(HKCU, Key + '\shell\open');
+  RegDeleteKeyIfEmpty(HKCU, Key + '\shell');
+  if HasValue(Key + '\DefaultIcon', '', ExpandConstant('{app}\icon.ico,0')) then
+    RegDeleteValue(HKCU, Key + '\DefaultIcon', '');
+  RegDeleteKeyIfEmpty(HKCU, Key + '\DefaultIcon');
+  if HasValue(Key, '', Title) then RegDeleteValue(HKCU, Key, '');
+  if (Key = LinkKey) and HasValue(Key, 'URL Protocol', '') then RegDeleteValue(HKCU, Key, 'URL Protocol');
+  RegDeleteKeyIfEmpty(HKCU, Key);
+  if (Key = PackageKey) and HasValue(ExtensionKey, '', 'WebApps.App') then begin
+    RegDeleteValue(HKCU, ExtensionKey, '');
+    RegDeleteKeyIfEmpty(HKCU, ExtensionKey);
+  end;
+end;
+
+// Never terminate a process by image name. Check the installed copies.
+function Available(const Path: String): Boolean;
+var
+  Handle: TFileStream;
+begin
+  Result := False;
+  if IsLink(Path) or DirExists(Path) then Exit;
+  if FileExists(Path) then begin
+    try
+      Handle := TFileStream.Create(Path, fmOpenReadWrite or fmShareExclusive);
+      Handle.Free;
+    except
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+function CanReplace(const Dir: String): Boolean;
+begin
+  Result := Available(Dir + '\webapps-shell.exe') and not IsLink(Dir + '\desktop') and
+            Available(Dir + '\desktop\WebApps.exe');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -317,34 +451,34 @@ begin
      (FileExists(Dir + '\webapps-shell.exe') or FileExists(Dir + '\icon.ico') or
       FileExists(Dir + '\start-menu-name') or FileExists(Dir + '\carried-files') or
       FileExists(Dir + '\start-menu-sha256') or DirExists(Dir + '\apps') or
+      FileExists(Dir + '\desktop-files') or DirExists(Dir + '\desktop') or
       DirExists(Dir + '\.webapps-update')) then Exit;
   Result := 'Another program already uses the WebApps shortcut.';
-  if NeedShortcut and (IsLink(MenuPath) or (FileExists(MenuPath) and not OwnLink(MenuPath))) then Exit;
-  Result := 'The apps directory contains unrecognized files. Move them before updating.';
-  if not RecoverUpdate(Dir) or not Carried(Dir, False) then Exit;
+  Shortcut := RecordedPath;
+  if not OwnLink(Shortcut) then Shortcut := MenuPath;
+  if IsLink(Shortcut) or DirExists(Shortcut) or (FileExists(Shortcut) and not OwnLink(Shortcut)) then Exit;
+  Result := BusyMessage;
+  if not CanReplace(Dir) then Exit;
+  Result := 'The apps or desktop directory contains unrecognized files. Move them before updating.';
+  if not RecoverUpdate(Dir) or not Payloads(Dir, False) then Exit;
+  // Decide before any registry writes. An existing handler belongs to us only at this installation path.
+  Packages := not RegKeyExists(HKCU, PackageKey) or OwnHandler(PackageKey);
+  Links := not RegKeyExists(HKCU, LinkKey) or OwnHandler(LinkKey);
   Result := '';
 end;
 
-// Never terminate a process by image name. Refuse to remove the running copy.
 function InitializeUninstall: Boolean;
 var
-  ProgramFile: String;
-  Handle: TFileStream;
+  Dir: String;
 begin
   Result := False;
-  ProgramFile := ExpandConstant('{app}\webapps-shell.exe');
-  if IsLink(ExpandConstant('{app}')) or IsLink(ExpandConstant('{app}\apps')) or IsLink(ProgramFile) then Exit;
-  if not RecoverUpdate(ExpandConstant('{app}')) or not Carried(ExpandConstant('{app}'), False) then Exit;
-  if FileExists(ProgramFile) then begin
-    try
-      Handle := TFileStream.Create(ProgramFile, fmOpenReadWrite or fmShareExclusive);
-      Handle.Free;
-    except
-      SuppressibleMsgBox('Quit this copy of WebApps and try again.', mbError, MB_OK, IDOK);
-      Exit;
-    end;
+  Dir := ExpandConstant('{app}');
+  if IsLink(Dir) or IsLink(Dir + '\apps') then Exit;
+  if not CanReplace(Dir) then begin
+    SuppressibleMsgBox(BusyMessage, mbError, MB_OK, IDOK);
+    Exit;
   end;
-  Result := True;
+  Result := RecoverUpdate(Dir) and Payloads(Dir, False);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -366,9 +500,9 @@ begin
     Exit;
   end;
   try
-    if not OwnLink(RecordedPath) and not OwnLink(MenuPath) then
+    if not OwnLink(Shortcut) then
       RaiseException('Could not verify the Start menu shortcut.');
-    if not PublishUpdate(Dir) then RaiseException('Could not install the carried app.');
+    if not PublishUpdate(Dir) then RaiseException('Could not update the installed files.');
   finally
     if not RecoverUpdate(Dir) then RaiseException('Run the installer again to recover the previous app.');
   end;
@@ -386,7 +520,9 @@ var
   Path: String;
 begin
   if CurUninstallStep <> usUninstall then Exit;
-  if not Carried(ExpandConstant('{app}'), True) then RaiseException('Could not remove the carried app.');
+  if not Payloads(ExpandConstant('{app}'), True) then RaiseException('Could not remove the installed files.');
+  RemoveHandler(PackageKey, 'WebApps app');
+  RemoveHandler(LinkKey, 'URL:WebApps link');
   Path := RecordedPath;
   if OwnLink(Path) then DeleteFile(Path);
   if OwnLink(MenuPath) then DeleteFile(MenuPath);

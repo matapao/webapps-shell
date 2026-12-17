@@ -950,6 +950,16 @@ body.resizing .app-frame {
   margin-bottom: 10px;
 }
 
+#browser-code {
+  display: block;
+  margin-block: 20px 8px;
+  font: 600 clamp(22px, 6vw, 36px) / 1.4 ui-monospace, monospace;
+  text-align: center;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  user-select: all;
+}
+
 .no-token-card p + p {
   margin-top: 8px;
 }
@@ -1179,8 +1189,8 @@ body.resizing .app-frame {
   padding: 12px 10px 0 20px;
 }
 
-.work-bar h2, .work-target { margin-right: auto; font-size: 16px; font-weight: 650; letter-spacing: -0.025em; }
-.work-bar > button:not(.icon-button), .work-target {
+.work-bar h2 { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; margin-right: auto; font-size: 16px; font-weight: 650; letter-spacing: -0.025em; }
+.work-bar > button:not(.icon-button) {
   min-width: 0;
   min-height: 36px;
   border: 0;
@@ -1191,10 +1201,8 @@ body.resizing .app-frame {
   font-size: 13px;
   cursor: pointer;
 }
-.work-target { flex: 1; }
 .work-bar > button:not(.icon-button) { flex: none; }
-.work-bar > button:is(:hover, [aria-pressed="true"], [aria-expanded="true"]):not(.icon-button),
-.work-target:hover { background: var(--accent-soft); }
+.work-bar > button:is(:hover, [aria-pressed="true"], [aria-expanded="true"]):not(.icon-button) { background: var(--accent-soft); }
 
 #work-feed, #work-form {
   padding: 14px;
@@ -4327,10 +4335,15 @@ body.resizing .maker-frame { pointer-events: none; }
   transition: background-color 0.15s;
 }
 
-.dock-item small {
+.dock-item small,
+.dock-edition {
   display: block;
   font-size: 12px;
   font-weight: 450;
+}
+
+.dock-item:has(.dock-edition) {
+  text-align: center;
 }
 
 .dock-item:not(.soon):hover,
@@ -4382,6 +4395,15 @@ body.resizing .maker-frame { pointer-events: none; }
 /* WebApps' license, in small type at the very foot, under the dock: the whole of it when chosen. */
 .public:not(.steering) .dock {
   bottom: calc(40px + env(safe-area-inset-bottom));
+}
+
+/* Leave room for the phone preview beside the downloads on a small screen. */
+@media (max-width: 1000px) {
+  .public:not(.steering) .home:has(#steer-preview:not([hidden])) .dock {
+    left: calc(50% - 96px);
+    width: max-content;
+    max-width: calc(100% - 192px - 2 * var(--gutter));
+  }
 }
 
 .license-line {
@@ -4603,9 +4625,22 @@ body.license-page {
     border-radius: 21px;
     font-size: 15px;
   }
+
+  .public .dock-item:has(.dock-edition) {
+    padding-inline: 4px;
+  }
 }
 
 @media (max-width: 500px) {
+  .public .dock:has(.dock-edition) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .public .home-main:has(+ .dock:not([hidden]) .dock-edition) {
+    padding-bottom: calc(186px + env(safe-area-inset-bottom));
+  }
+
   .public .dock-item {
     min-width: 0;
     padding-inline: 4px;
@@ -4624,7 +4659,35 @@ body.license-page {
   }
 }
 
-/* Installed windows have no browser buttons. Keep the app full bleed. */
+/* Desktop windows reserve a single row. A compact window keeps the app edge to edge. */
+.stage.with-nav {
+  --nav-height: calc(50px + env(safe-area-inset-top));
+  top: var(--nav-height);
+}
+
+.stage.with-nav > .stage-controls {
+  position: fixed;
+  inset: 0 0 auto;
+  height: var(--nav-height);
+  padding: env(safe-area-inset-top) max(10px, env(safe-area-inset-right)) 0 max(10px, env(safe-area-inset-left));
+  color: var(--wall-ink);
+  background: var(--wall);
+  box-shadow: inset 0 -1px var(--border);
+}
+
+.stage-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  text-align: center;
+}
+
+.stage.with-nav .slot:has(> .maker, > .creator-start) { padding-top: 0; }
+
 .stage-edge {
   position: absolute;
   z-index: 3;
@@ -4659,14 +4722,14 @@ body.license-page {
   padding: 5px;
 }
 
-.stage-nav[open] { flex-wrap: wrap; }
+.stage-nav .stage-controls { flex-wrap: wrap; }
 
-.stage-nav[open], .stage-nav button, .split-tools button {
+.stage-controls, .stage-controls button, .split-tools button {
   display: flex;
   align-items: center;
 }
 
-.stage-nav button, .split-tools button {
+.stage-controls button, .split-tools button {
   gap: 7px;
   min-height: 44px;
   min-width: 44px;
@@ -4680,7 +4743,7 @@ body.license-page {
   cursor: pointer;
 }
 
-.stage-nav button:is(:hover, :focus-visible),
+.stage-controls button:is(:hover, :focus-visible),
 .split-tools button:is(:hover, :focus-visible) {
   background: var(--surface-2);
 }

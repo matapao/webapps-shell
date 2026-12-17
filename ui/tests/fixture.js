@@ -1,6 +1,10 @@
 // Loaded in place of the shell module. Run through interface.mjs.
 const [locale, role] = location.search.slice(1).split("&");
-if (role === "pwa") Object.defineProperty(navigator, "standalone", { value: true });
+// Keep load pending until both cross-origin renderers have finished. The
+// parent's virtual clock can otherwise advance past their messages.
+const loading = role === "work" ? new Image() : null;
+if (loading) loading.src = "/work-pending";
+if (role === "pwa" || role === "desktop") Object.defineProperty(navigator, "standalone", { value: true });
 const rawJSON = JSON.rawJSON;
 if (role === "legacy") {
   const parse = JSON.parse;
@@ -74,6 +78,23 @@ const storagePath = "/shell/apps/a/storage";
 window.fetch = async (path, { method, body, headers } = {}) => {
   requests.push({ path, method, headers, body: body ? JSON.parse(body) : null });
   switch (path) {
+    case "/shell/browser": {
+      const data = JSON.parse(body);
+      check(method === "POST" && headers["X-WebApps-Browser"] === "1", "missing browser guard");
+      if (data.op === "resume") return json({}, 401);
+      if (data.op === "start") return json({ pending: "private", code: "00001234" });
+      if (data.op === "poll") {
+        check(data.pending === "private" && query("#browser-code")?.textContent === "0000 1234", "wrong challenge");
+        return json({ ticket: "single", browser: "remembered" });
+      }
+      check(headers.Authorization === "Bearer fixture", "missing pairing authority");
+      if (data.op === "approve" && data.code !== "00001234") return json({}, 401);
+      return json({ ok: true });
+    }
+    case "/shell/public": return json({}, 404);
+    case "/shell/launch":
+      check(headers.Authorization === "Bearer single", "wrong launch ticket");
+      return json({ token: "fixture" });
     case "/shell/seat":
       if (seat) return json({ seat: "device", token: "fixture", edit });
       if (role === "legacy") return new Response(null, { status: 404 });
@@ -917,6 +938,53 @@ async function assistantPanel() {
   await until(() => !drawer.open && document.activeElement === open, "Assistant did not return focus");
 }
 
+async function focusedWork() {
+  const frame = (id) => query('iframe.app-frame[data-app="' + id + '"]');
+  const launcher = (id) => frame(id)?.parentElement.querySelector("#open-work");
+  const drawer = query("#chat-drawer");
+  // A cross-origin document and its modules can take longer to load than
+  // the queued tasks used by until(). Wait for that frame's registration.
+  function open(hash, id) {
+    return new Promise((resolve) => {
+      function ready(e) {
+        const app = frame(id);
+        if (!app || e.data !== "webapps.actions.ready" || e.source !== app.contentWindow ||
+          e.origin !== new URL(app.src).origin) return;
+        window.removeEventListener("message", ready);
+        resolve();
+      }
+      window.addEventListener("message", ready);
+      location.hash = hash;
+    });
+  }
+  await open("app=a", "a");
+  await until(() => launcher("a"), "single app actions unavailable");
+  // Focus the child window, not the iframe element. A change between child
+  // windows does not dispatch a focusin event to the parent.
+  frame("a").contentWindow.focus();
+  await open("split=cols&p=a,b", "b");
+  check(launcher("a"), "background registration stole the launcher");
+  frame("b").contentWindow.focus();
+  await until(() => launcher("b"), "launcher did not follow focus");
+  launcher("b").focus();
+  launcher("b").click();
+  check(drawer.open && query("#chat-title").textContent.includes("B") && query("#pane-chat").hidden &&
+    !query(".work-target"), "app drawer offered another destination");
+  query(".work-bar [aria-controls=work-form]").click();
+  query("#work-form [type=submit]").click();
+  await until(() => query("#work-form [role=status]")?.textContent === '"b.localhost"', "wrong app handled the action");
+  query("#chat-close").click();
+  check(document.activeElement === launcher("b"), "launcher did not regain focus");
+  launcher("b").click();
+  frame("b").contentWindow.postMessage("retire", new URL(frame("b").src).origin);
+  await until(() => !drawer.open && !query("#open-work"), "retired app left the drawer or switched to another app");
+  frame("a").contentWindow.focus();
+  await until(() => launcher("a"), "other app lost its registration");
+  frame("b").contentWindow.focus();
+  await until(() => !query("#open-work"), "unregistered app offered the other app's actions");
+  check(!body("/shell/turns"), "opening an app drawer started an agent");
+}
+
 async function blankStarter() {
   apps[1].starter = true;
   window.dispatchEvent(new Event("focus"));
@@ -1114,6 +1182,21 @@ async function exercise() {
   sessionStorage.setItem(prefix + "token", "fixture");
   sessionStorage.setItem(prefix + "chat", JSON.stringify({ messages: [{ role: "user", text: "current" }] }));
   localStorage.setItem("webapps-shell-tour", '"done"');
+  if (role === "pair") {
+    sessionStorage.removeItem(prefix + "token");
+    localStorage.setItem(prefix + "browser", "expired");
+    const schedule = window.setTimeout;
+    // Run the peer timeout and pairing poll as queued tasks.
+    window.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 500 && ms !== 1500) return schedule(fn, ms, ...args);
+      if (ms === 1500) window.setTimeout = schedule;
+      void nextTask().then(() => fn(...args));
+      return 0;
+    };
+  }
+  if (role === "work") {
+    for (const a of apps) a.url = `http://${a.id}.localhost:${location.port}/work-app`;
+  }
   await import("/shell/js/shell.js");
   if (role === "offline") {
     await until(() => !query("#no-token").hidden, "used stored credentials without identifying the profile");
@@ -1123,7 +1206,7 @@ async function exercise() {
   await until(() => query('[data-app="a"]'), "home not ready");
   check(getComputedStyle(query("#home")).backgroundImage.includes("radial-gradient"), "missing home wallpaper");
   check(!query("#steer-preview, #to-code, #dock a[download]"), "public controls in private home");
-  check(!!query("#to-fullscreen") === (role !== "pwa"), "unexpected fullscreen controls");
+  check(!!query("#to-fullscreen") === (role !== "pwa" && role !== "desktop"), "unexpected fullscreen controls");
   for (const control of document.querySelectorAll("#home-nav .pill:not([hidden])")) {
     check(control.title && control.getAttribute("aria-label") === control.title, "unnamed home control");
   }
@@ -1136,7 +1219,46 @@ async function exercise() {
     query(".add-dialog").close();
   }
   check(requests.find((r) => r.path === "/shell/apps")?.headers.Authorization === "Bearer fixture", "sent another profile's token");
+  if (role === "pair") {
+    check(localStorage.getItem(prefix + "browser") === "remembered" && query("#no-token").hidden &&
+      !location.hash && !JSON.stringify(localStorage).includes("single"), "unscoped or visible grant");
+    check(requests.filter((r) => r.path === "/shell/browser").map((r) => r.body.op).join() === "resume,start,poll",
+      "pairing sequence wrong");
+    query("#to-settings").click();
+    const field = query("#pair-code");
+    await until(() => !query("#settings").hidden, "settings unavailable");
+    const status = () => field.form.querySelector('[role=status]').textContent;
+    field.value = "12345678";
+    field.form.requestSubmit();
+    await until(() => status() === w("browserInvalid"), "wrong code had no feedback");
+    check(query("#no-token").hidden, "a wrong browser code logged out the owner");
+    field.value = "0000 1234";
+    field.form.requestSubmit();
+    await until(() => status() === w("browserPaired"), "valid code not approved");
+    window.confirm = () => true;
+    field.form.querySelector('[type=button]').click();
+    await until(() => status() === w("browserForgot"), "pairing not revoked");
+    check(!localStorage.getItem(prefix + "browser"), "forgotten grant retained");
+    return;
+  }
   if (role === "pwa") return installedWindow();
+  if (role === "desktop") {
+    query('[data-app="a"]').click();
+    await until(() => query(".app-frame")?.contentDocument?.title === "fixture", "desktop app missing");
+    const frame = query(".app-frame");
+    const bar = query(".stage > .stage-controls");
+    check(bar && bar.getBoundingClientRect().bottom === frame.getBoundingClientRect().top &&
+      query(".stage-edge").hidden && bar.querySelector(".stage-home").offsetHeight >= 44, "overlapping desktop controls");
+    frame.contentWindow.history.pushState(null, "", "/frame?detail");
+    bar.querySelector(".stage-back").click();
+    await until(() => frame.contentWindow.location.search === "?first", "desktop Back missed app history");
+    bar.querySelector(".stage-creator").click();
+    check(query(".creator-new") && query(".app-frame") === frame && query(".stage-creator").hidden, "Creator replaced active pane");
+    bar.querySelector(".stage-home").click();
+    check(!query("#home").hidden && !bar.getClientRects().length, "desktop did not go home");
+    return;
+  }
+  if (role === "work") return focusedWork();
   check(!query(".stage-edge"), "browser tab got a second Back button");
   if (!seat) {
     check(channels[0] === prefix + "token", "unscoped token channel");
@@ -1167,3 +1289,4 @@ try {
   result.textContent = String(error.stack || error);
 }
 document.body.replaceChildren(result);
+loading?.removeAttribute("src");

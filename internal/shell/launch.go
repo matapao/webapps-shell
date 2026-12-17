@@ -21,11 +21,35 @@ import (
 	"github.com/matapao/webapps-shell/internal/gates"
 )
 
-// Only a local process which knows the token for this data folder may ask
-// for a one-use browser ticket. The token never enters command line arguments.
+// Native launchers prove possession of this profile's token. Approved local
+// browsers get the same one-use tickets without a token in a URL.
 type launches struct {
 	mu      sync.Mutex
-	tickets map[string]time.Time
+	tickets map[string]launchGrant
+	pending []browserPair
+}
+
+type launchGrant struct {
+	until   time.Time
+	browser bool
+}
+
+// The caller holds mu, expires old tickets and checks capacity first.
+func (l *launches) issue(now time.Time, browser bool) string {
+	if l.tickets == nil {
+		l.tickets = make(map[string]launchGrant)
+	}
+	ticket := randID() + randID()
+	l.tickets[ticket] = launchGrant{until: now.Add(time.Minute), browser: browser}
+	return ticket
+}
+
+func (l *launches) expire(now time.Time) {
+	for k, grant := range l.tickets {
+		if !grant.until.After(now) {
+			delete(l.tickets, k)
+		}
+	}
 }
 
 func localAddr(addr string) bool {
@@ -63,11 +87,7 @@ func (s *shell) launch(w http.ResponseWriter, r *http.Request) {
 	s.launches.mu.Lock()
 	defer s.launches.mu.Unlock()
 	now := time.Now()
-	for k, until := range s.launches.tickets {
-		if !until.After(now) {
-			delete(s.launches.tickets, k)
-		}
-	}
+	s.launches.expire(now)
 	nonce := r.Header.Get("X-WebApps-Nonce")
 	if nonce != "" {
 		proof := launchMAC(s.token, s.data, "request", nonce)
@@ -82,16 +102,12 @@ func (s *shell) launch(w http.ResponseWriter, r *http.Request) {
 			s.stepDown()
 			return
 		}
-		if s.launches.tickets == nil {
-			s.launches.tickets = make(map[string]time.Time)
-		}
-		ticket := randID() + randID()
-		s.launches.tickets[ticket] = now.Add(time.Minute)
+		ticket := s.launches.issue(now, false)
 		writeJSON(w, 200, map[string]string{"ticket": ticket, "proof": launchMAC(s.token, s.data, "response", nonce+":"+ticket)})
 		return
 	}
 	ticket, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || !s.launches.tickets[ticket].After(now) {
+	if !ok || !s.launches.tickets[ticket].until.After(now) {
 		http.Error(w, "expired browser ticket", http.StatusUnauthorized)
 		return
 	}

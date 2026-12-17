@@ -8,16 +8,20 @@ import (
 
 func TestFlagOrder(t *testing.T) {
 	for _, tc := range []struct {
-		args []string
-		file string
+		args    []string
+		file    string
+		desktop bool
 	}{
-		{[]string{"folder", "-data", "profile"}, "folder"},
-		{[]string{"-data=profile", "--", "-folder"}, "-folder"},
-		{[]string{"-", "-data=profile"}, "-"},
+		{[]string{"folder", "-data", "profile"}, "folder", false},
+		{[]string{"-data=profile", "--", "-folder"}, "-folder", false},
+		{[]string{"-", "-data=profile"}, "-", false},
+		{[]string{"-desktop", "-data", "profile", "--", "-data=other"}, "-data=other", true},
+		{[]string{"-data=profile", "-desktop", "--", "webapps:example"}, "webapps:example", true},
 	} {
 		fs := flag.NewFlagSet("test", flag.ContinueOnError)
 		data := fs.String("data", "", "")
-		if err := fs.Parse(reorder(tc.args)); err != nil || fs.NArg() != 1 || fs.Arg(0) != tc.file || *data != "profile" {
+		desktop := fs.Bool("desktop", false, "")
+		if err := fs.Parse(reorder(tc.args)); err != nil || fs.NArg() != 1 || fs.Arg(0) != tc.file || *data != "profile" || *desktop != tc.desktop {
 			t.Errorf("wrong flag order %v", tc.args)
 		}
 	}

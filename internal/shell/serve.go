@@ -135,7 +135,10 @@ func Serve(ctx context.Context, o Options) error {
 		}()
 	}
 	done := make(chan error, 2)
-	hs := &http.Server{Handler: s.hosts(mux), ReadHeaderTimeout: 30 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+	// Browser pairing belongs only to the local TCP listener. The public
+	// and device forwarders above share the ordinary routes, never this one.
+	hs := &http.Server{Handler: s.localBrowser(s.hosts(mux), sameBrowserUser), ReadHeaderTimeout: 30 * time.Second,
+		ConnContext: browserConn, BaseContext: func(net.Listener) context.Context { return ctx }}
 	if listenErr != nil {
 		slog.Warn("HTTP not started, stdio only", "err", listenErr)
 	} else {
@@ -191,6 +194,19 @@ func Serve(ctx context.Context, o Options) error {
 // webapps: link) opened with WebApps, it opens on what that offers, to install
 // at the person's word.
 func Open(ctx context.Context, addr, data, app, what string) error {
+	return open(ctx, addr, data, app, what, nil)
+}
+
+// OpenDesktop gives the same one-use launch address to the desktop window.
+// Check the output before touching the profile or starting a server.
+func OpenDesktop(ctx context.Context, addr, data, app, what string, out *os.File) error {
+	if !desktopPipe(out) {
+		return errors.New("desktop launch requires a private pipe")
+	}
+	return open(ctx, addr, data, app, what, out)
+}
+
+func open(ctx context.Context, addr, data, app, what string, out *os.File) error {
 	if !localAddr(addr) {
 		return errors.New("WebApps opens at a loopback address only")
 	}
@@ -293,6 +309,10 @@ func Open(ctx context.Context, addr, data, app, what string) error {
 		page += "&offer=" + url.QueryEscape(id)
 	default:
 		page += "&add=" + url.QueryEscape(what)
+	}
+	if out != nil {
+		_, err := out.WriteString(page + "\n")
+		return err
 	}
 	return browse(ctx, page)
 }

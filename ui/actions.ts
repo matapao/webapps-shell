@@ -121,15 +121,22 @@ export function registerActions(operations: readonly Operation[]): () => void {
     };
     p.postMessage({ actions });
   }
+  // Focus changes between two app documents don't bubble to their parent.
+  // The shell checks its own active frame, never an app-supplied destination.
+  function focusChanged() { port?.postMessage({ focusChanged: true }); }
   function close() {
     window.removeEventListener("message", accept);
     window.removeEventListener("pagehide", close);
+    window.removeEventListener("focus", focusChanged);
+    window.removeEventListener("blur", focusChanged);
     port?.postMessage({ closed: true });
     port?.close();
     port = undefined;
   }
   window.addEventListener("message", accept);
   window.addEventListener("pagehide", close);
+  window.addEventListener("focus", focusChanged);
+  window.addEventListener("blur", focusChanged);
   for (const target of hosts) owner.postMessage(ready, target);
   return close;
 }

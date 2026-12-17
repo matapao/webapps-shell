@@ -104,7 +104,7 @@ esac
         for link in ([], ["webapps:example"]):
             env = dict(os.environ, PATH=str(work) + ":" + os.environ["PATH"],
                        SMOKE_ADDR=addr, SMOKE_LINK="yes" if link else "no")
-            subprocess.run([program, "open", "-data", data, "-addr", addr, *link],
+            subprocess.run([program, "open", "-browser", "-data", data, "-addr", addr, *link],
                            check=True, timeout=30, env=env)
 
 

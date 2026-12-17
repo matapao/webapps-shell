@@ -39,6 +39,11 @@ export function setupWork(appFor, stopped, open, close) {
     feed.append($("held"), h("h3", { text: w("processing") }), runs);
     const quick = h("button", { id: "open-work", type: "button", "aria-expanded": "false",
         "aria-haspopup": "dialog", "aria-controls": drawer.id }, icon(icons.assistant));
+    const dismiss = h("button", { class: "button", type: "submit", text: w("cancel") });
+    const picker = h("dialog", { id: "work-picker", class: "make-dialog", "aria-labelledby": "work-pick-title" }, h("form", { method: "dialog" }, h("h2", { id: "work-pick-title", text: w("pickWorkApp") }), dismiss));
+    const pick = h("button", { id: "pick-work", type: "button", hidden: true, "aria-haspopup": "dialog",
+        "aria-controls": picker.id }, icon(icons.assistant), w("chat"));
+    stage.append(pick, picker);
     let launcher;
     let selected;
     let serial = 0;
@@ -63,9 +68,9 @@ export function setupWork(appFor, stopped, open, close) {
     }
     // Only a single pane is implicit. In a split the browser identifies the
     // focused cross-origin frame, even when its document has the actual focus.
-    function focused() {
-        const slots = stage.querySelectorAll(":scope > .slot:not([hidden])");
-        const frame = slots.length === 1 ? slots[0]?.querySelector("iframe.app-frame")
+    const slots = () => stage.querySelectorAll(":scope > .slot:not([hidden])");
+    function focused(panes = slots()) {
+        const frame = panes.length === 1 ? panes[0]?.querySelector("iframe.app-frame")
             : document.activeElement === quick ? launcher?.frame : document.activeElement;
         if (!(frame instanceof HTMLIFrameElement))
             return;
@@ -75,7 +80,12 @@ export function setupWork(appFor, stopped, open, close) {
     function syncLauncher() {
         if (drawer.open)
             return;
-        const t = focused();
+        const panes = slots();
+        const t = focused(panes);
+        // A split never implies a destination, even with just one registration.
+        pick.hidden = !!t || panes.length < 2 || !Array.from(targets.values()).some(target => target.actions.length && current(target));
+        if (pick.hidden && picker.open)
+            picker.close();
         if (t === launcher)
             return;
         launcher = t;
@@ -85,8 +95,21 @@ export function setupWork(appFor, stopped, open, close) {
             quick.remove();
         badge();
     }
+    // A child can signal focus while its parent's frame is already queued.
+    // Let that paint finish before reading activeElement again.
+    let focusPending = false;
+    function frameFocus() {
+        if (focusPending)
+            return;
+        syncLauncher();
+        focusPending = true;
+        requestAnimationFrame(() => {
+            focusPending = false;
+            requestAnimationFrame(syncLauncher);
+        });
+    }
     stage.addEventListener("focusin", syncLauncher);
-    window.addEventListener("blur", () => requestAnimationFrame(syncLauncher));
+    window.addEventListener("blur", frameFocus);
     function closeForm() {
         cancel?.();
         cancel = undefined;
@@ -261,6 +284,9 @@ export function setupWork(appFor, stopped, open, close) {
         if (targets.get(t.app.id) !== t)
             return;
         targets.delete(t.app.id);
+        if (picker.open && t.choice === document.activeElement)
+            dismiss.focus();
+        t.choice?.remove();
         if (t === selected)
             close();
         t.channel.close();
@@ -291,10 +317,19 @@ export function setupWork(appFor, stopped, open, close) {
                 catch {
                     return release(t);
                 }
+                t.choice = h("button", { class: "button", type: "button", dir: "auto", text: appName(t.app),
+                    dataset: { app: t.app.id }, onclick: () => {
+                        if (!picker.open || drawer.open || !current(t))
+                            return;
+                        picker.close();
+                        select(t);
+                        open();
+                    } });
+                dismiss.before(t.choice);
                 syncLauncher();
             }
             else if (data.focusChanged === true) {
-                syncLauncher();
+                frameFocus();
             }
             else if (typeof data.id === "number" && t.pending.has(data.id)) {
                 const value = text(data.value);
@@ -427,6 +462,13 @@ export function setupWork(appFor, stopped, open, close) {
                 polling = undefined;
         }
     }
+    pick.onclick = () => {
+        syncLauncher();
+        if (!pick.hidden && !drawer.open)
+            picker.showModal();
+    };
+    picker.onclick = e => { if (e.target === picker)
+        picker.close(); };
     quick.onclick = () => {
         if (!launcher || drawer.open || focused() !== launcher)
             return;
@@ -450,7 +492,7 @@ export function setupWork(appFor, stopped, open, close) {
             polling?.abort();
             polling = undefined;
             if (selected && current(selected))
-                quick.focus({ preventScroll: true });
+                (launcher === selected ? quick : pick).focus({ preventScroll: true });
             quick.setAttribute("aria-expanded", "false");
             select();
             syncLauncher();

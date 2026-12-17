@@ -39,8 +39,8 @@ inbox, and which can lead to more tools as they are used. An app uses what it ne
 
 Get WebApps for Mac or Linux from [webapps.sh](https://webapps.sh/). Windows downloads are available by private invitation.
 
-- On **macOS**, choose [Browser](https://webapps.sh/WebApps.dmg) to use the default browser or
-  [Desktop](https://webapps.sh/WebApps-Desktop.dmg) for a separate window. Open the disk image and drag
+- On **macOS**, choose [Browser](https://webapps.sh/WebApps.dmg) to use an installed browser or
+  [Desktop](https://webapps.sh/WebApps-Desktop.dmg) for a bundled browser engine. Open the disk image and drag
   **WebApps** onto **Applications**. Eject the image and open WebApps. Both editions support Apple silicon and Intel.
 - On **Linux**, download the `.run` for your processor and run `sh WebApps-linux-amd64.run` or `sh WebApps-linux-arm64.run`.
 - On **Windows**, open the private invitation and choose **Browser** or **Desktop**, then **x64** or **ARM64** for your processor. Run the downloaded `-setup.exe`.
@@ -53,7 +53,12 @@ uses a `.pkg` to add it to the same WebApps installation.
 
 ### Opening WebApps
 
-Open the WebApps icon to start the local service. To use another browser on this computer,
+Open the WebApps icon to start the local service. Browser looks for a system installation of
+Chrome, Edge, Chromium, Brave or Vivaldi (Edge first on Windows). It opens a dedicated window
+with a separate browser profile. File and link imports, or a missing compatible browser, use
+the default browser. Desktop includes Electron.
+
+To use a regular tab, run `webapps-shell open -browser`. To use another browser on this computer,
 open `http://127.0.0.1:8099/` or `http://localhost:8099/` while WebApps is running.
 WebApps checks the account that owns the local connection. A process running under that account
 can open the home with full access. Use a separate OS account for anyone who should not have access.
@@ -316,10 +321,23 @@ first if the app is using it. A regular browser tab uses the browser's own navig
 From the overview, **Side by side** picks two to four apps and a layout: **Open** shows them, and **Save together** keeps them as
 one tile on the home, with a name. In **Edit**, a tile's **Remove** takes it away again.
 
-The **Assistant** does the same when asked: it shows apps alone or together, saves them together or removes them,
-renames the computer, shows the code to add a device that opens apps, and shows the tour. It does only what the home
-itself offers. It never approves or forgets a device, lets one change apps, switches how devices reach the computer, or
-touches sign-ins and keys: those are the person's alone. On a device it renames nothing and adds no device either.
+The home **Assistant** can arrange the current window and save or reopen app layouts. Open another
+window for an independent layout. In a split, choose one pane to work with its registered actions.
+Each app keeps its own conversation. Creator works on app files separately. Only the person can
+approve devices, change their access or manage sign-ins.
+
+### WebViews
+
+Choose **New WebView** or ask the home Assistant for a checklist or report. A WebView contains text
+and collapsible sections. It runs in a sandbox without scripts, network access or app tools. A temporary
+view belongs to this tab until closed or reloaded. **Save view** keeps the document on this computer.
+**Convert to app** creates a separate editable offline app. WebViews can sit beside apps in a split.
+Save the document separately or convert it to an app to include it in a saved app layout.
+
+**Share read-only** pairs a guest device over HTTPS to one saved document. The guest cannot open an
+app or the rest of the home. Forget the device or delete the document to end access. This cannot recall
+copies already seen or saved. A saved layout grants no app access. Live collaboration uses each app's
+own rooms and permissions.
 
 ## Steer a public screen
 
@@ -531,7 +549,9 @@ installers/build.sh                 # the installers (APP=./some-app: an app's o
 EDITION=desktop installers/build.sh macos windows
 ```
 
-The default Browser edition opens the system browser. Desktop includes Electron and opens WebApps
+Browser opens WebApps in a dedicated window when a supported Chromium browser is present.
+Other installations use the default browser. Explicitly choose a normal browser tab with
+`webapps-shell open -browser`. Desktop includes Electron and opens WebApps
 in its own window. Both editions use the same Go service, installed apps and shell data. Each browser
 keeps its own local storage. Closing a window leaves the service running. Use **File → Open in Browser**
 to open the same installation in the system browser.

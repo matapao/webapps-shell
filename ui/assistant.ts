@@ -63,15 +63,25 @@ export function assistantFunctions(host: AssistantHost): PageFunction[] {
   const checkWindow = (): void => {
     if (editing(host.current())) throw new Error("Creator is open. Leave the current workspace in place.");
   };
-
-  /** The apps named, each installed, as a view: one alone, or several in a layout. */
-  const viewFor = async (ids: string[], layout: unknown): Promise<View> => {
-    if (ids.length < 1 || ids.length > MAX_PANES) throw new Error("Give one app, or up to " + MAX_PANES + ".");
-    // The same turn may have installed an app since the home last refreshed.
-    const unknown = (id: string): boolean => !host.apps().some((a) => a.id === id);
-    if (ids.some(unknown)) await host.loadApps();
+  const unknown = (id: string): boolean => !host.apps().some((a) => a.id === id);
+  const checkApps = (ids: string[]): void => {
     const missing = ids.filter(unknown);
     if (missing.length) throw new Error("No app has the id " + missing.join(", ") + ". list_apps gives the ids.");
+  };
+
+  /** The apps named, each installed, as a view: one alone, or several in a layout. */
+  const viewFor = async (args: Record<string, unknown>, save = false): Promise<View> => {
+    if (Object.keys(args).some(k => k !== "apps" && k !== "layout" && !(save && k === "name"))) {
+      throw new Error(save ? "Give only a name, apps and layout." : "show_apps accepts only apps and layout in this window.");
+    }
+    const { apps, layout } = args;
+    if (layout !== undefined && !LAYOUTS.some(l => l === layout)) throw new Error("Choose a layout from " + LAYOUTS.join(", ") + ".");
+    const ids = idsOf(apps);
+    if (!Array.isArray(apps) || ids.length !== apps.length) throw new Error("Give distinct app ids.");
+    if (ids.length < 1 || ids.length > MAX_PANES) throw new Error("Give one app, or up to " + MAX_PANES + ".");
+    // The same turn may have installed an app since the home last refreshed.
+    if (ids.some(unknown)) await host.loadApps();
+    checkApps(ids);
     if (ids.length === 1) return { kind: "panes", layout: "cols", panes: ids, sizes: [100] };
     const l: Layout = LAYOUTS.find((x) => x === layout) ?? "cols";
     return { kind: "panes", layout: l, panes: ids, sizes: sizesFor(l, ids.length, []) };
@@ -92,9 +102,9 @@ export function assistantFunctions(host: AssistantHost): PageFunction[] {
       name: "show_apps",
       description: "Shows the person apps in this window now: one app alone, filling it, or 2 to 4 together. " +
         "The assistant's panel closes as they show; the browser's Back button brings the person to the home again.",
-      input: { type: "object", properties: { apps: appsProp, layout: layoutProp }, required: ["apps"] },
+      input: { type: "object", additionalProperties: false, properties: { apps: appsProp, layout: layoutProp }, required: ["apps"] },
       run: async (args) => {
-        const v = await viewFor(idsOf(args.apps), args.layout);
+        const v = await viewFor(args);
         checkWindow();
         host.go(v);
         return "Showing " + describe(v) + ".";
@@ -106,13 +116,14 @@ export function assistantFunctions(host: AssistantHost): PageFunction[] {
         "arranged: one app, or 2 to 4. Saving under a name in use replaces what it had.",
       input: {
         type: "object",
+        additionalProperties: false,
         properties: { name: nameProp("The tile's name, as the person would call it"), apps: appsProp, layout: layoutProp },
         required: ["name", "apps"],
       },
       run: async (args) => {
         const name = textOf(args.name);
         if (!name) throw new Error("Give it a name.");
-        const v = await viewFor(idsOf(args.apps), args.layout);
+        const v = await viewFor(args, true);
         await host.saveView(name, v);
         return `Saved "${name}" on the home: ${describe(v)}.`;
       },
@@ -129,11 +140,14 @@ export function assistantFunctions(host: AssistantHost): PageFunction[] {
     {
       name: "open_saved",
       description: "Shows what is saved together under a name, in this window now. The assistant's panel closes as it shows.",
-      input: { type: "object", properties: { name: nameProp("Its name") }, required: ["name"] },
+      input: { type: "object", additionalProperties: false, properties: { name: nameProp("Its name") }, required: ["name"] },
       run: async (args) => {
+        if (Object.keys(args).some(k => k !== "name")) throw new Error("Give only a saved name in this window.");
+        await host.loadApps();
         const v = viewNamed(textOf(args.name));
         const target = viewOf("#" + v.view);
         if (target.kind !== "panes" || editing(target)) throw new Error("Open this layout from the home screen.");
+        checkApps(target.panes);
         checkWindow();
         host.go(target);
         return `Showing "${v.name}".`;
@@ -142,7 +156,7 @@ export function assistantFunctions(host: AssistantHost): PageFunction[] {
     {
       name: "remove_saved",
       description: "Removes a tile of apps saved together from the person's home. The apps stay.",
-      input: { type: "object", properties: { name: nameProp("Its name") }, required: ["name"] },
+      input: { type: "object", additionalProperties: false, properties: { name: nameProp("Its name") }, required: ["name"] },
       run: async (args) => {
         const v = viewNamed(textOf(args.name));
         await host.removeView(v.id);

@@ -739,6 +739,14 @@ func (ts *turns) pageCall(ctx context.Context, t *turn, name string, args map[st
 	if t.spec.ownerChat && (ctx.Err() != nil || !reviewableAction(args)) {
 		return errorResult("The app action cannot be reviewed safely.")
 	}
+	// A call enters replay before the page sees it. Check home previews here too.
+	if t.spec.App == "shell" && t.spec.Make == "" && name == "show_webview" {
+		var view webView
+		b, err := json.Marshal(args)
+		if err != nil || !view.readContent(b) {
+			return errorResult("Use short, plain text without keys or credentials.")
+		}
+	}
 	permission := t.spec.App == "shell" && name == permissionFunc.Name
 	if permission {
 		input, _ := args["input"].(map[string]any)

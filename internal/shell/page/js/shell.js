@@ -6,7 +6,7 @@
 // their own navigation handle because the browser toolbar is absent.
 import { w, lang } from "./words.js";
 import { openLocalBrowser, setupBrowsers } from "./browser.js";
-import { setupRemote, showDeviceCode } from "./remote.js";
+import { setupRemote, showDeviceCode, showGuestCode } from "./remote.js";
 import { api, errorMessage, errorStatus, isRecord, listIn, text, takeToken, useProfile, useToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
 import { byId as $, h, icon, withCode } from "./dom.js";
 import { icons } from "./icons.js";
@@ -15,7 +15,8 @@ import { setupActivity } from "./activity.js";
 import { savedArt, statusOf, tileFor } from "./home.js";
 import { setupWork } from "./work.js";
 import { setupBoxes } from "./cards.js";
-import { CREATOR, LAYOUTS, MAX_PANES, hashOf, makeKey, makeOf, sizesFor, viewOf } from "./layout.js";
+import { composeView, endpoint, showGuest, showWebView, webView, webViewPane } from "./webviews.js";
+import { CREATOR, LAYOUTS, MAX_PANES, isWebView, viewKey, hashOf, makeKey, makeOf, sizesFor, viewOf } from "./layout.js";
 import { creatorMark, creatorStart } from "./creator.js";
 import { screen, phone } from "./steer.js";
 import { paneLabel, setupStage, standalone } from "./stage.js";
@@ -76,7 +77,7 @@ function showNoToken() {
     $("settings").hidden = true;
     $("no-token-title").textContent = w("noTokenTitle");
     $("no-token-why").replaceChildren(...withCode(w("noTokenWhy"), "webapps-shell"));
-    $("no-token-how").replaceChildren(...withCode(w("noTokenHow"), "webapps-shell open"));
+    $("no-token-how").replaceChildren(...withCode(w("noTokenHow"), "webapps-shell open -browser"));
     $("no-token").hidden = false;
     window.addEventListener("hashchange", () => {
         const params = new URLSearchParams(location.hash.slice(1));
@@ -91,6 +92,7 @@ const appOf = (id) => byID.get(id);
 let appsLoaded = false;
 /** Apps saved together, each a tile on the home after the apps'. */
 let saved = [];
+const documents = new Map();
 let view = { kind: "home" };
 let stage = null;
 const viewListeners = [];
@@ -120,6 +122,8 @@ function route() {
         v = { kind: "home" };
     if (v.kind === "panes") {
         const known = v.panes.filter((k) => {
+            if (isWebView(k))
+                return canEdit() && documents.has(k);
             if (k === CREATOR)
                 return canEdit() && appsLoaded;
             // A public home makes no app, nor a device that changes nothing.
@@ -254,7 +258,7 @@ function setTitle() {
         base = w("settings");
     else if (view.kind === "panes") {
         const panes = view.panes;
-        base = panes.map((key) => paneLabel(key, appOf)).join(" · ");
+        base = panes.map((key) => documents.get(key)?.title ?? paneLabel(key, appOf)).join(" · ");
         const only = panes.length === 1 ? appOf(makeOf(panes[0] ?? "") || panes[0] || "") : undefined;
         if (only?.icon)
             favicon = only.icon;
@@ -386,7 +390,7 @@ function markSeen(panes) {
     const idOf = (k) => makeOf(k) || k;
     const previous = new Set(view.kind === "panes" ? view.panes.map(idOf) : []);
     for (const id of new Set(panes.map(idOf))) {
-        if (id === CREATOR || previous.has(id))
+        if (id === CREATOR || isWebView(id) || previous.has(id))
             continue;
         const app = appOf(id);
         if (app?.status) {
@@ -467,7 +471,7 @@ function renderModeBar() {
         return { kind: "panes", layout, panes, sizes: sizesFor(layout, panes.length, []) };
     };
     // A public home keeps nothing of a visitor's: no arrangement saved.
-    const save = publicMode || picked.includes(CREATOR) ? null : h("button", { type: "button", class: "button", text: w("pickSave"), disabled: picked.length < 2, onclick: () => openSaveDialog(chosen()) });
+    const save = publicMode || picked.includes(CREATOR) || picked.some(isWebView) ? null : h("button", { type: "button", class: "button", text: w("pickSave"), disabled: picked.length < 2, onclick: () => openSaveDialog(chosen()) });
     const open = h("button", { type: "button", class: "button primary", text: w("pickOpen"), disabled: picked.length < 2, onclick: () => {
             const v = chosen();
             setMode("none");
@@ -514,6 +518,15 @@ function renderApps() {
     }
     if (canEdit() && mode !== "edit") {
         const choosing = mode === "split";
+        for (const [key, doc] of documents) {
+            const index = picked.indexOf(key);
+            const label = doc.id.startsWith("t") ? w("viewTemporary") : "WebView · " + doc.id.slice(0, 8);
+            grid.append(h("li", {}, h("button", {
+                type: "button", class: "app-tile doc-tile" + (index >= 0 ? " picked" : ""),
+                dataset: { view: doc.id }, title: doc.title + " · " + label, "aria-pressed": choosing ? String(index >= 0) : null,
+                onclick: () => choosing ? pick(key) : go(viewOf("#view=" + doc.id)),
+            }, h("span", { class: "app-art" }, icon(icons.panel)), h("span", { class: "app-name", dir: "auto", text: doc.title }), h("span", { class: "muted small", text: doc.id.startsWith("t") ? w("viewUnsaved") : "WebView" }), pickMark(index))));
+        }
         const selected = picked.indexOf(CREATOR);
         grid.append(h("li", {}, h("button", {
             class: "app-tile creator-tile" + (selected >= 0 ? " picked" : ""), type: "button",
@@ -545,10 +558,10 @@ function renderApps() {
     }
     if (canEdit())
         $("dock").hidden = mode === "split";
-    $("apps-empty").hidden = apps.length > 0;
+    $("apps-empty").hidden = apps.length + documents.size > 0;
     // The owner can use Creator beside the first app.
     const split = $("to-split", HTMLButtonElement);
-    split.disabled = apps.length < (canEdit() ? 1 : 2) || (publicMode && phoneScreen);
+    split.disabled = apps.length + documents.size < (canEdit() ? 1 : 2) || (publicMode && phoneScreen);
     if (publicMode)
         split.hidden = split.disabled;
     renderModeBar();
@@ -588,6 +601,28 @@ function changePane(from, to = "") {
     go({ ...view, panes, sizes: replace ? view.sizes : sizesFor(view.layout, panes.length, []) });
 }
 let chooser;
+function previewDocument(doc) {
+    if (stopped || !canEdit() || view.kind !== "home" || !appsLoaded)
+        throw new Error(w("viewGone"));
+    const id = "t" + crypto.randomUUID().replaceAll("-", "");
+    documents.set(viewKey(id), { ...doc, id });
+    renderApps();
+    go(viewOf("#view=" + id));
+}
+function openDocument(key) {
+    const doc = documents.get(key);
+    if (!doc)
+        return h("p", { text: w("viewGone") });
+    return webViewPane(key, doc, {
+        change: changePane, reload: loadApps, share: showGuestCode,
+        remove: k => { documents.delete(k); renderApps(); },
+        saved: saved => {
+            const next = viewKey(saved.id);
+            documents.set(next, saved);
+            changePane(key, next);
+        },
+    });
+}
 function refreshChooser() {
     if (!chooser || view.kind !== "panes")
         return;
@@ -686,9 +721,10 @@ let loading = 0;
 async function loadApps() {
     const request = ++loading;
     try {
-        const [got, views] = await Promise.all([
+        const [got, views, docs] = await Promise.all([
             api(publicMode ? "/shell/public" : "/shell/apps"),
             publicMode ? null : api("/shell/views").catch(() => null),
+            canEdit() ? api(endpoint).catch(() => null) : null,
         ]);
         if (request !== loading)
             return;
@@ -721,6 +757,19 @@ async function loadApps() {
             refreshChooser();
         if (views)
             saved = listIn(views, "views");
+        if (docs) {
+            for (const [key, doc] of documents)
+                if (!doc.id.startsWith("t"))
+                    documents.delete(key);
+            for (const raw of listIn(docs, "views")) {
+                try {
+                    const doc = webView(raw);
+                    documents.set(viewKey(doc.id), doc);
+                }
+                catch { /* A malformed document cannot hide the other apps. */ }
+            }
+            picked = picked.filter(key => !isWebView(key) || documents.has(key));
+        }
         appsLoaded = true;
         $("apps-error").hidden = true;
     }
@@ -738,7 +787,8 @@ async function start() {
     document.documentElement.lang = lang;
     onUnauthorised(() => {
         useToken("");
-        showNoToken();
+        if (!seat?.guestView)
+            showNoToken();
     });
     // A device at its home is given its token there, by its page alone.
     const current = await deviceSeat();
@@ -747,6 +797,10 @@ async function start() {
         return;
     }
     seat = current;
+    if (seat?.guestView) {
+        showGuest(seat.guestView);
+        return;
+    }
     if (seat) {
         onUnauthorised(() => location.reload()); // forgotten, or no longer approved: its home says what to do
     }
@@ -776,7 +830,7 @@ async function start() {
         setupRemote();
         const dock = $("dock");
         dock.setAttribute("aria-label", w("apps"));
-        dock.append(h("button", { class: "dock-item", id: "to-make", type: "button", onclick: openMake }, icon(icons.newChat), w("make")), h("button", { class: "dock-item", id: "to-add", type: "button", onclick: () => showAdd() }, icon(icons.download), w("addTitle")));
+        dock.append(h("button", { class: "dock-item", id: "to-make", type: "button", onclick: openMake }, icon(icons.newChat), w("make")), h("button", { class: "dock-item", id: "to-view", type: "button", onclick: () => composeView(previewDocument) }, icon(icons.panel), w("newWebView")), h("button", { class: "dock-item", id: "to-add", type: "button", onclick: () => showAdd() }, icon(icons.download), w("addTitle")));
     }
     $("settings-home-label").textContent = w("apps");
     $("settings-title").textContent = w("settings");
@@ -849,7 +903,7 @@ async function start() {
     });
     stage = setupStage({ app: appOf, resized, home: () => go({ kind: "home" }), maker: makerFor,
         ...(canEdit() && {
-            creator: creatorFor,
+            creator: creatorFor, webView: openDocument,
             openCreator: (app) => go({ kind: "panes", layout: "cols", panes: [app, CREATOR], sizes: [50, 50] }),
             editStarter: (app) => changePane(app, makeKey(app)),
         }) });
@@ -875,7 +929,10 @@ async function start() {
                 await loadApps();
                 return byID !== before ? appOf(id) : undefined;
             },
-            functions: assistantFunctions({ apps: () => apps, loadApps, views: () => saved, current: () => view, go, saveView, removeView, tour: showTour, ...computer }),
+            functions: [
+                ...assistantFunctions({ apps: () => apps, loadApps, views: () => saved, current: () => view, go, saveView, removeView, tour: showTour, ...computer }),
+                showWebView(previewDocument),
+            ],
         })
         : null;
     if (chat)
@@ -951,7 +1008,7 @@ async function deviceSeat() {
         if (!isRecord(got) || got.seat !== "device" || !text(got.token))
             return undefined;
         useToken(text(got.token));
-        return { label: text(got.label), edit: got.edit === true };
+        return { label: text(got.label), edit: got.edit === true, guestView: text(got.guestView) };
     }
     catch {
         return undefined;

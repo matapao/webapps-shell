@@ -120,6 +120,9 @@ func validSizes(layout string, n int, raw string) bool {
 const makePane = ":make="
 
 func (s *shell) viewRoutes(mux *http.ServeMux) {
+	for _, route := range []string{"GET /shell/webviews", "POST /shell/webviews", "DELETE /shell/webviews/{id}", "POST /shell/webviews/convert"} {
+		mux.HandleFunc(route, s.personal(s.webViews))
+	}
 	all := func(view string) bool { apps, _ := viewApps(view); return len(apps) > 0 }
 	mux.HandleFunc("GET /shell/views", s.personal(func(w http.ResponseWriter, r *http.Request) { s.listViews(w, "", all) }))
 	mux.HandleFunc("POST /shell/views", s.personal(func(w http.ResponseWriter, r *http.Request) { s.saveView(w, r, "", all) }))

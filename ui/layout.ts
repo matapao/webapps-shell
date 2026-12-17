@@ -7,7 +7,11 @@
 /** The shell's start pane for a new app. It has no app ID or saved view. */
 export const CREATOR = ":create";
 
-/** An app's maker, as a pane: its app, as it is made, beside a conversation with the person's agent. */
+/** WebViews are never app IDs. A temporary ID starts with t and belongs to one tab. */
+const WEBVIEW = ":view=";
+export const viewKey = (id: string): string => WEBVIEW + id;
+export const isWebView = (key: string): boolean => /^:view=t?[a-f0-9]{32}$/.test(key);
+
 const MAKE = ":make=";
 export const makeKey = (app: string): string => MAKE + app;
 /** The app a pane makes, or "" when it is no maker. */
@@ -40,6 +44,8 @@ export function viewOf(hash: string): View {
   const params = new URLSearchParams(fragment);
   if (params.size === 1) {
     if (params.get("create") === "") return { kind: "panes", layout: "cols", panes: [CREATOR], sizes: [100] };
+    const doc = viewKey(params.get("view") ?? "");
+    if (isWebView(doc)) return { kind: "panes", layout: "cols", panes: [doc], sizes: [100] };
     if (params.has("settings")) return { kind: "settings" };
     if (params.has("chat")) return { kind: "home", chat: true };
     const id = params.get("app") ?? params.get("make") ?? "";
@@ -51,7 +57,7 @@ export function viewOf(hash: string): View {
   if (!isLayout(layout) || !params.has("p") || params.size !== (raw === null ? 2 : 3)) return home;
   const panes = (params.get("p") ?? "").split(",");
   if (panes.length < 2 || panes.length > MAX_PANES || new Set(panes).size !== panes.length ||
-      !panes.every((k) => k === CREATOR || validID(makeOf(k) || k))) return home;
+      !panes.every((k) => k === CREATOR || isWebView(k) || validID(makeOf(k) || k))) return home;
   const parts = raw?.split(",") ?? [];
   if (!parts.every((s) => /^\d+(?:\.\d+)?$/.test(s))) return home;
   const sizes = checkedSizes(layout, panes.length, parts.map(Number));
@@ -64,6 +70,7 @@ export function hashOf(v: View): string {
   if (v.kind === "settings") return "settings";
   const [only] = v.panes;
   if (v.panes.length === 1 && only !== undefined) {
+    if (isWebView(only)) return only.slice(1);
     if (only === CREATOR) return "create";
     if (makeOf(only)) return "make=" + encodeURIComponent(makeOf(only));
     return "app=" + encodeURIComponent(only);

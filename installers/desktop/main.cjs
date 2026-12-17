@@ -124,7 +124,7 @@ function protect(win) {
 
 async function open(target, browser = false) {
   const args = ["open", ...flags];
-  if (!browser) args.push("-desktop");
+  args.push(browser ? "-browser" : "-desktop");
   if (target?.app) args.push("-app", target.app);
   else if (target) args.push("--", target);
   const env = approver ? { ...process.env, WEBAPPS_SHELL_APPROVER_TOKEN: approver } : process.env;

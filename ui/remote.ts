@@ -22,6 +22,9 @@ interface Device {
   apps?: string[];
   /** It may manage versions, copies and locks, without access to an agent. */
   edit?: boolean;
+  /** A guest can only read one saved WebView. */
+  guestView?: string;
+  guestTitle?: string;
   added: string;
   seen?: string;
   approved: boolean;
@@ -77,7 +80,7 @@ type Way = "direct" | "relay";
 interface Code<T = Blob> {
   code: string;
   until: string;
-  scope: Scope;
+  scope: Access;
   /** SHA-256 fingerprint of this computer's root for a device pairing through the hub. */
   root?: string;
   /** Direct HTTPS has a separate root. Only its public certificate is sent. */
@@ -328,40 +331,87 @@ async function act(path: string, method: string, body?: unknown): Promise<void> 
 type Step = { kind: "add" } | { kind: "code"; code: Code } | { kind: "edit"; device: Device };
 let step: Step | null = null;
 
-/** What a device reaches and may do, as the person chooses it. */
-type Scope = { all: boolean; apps: string[]; edit: boolean };
+type Access = Pick<Device, "all" | "apps" | "edit" | "guestView" | "guestTitle">;
+type Scope = { all: boolean; apps: string[]; edit: boolean } | { guestView: string; guestTitle: string };
+
+function guestWay(r: Remote): boolean {
+  return !!(r.on || (r.direct && r.directTLS));
+}
+
+// Different saves may have the same title. Show the same identifier as the owner sees.
+function guestName(id: string, title: string): string {
+  return id.slice(0, 8) + " · " + title;
+}
+
+/** Only show titles and identifiers. Never preselect a view. */
+async function guestOptions(select: HTMLSelectElement, hint: HTMLElement): Promise<void> {
+  try {
+    const views = listIn<{ id: string; title: string }>(await api("/shell/webviews"), "views");
+    for (const view of views) {
+      if (view?.id && view.title) select.append(h("option", { value: view.id, text: guestName(view.id, view.title),
+        dataset: { title: view.title } }));
+    }
+    if (select.options.length > 1) select.disabled = false;
+    else hint.textContent = w("guestEmpty");
+  } catch {
+    hint.textContent = w("guestUnavailable");
+  }
+}
 
 /** A device's apps, as the person chooses them: every one, or those checked; and whether it may change them. */
-function scopePicker(apps: AppIdentity[], all: boolean, chosen: string[], edit: boolean): { el: HTMLElement; value: () => Scope | null } {
+function scopePicker(apps: AppIdentity[], editing: Device | null): { el: HTMLElement; value: () => Scope | string } {
   const name = "scope-" + Math.random().toString(36).slice(2);
-  const allBox = h("input", { type: "radio", name, checked: all });
-  const someBox = h("input", { type: "radio", name, checked: !all });
+  const allBox = h("input", { type: "radio", name, checked: !!editing?.all });
+  const someBox = h("input", { type: "radio", name, checked: !!editing && !editing.all });
+  const guest = h("input", { type: "radio", name, value: "guest" });
+  const views = h("select", { disabled: true, "aria-label": w("guestPick") }, h("option", { value: "", text: w("guestPick") }));
+  const hint = h("p", { class: "muted small", role: "status", text: w("guestHelp") });
+  const options = h("div", { class: "scope-guest", hidden: true }, views, hint);
+  const chosen = editing?.apps ?? [];
   const checks = apps.map((a) =>
     h("input", { type: "checkbox", value: a.id, checked: chosen.includes(a.id), "aria-label": appLabel(a) }));
   const list = h("ul", { class: "scope-apps" },
     apps.map((a, i) => h("li", null, h("label", { class: "scope-app" }, checks[i] ?? null, h("span", { text: appLabel(a) })))));
-  const sync = (): void => {
-    list.hidden = allBox.checked;
-  };
-  allBox.addEventListener("change", sync);
-  someBox.addEventListener("change", sync);
-  for (const c of checks) c.addEventListener("change", () => (someBox.checked = true));
-  sync();
-  const editBox = h("input", { type: "checkbox", checked: edit });
+  const editBox = h("input", { type: "checkbox", checked: !!editing?.edit });
+  const edit = h("label", { class: "scope-edit" }, editBox,
+    h("span", {}, h("strong", { text: w("scopeEdit") }), h("span", { class: "muted small", text: w("scopeEditHelp") })));
   const el = h("div", { class: "scope-body" },
     h("fieldset", { class: "scope" },
       h("legend", { text: w("scopeQuestion") }),
-      h("label", { class: "scope-choice" }, allBox, h("span", { text: w("scopeAll") })),
+      !editing && h("label", { class: "scope-choice" }, guest, h("span", { text: w("scopeGuest") })),
+      !editing && options,
       h("label", { class: "scope-choice" }, someBox, h("span", { text: w("scopeChosen") })),
-      list),
-    h("label", { class: "scope-edit" }, editBox,
-      h("span", {}, h("strong", { text: w("scopeEdit") }), h("span", { class: "muted small", text: w("scopeEditHelp") }))));
+      list,
+      h("label", { class: "scope-choice" }, allBox, h("span", { text: w("scopeAll") }))),
+    edit);
+  let requested = false;
+  const sync = (): void => {
+    list.hidden = !someBox.checked;
+    edit.hidden = !allBox.checked && !someBox.checked;
+    options.hidden = !guest.checked;
+    if (!guest.checked) return;
+    editBox.checked = false;
+    if (!guestWay(last)) hint.textContent = w("guestTLS");
+    else if (!requested) {
+      requested = true;
+      void guestOptions(views, hint);
+    }
+  };
+  for (const radio of [allBox, someBox, guest]) radio.onchange = sync;
+  sync();
   return {
     el,
     value: () => {
+      if (guest.checked) {
+        if (!guestWay(last)) return w("guestTLS");
+        const title = views.selectedOptions[0]?.dataset.title;
+        if (views.disabled || !views.value || !title) return w("guestPick");
+        return { guestView: views.value, guestTitle: title };
+      }
       if (allBox.checked) return { all: true, apps: [], edit: editBox.checked };
+      if (!someBox.checked) return w("scopeQuestion");
       const picked = checks.filter((c) => c.checked).map((c) => c.value);
-      return picked.length ? { all: false, apps: picked, edit: editBox.checked } : null;
+      return picked.length ? { all: false, apps: picked, edit: editBox.checked } : w("scopeNone");
     },
   };
 }
@@ -402,7 +452,7 @@ function showStep(next: Step | null, changed = false): void {
     body = [
       h("h2", { id: "device-dialog-title", text: w("scopeAddTitle"), tabindex: -1, autofocus: true, "aria-describedby": "device-scope" }),
       h("p", { id: "device-scope", text: scopeSummary(c.scope, ways, c) }),
-      h("p", { class: "muted small", text: w("scopeEditHelp") }),
+      h("p", { class: "muted small", text: w(c.scope.guestView ? "guestHelp" : "scopeEditHelp") }),
       ...ways.map((way) => pairing(c, way)),
       h("code", { class: "remote-letters", text: c.code }),
       h("p", { class: "muted small" }, w("remoteScan"), " ", timeEl(c.until), "."),
@@ -410,14 +460,16 @@ function showStep(next: Step | null, changed = false): void {
     ];
   } else {
     const editing = next.kind === "edit" ? next.device : null;
-    const picker = scopePicker(apps, editing ? editing.all === true : !changed, editing?.apps ?? [], editing?.edit === true);
+    if (editing?.guestView) return showStep(null);
+    const picker = scopePicker(apps, editing);
     const go = async (): Promise<void> => {
       if (step !== next || save.disabled || !save.isConnected) return;
       const scope = picker.value();
-      if (!scope) return fail(w("scopeNone"));
+      if (typeof scope === "string") return fail(scope);
       save.disabled = true;
       try {
         if (editing) {
+          if ("guestView" in scope) return fail(w("scopeChanged"));
           await api("/shell/remote/devices/" + encodeURIComponent(editing.id), { method: "PUT", body: { ...scope, revision: editing.revision } });
           if (step === next) showStep(null);
         } else {
@@ -448,10 +500,20 @@ function showStep(next: Step | null, changed = false): void {
 }
 
 async function requestCode(scope: Scope, apps: AppIdentity[]): Promise<Code | null> {
-  const body = { ...scope, installations: installationsOf(apps, scope.apps) };
+  const guest = "guestView" in scope;
+  if (guest && (!scope.guestView || !scope.guestTitle)) throw new Error(w("guestUnavailable"));
+  if (guest && !guestWay(last)) throw new Error(w("guestTLS"));
+  const body = guest ? { guestView: scope.guestView } : { ...scope, installations: installationsOf(apps, scope.apps) };
   const got = objectOf<Code<string>>(await api("/shell/remote/code", { method: "POST", body }));
   if (!got) return null;
   const { directCert, ...code } = got;
+  if (guest) {
+    if (code.scope?.guestView !== scope.guestView || code.scope.all || code.scope.edit || code.scope.apps?.length) {
+      throw new Error(w("scopeChanged"));
+    }
+    if (!code.links.length || code.links.some(l => !l.link.startsWith("https://"))) throw new Error(w("guestTLS"));
+    code.scope = scope;
+  }
   const direct = code.links.filter((l) => l.way === "direct");
   if (!direct.length) return code;
   if (!last.directTLS && !directCert && !code.directRoot && direct.every((l) => l.link.startsWith("http://"))) return code;
@@ -470,8 +532,15 @@ async function requestCode(scope: Scope, apps: AppIdentity[]): Promise<Code | nu
 
 /** A code for a device that opens the apps given: one that may change them is the person's own choice, in the dialog. */
 export async function showDeviceCode(scope: { all: boolean; apps: string[] }, apps = last.apps ?? []): Promise<void> {
-  const c = await requestCode({ ...scope, edit: false }, apps);
+  const c = await requestCode({ all: scope.all, apps: scope.apps, edit: false }, apps);
   if (!c) throw new Error("The computer gave no code.");
+  showStep({ kind: "code", code: c });
+}
+
+/** Share the selected view only. Its title is for display and never grants access. */
+export async function showGuestCode(id: string, title: string): Promise<void> {
+  const c = await requestCode({ guestView: id, guestTitle: title }, []);
+  if (!c) throw new Error(w("guestUnavailable"));
   showStep({ kind: "code", code: c });
 }
 
@@ -488,24 +557,32 @@ function nameOf(d: Device): string {
 /** Approve and Decline for a device asking to connect: approving takes the code the device shows. */
 function decide(d: Device): HTMLElement {
   const path = "/shell/remote/devices/" + encodeURIComponent(d.id);
-  return confirmation("remoteCodeLabel", nameOf(d), { device: d.id + ":" + d.revision },
-    (code) => void act(path + "/approve", "POST", { code, revision: d.revision }),
-    () => void act(path, "DELETE", { revision: d.revision }));
+  const decline = () => void act(path, "DELETE", { revision: d.revision });
+  if (d.guestView && (!d.guestTitle || d.all || d.edit || d.apps?.length)) {
+    return h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: decline });
+  }
+  return confirmation("remoteCodeLabel", deviceLabel(d), { device: d.id + ":" + d.revision },
+    (code) => void act(path + "/approve", "POST", { code, revision: d.revision }), decline);
 }
 
 /** The same access is shown at pairing, quick approval and in Settings. */
-function scopeSummary(d: Partial<Scope>, ways: Way[], code?: Code): string {
-  const names = new Map((last.apps ?? []).map((a) => [a.id, appLabel(a)]));
-  const apps = d.all ? w("scopeAll") : (d.apps ?? []).map((id) => names.get(id) ?? id).join(", ");
+function scopeSummary(d: Access, ways: Way[], code?: Code): string {
   const directTLS = code ? !!code.directCert : last.directTLS;
   const routes = ways.map((way) => way === "direct"
     ? w(directTLS ? "deviceDirectTLS" : "deviceDirect")
     : w(code?.root || last.sealedRelay ? "deviceRelaySealed" : "deviceRelay"));
+  if (d.guestView) return [...routes, w("scopeGuest"), guestName(d.guestView, d.guestTitle || w("guestUnavailable"))].join(" · ");
+  const names = new Map((last.apps ?? []).map((a) => [a.id, appLabel(a)]));
+  const apps = d.all ? w("scopeAll") : (d.apps ?? []).map((id) => names.get(id) ?? id).join(", ");
   return [...routes, apps || w("deviceNoApps"), w(d.edit ? "deviceEdits" : "deviceNoEdit")].join(" · ");
 }
 
 function deviceSummary(d: Device): string {
   return scopeSummary(d, [d.direct ? "direct" : "relay"]);
+}
+
+function deviceLabel(d: Device): string {
+  return d.guestView ? nameOf(d) + " · " + deviceSummary(d) : nameOf(d);
 }
 
 function deviceRow(d: Device): HTMLElement {
@@ -527,8 +604,8 @@ function deviceRow(d: Device): HTMLElement {
     ),
     d.approved
       ? h("span", { class: "remote-device-actions" },
-          h("button", { type: "button", class: "button", text: w("changeApps"), "aria-label": w("changeApps") + " · " + nameOf(d), onclick: () => showStep({ kind: "edit", device: d }) }),
-          h("button", { type: "button", class: "button", text: w("remoteForget"), "aria-label": w("remoteForget") + " · " + nameOf(d),
+          !d.guestView && h("button", { type: "button", class: "button", text: w("changeApps"), "aria-label": w("changeApps") + " · " + nameOf(d), onclick: () => showStep({ kind: "edit", device: d }) }),
+          h("button", { type: "button", class: "button", text: w("remoteForget"), "aria-label": w("remoteForget") + " · " + deviceLabel(d),
             onclick: () => void act(path, "DELETE", { revision: d.revision }) }))
       : decide(d),
   );
@@ -649,6 +726,7 @@ function renderStatus(r: Remote): void {
 
 function render(r: Remote): void {
   const appsChanged = JSON.stringify(last.apps) !== JSON.stringify(r.apps);
+  const guestChanged = guestWay(last) !== guestWay(r);
   if (appsChanged) drafts.clear();
   for (const a of r.assistants ?? []) {
     if (last.assistants?.find((old) => old.id === a.id)?.version !== a.version) drafts.delete(a.id);
@@ -690,7 +768,7 @@ function render(r: Remote): void {
   if (step?.kind === "edit") {
     const prior = step.device;
     const fresh = devices.find((d) => d.id === prior.id);
-    if (!fresh) showStep(null);
+    if (!fresh || fresh.guestView) showStep(null);
     else if (appsChanged || prior.revision !== fresh.revision || prior.all !== fresh.all || prior.edit !== fresh.edit ||
       JSON.stringify(prior.apps) !== JSON.stringify(fresh.apps)) {
       // The save itself can refresh this picker before its response arrives.
@@ -698,7 +776,7 @@ function render(r: Remote): void {
       step.device = fresh;
       showStep(step, true);
     }
-  } else if (appsChanged && step?.kind === "add") showStep({ kind: "add" }, true);
+  } else if ((appsChanged || guestChanged) && step?.kind === "add") showStep({ kind: "add" }, true);
   for (const el of document.querySelectorAll<HTMLInputElement>("input.remote-confirm, #remote-ai input")) el.value = typed.get(keyOf(el)) ?? "";
   if (region && focused && !step) {
     const controls = region.querySelectorAll<HTMLElement>("input, button:enabled, a, summary, h3[tabindex]");

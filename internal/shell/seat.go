@@ -3,7 +3,8 @@ package shell
 // A device's seat: at its home, the shell's own page, as this computer has
 // it, with what a device may do there and nothing more. It opens the apps it
 // reaches, alone or side by side, and the views it saved of them, its own
-// alone. One the person lets change apps (Device.Edit) also takes those apps
+// alone. A guest has just one read-only WebView and no app access.
+// One the person lets change apps (Device.Edit) also takes those apps
 // back to a version, locks them and copies them. A device never starts a turn:
 // no assistant, no maker, no agent of this computer's at all. The devices, the
 // settings and the computer's name are this computer's alone. The page leaves out what a device can't do,
@@ -38,21 +39,51 @@ func (rm *remote) seat(w http.ResponseWriter, r *http.Request, d *Device, wy way
 	w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
 	p := path.Clean("/" + r.URL.Path)
 	get := r.Method == http.MethodGet || r.Method == http.MethodHead
+	guest := d.GuestView != ""
+	if guest {
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		if !wy.secure() || !originMatchesOrAbsent(r, wy.origin) {
+			http.Error(w, "origin not allowed", http.StatusForbidden)
+			return
+		}
+		if r.URL.EscapedPath() != p || r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+	}
 	switch {
 	case get && homeFile(p):
 		rm.asPerson(w, r, false)
 		return
 	case get && p == "/shell/seat":
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-		writeJSON(w, 200, map[string]any{"seat": "device", "label": d.Label, "edit": d.Edit, "token": rm.homeToken(d)})
+		info := map[string]any{"seat": "device", "label": d.Label, "edit": d.Edit, "token": rm.homeToken(d)}
+		if guest {
+			info["guestView"], info["edit"] = d.GuestView, false
+		}
+		writeJSON(w, 200, info)
+		return
+	case guest && p != "/shell/webviews":
+		http.NotFound(w, r)
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+rm.homeToken(d))) != 1 {
 		http.Error(w, "only the page here asks this", http.StatusUnauthorized)
 		return
 	}
-	if !originMatchesOrAbsent(r, wy.origin) {
+	if !guest && !originMatchesOrAbsent(r, wy.origin) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	if guest {
+		// Always read the immutable ID again. A deleted WebView cannot
+		// be recovered by keeping a home tab or its token open.
+		v, err := rm.s.webViewByID(d.GuestView)
+		if err != nil || !rm.attach(r, d, deviceHome) {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"views": []webView{v}})
 		return
 	}
 	may := func(view string) bool { return seesView(d, view) }

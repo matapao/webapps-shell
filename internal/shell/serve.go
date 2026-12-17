@@ -188,13 +188,18 @@ func Serve(ctx context.Context, o Options) error {
 // ------------------------------------------------------------- open ---
 
 // Open makes sure a shell answers at addr, starting one in the background
-// when none does, and opens its page in the person's browser.
+// when none does, and opens a dedicated window where available.
 //
 // With what, a package file or an address (a package's, a catalogue's, a
 // webapps: link) opened with WebApps, it opens on what that offers, to install
 // at the person's word.
 func Open(ctx context.Context, addr, data, app, what string) error {
-	return open(ctx, addr, data, app, what, nil)
+	return open(ctx, addr, data, app, what, nil, true)
+}
+
+// OpenBrowser explicitly uses the person's default browser.
+func OpenBrowser(ctx context.Context, addr, data, app, what string) error {
+	return open(ctx, addr, data, app, what, nil, false)
 }
 
 // OpenDesktop gives the same one-use launch address to the desktop window.
@@ -203,10 +208,10 @@ func OpenDesktop(ctx context.Context, addr, data, app, what string, out *os.File
 	if !desktopPipe(out) {
 		return errors.New("desktop launch requires a private pipe")
 	}
-	return open(ctx, addr, data, app, what, out)
+	return open(ctx, addr, data, app, what, out, false)
 }
 
-func open(ctx context.Context, addr, data, app, what string, out *os.File) error {
+func open(ctx context.Context, addr, data, app, what string, out *os.File, window bool) error {
 	if !localAddr(addr) {
 		return errors.New("WebApps opens at a loopback address only")
 	}
@@ -293,6 +298,9 @@ func open(ctx context.Context, addr, data, app, what string, out *os.File) error
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
+	}
+	if window && openWindow(ctx, data, addr, app, what) {
+		return nil
 	}
 	page := "http://" + addr + "/#launch=" + url.QueryEscape(ticket)
 	if app != "" {

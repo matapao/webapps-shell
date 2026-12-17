@@ -4,12 +4,14 @@
 import { byId as $, h, icon, reloadFrame } from "./dom.js";
 import { starterPreview } from "./creator.js";
 import { icons } from "./icons.js";
-import { CREATOR, MIN_SHARE, arrange, makeOf, viewOf } from "./layout.js";
+import { CREATOR, MIN_SHARE, arrange, isWebView, makeOf, viewOf } from "./layout.js";
 import { w } from "./words.js";
 /** The same name in the tab title and the split controls. */
 export function paneLabel(key, app) {
     if (key === CREATOR)
         return w("creator");
+    if (isWebView(key))
+        return "WebView";
     const made = makeOf(key);
     const name = app(made || key)?.name || made || key;
     return made ? w("making", name) : name;
@@ -193,6 +195,9 @@ export function setupStage(o) {
         const made = makeOf(key);
         if (key === CREATOR) {
             slot = h("div", { class: "slot" }, o.creator?.());
+        }
+        else if (isWebView(key)) {
+            slot = h("div", { class: "slot" }, o.webView?.(key));
         }
         else if (made) {
             slot = h("div", { class: "slot" }, o.maker(made));

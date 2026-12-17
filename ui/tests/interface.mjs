@@ -29,7 +29,7 @@ test("device access, approvals, connectors, offers and installation changes in t
   assert.ok(browser, "A Chrome or Chromium executable is required for the page checks");
   const css = await readFile(new URL("shell.css", page), "utf8");
   const files = new Map([
-    ["/", ["text/html", html.replace('src="/shell/js/shell.js"', 'src="/fixture.js"')]],
+    ["/guest-view.js", ["text/javascript", await readFile(new URL("guest-view.js", import.meta.url))]],
     ["/fixture.js", ["text/javascript", await readFile(new URL("fixture.js", import.meta.url))]],
     ["/steer-fixture.js", ["text/javascript", await readFile(new URL("steer-fixture.js", import.meta.url))]],
     ["/shell/icon.svg", ["image/svg+xml", await readFile(new URL("icon.svg", page))]],
@@ -62,10 +62,12 @@ test("device access, approvals, connectors, offers and installation changes in t
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
-  const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa", "en&desktop", "en&work", "en&pair"];
+  const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa", "en&desktop", "en&work", "en&pair", "en&guest"];
   if (process.env.CI) cases.push("en&display", "en&steer", "en&mobile");
   for (const lang of cases) {
     await t.test(lang, async () => {
+      const script = lang === "en&guest" ? "guest-view.js" : "fixture.js";
+      files.set("/", ["text/html", html.replace("/shell/js/shell.js", "/" + script)]);
       // Headless Chrome has no cutout. Give the installed phone profile a 48px status area.
       const pwa = lang === "en&pwa";
       files.set("/shell/shell.css", ["text/css", pwa ? css.replaceAll("env(safe-area-inset-top)", "48px") : css]);

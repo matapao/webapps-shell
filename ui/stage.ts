@@ -5,7 +5,7 @@
 import { byId as $, h, icon, reloadFrame } from "./dom.js";
 import { starterPreview } from "./creator.js";
 import { icons } from "./icons.js";
-import { CREATOR, MIN_SHARE, arrange, makeOf, viewOf, type Line, type View } from "./layout.js";
+import { CREATOR, MIN_SHARE, arrange, isWebView, makeOf, viewOf, type Line, type View } from "./layout.js";
 import type { App } from "./home.js";
 import { w } from "./words.js";
 
@@ -20,6 +20,7 @@ interface StageOptions {
   maker: (app: string) => HTMLElement;
   /** Only the owner's shell supplies its new-app pane. */
   creator?: () => HTMLElement;
+  webView?: (key: string) => HTMLElement;
   /** Open Creator beside the running app without leaving the stage. */
   openCreator?: (app: string) => void;
   editStarter?: (app: string) => void;
@@ -28,6 +29,7 @@ interface StageOptions {
 /** The same name in the tab title and the split controls. */
 export function paneLabel(key: string, app: StageOptions["app"]): string {
   if (key === CREATOR) return w("creator");
+  if (isWebView(key)) return "WebView";
   const made = makeOf(key);
   const name = app(made || key)?.name || made || key;
   return made ? w("making", name) : name;
@@ -216,6 +218,8 @@ export function setupStage(o: StageOptions): Stage {
     const made = makeOf(key);
     if (key === CREATOR) {
       slot = h("div", { class: "slot" }, o.creator?.());
+    } else if (isWebView(key)) {
+      slot = h("div", { class: "slot" }, o.webView?.(key));
     } else if (made) {
       slot = h("div", { class: "slot" }, o.maker(made));
     } else if (app?.starter && edit) {

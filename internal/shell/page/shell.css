@@ -1150,7 +1150,7 @@ body.resizing .app-frame {
   gap: 4px;
 }
 
-#open-work {
+#open-work, #pick-work {
   position: absolute;
   z-index: 3;
   right: max(4px, env(safe-area-inset-right));
@@ -1168,7 +1168,19 @@ body.resizing .app-frame {
   cursor: pointer;
 }
 
-#open-work:hover, #open-work:focus-visible { background: var(--surface); }
+#pick-work {
+  top: auto;
+  bottom: max(10px, env(safe-area-inset-bottom));
+  width: auto;
+  padding: 0 14px;
+  grid-auto-flow: column;
+  gap: 6px;
+  background: var(--glass-strong);
+}
+
+#work-picker .button { height: auto; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+#work-picker [type=submit] { align-self: end; }
+:is(#open-work, #pick-work):is(:hover, :focus-visible) { background: var(--surface); }
 #open-work.waiting::after, .work-activity.waiting::before {
   content: "";
   display: inline-block;
@@ -2495,10 +2507,25 @@ body.resizing .app-frame {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
   margin: 0;
   padding: 0;
   border: 0;
 }
+
+.scope-guest select {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+
+.scope-guest p { margin-top: 6px; }
+#device-scope { overflow-wrap: anywhere; }
 
 .scope-body {
   display: flex;
@@ -4863,4 +4890,46 @@ body.license-page {
 .pair-card button {
   min-height: 44px;
   flex: 1;
+}
+
+/* WebViews keep document content inside a separate, script-free frame. */
+.web-view {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+  color: var(--text);
+  background: var(--surface);
+}
+.view-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  max-height: 44%;
+  overflow: auto;
+}
+.view-strip > span { flex: 1 1 135px; overflow-wrap: anywhere; }
+.view-strip :is(button, .button) { min-height: 40px; max-width: 100%; overflow-wrap: anywhere; }
+.view-strip[aria-busy="true"] { cursor: progress; }
+.web-view .error-line { padding-inline: 12px; }
+.view-frame { flex: 1; min-height: 0; width: 100%; display: block; border: 0; }
+.guest-view { height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+.guest-view > :not(iframe) { padding: 16px; }
+.doc-tile .app-art { background: linear-gradient(145deg,#266059,#173b48); color: #fff; }
+.doc-tile .icon { width: 48%; height: 48%; }
+.doc-tile > .small { color: var(--wall-label); }
+.view-compose form, .view-rows { display: grid; gap: 12px; }
+.view-rows fieldset { display: grid; gap: 8px; margin: 0; border: 0; border-radius: 16px; padding: 12px; min-width: 0; background: var(--accent-soft); }
+.view-rows fieldset .icon-button { justify-self: end; }
+.view-compose input { min-width: 0; width: 100%; }
+@container (max-width: 440px) {
+  .view-strip { padding: 6px; gap: 4px; }
+  .view-strip > span { flex-basis: 100%; }
+  .view-strip .button { font-size: 13px; padding: 6px 8px; }
+}
+@media (max-width: 580px) {
+  .dock:has(#to-view) { display: grid; width: min(370px, 95%); grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+  .dock:has(#to-view) .dock-item { padding: 4px; font-size: 13px; flex-direction: column; gap: 4px; white-space: normal; text-align: center; }
 }

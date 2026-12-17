@@ -63,15 +63,19 @@ func main() {
 		data := fs.String("data", shell.DefaultData(), "the shell's data folder")
 		app := fs.String("app", "", "the id of an installed app to open, in place of the shell's first page")
 		desktop := fs.Bool("desktop", false, "give the desktop window its launch address through a private stdout pipe")
+		browser := fs.Bool("browser", false, "use the default browser instead of a dedicated window")
 		_ = fs.Parse(reorder(args))
-		if fs.NArg() > 1 {
-			fatal("usage: webapps-shell open [flags] [file or link]")
+		if fs.NArg() > 1 || *desktop && *browser {
+			fatal("usage: webapps-shell open [-browser | -desktop] [flags] [file or link]")
 		}
 		// A package file or an address opened with WebApps (a .webapp, a webapps: link): offered to install.
 		var err error
-		if *desktop {
+		switch {
+		case *desktop:
 			err = shell.OpenDesktop(context.Background(), *addr, *data, *app, fs.Arg(0), os.Stdout)
-		} else {
+		case *browser:
+			err = shell.OpenBrowser(context.Background(), *addr, *data, *app, fs.Arg(0))
+		default:
 			err = shell.Open(context.Background(), *addr, *data, *app, fs.Arg(0))
 		}
 		if err != nil {

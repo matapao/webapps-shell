@@ -100,6 +100,7 @@ window.fetch = async (path, { method, body, headers } = {}) => {
       if (role === "legacy") return new Response(null, { status: 404 });
       if (role === "offline") throw new Error("offline");
       return new Response(null, { status: 204, headers: { "X-WebApps-Profile": profile } });
+    case "/shell/webviews": return json({ views: [] });
     case "/shell/apps": return json(seat ? { apps, edit } : { apps });
     case "/shell/turns": return json({ turns: [] });
     case "/shell/turns/answer":
@@ -280,6 +281,72 @@ async function directPairing() {
   await refused("accepted a mismatched certificate");
   directCert = undefined;
   directLink = undefined;
+  await guestPairing();
+}
+
+async function guestPairing() {
+  const { showGuestCode } = await import("/shell/js/remote.js");
+  const first = "a".repeat(32), second = "b".repeat(32), shared = "c".repeat(32);
+  const title = "Weekend", detail = "private task detail";
+  const original = window.fetch;
+  const codes = [];
+  let mixed = false, legacy = false;
+  window.fetch = async (path, init) => {
+    if (path === "/shell/webviews") return json({ views: [first, second, shared].map(id =>
+      ({ id, title: id === shared ? "Notes" : title, items: [{ name: "Task", detail }] })) });
+    if (path !== "/shell/remote/code") return original(path, init);
+    const request = JSON.parse(init.body);
+    codes.push(request);
+    return json({ scope: { ...request, all: mixed, apps: null, edit: false }, code: "demo",
+      links: [{ way: legacy ? "direct" : "relay", link: legacy ? "http://127.0.0.1/pair" : "https://example.invalid/pair", qr: "/shell/icon.svg" }] });
+  };
+  const dialog = query("#device-dialog");
+  const submit = () => dialog.querySelector(".primary").click();
+  try {
+    query("#remote-add").click();
+    check(!dialog.querySelector("input:checked"), "new device inherited grants");
+    const radios = dialog.querySelectorAll('[type="radio"]');
+    radios[radios.length - 1].click();
+    dialog.querySelector(".scope-edit input").click();
+    dialog.querySelector('[value="guest"]').click();
+    const select = dialog.querySelector(".scope-guest select");
+    await until(() => !select.disabled, "no saved WebViews");
+    check(!select.value && select.options[1].text !== select.options[2].text && !dialog.textContent.includes(detail),
+      "ambiguous, preselected or overexposed WebView");
+    submit();
+    check(!codes.length && dialog.querySelector(".error-line").textContent === w("guestPick"), "empty guest choice sent");
+    select.value = second;
+    submit();
+    await until(() => dialog.querySelector("#device-scope"), "guest pairing code missing");
+    check(JSON.stringify(codes[0]) === JSON.stringify({ guestView: second }), "guest code included app access");
+    check([w("scopeGuest"), title, second.slice(0, 8)].every(s => dialog.textContent.includes(s)) &&
+      !dialog.textContent.includes(w("scopeEditHelp")), "guest code omitted its scope");
+    submit();
+    await showGuestCode(shared, "Notes");
+    check(codes[1].guestView === shared && dialog.textContent.includes("Notes"), "Share opened another WebView");
+    submit();
+    mixed = true;
+    check(await showGuestCode(shared, "Notes").catch(e => e.message) === w("scopeChanged") && !dialog.open, "guest code allowed all apps");
+    mixed = false;
+    legacy = true;
+    check(await showGuestCode(shared, "Notes").catch(e => e.message) === w("guestTLS") && !dialog.open, "guest used plain HTTP");
+  } finally {
+    window.fetch = original;
+  }
+  const guest = { id: "guest", label: "Tablet", revision: 1, guestView: second, guestTitle: title };
+  const state = { joined: true, on: true, connected: true, ai: true };
+  push({ ...state, devices: [{ ...guest, approved: false }] });
+  await until(() => query('#remote-devices [data-row="guest:1"]'), "missing guest request");
+  for (const where of ["#remote-devices .waiting", "#remote-menu .asking"]) {
+    check([w("scopeGuest"), title, second.slice(0, 8)].every(s => query(where).textContent.includes(s)), "guest approval omitted its scope");
+  }
+  push({ ...state, devices: [{ ...guest, approved: true, revision: 2 }] });
+  await until(() => query('#remote-devices [data-row="guest:2"]'), "missing approved guest");
+  const buttons = document.querySelectorAll("#remote-devices button");
+  check(buttons.length === 1 && buttons[0].textContent === w("remoteForget") && buttons[0].ariaLabel.includes(title),
+    "guest could be upgraded or revoked without identifying the view");
+  buttons[0].click();
+  check(body("/shell/remote/devices/guest", "DELETE")?.revision === 2, "unversioned guest revocation");
 }
 
 async function chatSignIn() {
@@ -975,17 +1042,37 @@ async function focusedWork() {
   }
   await open("app=a", "a");
   await changed(() => launcher("a"), "single app actions unavailable");
+  const pick = query("#pick-work");
+  const choice = (id) => query('#work-picker[open] button[data-app="' + id + '"]');
+  check(pick.hidden, "single app asked for a destination");
   // Focus the child window, not the iframe element. A change between child
   // windows does not dispatch a focusin event to the parent.
   frame("a").contentWindow.focus();
   await open("split=cols&p=a,b", "b");
   check(launcher("a"), "background registration stole the launcher");
+  query("#stage .line").focus();
+  await changed(() => !pick.hidden, "no Assistant in an unfocused split");
+  pick.focus();
+  pick.click();
+  await changed(() => choice("a") && choice("b"), "registered split apps missing from picker");
+  check(!drawer.open && !query("#open-work"), "split chose a destination without a click");
+  choice("a").click();
+  check(drawer.open && query("#chat-title").textContent.includes("A") && query("#pane-chat").hidden,
+    "picker opened the wrong conversation");
+  const conversationA = drawer.querySelector(":scope > .conv:not([hidden])");
+  query(".work-bar [aria-controls=work-form]").click();
+  query("#work-form [type=submit]").click();
+  await changed(() => query("#work-form [role=status]")?.textContent === '"a.localhost"', "picker crossed apps");
+  query("#chat-close").click();
+  check(document.activeElement === pick && !query("#open-work"), "picker lost focus or chose another app");
   frame("b").contentWindow.focus();
   await changed(() => launcher("b"), "launcher did not follow focus");
   launcher("b").focus();
   launcher("b").click();
   check(drawer.open && query("#chat-title").textContent.includes("B") && query("#pane-chat").hidden &&
     !query(".work-target"), "app drawer offered another destination");
+  check(conversationA.hidden && drawer.querySelector(":scope > .conv:not([hidden])") &&
+    !query("#work-form").textContent, "a different app inherited the previous conversation or result");
   query(".work-bar [aria-controls=work-form]").click();
   query("#work-form [type=submit]").click();
   await changed(() => query("#work-form [role=status]")?.textContent === '"b.localhost"', "wrong app handled the action");
@@ -994,10 +1081,19 @@ async function focusedWork() {
   launcher("b").click();
   frame("b").contentWindow.postMessage("retire", new URL(frame("b").src).origin);
   await changed(() => !drawer.open && !query("#open-work"), "retired app left the drawer or switched to another app");
-  frame("a").contentWindow.focus();
-  await changed(() => launcher("a"), "other app lost its registration");
-  frame("b").contentWindow.focus();
-  await changed(() => !query("#open-work"), "unregistered app offered the other app's actions");
+  for (let i = 0; i < 3; i++) {
+    frame("a").contentWindow.focus();
+    await changed(() => launcher("a"), "other app lost its registration");
+    frame("b").contentWindow.focus();
+    await changed(() => !query("#open-work"), "unregistered app offered the other app's actions");
+  }
+  pick.click();
+  check(choice("a") && !choice("b") && !drawer.open, "the remaining app was selected implicitly");
+  const stale = choice("a");
+  frame("a").contentWindow.postMessage("retire", new URL(frame("a").src).origin);
+  await changed(() => !query("#work-picker[open]") && pick.hidden, "empty picker stayed open");
+  stale.click();
+  check(!drawer.open && !query("#open-work"), "a stale choice reopened the retired app");
   check(!body("/shell/turns"), "opening an app drawer started an agent");
 }
 

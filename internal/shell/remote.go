@@ -43,6 +43,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
 const (
@@ -124,6 +126,10 @@ type Device struct {
 	Apps []string `json:"apps,omitempty"`
 	// Edit: it may manage versions, copies and locks, but never start a turn.
 	Edit bool `json:"edit,omitempty"`
+	// A guest sees only one immutable WebView. Its title is filled in for
+	// the owner's page only, never copied to the device state.
+	GuestView  string `json:"guestView,omitempty"`
+	GuestTitle string `json:"guestTitle,omitempty"`
 	// Keys: the hash of its secret at each address it has (its home's,
 	// deviceHome, and each app's it opened); the secrets are the device's alone.
 	Keys      map[string]string `json:"keys,omitempty"`
@@ -140,7 +146,9 @@ type Device struct {
 }
 
 // reaches says whether the device may open app.
-func (d *Device) reaches(app string) bool { return d.All || slices.Contains(d.Apps, app) }
+func (d *Device) reaches(app string) bool {
+	return d.GuestView == "" && (d.All || slices.Contains(d.Apps, app))
+}
 
 // remoteState is what the person and the devices change: state.json.
 type remoteState struct {
@@ -421,6 +429,10 @@ func openRemote(s *shell) (*remote, error) {
 			d.Apps, d.Keys = []string{d.App}, map[string]string{d.App: d.Hash}
 		}
 		d.App, d.Hash = "", ""
+		d.GuestTitle = ""
+		if d.GuestView != "" && (d.All || len(d.Apps) != 0 || d.Edit || d.Direct && !rm.directTLS) {
+			return nil, errors.New("invalid guest device in remote state")
+		}
 		if d.Revision == 0 {
 			d.Revision = 1
 		}
@@ -856,6 +868,10 @@ func (rm *remote) serveHome(w http.ResponseWriter, r *http.Request, wy way) {
 		return
 	}
 	rm.saw(d)
+	if d.GuestView != "" {
+		rm.seat(w, r, d, wy)
+		return
+	}
 	if app, ok := strings.CutPrefix(r.URL.Path, openPath); ok {
 		rm.open(w, r, d, app, wy)
 		return
@@ -1219,7 +1235,7 @@ func (rm *remote) deviceOf(r *http.Request, key string, wy way) *Device {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	d := rm.devices[id]
-	if d == nil || d.Direct != wy.direct || gone(d) || (key != deviceHome && !d.reaches(key)) {
+	if d == nil || d.Direct != wy.direct || gone(d) || (d.GuestView != "" && !wy.secure()) || (key != deviceHome && !d.reaches(key)) {
 		return nil
 	}
 	if want := d.Keys[key]; want == "" || subtle.ConstantTimeCompare([]byte(hash), []byte(want)) != 1 {
@@ -1258,7 +1274,10 @@ func (rm *remote) pair(w http.ResponseWriter, r *http.Request, wy way) {
 		// This computer's name is for whoever has its live code: the page
 		// itself is anyone's to ask for.
 		text := words.pairPlain
-		if rm.codeLive(code) {
+		rm.mu.Lock()
+		live := rm.code.accepts(code, wy)
+		rm.mu.Unlock()
+		if live {
 			text = rm.fill(words.pair)
 		}
 		devicePage(w, 200, text, pairForm(words, code), false)
@@ -1285,7 +1304,7 @@ func (rm *remote) pair(w http.ResponseWriter, r *http.Request, wy way) {
 }
 
 // newCode is the one-time code, in place of any before: good once, for
-// codeLife, for a device that reaches every app or apps alone.
+// codeLife, for a device that reaches apps or a guest that sees one WebView.
 func (rm *remote) newCode(sc scope) pairCode {
 	// An offline editor may still show an old app with this same id. Issue
 	// a code only for the installation it chose, on one side of any swap.
@@ -1310,12 +1329,10 @@ func (rm *remote) newCode(sc scope) pairCode {
 	return pc
 }
 
-// codeLive says whether code is the live one-time code, leaving it unused.
-func (rm *remote) codeLive(code string) bool {
-	rm.mu.Lock()
-	defer rm.mu.Unlock()
-	pc := rm.code
-	return pc.code != "" && code != "" && time.Now().Before(pc.until) && subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) == 1
+// A guest code is never previewed or redeemed over legacy direct HTTP.
+func (pc pairCode) accepts(code string, wy way) bool {
+	return pc.code != "" && (pc.GuestView == "" || wy.secure()) && time.Now().Before(pc.until) &&
+		subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) == 1
 }
 
 // pairingCode is s as a one-time code, made of the code's own letters, or ""
@@ -1366,13 +1383,17 @@ func (rm *remote) redeem(code, label string, wy way) (id, secret string, err err
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	pc := rm.code
-	if wy.direct && (!rm.direct || rm.directTLS != wy.secure()) || pc.code == "" ||
-		time.Now().After(pc.until) || subtle.ConstantTimeCompare([]byte(code), []byte(pc.code)) != 1 {
+	if wy.direct && (!rm.direct || rm.directTLS != wy.secure()) || !pc.accepts(code, wy) {
 		return "", "", errors.New("no such code")
+	}
+	if pc.GuestView != "" {
+		if _, err := rm.s.webViewByID(pc.GuestView); err != nil {
+			return "", "", err
+		}
 	}
 	rm.code = pairCode{}
 	id, secret = randID(), randID()+randID()
-	rm.devices[id] = &Device{ID: id, Revision: 1, Label: label, All: pc.All, Apps: slices.Clone(pc.Apps), Edit: pc.Edit,
+	rm.devices[id] = &Device{ID: id, Revision: 1, Label: label, All: pc.All, Apps: slices.Clone(pc.Apps), Edit: pc.Edit, GuestView: pc.GuestView,
 		Keys: map[string]string{deviceHome: hashOf(secret)}, Added: time.Now(), Direct: wy.direct}
 	if err := rm.saveLocked(); err != nil {
 		delete(rm.devices, id)
@@ -1400,13 +1421,11 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 	// Keep the app list and the permissions of the devices and chats on
 	// the same side of any replacement.
 	revMu.RLock()
-	defer revMu.RUnlock()
 	apps := []remoteApp{}
 	for _, a := range s.Apps() {
 		apps = append(apps, remoteApp{ID: a.ID, Name: a.Name, Installation: metaOf(s.data, a.ID).Installation})
 	}
 	rm.mu.Lock()
-	defer rm.mu.Unlock()
 	devices := []*Device{}
 	for _, d := range rm.devices {
 		if gone(d) {
@@ -1432,12 +1451,30 @@ func (s *shell) remoteView() (map[string]any, <-chan struct{}) {
 		v["host"] = rm.conf.Host
 		v["sealedRelay"] = rm.conf.Own
 	}
-	return v, rm.ring
+	ring := rm.ring
+	rm.mu.Unlock()
+	revMu.RUnlock()
+	// Resolve titles once, outside the remote lock. Deleted views have no title.
+	var titles map[string]string
+	for _, d := range devices {
+		if d.GuestView == "" {
+			continue
+		}
+		if titles == nil {
+			views, _ := s.savedWebViews()
+			titles = make(map[string]string, len(views))
+			for _, view := range views {
+				titles[view.ID] = view.Title
+			}
+		}
+		d.GuestTitle = titles[d.GuestView]
+	}
+	return v, ring
 }
 
-// scope is what a device reaches, as the person chose it: every app, or the
-// apps named, each installed; and whether it may make and change them.
+// A guest scope names just one saved WebView and gives no app access.
 type scope struct {
+	GuestView     string            `json:"guestView,omitempty"`
 	All           bool              `json:"all"`
 	Apps          []string          `json:"apps"`
 	Edit          bool              `json:"edit"`
@@ -1447,8 +1484,24 @@ type scope struct {
 
 func (s *shell) readScope(w http.ResponseWriter, r *http.Request) (scope, bool) {
 	var sc scope
-	if !readObject(w, r, 1<<14, &sc) {
+	// A guest choice must stand alone, even when blank, null or sent
+	// alongside an explicitly false flag. Never fall back to an app grant.
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<14))
+	var fields map[string]json.RawMessage
+	if err != nil || jsonutil.DecodeObject(raw, &fields, "guestView") != nil || json.Unmarshal(raw, &sc) != nil {
+		writeJSON(w, 400, map[string]any{"error": "invalid device access"})
 		return sc, false
+	}
+	if _, guest := fields["guestView"]; guest {
+		if r.Method != http.MethodPost || len(fields) != 1 || sc.GuestView == "" {
+			writeJSON(w, 400, map[string]any{"error": "choose one WebView alone"})
+			return sc, false
+		}
+		if _, err := s.webViewByID(sc.GuestView); err != nil {
+			writeJSON(w, 404, map[string]any{"error": "no such WebView"})
+			return sc, false
+		}
+		return sc, true
 	}
 	if sc.All {
 		sc.Apps = nil
@@ -1622,7 +1675,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			return
 		}
 		var bases []string
-		if direct {
+		if direct && (sc.GuestView == "" || wifi != nil) {
 			bases = rm.directLinks(port, wifi)
 			if len(bases) == 0 && wifi != nil && relay == "" {
 				writeJSON(w, 409, map[string]any{"error": "The network changed. Turn direct access off and on to use its new addresses."})
@@ -1699,7 +1752,10 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		if !ok {
 			return
 		}
-		s.remote.change(w, r.PathValue("d"), sc.Revision, func(rm *remote, d *Device) {
+		s.remote.change(w, r.PathValue("d"), sc.Revision, func(rm *remote, d *Device) error {
+			if d.GuestView != "" {
+				return errors.New("pair a new device to change guest access")
+			}
 			d.All, d.Apps, d.Edit = sc.All, sc.Apps, sc.Edit
 			for app := range d.Keys {
 				if app != deviceHome && !d.reaches(app) {
@@ -1707,6 +1763,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 				}
 			}
 			rm.closeLocked(func(o *Device) bool { return o.ID == d.ID })
+			return nil
 		})
 	}))
 	// Approved with the code the device shows: the person has it in front of them.
@@ -1723,7 +1780,15 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			writeJSON(w, 403, map[string]any{"error": "that isn't the code the device shows"})
 			return
 		}
-		rm.change(w, id, body.Revision, func(rm *remote, d *Device) { d.Approved = true })
+		rm.change(w, id, body.Revision, func(rm *remote, d *Device) error {
+			if d.GuestView != "" {
+				if _, err := rm.s.webViewByID(d.GuestView); err != nil {
+					return errors.New("the WebView is unavailable")
+				}
+			}
+			d.Approved = true
+			return nil
+		})
 	}))
 	mux.HandleFunc("DELETE /shell/remote/devices/{d}", devices(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -1732,17 +1797,18 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 		if !readObject(w, r, 1<<10, &body) {
 			return
 		}
-		s.remote.change(w, r.PathValue("d"), body.Revision, func(rm *remote, d *Device) {
+		s.remote.change(w, r.PathValue("d"), body.Revision, func(rm *remote, d *Device) error {
 			rm.closeLocked(func(o *Device) bool { return o.ID == d.ID })
 			delete(rm.devices, d.ID)
 			rm.cleanup = append(rm.cleanup, d.ID)
+			return nil
 		})
 	}))
 	s.assistantRoutes(mux, joined)
 	s.connectRoutes(mux, joined)
 }
 
-func (rm *remote) change(w http.ResponseWriter, id string, revision uint64, f func(*remote, *Device)) {
+func (rm *remote) change(w http.ResponseWriter, id string, revision uint64, f func(*remote, *Device) error) {
 	lockedReply(w, &rm.mu, func() (int, any) {
 		d := rm.devices[id]
 		if d == nil || gone(d) {
@@ -1752,8 +1818,10 @@ func (rm *remote) change(w http.ResponseWriter, id string, revision uint64, f fu
 			return http.StatusConflict, errors.New("the device's permissions have changed")
 		}
 		before := *d
+		if err := f(rm, d); err != nil {
+			return http.StatusConflict, err
+		}
 		d.Revision++
-		f(rm, d)
 		if err := rm.saveLocked(); err != nil {
 			if rm.devices[id] != nil {
 				d.Approved = d.Approved && before.Approved

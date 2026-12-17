@@ -5,6 +5,7 @@ import { Rooms } from "../../internal/shell/page/js/rooms.js";
 import { api, errorStatus, onUnauthorised, stream, takeToken, useToken } from "../../internal/shell/page/js/api.js";
 import { LAYOUTS, arrange, hashOf, sizesFor, viewOf } from "../../internal/shell/page/js/layout.js";
 import { Conversation } from "../../internal/shell/page/js/chat.js";
+import { showWebView, webView } from "../../internal/shell/page/js/webviews.js";
 import { assistantFunctions } from "../../internal/shell/page/js/assistant.js";
 import { w } from "../../internal/shell/page/js/words.js";
 
@@ -343,6 +344,39 @@ test("the home opens the requested apps in a two-row split", async (t) => {
   assert.equal(view.layout, "rows");
 });
 
+test("show_apps refuses unsupported instructions without changing the window", async (t) => {
+  const go = t.mock.fn();
+  const tools = assistantFunctions({ go, current: () => viewOf("#chat"), apps: () => [notes, { id: "board" }] });
+  const show = tools.find((fn) => fn.name === "show_apps");
+  const apps = ["notes", "board"];
+  for (const extra of [{ window: "new" }, { sizes: [72, 28] }]) {
+    await assert.rejects(show.run({ apps, ...extra }), /only apps and layout/);
+    await assert.rejects(tools.find(fn => fn.name === "save_together").run({ apps, name: "Desk", ...extra }), /only a name/);
+    await assert.rejects(tools.find(fn => fn.name === "open_saved").run({ name: "Desk", ...extra }), /only a saved name/);
+  }
+  await assert.rejects(show.run({ apps, layout: "floating" }), /Choose a layout/);
+  for (const ids of [["notes", "notes"], ["notes", null]]) {
+    await assert.rejects(show.run({ apps: ids }), /distinct app ids/);
+  }
+  assert.equal(go.mock.callCount(), 0);
+});
+
+test("open_saved verifies every app after refresh and restores the saved divider", async (t) => {
+  const go = t.mock.fn(), board = { id: "board", name: "Board" };
+  const view = "split=cols&p=notes,board&s=72,28";
+  let apps = [notes, board], installed = [notes];
+  const tools = assistantFunctions({
+    go, current: () => viewOf("#chat"), apps: () => apps, loadApps: async () => { apps = installed; },
+    views: () => [{ name: "Studio", view }],
+  });
+  const open = tools.find((fn) => fn.name === "open_saved");
+  await assert.rejects(open.run({ name: "Studio" }), /No app has the id board/);
+  assert.equal(go.mock.callCount(), 0);
+  installed = [notes, board];
+  await open.run({ name: "studio" });
+  assert.deepEqual(go.mock.calls[0].arguments[0], viewOf("#" + view));
+});
+
 test("a late Assistant action cannot enter or replace Creator", async (t) => {
   const go = t.mock.fn(), tour = t.mock.fn(), addDevice = t.mock.fn();
   let current = viewOf("#chat"), apps = [];
@@ -600,5 +634,30 @@ test("manual inputs and encoded page replies distinguish ordinary prose from cre
   ]) {
     assert.equal(reviewable({ text: value }), false);
     assert.equal(reviewable(JSON.stringify([{ value }])), false);
+  }
+});
+
+test("WebView previews accept only plain documents and round-trip outside the app namespace", async (t) => {
+  const preview = t.mock.fn(), show = showWebView(preview);
+  const doc = { title: "Plan", items: [{ name: "Next", detail: "Review" }] };
+  const id = "a".repeat(32);
+  for (const input of [{ ...doc, id }, { ...doc, script: "x" }, { ...doc, title: "a".repeat(81) },
+    { ...doc, items: [] }, { ...doc, items: Array(65).fill(doc.items[0]) },
+    ...["", "a\u202eb", "line\nbreak", "token=test-value", "x".repeat(601)].map(detail =>
+      ({ title: doc.title, items: [{ name: "Next", detail }] }))]) {
+    await assert.rejects(show.run(input));
+  }
+  await show.run(doc);
+  assert.equal(preview.mock.callCount(), 1);
+  assert.deepEqual(preview.mock.calls[0].arguments[0], doc);
+  assert.deepEqual(webView({ id, ...doc }), { id, ...doc });
+  assert.throws(() => webView({ ...doc, id: "t" + id }));
+  for (const key of [id, "t" + id]) {
+    for (const hash of ["view=" + key, "split=rows&p=board,:view=" + key + "&s=60,40"]) {
+      assert.equal(hashOf(viewOf("#" + hash)), hash);
+    }
+  }
+  for (const hash of ["#view=board", "#app=:view=" + id, "#view=" + id + "&app=board"]) {
+    assert.equal(viewOf(hash).kind, "home");
   }
 });

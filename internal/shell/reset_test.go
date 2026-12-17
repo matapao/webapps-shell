@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -132,8 +133,7 @@ func TestReplacedFromElsewhere(t *testing.T) {
 }
 
 // What comes after an app where it came from is its update: its data stays.
-// The command line replaces an app from elsewhere only so; the person's
-// agent installing a folder in its place starts it over.
+// Only the person can confirm replacing an app from another source.
 func TestSameSourceKeeps(t *testing.T) {
 	e := newShell(t)
 	s := newSite(t)
@@ -173,12 +173,16 @@ func TestSameSourceKeeps(t *testing.T) {
 		t.Fatal("the command line, a file over one from elsewhere")
 	}
 
-	// The person's agent, a folder of theirs: it starts over, and is theirs.
-	if _, err := e.s.installApp(folder); err != nil {
-		t.Fatal(err)
+	if _, err := e.s.installApp(folder); !errors.Is(err, errElsewhere) {
+		t.Fatalf("chat replaced an app from a catalogue: %v", err)
 	}
+	if _, b := e.do("GET", "/shell/apps/notes/state", "", nil); !strings.Contains(b, "mine") || metaOf(e.data, "notes").Source == nil {
+		t.Fatal("an unconfirmed replacement lost the app's data or source")
+	}
+
+	replaceFromFile(t, e, "notes")
 	if _, b := e.do("GET", "/shell/apps/notes/state", "", nil); strings.Contains(b, "mine") {
-		t.Errorf("its data after a folder here: %s", b)
+		t.Errorf("its data after a confirmed replacement: %s", b)
 	}
 	if metaOf(e.data, "notes").Source != nil {
 		t.Error("it still says where the other came from")

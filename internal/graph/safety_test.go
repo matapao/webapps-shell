@@ -271,3 +271,16 @@ func TestSensitiveHTTPAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestBasicAuthAndProse(t *testing.T) {
+	for _, phrase := range []string{"Make a basic timer.", "Basic app", "a basic Calculator"} {
+		if Redact(phrase) != phrase {
+			t.Errorf("unnecessary redaction in %q", phrase)
+		}
+	}
+	for _, auth := range []string{"Basic eDp5", "bAsIc dTphYg==", "basic yjpr", "Basic eDo=", "Authorization: Basic value", "basic Basic eDp5"} {
+		if value := Redact(auth); value != "[redacted]" {
+			t.Errorf("Basic credential in %q", auth)
+		}
+	}
+}

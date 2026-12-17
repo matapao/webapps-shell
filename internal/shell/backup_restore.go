@@ -182,6 +182,9 @@ func (st *storage) publishBackup(app AppInfo, k keptApp, folder string, foreign 
 	s := st.s
 	var result restored
 	if !foreign {
+		if !approvedReach(app, metaOf(s.data, app.ID)) {
+			return result, errNewReach
+		}
 		if err := s.validateAppGraph(app); err != nil {
 			return result, err
 		}

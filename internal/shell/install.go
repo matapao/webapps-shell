@@ -15,6 +15,8 @@ type installation struct {
 	kind         string
 	origin       *source
 	id           string
+	newOnly      bool // Assistant folder imports cannot replace an installed app
+	fromChat     bool // preserve the installation and its approved network access
 	check        func(AppInfo) error
 	retireLegacy func() error
 }
@@ -93,7 +95,7 @@ func validateOffline(data string, app AppInfo, base []byte) error {
 	}
 	s := &shell{g: g, data: data}
 	for _, other := range s.Apps() {
-		if other.ID != app.ID && other.Graph != nil && !s.changed(other.ID) {
+		if other.ID != app.ID && other.Graph != nil && s.validApp(other, metaOf(data, other.ID)) {
 			if err := s.placeApp(other); err != nil {
 				return err
 			}
@@ -133,6 +135,19 @@ func (p installation) install(data, src string) (AppInfo, error) {
 	if err != nil {
 		return app, err
 	}
+	if p.newOnly && mode != installNew {
+		return app, errors.New("the app is already installed, use read_app and deploy_app to edit it")
+	}
+	if p.fromChat {
+		if mode == installReset {
+			return app, errElsewhere
+		}
+		// A new app has no grants. Updates must preserve even the grants
+		// an incoming folder omitted.
+		if !approvedReach(app, m) {
+			return app, errNewReach
+		}
+	}
 	if mode == installReset && p.live != nil {
 		access := p.live.appAccess(id)
 		if p.live.turns.inUseLocked(id) || !access.TryLock() {
@@ -153,6 +168,9 @@ func (p installation) install(data, src string) (AppInfo, error) {
 			return app, err
 		}
 		if err := sealAsMade(data, app); err != nil {
+			return app, err
+		}
+		if err := approveReach(data, app); err != nil {
 			return app, err
 		}
 		if p.live != nil {
@@ -176,7 +194,7 @@ func (p installation) install(data, src string) (AppInfo, error) {
 	if err != nil || stage.manifestSum != app.manifestSum {
 		return app, errors.New("the app changed while it was being installed")
 	}
-	if mode != installNew {
+	if p.newOnly || mode != installNew {
 		if err := entryPage(tmp); err != nil {
 			return app, err
 		}
@@ -295,6 +313,9 @@ func publishApp(data string, app AppInfo, live *shell, files []string, finish, r
 	published := false
 	err := replaceAll(data, app.ID, files, func() error {
 		if err := finish(); err != nil {
+			return err
+		}
+		if err := approveReach(data, app); err != nil {
 			return err
 		}
 		if live != nil {

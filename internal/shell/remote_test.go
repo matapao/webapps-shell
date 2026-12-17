@@ -630,9 +630,10 @@ func TestRemoteDevice(t *testing.T) {
 		t.Fatalf("its page's address: %d %q", st, h.Get("Location"))
 	}
 	token := map[string]string{"Authorization": "Bearer " + loc}
-	if st, b, h := r.get("GET", "/apps/demo/", "", nil); st != 200 || b != "<p>demo</p>" || h.Get("Cache-Control") != "no-store" ||
-		h.Get("Content-Security-Policy") != "frame-ancestors 'self' https://"+deviceName {
+	if st, b, h := r.get("GET", "/apps/demo/", "", nil); st != 200 || b != "<p>demo</p>" || h.Get("Cache-Control") != "no-store" {
 		t.Fatalf("its page: %d %q %v", st, b, h)
+	} else {
+		checkAppPolicy(t, h, "https://"+remoteName, "frame-ancestors 'self' https://"+deviceName)
 	}
 	st, _, h = r.get("GET", "/shell/apps/demo/state", "", token)
 	if st != 200 || h.Get("ETag") == "" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Cache-Control") != "no-store" {

@@ -23,7 +23,9 @@ func TestRemotePublicDownloads(t *testing.T) {
 	const mac = "/WebApps.dmg"
 	const list = `[{"system":"macos","arch":"universal","url":"https://` + homeName + mac + `"},
 		{"system":"linux","arch":"amd64","url":"https://` + homeName + `/WebApps-linux-amd64.run"},
-		{"system":"linux","arch":"arm64","url":"https://` + homeName + `/WebApps-linux-arm64.run"}]`
+		{"system":"linux","arch":"arm64","url":"https://` + homeName + `/WebApps-linux-arm64.run"},
+		{"system":"windows","arch":"x64","url":"https://` + homeName + `/WebApps-windows-x64-setup.exe","version":"0.1.3","unsigned":true},
+		{"system":"windows","arch":"arm64","url":"https://` + homeName + `/WebApps-windows-arm64-setup.exe","version":"0.1.3","unsigned":true}]`
 	write("installers.json", list)
 	if st, _, _ := r.fetch("GET", homeName, mac); st != 404 {
 		t.Fatalf("missing file: %d", st)
@@ -32,6 +34,8 @@ func TestRemotePublicDownloads(t *testing.T) {
 		{mac, "application/x-apple-diskimage"},
 		{"/WebApps-linux-amd64.run", "application/octet-stream"},
 		{"/WebApps-linux-arm64.run", "application/octet-stream"},
+		{"/WebApps-windows-x64-setup.exe", "application/octet-stream"},
+		{"/WebApps-windows-arm64-setup.exe", "application/octet-stream"},
 	} {
 		write("downloads"+item.path, "installer "+item.path)
 		status, body, h := r.fetch("GET", homeName, item.path)
@@ -79,6 +83,10 @@ func TestRemotePublicDownloads(t *testing.T) {
 		if st, _, _ := r.fetch("GET", homeName, mac); st != 404 {
 			t.Errorf("unlisted installer: %d", st)
 		}
+	}
+	write("installers.json", strings.Replace(list, `"arch":"x64"`, `"arch":"arm64"`, 1))
+	if st, _, _ := r.fetch("GET", homeName, "/WebApps-windows-x64-setup.exe"); st != 404 {
+		t.Fatalf("Windows download with the wrong architecture: %d", st)
 	}
 	// Even a listed URL cannot publish another file from the same directory.
 	write("downloads/notes.txt", "private")

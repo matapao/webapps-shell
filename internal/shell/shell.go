@@ -171,6 +171,9 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 		return nil, err
 	}
 	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, profile: profile, states: map[string]*appState{}, namer: newNamer(data), catalogue: DefaultCatalogue, agents: defaultSetups()}
+	if err := s.initReach(); err != nil {
+		return nil, err
+	}
 	tok, err := readToken(data)
 	if err != nil {
 		return nil, err
@@ -199,10 +202,10 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 		return nil, err
 	}
 	s.turns = newTurns(ctx, s)
-	s.addAppTools(srv)
+	s.addAppTools(srv, nil)
 	srv.OnDecision(s.heard)
 	for _, app := range s.Apps() {
-		if s.changed(app.ID) {
+		if !s.validApp(app, metaOf(data, app.ID)) {
 			continue
 		}
 		if err := s.placeApp(app); err != nil {
@@ -612,6 +615,24 @@ func (s *shell) folder(app, name string, make bool) (string, error) {
 	return dir, nil
 }
 
+// Check pre-existing work folders too. Older pages could write runtime
+// settings or Git metadata either in a task or alongside an app's tasks.
+// Leave the original files available for recovery without running in them.
+func (s *shell) workFolder(app, name string) (string, error) {
+	dir, err := s.folder(app, name, true)
+	if err != nil || app == "shell" {
+		return dir, err
+	}
+	for _, base := range []string{dir, filepath.Dir(dir)} {
+		for _, setting := range []string{".git", ".claude", ".codex", ".agents", ".mcp.json"} {
+			if _, err := os.Lstat(filepath.Join(base, setting)); !errors.Is(err, fs.ErrNotExist) {
+				return "", fs.ErrPermission
+			}
+		}
+	}
+	return dir, nil
+}
+
 func folderPath(r *http.Request) string {
 	p := strings.ReplaceAll(r.URL.Query().Get("path"), "\\", "/")
 	if p == "" {
@@ -645,6 +666,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET "+wiresPath, s.wireSocket)
 	mux.HandleFunc("GET "+wiresModule, pageModule("wires.js"))
 	mux.HandleFunc("GET "+resourcesModule, pageModule("resources.js"))
+	mux.HandleFunc("GET "+actionsModule, pageModule("actions.js"))
 	mux.HandleFunc("GET "+roomsModule, pageModule("rooms.js"))
 	mux.HandleFunc("GET "+roomsLegacy, pageModule("rooms.legacy.js"))
 	s.makingRoutes(mux)
@@ -684,6 +706,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			AppInfo
 			appMeta
 			Build   string     `json:"build,omitempty"`
+			Starter bool       `json:"starter,omitempty"`
 			Changed bool       `json:"changed,omitempty"` // locked, and changed outside WebApps since (seal.go)
 			Status  *appStatus `json:"status,omitempty"`  // what waits for the person, works or ended since they last looked
 		}
@@ -706,6 +729,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		for _, app := range visible {
 			settings := checkedMeta(s.data, app.ID, meta)
 			origin, token := s.appAddress(app.ID, settings)
+			changed := who == "" && !s.validApp(app, settings)
 			app.Graph = nil
 			for i := range app.HTTPS {
 				app.HTTPS[i].URL = displayAddress(app.HTTPS[i].URL)
@@ -718,9 +742,11 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			if who == "" {
 				v.URL += "#token=" + token
 				v.Build = s.appAccess(app.ID).build
+				v.Starter = !changed && isStarter(s.data, app, settings)
 				settings.Source = nil // the listing address is private to the update check
+				settings.Reach = ""
 				v.appMeta = settings
-				v.Changed = s.filesChanged(app.ID, settings)
+				v.Changed = changed
 			}
 			if st, ok := status[app.ID]; ok {
 				v.Status = &st
@@ -889,7 +915,7 @@ func (s *shell) writeFolder(w http.ResponseWriter, r *http.Request) {
 		defer func() { _ = root.Close() }()
 	}
 	p := folderPath(r)
-	if err != nil || p == "" || dotted(filepath.ToSlash(p)) { // a dotted name is a runtime's or git's settings
+	if err != nil || p == "" || dotted(filepath.ToSlash(p)) {
 		writeJSON(w, 403, map[string]any{"error": "outside the folder"})
 		return
 	}

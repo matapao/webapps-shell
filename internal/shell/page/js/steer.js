@@ -9,6 +9,10 @@ import { joinFromLocation } from "./rooms.js";
 import { pairing, socket } from "./pair.js";
 import { w } from "./words.js";
 const dot = () => h("span", { class: "steer-dot", "aria-hidden": "true" });
+function announce(el, text) {
+    if (el.textContent !== text)
+        el.replaceChildren(dot(), text);
+}
 // Check the exact installed public origin and directory on BOTH devices. Only a fragment
 // carries the invitation. No cross-app URLs, credentials, queries, or encoded path tricks.
 export function controllerURL(app, value) {
@@ -67,7 +71,7 @@ export function screen(app, panes, open) {
     }
     function confirm(digits, decide) {
         pop.hidePopover?.();
-        const dialog = h("dialog", { class: "pair-card", "aria-labelledby": "pair-title", oncancel: () => decide(false) }, h("h2", { id: "pair-title", text: w("pairTitle") }), number(digits), h("p", { text: w("pairAccess") }), h("div", {}, h("button", { class: "button", id: "pair-deny", text: w("deny"), autofocus: true, onclick: () => decide(false) }), h("button", { class: "button primary", id: "pair-allow", text: w("allow"), onclick: () => decide(true) })));
+        const dialog = h("dialog", { class: "pair-card", "aria-labelledby": "pair-title", "aria-describedby": "pair-digits pair-access", oncancel: () => decide(false) }, h("h2", { id: "pair-title", text: w("pairTitle") }), ...number(digits), h("p", { id: "pair-access", text: w("pairAccess") }), h("div", {}, h("button", { class: "button", id: "pair-deny", text: w("deny"), autofocus: true, onclick: () => decide(false) }), h("button", { class: "button primary", id: "pair-allow", text: w("allow"), onclick: () => decide(true) })));
         document.body.append(dialog);
         dialog.showModal();
         return () => {
@@ -88,7 +92,7 @@ export function screen(app, panes, open) {
         status(phones, failed) {
             const label = w(phones === 1 ? "steerOne" : phones ? "steerMany" : failed ? "steerUnavailable" : "steerNone")
                 .replace("{n}", String(phones));
-            state.replaceChildren(dot(), label);
+            announce(state, label);
             caption.textContent = phones ? label : w("steer");
             document.body.classList.toggle("steer-live", !!phones);
             stop.hidden = !phones && !large.hasAttribute("src");
@@ -180,13 +184,16 @@ export function controls(data, app) {
     return pads;
 }
 function number(digits) {
-    return h("strong", { class: "pair-number", dir: "ltr", text: digits });
+    // Read all six digits individually, including leading zeroes.
+    return [h("strong", { class: "pair-number", dir: "ltr", "aria-hidden": "true", text: digits }),
+        h("span", { class: "visually-hidden", id: "pair-digits", text: digits.split("").join(" ") })];
 }
 export async function phone(app) {
     const join = invitation();
     const r = socket();
     const grid = $("app-grid");
     const status = $("bar-tagline");
+    status.setAttribute("role", "status");
     const match = h("div", { class: "pair-card", role: "status", hidden: true });
     grid.before(match);
     let panel;
@@ -199,18 +206,30 @@ export async function phone(app) {
     let active = "";
     let current = "";
     let leader = 0;
+    let available = [];
     function show(pads, id) {
+        const focused = document.activeElement;
         const pad = pads.find(p => p.id === id) ?? pads[0];
         active = pad?.id ?? "";
         $("dock").hidden = !pad;
-        choose.replaceChildren();
-        if (pads.length > 1)
-            for (const p of pads) {
-                choose.append(h("button", { type: "button", class: "dock-item", text: app(p.id)?.name ?? p.id,
-                    "aria-pressed": String(p === pad), onclick: () => show(pads, p.id) }));
-            }
-        status.replaceChildren(dot(), pad && !pad.url ? app(pad.id)?.name ?? pad.id : w("steering"));
+        if (available.length !== pads.length || pads.some((p, i) => p.id !== available[i]?.id)) {
+            choose.replaceChildren();
+            if (pads.length > 1)
+                for (const p of pads) {
+                    choose.append(h("button", { type: "button", class: "dock-item", text: app(p.id)?.name ?? p.id,
+                        onclick: () => show(available, p.id) }));
+                }
+        }
+        available = pads;
+        for (const [i, button] of choose.querySelectorAll("button").entries())
+            button.setAttribute("aria-pressed", String(pads[i] === pad));
+        if (live)
+            announce(status, pad && !pad.url ? app(pad.id)?.name ?? pad.id : w("steering"));
         grid.hidden = !!pad || !live;
+        if (pad && (grid.contains(focused) || (focused && !focused.isConnected)))
+            home.focus();
+        if (live && !pad && (focused === home || focused === panel || !focused?.isConnected))
+            grid.querySelector("a")?.focus();
         if ((pad?.url ?? "") === current)
             return;
         current = pad?.url ?? "";
@@ -232,7 +251,7 @@ export async function phone(app) {
         if (ended)
             r.end();
         show([], "");
-        status.replaceChildren(dot(), w(ended ? "steerLost" : "steerReaching"));
+        announce(status, w(ended ? "steerLost" : "steerReaching"));
     }
     function send(id) {
         if (!live || !leader || r.leader !== leader || !r.sealed)
@@ -260,9 +279,9 @@ export async function phone(app) {
             return wait(false);
         const value = data ?? screen.state;
         if (!live && isRecord(value) && typeof value.compare === "string" && /^[0-9]{6}$/.test(value.compare)) {
-            match.replaceChildren(h("h2", { text: w("pairTitle") }), number(value.compare), h("p", { text: w("pairWait") }));
+            match.replaceChildren(h("h2", { text: w("pairTitle") }), ...number(value.compare), h("p", { text: w("pairWait") }));
             match.hidden = false;
-            status.replaceChildren(dot(), w("pairPending"));
+            announce(status, w("pairPending"));
             return;
         }
         match.hidden = true;

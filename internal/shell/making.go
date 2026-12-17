@@ -2,8 +2,7 @@ package shell
 
 // Making and changing apps, the person's alone: a new app, an app's revisions
 // and what each changed, going back to one, a copy of an app, and its lock.
-// The changes themselves are an agent's, in a turn of the app's maker (a
-// turn's make), or an install.
+// Creator can change files directly or through a turn. Both publish through deploy.
 
 import (
 	"errors"
@@ -109,6 +108,9 @@ func (s *shell) makingRoutes(mux *http.ServeMux) {
 			return 200, app
 		})
 	})))
+	source := s.personal(s.sourceFiles)
+	mux.HandleFunc("GET /shell/apps/{id}/source", source)
+	mux.HandleFunc("POST /shell/apps/{id}/source", source)
 	history := s.guard(personOnly(s.appHistory))
 	mux.HandleFunc("GET /shell/apps/{id}/revisions", history)
 	mux.HandleFunc("GET /shell/apps/{id}/revisions/{hash}", history)

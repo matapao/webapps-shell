@@ -97,11 +97,13 @@ func readAppFile(dir, rel string) ([]byte, error) {
 
 // Stored app data, session markers and device grants may not use a
 // symlink for either the directory itself or an entry inside it.
+var errFileTooLarge = errors.New("file is too large")
+
 // readLimit reads r to its end, or fails if it holds more than limit bytes.
 func readLimit(r io.Reader, limit int64) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if int64(len(b)) > limit {
-		return nil, errors.New("file is too large")
+		return nil, errFileTooLarge
 	}
 	return b, err
 }
@@ -195,6 +197,7 @@ func (s *shell) serveAppFile(w http.ResponseWriter, r *http.Request, id string) 
 		h.Set("Access-Control-Allow-Origin", "*")
 		h.Set("Cross-Origin-Resource-Policy", "cross-origin")
 	}
+	s.appPolicy(w.Header(), r, id)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	var content io.ReadSeeker = f
 	if metaOf(s.data, id).Locked {

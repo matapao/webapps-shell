@@ -1,7 +1,5 @@
-// What waits for the person in the shell itself: the calls of its own chat,
-// and those no app made, waiting to be sent or delivered, as cards above the
-// chat's composer. Apps show their own cards, including those for borrowed tools.
-// Polls GET /boxes and renders each pending one as a card.
+// The owner sees a combined queue. App origins see only their own calls.
+// Every decision still names one server-issued ID and its reviewed digest.
 
 import { w } from "./words.js";
 import { api, apiResponse, errorMessage, errorStatus, exactReviewNumbers, listIn, objectOf, parseReview } from "./api.js";
@@ -93,8 +91,6 @@ const ALWAYS: Record<Box, ReadonlyArray<readonly [scope: Scope, label: Word, hin
   ],
 };
 
-const own = (it: BoxItem): boolean => !it.app || it.app === "shell";
-
 function actionOf(req: Partial<CallRequest>, box: Box): string {
   if (req.discover) return w("cardDiscover");
   if (req.action === "Send for processing") return w("cardProcess");
@@ -125,7 +121,7 @@ function flagWords(f: Flag, service = ""): string {
 interface BoxesOptions {
   /** Whether the chat is on screen. */
   visible: () => boolean;
-  /** How many of the shell's own calls wait. */
+  /** How many calls wait across the installation. */
   onPending: (n: number) => void;
   isStopped: () => boolean;
 }
@@ -169,7 +165,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
         const res = await apiResponse("/boxes");
         const got = parseReview(await res.text());
         if (before === decisions) {
-          pending = listIn<BoxItem>(got).filter((it) => own(it) && it.status === "pending").sort(byCreated);
+          pending = listIn<BoxItem>(got).filter((it) => it.status === "pending").sort(byCreated);
           showError();
         }
       } catch (err) {
@@ -232,6 +228,9 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     const flags = Array.isArray(it.flags) ? it.flags : [];
     const errLine = h("p", { class: "error-line small", role: "alert", hidden: true });
 
+    const source = it.app && it.app !== "shell" ? [it.app, it.folder].filter(Boolean).join(" / ") : "WebApps";
+    const service = req.service || req.client || it.node;
+    const direction = (box === "outbox" ? [source, service] : [service, source]).join(" → ");
     const head = h(
       "header",
       { class: "card-head" },
@@ -295,6 +294,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     const el = h(
       "article",
       { class: `card ${it.status} ${box}`, "aria-label": `${actionOf(req, box)} ${req.service || ""}: ${summary || ""}`.trim() },
+      h("p", { class: "card-route", dir: "ltr" }, w(box === "outbox" ? "queueOut" : "queueIn"), " · ", h("bdi", { text: direction })),
       head,
       summary ? h("p", { class: "summary", text: summary }) : null,
       box === "inbox" ? flagList : null,
@@ -401,7 +401,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     const warned = (it.flags || []).some((f) => f.level === "warn");
     const list = h(
       "div",
-      { class: "menu-list", role: "menu" },
+      { class: "menu-list", role: "menu", "aria-label": w("cardAlways") },
       ALWAYS[it.box].filter(([scope]) => scope !== "tool-reads" || it.request?.effect === "read").map(([scope, label, hint]) =>
         h(
           "button",
@@ -409,6 +409,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
             class: "menu-item",
             type: "button",
             role: "menuitem",
+            tabindex: -1,
             onclick: () => {
               details.open = false;
               void decide("always", { scope })();
@@ -420,26 +421,30 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
       ),
       warned && it.box === "inbox" ? h("p", { class: "menu-foot", text: w("cardWarned") }) : null,
     );
-    const details = h("details", { class: "menu" }, h("summary", { class: "button", "aria-haspopup": "menu" }, w("cardAlways")), list);
+    const summary = h("summary", { class: "button", "aria-haspopup": "menu" }, w("cardAlways"));
+    const details = h("details", { class: "menu" }, summary, list);
+    const btns = [...list.querySelectorAll("button")];
     details.addEventListener("toggle", () => {
-      if (details.open) list.querySelector("button")?.focus();
+      if (details.open && !list.contains(document.activeElement)) btns[0]?.focus();
     });
     details.addEventListener("focusout", (e) => {
       if (e.relatedTarget instanceof Node && !details.contains(e.relatedTarget)) details.open = false;
     });
     details.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || !details.open) return;
-      e.preventDefault();
-      details.open = false;
-      details.querySelector("summary")?.focus();
-    });
-    list.addEventListener("keydown", (e) => {
-      const btns = [...list.querySelectorAll("button")];
+      if (details.open && (e.key === "Escape" || e.key === "Tab")) {
+        if (e.key === "Escape") e.preventDefault();
+        details.open = false;
+        summary.focus();
+        return;
+      }
       const i = btns.findIndex((b) => b === document.activeElement);
-      if (e.key === "ArrowDown") (btns[i + 1] || btns[0])?.focus();
-      else if (e.key === "ArrowUp") (btns[i - 1] || btns[btns.length - 1])?.focus();
-      else return;
+      const next = e.key === "ArrowDown" ? btns[i + 1] ?? btns[0]
+        : e.key === "ArrowUp" ? btns[i - 1] ?? btns.at(-1)
+        : details.open && e.key === "Home" ? btns[0] : details.open && e.key === "End" ? btns.at(-1) : null;
+      if (!next) return;
       e.preventDefault();
+      details.open = true;
+      next.focus();
     });
     return details;
   }

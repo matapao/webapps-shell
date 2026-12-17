@@ -42,12 +42,29 @@ export async function showConnectors(root, message = "") {
     const change = (run, refresh = true) => {
         if (saving.has(root) || showing.get(root) !== view)
             return;
+        const active = root.contains(document.activeElement) ? document.activeElement : null;
+        const row = active?.closest(".conn-row")?.dataset.row;
+        const grant = active instanceof HTMLElement ? active.dataset.grant : undefined;
         saving.add(root);
         root.inert = true;
         error.hidden = true;
         void run().then(() => refresh ? showConnectors(root) : undefined, (err) => showConnectors(root, w("connError") + errorMessage(err))).finally(() => {
             root.inert = false;
             saving.delete(root);
+            // Rebuild from confirmed data, then return to the same grant, even if rows moved.
+            if (!active || (document.activeElement !== document.body && document.activeElement !== active))
+                return;
+            const current = row ? [...root.querySelectorAll(".conn-row")].find(el => el.dataset.row === row) : null;
+            const chip = grant && current ? [...current.querySelectorAll(".conn-chip")].find(el => el.dataset.grant === grant) : null;
+            const fallback = active.closest(".conn-add") ? "#conn-name" : active.closest(".conn-found") ? "#conn-agents" : "h3";
+            const target = root.querySelector(".error-line:not([hidden])") ?? chip
+                ?? current?.querySelector(refresh ? "input[role=switch]" : ".conn-actions a")
+                ?? root.querySelector(fallback);
+            if (target) {
+                if (target.matches("h3, p"))
+                    target.tabIndex = -1;
+                target.focus();
+            }
         });
     };
     function grants(c) {
@@ -55,10 +72,16 @@ export async function showConnectors(root, message = "") {
         if (!others.length)
             return h("span", { class: "muted small", text: w("connNoOtherApps") });
         const expected = c.apps ?? [];
-        return grantButtons(others, expected, (next) => {
+        const chips = grantButtons(others, expected, (next) => {
             const installations = installationsOf(others, next);
             change(() => post(c, "apps", { apps: next, expected, installations }));
         });
+        chips.querySelectorAll("button").forEach((chip, i) => {
+            const app = others[i];
+            if (app)
+                chip.dataset.grant = JSON.stringify([app.id, app.installation]);
+        });
+        return chips;
     }
     function post(c, action, fields = {}) {
         return api(path(c, action), { method: "POST", body: { ...fields, revision: c.revision } });
@@ -99,7 +122,8 @@ export async function showConnectors(root, message = "") {
             actions.append(signIn);
         }
         if (mine && !c.grant) {
-            const key = h("input", { type: "password", class: "conn-key", autocomplete: "off", placeholder: w("connKey"), hidden: true });
+            const key = h("input", { type: "password", class: "conn-key", autocomplete: "off", placeholder: w("connKey"),
+                "aria-label": w("connKey") + " · " + nameOf(c), hidden: true });
             const save = h("button", { type: "button", class: "button", text: w("connSaveKey"), hidden: true,
                 onclick: () => change(() => post(c, "key", { key: key.value })) });
             const open = h("button", { type: "button", class: "button", text: w("connSetKey"), onclick: () => {
@@ -111,12 +135,12 @@ export async function showConnectors(root, message = "") {
             actions.append(open, key, save);
         }
         if (mine) {
-            actions.append(h("button", { type: "button", class: "button", text: w("connRemove"), onclick: () => {
+            actions.append(h("button", { type: "button", class: "button", text: w("connRemove"), "aria-label": w("connRemove") + " " + nameOf(c), onclick: () => {
                     if (confirm(w("connRemoveAsk", nameOf(c))))
                         change(() => post(c, "remove"));
                 } }));
         }
-        return h("li", { class: "conn-row" }, h("label", { class: "switch-row" }, on, h("span", {}, h("strong", { text: nameOf(c) }), h("span", { class: "muted small", text: [c.kind === "mcp" ? w("connMcp") : w("connApi"), hostOf(c.url || c.base_url), source, state].filter(Boolean).join(" · ") }))), h("div", { class: "conn-use" }, h("span", { class: "muted small", text: w("connMayUse") }), chips), actions.childElementCount ? actions : null);
+        return h("li", { class: "conn-row", dataset: { row: JSON.stringify([c.app, c.id]) } }, h("label", { class: "switch-row" }, on, h("span", {}, h("strong", { text: nameOf(c) }), h("span", { class: "muted small", text: [c.kind === "mcp" ? w("connMcp") : w("connApi"), hostOf(c.url || c.base_url), source, state].filter(Boolean).join(" · ") }))), h("div", { class: "conn-use", role: "group", "aria-label": nameOf(c) + " · " + w("connMayUse") }, h("span", { class: "muted small", text: w("connMayUse") }), chips), actions.childElementCount ? actions : null);
     }
     const yours = conns.filter((c) => c.app === YOURS);
     const theirs = conns.filter((c) => c.app !== YOURS);
@@ -146,6 +170,7 @@ export async function showConnectors(root, message = "") {
             const where = f.where ? w("connInFolder", f.where.split(/[\\/]/).pop() ?? f.where) : "";
             agents.append(h("li", { class: "conn-row conn-found" }, h("span", {}, h("strong", { text: f.name }), h("span", { class: "muted small", text: [w(FROM[f.from] ?? "connFromHere"), where, hostOf(f.url)].filter(Boolean).join(" · ") }), f.usable ? null : h("span", { class: "muted small", text: w(WHY[f.why ?? ""] ?? "connWhyCommand") })), f.usable
                 ? h("button", { type: "button", class: "button" + (f.added ? "" : " primary"), disabled: f.added, text: w(f.added ? "addAdded" : "connAddIt"),
+                    "aria-label": w(f.added ? "addAdded" : "connAddIt") + " " + f.name,
                     onclick: () => change(() => api("/shell/connectors", { method: "POST", body: { from: f.from, name: f.name, where: f.where ?? "" } })) })
                 : null));
         }
@@ -161,5 +186,5 @@ export async function showConnectors(root, message = "") {
             .filter((x) => x !== null);
         return h("li", { class: "conn-row conn-app" }, h("strong", { text: a.name }), lines.length ? h("span", { class: "conn-lines" }, lines) : h("span", { class: "muted small", text: w("connNothing") }));
     }));
-    root.replaceChildren(h("div", { class: "conn-body" }, h("p", { class: "muted", text: w("connIntro") }), error, h("h3", { text: w("connYours") }), yours.length ? h("ul", { class: "conn-list" }, yours.map(row)) : h("p", { class: "muted small", text: w("connYoursNone") }), theirs.length ? h("h3", { text: w("connAppsOwn") }) : null, theirs.length ? h("ul", { class: "conn-list" }, theirs.map(row)) : null, h("h3", { text: w("connAdd") }), add, h("p", { class: "muted small", text: w("connWebApi") }), h("h3", { text: w("connAgents") }), agents, h("p", { class: "muted small", text: w("connClaudeAi") }), apps.length ? h("h3", { text: w("connByApp") }) : null, apps.length ? byApp : null));
+    root.replaceChildren(h("div", { class: "conn-body" }, h("p", { class: "muted", text: w("connIntro") }), error, h("h3", { text: w("connYours") }), yours.length ? h("ul", { class: "conn-list" }, yours.map(row)) : h("p", { class: "muted small", text: w("connYoursNone") }), theirs.length ? h("h3", { text: w("connAppsOwn") }) : null, theirs.length ? h("ul", { class: "conn-list" }, theirs.map(row)) : null, h("h3", { text: w("connAdd") }), add, h("p", { class: "muted small", text: w("connWebApi") }), h("h3", { id: "conn-agents", text: w("connAgents") }), agents, h("p", { class: "muted small", text: w("connClaudeAi") }), apps.length ? h("h3", { text: w("connByApp") }) : null, apps.length ? byApp : null));
 }

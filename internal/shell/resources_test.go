@@ -159,6 +159,23 @@ func TestTurnInstanceBindings(t *testing.T) {
 	}
 	readPage(cs, true)
 	readPage(subset, false)
+	// Even with the same instance, a question has its own results. A
+	// result id passed in a question cannot grant access to another call.
+	question := connectNode(t, e, &turn{ID: tr.ID, spec: tr.spec}, "two-bindings-a1")
+	readPage(question, false)
+	childPage, err := question.CallTool(t.Context(), &mcp.CallToolParams{Name: "left_read", Arguments: map[string]any{"reader": "large"}})
+	if err != nil || childPage.IsError {
+		t.Fatal("question lost its own tool", err)
+	}
+	parentArgs := args
+	args = nil
+	if _, cue, ok := strings.Cut(textOf(childPage), "graph_result "); !ok || json.Unmarshal([]byte(cue), &args) != nil {
+		t.Fatal("missing question continuation")
+	}
+	readPage(question, true)
+	readPage(cs, false)
+	readPage(connectNode(t, e, &turn{ID: tr.ID, spec: tr.spec}, "two-bindings-a2"), false)
+	args = parentArgs
 	e.resource("demo", "DELETE", "/"+x, "", 204)
 	readPage(cs, false)
 	if reserve("left") == x {
@@ -213,7 +230,7 @@ func TestGrantedHTTPSInstances(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(e.data, "apps", "demo", "app.json"), []byte(manifest("demo", path)), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := e.s.reloadApp("demo"); err != nil {
+		if _, err := e.s.addApp(appDir(e.data, "demo"), "test", false); err != nil {
 			t.Fatal(err)
 		}
 	}

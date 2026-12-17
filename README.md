@@ -4,25 +4,25 @@
 [![Installers](https://github.com/matapao/webapps-shell/actions/workflows/installers.yml/badge.svg)](https://github.com/matapao/webapps-shell/actions/workflows/installers.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/matapao/webapps-shell/badge)](https://scorecard.dev/viewer/?uri=github.com/matapao/webapps-shell)
 
-WebApps runs web apps on a computer, in its browser, and lets them work with the person's own Claude Code or Codex.
-Calls through a connector wait for the person's OK unless a rule allows them. An app's web page can also make its own
-network requests, so apps belong only from trusted sources. The Assistant is the person's own Claude Code or Codex, as
-it is set up: it makes and changes apps, and arranges them, when asked.
+WebApps runs local apps in the browser. Claude Code and Codex are optional.
+Calls through a connector wait for the person's OK unless a rule allows them. An installed app's page can use its
+approved HTTPS addresses without asking each time. Install apps and accept changes only from sources you trust.
+The Assistant makes, changes and arranges apps when asked.
 
 ## What it offers
 
 - **Apps**, each on an origin of its own: open alone, side by side, or saved together as one tile on the home. Each
   tile shows how its app is doing: a count of what waits for an OK, a ring while its agent works, a dot when it
   finished since the app was last opened, a red mark when it went wrong.
-- **Making apps** with the person's own agent: it changes an app as asked, every change a version to go back to; an
-  app can be copied, locked, or kept in a chosen folder too.
+- **Creator** edits an app by hand or through a conversation. Preview a change, go back a version, copy
+  a project, lock it or keep it in a chosen folder.
 - **Adding apps** from any site that offers them, or from a shared `.webapp` file.
 - **Connectors**: the services apps and agents use as tools, in one list, with the apps that may use each; one is added
   by its address, by describing it to the Assistant, or from those Claude Code or Codex already reaches.
 - **An OK on what leaves**: every call to a service waits in the **outbox** until it is let go, and what comes back
   waits in the **inbox** when WebApps finds something in it to ask about. Rules let a tool through for good.
-- **The Assistant** on the home: Claude Code or Codex, which arranges apps and makes them. It never uses an app: an
-  app that wants an assistant has one of its own.
+- **Assistant** opens on the right. Choose WebApps to arrange a workspace, or choose an open app to use
+  the actions it offers. **Activity** brings together current work and requests for approval.
 - **AI chats**: Claude's or ChatGPT's chat in a browser makes and changes the apps it is allowed, through the hub. It
   never uses an app or reads its data.
 - **Other devices**: any browser reaches the chosen apps, directly on this network or through the hub.
@@ -147,11 +147,23 @@ put in its place is published only after another `remote join`.
 
 ## Make an app
 
-Choose **Make an app** at the bottom of the home screen and enter a name. The app fills the window, with a chat with the person's
-Claude Code or Codex on its right; the agent works in the app's own folder, and the app reloads as it finishes. Every
-change is kept as a version: **Changes** shows what changed in its files, and **History** goes back to any version.
-**Make a copy** makes an own copy of any app, its history and all, to change freely; **Lock** keeps an app as it is.
-In **Edit**, any app opens to be changed the same way.
+Open **Creator** on the private home to start a project or open one for editing. **Make an app** starts
+a project directly. Its first version has an empty page. Open **Files** to write HTML, CSS and JavaScript,
+or describe the first screen in **Conversation**. The preview appears after a save. In a narrow pane,
+switch between the panel and **Preview**.
+
+The local file editor checks the installed version before saving. If something else changed the app,
+copy any edits you want to keep before reloading. Files over 8 MiB and binary files need an external editor.
+Creator and its WebApps editing tools share the same version, lock and network review checks. The project's
+WebApps tools cover the open project and the API reference. Native runtime tools keep their own permissions.
+
+To keep playing while building, choose **Side by side**, a game and **Creator**. Opening or closing
+a project leaves the game running. In a standalone or fullscreen window, the navigation menu can add
+Creator beside an open app. The project chooser is available only on the owner's home.
+
+**Changes** shows file edits. **History** can restore earlier versions with the current network
+settings. **Make a copy** includes version history. **Lock** protects the current version.
+**Edit** also opens an existing app in the editor.
 
 A locked app runs only as it was locked: WebApps keeps the SHA-256 of each of its files, and once one is changed, taken
 away or added outside WebApps, it no longer runs it and says so on the home. An app's maker can keep it as it is for
@@ -168,7 +180,23 @@ finished its work. A backup from another installation, or one made before WebApp
 with **Restore as a copy**. WebApps shows the services the saved app can reach before asking for confirmation.
 The copy has its own files, data and history. The installed app and its permissions stay as they were.
 
-The **Assistant** on the home makes one too, when asked. To add WebApps to a local MCP client, use
+Ask the **Assistant** on the home to make an app. It uses `deploy_app` to save the app's files on this computer.
+WebApps adds its tile to the home and confirms the save after checking the installed version.
+To change an existing app, the Assistant reads it first with `read_app`. In **Edit**, it can change only the open
+app through these tools. Codex runs here with ChatGPT Pages and Sites disabled for the turn.
+
+**Assistant** opens on the right of the home. It shares conversation controls with **Creator**.
+Each project and the Assistant keep separate conversations. Choose Claude Code or Codex. With both signed in,
+turn on **Both** and choose the coordinator by name. The other agent receives the new request in a fresh
+session, can ask a question and gives advice first. The coordinator checks the advice, makes changes and
+answers. Each coordinator has its own session. Switching keeps the visible conversation in this tab.
+
+The timeline shows replies, work in progress and any active subagents the runtime reports. Open a step
+for details. WebApps filters sensitive fields and flags display limits. Answering a question gives no
+permission to run a command. **Allow once** covers one Claude Code request. Codex can use the WebApps
+tools supplied for its turn. Each runtime's own permissions still apply to its built-in tools.
+
+To add WebApps to a local MCP client, use
 `http://127.0.0.1:8099/mcp` with bearer authentication. On first start the shell creates
 `mcp-tokens` in its data folder. Configure one line as the client's private bearer token using its secret settings.
 Use a different randomly generated token of at least 32 characters per client, one per line.
@@ -182,7 +210,7 @@ on each private home before opening the app. Each visible tab checks for publish
 every four seconds. A change reloads only that app. The setting starts off in every new tab.
 A server restart can also prompt a reload.
 
-The agent reads what an app can use with the `app_api` tool, writes the app's folder and installs it with `install_app`.
+A standalone MCP client can read what an app can use with `app_api`, write the app's folder and install it with `install_app`.
 WebApps asks one thing of an app: its folder holds all of it, so any framework or library it uses is copied or built
 into the folder, and the app works offline.
 
@@ -244,8 +272,10 @@ can still connect by address and ask for approval in WebApps.
 
 An app uses its own connections, and the ones it is let use. What it sends with one it doesn't own waits for an OK on
 that app's own cards, as the app shows them: its own rules are for its own tools alone. Its own connections find their
-tools on its word. The home's Assistant never shows or decides an app's calls; an app's tile counts what waits there.
-Changing a connector's destination or credentials clears sharing. Review access again in Settings.
+tools on its word. The owner also sees pending calls in **Activity** on the right. Each card identifies
+the app and the direction of the call. The person decides there or in the app. Opening a conversation
+grants no approval authority. Changing a connector's destination or credentials clears sharing.
+Review access again in Settings.
 
 Sharing gives each installed app its own approval scope and HTTP connection pool or MCP session.
 Taking access back cancels its pending calls and
@@ -301,7 +331,8 @@ An app is a folder of static files with an `app.json` (`id`, `name`, `version`, 
 sandboxed for its own pages to frame). Its page gets an origin and a token of its own, and this API:
 
 - `/shell/apps/<id>/state`: its JSON document
-- `/shell/turns`: tasks run by the person's agent, with the app's tools
+- `/shell/work` for optional tasks, with WebApps selecting an available runtime
+- `/shell/turns` to follow, answer or stop that app's work. Older apps can still start turns directly
 - `/shell/folders/<app>/<folder>`: its files
 - `/shell/connections`: its services, whose keys and sign-in the shell keeps, and the connectors it is let use
 - `/shell/apps/<id>/resources` for optional, named instances of its connectors and page addresses
@@ -321,13 +352,71 @@ When full, `sendBytes` returns false and `send` and `state` throw a room error w
 Other rooms keep their existing behavior. Older browsers can load `/.webapps/rooms.legacy.js` as a classic
 script and call `window.webappsRooms.connect()`.
 
-An app uses what it needs of these, and none is required. One thing an app can't leave out: whatever reaches a
-service, through its `graph` or its connections, by its page or by an agent's turn, passes the outbox and, as its answer
-comes back, the inbox, and waits there for an OK unless a rule lets it through. `/boxes` is how an app shows those calls
-on its own cards and has the person decide them there. The `https` addresses of its `app.json` are its page's own
-plumbing (a licence, its feedback). WebApps shows the service hosts before installation. These addresses
-can be reached without asking. This list covers requests through WebApps. A web page can also contact
-other sites directly through the browser.
+Calls through an app's graph and connectors pass through the outbox and inbox. The app can use `/boxes`
+to show calls waiting for a decision.
+
+### Actions in the right panel
+
+Build a working control first. Register the same data operation once the app is ready. A page can
+offer up to 64 actions with up to 12 named string fields each. Each handler checks its own permissions
+and inputs, including when a task can change. Return only the data the person needs for the operation.
+
+~~~js
+import { registerActions } from "/.webapps/actions.js"
+
+const stop = registerActions([{
+  name: "add_note",
+  description: "Add a note to the open project.",
+  fields: ["text"],
+  run: ({ text }) => saveNote(text)
+}])
+~~~
+
+Use the returned function to retire the registration. The shell accepts registrations from the
+current local app frame on its own origin. It ties the message port to the installation and build.
+Opening a different app, editing an app or replacing it cannot transfer that port. Public players,
+paired devices and remote chats receive no action port.
+
+Choose an app in the right panel. **Actions** opens a form that works without a signed-in runtime.
+A conversation there uses a fresh working directory and only the selected app's registered WebApps
+tools. The person reviews each proposal, including reads. A returned value goes to that conversation.
+Follow-ups can include the last six complete exchanges with the same runtime in this open app.
+Closing the app clears that context. The owner's recent activity remains available separately.
+Never expose passwords, approvals, arbitrary code execution, raw storage or a general-purpose service call.
+WebApps disables Claude Code's built-in tools for these requests and disables shell, browser, image,
+web search and delegation tools in Codex. The CLI still enforces its own file permissions. Some Codex
+models include a file patch tool. WebApps provides no operating system sandbox.
+
+An app that delegates work can check availability with GET /shell/work. POST /shell/work accepts a
+description, optional context, task label, destination, folder, resources, actions and routing information.
+The shell derives the app from its authenticated origin. A resumed thread must belong to the same
+installation and folder. Existing service permissions, the outbox and the inbox apply. The shell
+lists routes in **Activity** without adding other apps' documents to a conversation. An app that
+only needs local forms has no reason to send a work request.
+
+An app can describe a graph for one work request in `route`. Its `entry` names a node in `nodes`.
+The entry's `exports` list the actions, resources and other nodes the task can call. A node with
+`answer: true` takes a question with its own context and only its own exported tools. WebApps gives
+it an empty temporary directory and the same reduced set of native tools as an action conversation.
+The CLI still controls its own OS permissions. A positive `mostAsks` limits how many questions can
+start in this request, including failed attempts. The app can send a different graph with its next task.
+
+### Network access for installed apps
+
+On the private home and paired devices, a browser content security policy limits page requests and sockets
+to the app's own origin. Keep scripts, styles and other assets in the app. For a licence check or feedback,
+declare an exact HTTPS URL and method in `app.json` and use `/shell/apps/<id>/https/<name>`. A grant covers
+that method and URL. The page can send data there without another prompt or a trip through the outbox.
+
+WebApps shows methods and hosts before installation. Review changes to these addresses in **Files**
+or a local conversation before the new version runs. The review omits
+paths and queries. WebApps checks the full proposal again before saving. Never put credentials in
+`app.json`. Remote chats and edits made outside WebApps cannot grant access. After an upgrade, reinstall from a trusted source if WebApps cannot verify the
+existing network settings against the saved version.
+
+Review code changes carefully. A changed page can still use existing grants. The browser policy does
+not cover every channel, including top-level navigation and WebRTC, or restrict native commands.
+The public player has separate rules and serves only files and rooms.
 
 ### Separate channels within an app
 

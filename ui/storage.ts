@@ -4,7 +4,7 @@
 
 import { w } from "./words.js";
 import { api, errorMessage, isRecord, listIn, objectOf, text } from "./api.js";
-import { h, timeEl } from "./dom.js";
+import { fullTime, h, timeEl } from "./dom.js";
 import { declaredServices } from "./catalogue.js";
 
 interface Place {
@@ -56,13 +56,15 @@ let dialog: HTMLDialogElement | null = null;
 
 /** Opens the storage of the app id, named name; onBack runs when it was brought back from its folder. */
 export function openStorage(id: string, name: string, installation: string, onBack: (copied: boolean) => void): void {
+  dialog?.close();
   dialog?.remove();
   const d = h("dialog", { class: "make-dialog storage-dialog", "aria-labelledby": "storage-title" });
   dialog = d;
-  const body = h("div", { class: "storage-body" }, h("p", { class: "note", text: w("storageLoading") }));
+  const title = h("h2", { id: "storage-title", text: w("storageOf", name), tabindex: -1, autofocus: true });
+  const body = h("div", { class: "storage-body" }, h("p", { class: "note", role: "status", text: w("storageLoading") }));
   const close = h("button", { type: "button", class: "button", text: w("close"), onclick: () => d.close() });
   d.append(
-    h("div", { class: "storage-frame" }, h("h2", { id: "storage-title", text: w("storageOf", name) }), body, h("div", { class: "dialog-actions" }, close)),
+    h("div", { class: "storage-frame" }, title, body, h("div", { class: "dialog-actions" }, close)),
   );
   d.addEventListener("close", () => {
     if (dialog === d) dialog = null;
@@ -71,6 +73,17 @@ export function openStorage(id: string, name: string, installation: string, onBa
   document.body.append(d);
   d.showModal();
   const path = `/shell/apps/${encodeURIComponent(id)}/storage`;
+
+  function finishAction(): void {
+    body.inert = false;
+    if (!d.open || document.activeElement === close) return;
+    const result = body.querySelector<HTMLElement>('[role="alert"]:not([hidden])')
+      ?? body.querySelector<HTMLElement>(".storage-result, .storage-review p");
+    if (result) {
+      result.tabIndex = -1;
+      result.focus();
+    }
+  }
 
   async function load(note = ""): Promise<void> {
     try {
@@ -98,9 +111,9 @@ export function openStorage(id: string, name: string, installation: string, onBa
     const other = h("input", { type: "text", id: "storage-path", autocomplete: "off", spellcheck: "false", placeholder: w("storagePathHint") });
     other.value = known ? "" : v.folder;
     const otherRow = h("div", { class: "storage-other" }, h("label", { for: "storage-path", text: w("storagePath") }), other);
-    const warning = h("p", { class: "note storage-warning", role: "note" });
+    const warning = h("p", { class: "note storage-warning", id: "storage-warning", role: "status" });
     const error = h("p", { class: "error-line", role: "alert", hidden: true });
-    const save = h("button", { type: "submit", class: "button primary", text: w("storageSave") });
+    const save = h("button", { type: "submit", class: "button primary", text: w("storageSave"), "aria-describedby": "storage-warning" });
     const form = h("form", { class: "storage-form" }, group, otherRow, warning, error, h("div", { class: "dialog-actions" }, save));
 
     const choiceValue = (): string | undefined => group.querySelector<HTMLInputElement>(":checked")?.value;
@@ -134,12 +147,12 @@ export function openStorage(id: string, name: string, installation: string, onBa
         error.textContent = w("storageFailed") + errorMessage(err);
         error.hidden = false;
       } finally {
-        body.inert = false;
+        finishAction();
       }
     });
     body.append(form);
 
-    const status = h("p", { class: "note", role: "status" });
+    const status = h("p", { class: "note storage-result", role: "status" });
     if (note) status.append(note, " ");
     if (v.last?.error) status.append(h("span", { class: "error-line", text: w("storageFailed") + v.last.error }));
     if (v.error) status.append(h("span", { class: "error-line", text: w("storageFailed") + v.error }));
@@ -163,13 +176,12 @@ export function openStorage(id: string, name: string, installation: string, onBa
           onclick: () => void restore(k, confirm, digest) });
         const cancel = h("button", { type: "button", class: "button", text: w("cancel"), onclick: () => {
           body.replaceChildren();
+          title.focus();
           void load();
         } });
         body.replaceChildren(h("section", { class: "storage-review" },
           h("p", { text: w("storageCopyReview", text(got.name) || k.appName || name) }),
           declaredServices(got.reaches), h("div", { class: "dialog-actions" }, cancel, confirm)));
-        body.inert = false;
-        cancel.focus();
         return;
       }
       await api(path + "/back", { method: "POST", installation, body: { name: k.name, copy } });
@@ -178,7 +190,7 @@ export function openStorage(id: string, name: string, installation: string, onBa
     } catch (err) {
       button.after(h("span", { class: "error-line restore-error", role: "alert", text: w("storageError") + errorMessage(err) }));
     } finally {
-      body.inert = false;
+      finishAction();
     }
   }
 
@@ -191,9 +203,11 @@ export function openStorage(id: string, name: string, installation: string, onBa
     section.append(h("p", { class: "note", text: w("storageNote") }));
     const list = h("ol", { class: "storage-kept-list" });
     for (const k of kept) {
-      const back = h("button", { type: "button", class: "button", text: w(k.foreign ? "storageCopy" : "storageBack") });
-      back.addEventListener("click", () => void restore(k, back));
       const where = k.here ? w("storageThis") : k.computer;
+      const action = w(k.foreign ? "storageCopy" : "storageBack");
+      const back = h("button", { type: "button", class: "button", text: action,
+        "aria-label": [action, k.appName || name, fullTime(k.at), w("storageOn", where)].join(" · ") });
+      back.addEventListener("click", () => void restore(k, back));
       list.append(h("li", {}, h("span", {}, timeEl(k.at), " ", h("small", { text: w("storageOn", where) }),
         k.foreign ? h("strong", { text: " · " + w("storageForeign", k.appName || name) }) : null), back));
     }

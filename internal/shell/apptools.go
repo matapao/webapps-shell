@@ -25,31 +25,12 @@ type appTool struct {
 
 // appTools are the shell's own tools: an app installed from a folder, the apps
 // installed, and the connectors (connectors.go).
-func (s *shell) appTools() []appTool {
-	return append([]appTool{
-		{
-			tool: &mcp.Tool{Name: "install_app", Title: "Install an app",
-				Description: "Install a web app in WebApps from a folder on this computer, or update the one installed with its id. " +
-					"The folder holds app.json and the app's page, index.html, with what the page loads beside it (relative paths): " +
-					"any framework or library it uses too, so it works offline. " +
-					`app.json: {"id": lowercase letters, digits and dashes, "name", "version", "description", "icon": an image file in the folder}. ` +
-					"WebApps serves the folder as the app's own site, and its icon shows on the WebApps home.",
-				InputSchema: map[string]any{"type": "object", "properties": map[string]any{
-					"folder": strProp("The app's folder: an absolute path"),
-				}, "required": []string{"folder"}}},
-			run: func(args map[string]any) *mcp.CallToolResult {
-				folder, _ := args["folder"].(string)
-				app, err := s.installApp(folder)
-				if err != nil {
-					return errorResult("%s", err.Error())
-				}
-				return textResult(fmt.Sprintf("Installed %s %s (%s). It is on the WebApps home now.", app.Name, app.Version, app.ID))
-			},
-		},
+func (s *shell) appTools(edits *turnEdits) []appTool {
+	tools := []appTool{
 		{
 			tool: &mcp.Tool{Name: "app_api", Title: "What an app can use", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 				Description: "What a WebApps app's page can use: app.json, its origin and token, and the API for its document, " +
-					"the person's agent, its folders, its connections to services and its calls waiting for the person.",
+					"its actions, folders, its connections to services and its calls waiting for the person.",
 				InputSchema: map[string]any{"type": "object"}},
 			run: func(map[string]any) *mcp.CallToolResult { return textResult(appAPI) },
 		},
@@ -68,7 +49,44 @@ func (s *shell) appTools() []appTool {
 				return textResult(out.String())
 			},
 		},
-	}, s.connectorTools()...)
+	}
+	if edits != nil && edits.turn.spec.Make != "" {
+		// Creator has the API reference and the open project's read and save operations.
+		return append(tools[:1], edits.tools(s)...)
+	}
+	tools = append(tools, s.installTool(edits))
+	if edits != nil {
+		tools = append(tools, edits.tools(s)...)
+	}
+	return append(tools, s.connectorTools()...)
+}
+
+func (s *shell) installTool(edits *turnEdits) appTool {
+	description := "Install a web app in WebApps from a folder on this computer, or update the one installed with its id. "
+	install := s.installApp
+	if edits != nil {
+		description = "Install a new app from a complete local folder. For an existing app use read_app and deploy_app. "
+		install = func(folder string) (AppInfo, error) { return edits.install(s, folder) }
+	}
+	return appTool{
+		tool: &mcp.Tool{Name: "install_app", Title: "Install an app",
+			Description: description +
+				"The folder holds app.json and the app's page, index.html, with what the page loads beside it (relative paths): " +
+				"any framework or library it uses too, so it works offline. " +
+				`app.json: {"id": lowercase letters, digits and dashes, "name", "version", "description", "icon": an image file in the folder}. ` +
+				"WebApps serves the folder as the app's own site, and its icon shows on the WebApps home.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{
+				"folder": strProp("The app's folder: an absolute path"),
+			}, "required": []string{"folder"}}},
+		run: func(args map[string]any) *mcp.CallToolResult {
+			folder, _ := args["folder"].(string)
+			app, err := install(folder)
+			if err != nil {
+				return errorResult("%s", err)
+			}
+			return textResult(fmt.Sprintf("Installed %s %s (%s). It is on the WebApps home now.", app.Name, app.Version, app.ID))
+		},
+	}
 }
 
 // Only run a local tool after decoding its entire argument object.
@@ -86,8 +104,8 @@ type toolServer interface {
 	AddTool(*mcp.Tool, mcp.ToolHandler)
 }
 
-func (s *shell) addAppTools(srv toolServer) {
-	for _, t := range s.appTools() {
+func (s *shell) addAppTools(srv toolServer, edits *turnEdits) {
+	for _, t := range s.appTools(edits) {
 		srv.AddTool(t.tool, toolHandler(func(_ context.Context, args map[string]any) *mcp.CallToolResult { return t.run(args) }))
 	}
 }
@@ -98,7 +116,7 @@ func (s *shell) installApp(folder string) (AppInfo, error) {
 	if folder == "" || !filepath.IsAbs(folder) {
 		return AppInfo{}, errors.New("the folder must be an absolute path")
 	}
-	return s.addApp(folder, folder)
+	return s.addApp(folder, folder, true)
 }
 
 // appAPI is what an app's page can use, as app_api tells it.
@@ -115,20 +133,26 @@ app.json
 - editable (optional): false when its maker keeps it as it is: it is installed locked, runs only as it came, and is
   updated only from where it came.
 - https (optional): [{"name", "method": "GET" | "POST", "url"}]: exact addresses the page may reach, each through
-  GET or POST /shell/apps/<id>/https/<name>.
+  GET or POST /shell/apps/<id>/https/<name>. The browser blocks direct external requests. Bundle assets
+  locally and keep credentials out of the app. Changing these grants requires the owner's review in WebApps.
 
 Its document
 - GET /shell/apps/<id>/state: the app's one JSON document (null before the first save), its revision in the ETag header.
 - PUT /shell/apps/<id>/state with "If-Match: <that ETag>" and the whole document (JSON, at most 64 MiB): 204 and the
   new ETag, or 412 when another page saved first (read it again and make the change again).
 
-The person's agent (Claude Code or Codex, as the person set it up)
-- GET /shell/runtimes: which agents are installed and signed in.
-- POST /shell/turns, a Server-Sent Events stream: {"app": <id>, "runtime": "claude-code" | "codex", "prompt",
-  "instructions"?: [text], "folder"?: one of the app's folders, where it works ("none": a scratch folder),
-  "session"?: to go on from an earlier turn, "model"?, "tools"?: [a tool's name, or {"name", "mode": "on" | "ask"}],
-  "functions"?: [{"name", "description", "input": JSON Schema}] the page answers, "keep"?: true to go on when the
-  page closes}.
+Actions and optional work
+- Build ordinary controls that work without assistance. Do not put a provider, prompt, chat, or model selector in the app.
+  To offer the same data operations to the owner's sidebar, import { registerActions } from "/.webapps/actions.js".
+  Once the controls are ready call registerActions([{name:"add_note", description:"Save a note.", fields:["text"],
+  run:async ({text}) => saveNote(text)}]). Reuse the same handlers, validation and permission checks as the controls.
+  Register once per page. Names use lowercase letters, digits and underscores and start with a letter. Inputs are strings.
+  Return only the data needed for that step. Never offer an approval, evaluation of arbitrary code, credentials or raw storage.
+- GET /shell/work returns {available}. Only for work the person chose to send to WebApps, POST /shell/work with
+  {"description":text, "context"?:[text], "label"?:text, "destination"?:text, "folder"?:folder ("none" for temporary),
+   "thread"?:earlier session in this folder, "resources"?:[tool names], "actions"?:[{"name","description","input":JSON Schema}],
+   "keep"?:true to continue when the page closes}. The shell binds the app and selects the runtime. "work-chat" is reserved.
+  This returns a Server-Sent Events stream. Requests to services still go through the outbox and inbox.
   Events: turn {turn}, session {session}, activity {text}, tool {name}, call {id, name, arguments}: a function the
   page answers with POST /shell/turns/answer {"id", "result"} or {"id", "error"}; done {ok, text, error?, session?,
   cancelled?}.

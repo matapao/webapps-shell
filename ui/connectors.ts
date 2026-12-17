@@ -86,6 +86,9 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
   /** Keep one change in flight, then replace every control with confirmed state, even on failure. */
   const change = (run: () => Promise<unknown>, refresh = true): void => {
     if (saving.has(root) || showing.get(root) !== view) return;
+    const active = root.contains(document.activeElement) ? document.activeElement : null;
+    const row = active?.closest<HTMLElement>(".conn-row")?.dataset.row;
+    const grant = active instanceof HTMLElement ? active.dataset.grant : undefined;
     saving.add(root);
     root.inert = true;
     error.hidden = true;
@@ -93,6 +96,18 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
       (err: unknown) => showConnectors(root, w("connError") + errorMessage(err))).finally(() => {
         root.inert = false;
         saving.delete(root);
+        // Rebuild from confirmed data, then return to the same grant, even if rows moved.
+        if (!active || (document.activeElement !== document.body && document.activeElement !== active)) return;
+        const current = row ? [...root.querySelectorAll<HTMLElement>(".conn-row")].find(el => el.dataset.row === row) : null;
+        const chip = grant && current ? [...current.querySelectorAll<HTMLElement>(".conn-chip")].find(el => el.dataset.grant === grant) : null;
+        const fallback = active.closest(".conn-add") ? "#conn-name" : active.closest(".conn-found") ? "#conn-agents" : "h3";
+        const target = root.querySelector<HTMLElement>(".error-line:not([hidden])") ?? chip
+          ?? current?.querySelector<HTMLElement>(refresh ? "input[role=switch]" : ".conn-actions a")
+          ?? root.querySelector<HTMLElement>(fallback);
+        if (target) {
+          if (target.matches("h3, p")) target.tabIndex = -1;
+          target.focus();
+        }
       });
   };
 
@@ -100,10 +115,15 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
     const others = apps.filter((a) => a.id !== c.app);
     if (!others.length) return h("span", { class: "muted small", text: w("connNoOtherApps") });
     const expected = c.apps ?? [];
-    return grantButtons(others, expected, (next) => {
+    const chips = grantButtons(others, expected, (next) => {
       const installations = installationsOf(others, next);
       change(() => post(c, "apps", { apps: next, expected, installations }));
     });
+    chips.querySelectorAll("button").forEach((chip, i) => {
+      const app = others[i];
+      if (app) chip.dataset.grant = JSON.stringify([app.id, app.installation]);
+    });
+    return chips;
   }
 
   function post(c: Connector, action: string, fields = {}): Promise<unknown> {
@@ -143,7 +163,8 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
       actions.append(signIn);
     }
     if (mine && !c.grant) {
-      const key = h("input", { type: "password", class: "conn-key", autocomplete: "off", placeholder: w("connKey"), hidden: true });
+      const key = h("input", { type: "password", class: "conn-key", autocomplete: "off", placeholder: w("connKey"),
+        "aria-label": w("connKey") + " · " + nameOf(c), hidden: true });
       const save = h("button", { type: "button", class: "button", text: w("connSaveKey"), hidden: true,
         onclick: () => change(() => post(c, "key", { key: key.value })) });
       const open = h("button", { type: "button", class: "button", text: w("connSetKey"), onclick: () => {
@@ -155,16 +176,17 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
       actions.append(open, key, save);
     }
     if (mine) {
-      actions.append(h("button", { type: "button", class: "button", text: w("connRemove"), onclick: () => {
+      actions.append(h("button", { type: "button", class: "button", text: w("connRemove"), "aria-label": w("connRemove") + " " + nameOf(c), onclick: () => {
         if (confirm(w("connRemoveAsk", nameOf(c)))) change(() => post(c, "remove"));
       } }));
     }
-    return h("li", { class: "conn-row" },
+    return h("li", { class: "conn-row", dataset: { row: JSON.stringify([c.app, c.id]) } },
       h("label", { class: "switch-row" }, on,
         h("span", {},
           h("strong", { text: nameOf(c) }),
           h("span", { class: "muted small", text: [c.kind === "mcp" ? w("connMcp") : w("connApi"), hostOf(c.url || c.base_url), source, state].filter(Boolean).join(" · ") }))),
-      h("div", { class: "conn-use" }, h("span", { class: "muted small", text: w("connMayUse") }), chips),
+      h("div", { class: "conn-use", role: "group", "aria-label": nameOf(c) + " · " + w("connMayUse") },
+        h("span", { class: "muted small", text: w("connMayUse") }), chips),
       actions.childElementCount ? actions : null);
   }
 
@@ -205,6 +227,7 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
           f.usable ? null : h("span", { class: "muted small", text: w(WHY[f.why ?? ""] ?? "connWhyCommand") })),
         f.usable
           ? h("button", { type: "button", class: "button" + (f.added ? "" : " primary"), disabled: f.added, text: w(f.added ? "addAdded" : "connAddIt"),
+              "aria-label": w(f.added ? "addAdded" : "connAddIt") + " " + f.name,
               onclick: () => change(() => api("/shell/connectors", { method: "POST", body: { from: f.from, name: f.name, where: f.where ?? "" } })) })
           : null));
     }
@@ -231,7 +254,7 @@ export async function showConnectors(root: HTMLElement, message = ""): Promise<v
     theirs.length ? h("h3", { text: w("connAppsOwn") }) : null,
     theirs.length ? h("ul", { class: "conn-list" }, theirs.map(row)) : null,
     h("h3", { text: w("connAdd") }), add, h("p", { class: "muted small", text: w("connWebApi") }),
-    h("h3", { text: w("connAgents") }), agents, h("p", { class: "muted small", text: w("connClaudeAi") }),
+    h("h3", { id: "conn-agents", text: w("connAgents") }), agents, h("p", { class: "muted small", text: w("connClaudeAi") }),
     apps.length ? h("h3", { text: w("connByApp") }) : null,
     apps.length ? byApp : null,
   ));

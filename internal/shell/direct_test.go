@@ -285,6 +285,8 @@ func TestDirectDevice(t *testing.T) {
 	}
 	if res, err := d.get("GET", base, "/apps/demo/", "", nil); err != nil || res.StatusCode != 200 {
 		t.Fatalf("its page: %v %v", res, err)
+	} else {
+		checkAppPolicy(t, res.Header, base, "frame-ancestors 'self' "+home)
 	}
 	token := "Bearer " + strings.TrimPrefix(approved.Header.Get("Location"), "/apps/demo/#token=")
 	if res, err := d.get("GET", base, "/apps/other/", "", map[string]string{"Authorization": token}); err != nil || res.StatusCode != 404 {

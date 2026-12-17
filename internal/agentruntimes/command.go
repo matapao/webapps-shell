@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/matapao/webapps-shell/internal/textutil"
 )
 
 // cmdReads is what cmd.exe reads in an argument: on Windows a runtime npm
@@ -59,3 +61,24 @@ func Ended(cmd *exec.Cmd, err error) error {
 	}
 	return err
 }
+
+// SensitiveCommand identifies likely inline credentials before showing a
+// command for review. It does not decide what the runtime is allowed to run.
+// Short options such as -p and -u mean different things to different tools.
+func SensitiveCommand(command string) bool {
+	return commandCredential.MatchString(command) || passwordArgument.MatchString(command) || textutil.RedactBasic(command) != command
+}
+
+const credentialName = `(?:password|passwd|passphrase|secret|token|bearer|authorization|auth|cookie|credentials?|session(?:[_-]?id)?|(?:access|private|api|secret)[_-]?key|x-[\w-]*key)`
+
+var commandCredential = regexp.MustCompile(`(?i)(?:` +
+	`(?:^|[\s'"])--?[\w-]*(?:` + credentialName + `|key|pass|proxy-user)(?:['"]?\s+|=)\S` +
+	`|\b[\w-]*` + credentialName + `["']?\s*[:=]\s*\S` +
+	`|\bbearer\s+[a-z0-9_.+/-]+|://[^/\s]+@` +
+	`|\b(?:sk-[a-z0-9_-]{16,}|ghp_[a-z0-9]{30,}|github_pat_[a-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[abp]-[a-z0-9-]{10,})` +
+	`|-----BEGIN [A-Z ]*PRIVATE KEY-----)`)
+
+var passwordArgument = regexp.MustCompile(`(?:` +
+	`\bcurl\b[^\r\n]*?\s["']?(?:--user[=\s]|-[a-zA-Z]*[uUb])` +
+	`|\b(?:mysql|mariadb|sshpass|docker\s+login|podman\s+login)\b[^\r\n]*?\s["']?-p` +
+	`|\bsqlcmd\b[^\r\n]*?\s["']?-P)`)

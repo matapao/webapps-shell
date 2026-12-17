@@ -20,6 +20,7 @@ const (
 	wiresPath       = "/.webapps/wires"
 	wiresModule     = "/.webapps/wires.js"
 	resourcesModule = "/.webapps/resources.js"
+	actionsModule   = "/.webapps/actions.js"
 )
 
 // Only the local app's own origin and token together can bind live subjects.

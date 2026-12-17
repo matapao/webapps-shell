@@ -9,6 +9,8 @@ package shell
 // copied or put back.
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -355,6 +357,9 @@ func restoreRevision(data, id, hash string, live *shell, check func(AppInfo) err
 	if err := check(app); err != nil {
 		return "", err
 	}
+	if !approvedReach(app, metaOf(data, id)) {
+		return "", errNewReach
+	}
 	var rev string
 	err = publishApp(data, app, live, []string{tmp}, func() error {
 		var e error
@@ -376,6 +381,9 @@ func (s *shell) copyApp(id, name string, device *Device) (AppInfo, error) {
 	src, err := readApp(appDir(data, id))
 	if err != nil {
 		return src, err
+	}
+	if src.ID != id || !approvedReach(src, metaOf(data, id)) {
+		return src, errNewReach
 	}
 	if _, err := commitLocked(data, id, "As it was"); err != nil {
 		return src, err
@@ -403,6 +411,9 @@ func (s *shell) copyApp(id, name string, device *Device) (AppInfo, error) {
 	if err := copyTree(appDir(data, id), dir); err != nil {
 		return src, err
 	}
+	if staged, err := readApp(dir); err != nil || staged.manifestSum != src.manifestSum {
+		return src, errChanged
+	}
 	if err := rewriteManifest(dir, newID, name); err != nil {
 		return src, err
 	}
@@ -426,7 +437,7 @@ func recordLocalApp(data, id, copyOf string) error {
 			return err
 		}
 	}
-	return setMeta(data, id, func(m *appMeta) { m.Kind, m.CopyOf = "folder", copyOf })
+	return setMeta(data, id, func(m *appMeta) { m.Kind, m.CopyOf, m.Reach = "folder", copyOf, offlineReach })
 }
 
 // newApp is a new app named name: its app.json and an empty page, the first revision.
@@ -455,22 +466,46 @@ func newApp(data, name string) (AppInfo, error) {
 	return app, err
 }
 
+const (
+	starterVersion  = "0.1.0"
+	maxAppNameRunes = 60
+)
+
+func starterFiles(id, name string) (manifest, page []byte) {
+	b, _ := json.MarshalIndent(map[string]any{"id": id, "name": name, "version": starterVersion}, "", "  ")
+	body := "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" +
+		html.EscapeString(name) + "</title>\n</head>\n<body>\n</body>\n</html>\n"
+	return append(b, '\n'), []byte(body)
+}
+
+// Check the page only when the manifest already matches the generated one.
+func isStarter(data string, app AppInfo, m appMeta) bool {
+	if m.Kind != "folder" || m.Locked || m.CopyOf != "" || m.Source != nil || app.Version != starterVersion ||
+		utf8.RuneCountInString(app.Name) > maxAppNameRunes || strings.TrimSpace(app.Name) != app.Name {
+		return false
+	}
+	manifest, page := starterFiles(app.ID, app.Name)
+	if sha256.Sum256(manifest) != app.manifestSum {
+		return false
+	}
+	got, err := readConfined(appDir(data, app.ID), "index.html", int64(len(page)))
+	return err == nil && bytes.Equal(got, page)
+}
+
 func prepareApp(data, id, name string) (AppInfo, error) {
 	name = strings.TrimSpace(name)
-	if name == "" || utf8.RuneCountInString(name) > 60 {
+	if name == "" || utf8.RuneCountInString(name) > maxAppNameRunes {
 		return AppInfo{}, errors.New("an app's name is 1 to 60 characters")
 	}
 	dir := appDir(data, id)
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // an app's folders hold its page, served as web files
 		return AppInfo{}, err
 	}
-	manifest, _ := json.MarshalIndent(map[string]any{"id": id, "name": name, "version": "0.1.0"}, "", "  ")
-	page := "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" +
-		html.EscapeString(name) + "</title>\n</head>\n<body>\n</body>\n</html>\n"
-	if err := os.WriteFile(filepath.Join(dir, "app.json"), append(manifest, '\n'), 0o644); err != nil { //nolint:gosec // an app's files are its page, served as web files
+	manifest, page := starterFiles(id, name)
+	if err := os.WriteFile(filepath.Join(dir, "app.json"), manifest, 0o644); err != nil { //nolint:gosec // an app's files are its page, served as web files
 		return AppInfo{}, err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(page), 0o644); err != nil { //nolint:gosec // an app's files are its page, served as web files
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), page, 0o644); err != nil { //nolint:gosec // an app's files are its page, served as web files
 		return AppInfo{}, err
 	}
 	return readApp(dir)
@@ -646,6 +681,7 @@ func writeFile(to string, r io.Reader) error {
 // lock, the app it is a copy of, and the folder it is also kept in (storage.go).
 type appMeta struct {
 	Installation  string `json:"installation,omitempty"` // changes only across unrelated installs
+	Reach         string `json:"reach,omitempty"`        // approved network configuration, private to the profile
 	Kind          string `json:"kind,omitempty"`         // folder, file, catalogue or shipped
 	LockedVersion string `json:"lockedVersion,omitempty"`
 	Locked        bool   `json:"locked,omitempty"`

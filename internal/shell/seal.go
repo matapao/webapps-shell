@@ -169,10 +169,6 @@ func readSums(data, id string) map[string]string {
 
 // A missing seal requires explicit recovery. Never trust a fresh digest
 // just because the earlier verification record is unreadable.
-func (s *shell) changed(id string) bool {
-	return s.filesChanged(id, metaOf(s.data, id))
-}
-
 func (s *shell) filesChanged(id string, m appMeta) bool {
 	if m.Installation == "unavailable" {
 		return true
@@ -198,7 +194,7 @@ func (s *shell) verifiedApp(id string) (AppInfo, bool) {
 }
 
 func (s *shell) validApp(app AppInfo, m appMeta) bool {
-	return !s.filesChanged(app.ID, m) && (!m.Locked || hex.EncodeToString(app.manifestSum[:]) == readSums(s.data, app.ID)["app.json"])
+	return approvedReach(app, m) && !s.filesChanged(app.ID, m) && (!m.Locked || hex.EncodeToString(app.manifestSum[:]) == readSums(s.data, app.ID)["app.json"])
 }
 
 func (s *shell) activeApp(id string) bool {

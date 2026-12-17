@@ -574,7 +574,7 @@ func TestDeployRejectsMalformedFilesBeforeCreation(t *testing.T) {
 			t.Fatal(file)
 		}
 	}
-	if _, _, err := e.s.deploy("test", "Draft", true, []deployFile{{Path: "app.json", Text: "{"}}, nil, "New"); err == nil || e.exists("apps", "draft") || e.exists("revisions", "draft") {
+	if _, _, err := e.s.deploy(appEditor{chat: "test"}, "Draft", true, []deployFile{{Path: "app.json", Text: "{"}}, nil, "New"); err == nil || e.exists("apps", "draft") || e.exists("revisions", "draft") {
 		t.Fatal("failed deployment created an app")
 	}
 }
@@ -634,6 +634,7 @@ func TestAskedAgentWorksInTheTurnsFolder(t *testing.T) {
 	go func() {
 		done <- e.s.turns.askNode(ctx, tr, &graph.Origin{App: "demo", Turn: tr.ID}, n, map[string]any{"question": "What's there?"})
 	}()
+	waitFile(t, filepath.Join(out, "ready"))
 	cwd := strings.TrimSpace(waitFile(t, filepath.Join(out, "cwd")))
 	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Notes\n"), 0o600); err != nil {
 		t.Fatal(err)

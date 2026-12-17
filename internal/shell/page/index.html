@@ -22,23 +22,23 @@
     <div class="shell" id="shell">
       <!-- The icons: the page's home. Each is a link, so a click opens the app here, Cmd or Ctrl and click opens it in
            a new tab, and the browser's own menu has the rest. -->
-      <section class="home" id="home" aria-labelledby="home-title" hidden>
+      <main class="home" id="home" aria-labelledby="home-title" hidden>
         <header class="bar">
           <h1 class="bar-title" id="home-title">WebApps</h1>
           <nav class="bar-nav" id="home-nav">
             <!-- What the person does with the apps, here and nowhere over an app: several side by side, or changing one. -->
             <button class="pill" id="to-split" type="button" aria-pressed="false"></button>
             <button class="pill" id="to-edit" type="button" aria-pressed="false"></button>
-            <a class="pill" id="to-chat" href="#chat"><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
+            <a class="pill" id="to-chat" href="#chat" aria-haspopup="dialog" aria-controls="chat-drawer"><span class="badge" id="badge-chat" aria-hidden="true" hidden></span></a>
             <!-- Other devices, as a computer's Wi-Fi menu: its sign here, and a click opens its menu (remote.ts). -->
-            <button class="pill remote-pill" id="to-remote" type="button" popovertarget="remote-menu" aria-haspopup="true" hidden></button>
+            <button class="pill remote-pill" id="to-remote" type="button" popovertarget="remote-menu" hidden></button>
             <div class="remote-menu" id="remote-menu" popover></div>
             <a class="pill" id="to-settings" href="#settings"></a>
           </nav>
         </header>
         <!-- Side by side or Edit: what to do, and its buttons (shell.ts). -->
         <div class="mode-bar" id="mode-bar" aria-live="polite" hidden></div>
-        <main class="home-main">
+        <div class="home-main">
           <!-- The first time it opens: the name the person calls it, which its icon on the computer takes too. -->
           <form class="welcome" id="welcome" aria-labelledby="welcome-title" hidden>
             <h2 id="welcome-title">Welcome</h2>
@@ -60,44 +60,26 @@
             </div>
             <p class="error-line" id="apps-error" role="alert" hidden></p>
           </section>
-        </main>
+        </div>
         <!-- The computer's dock makes and adds apps. A public home offers WebApps itself. -->
         <nav class="dock" id="dock" hidden></nav>
         <dialog class="add-sheet" id="add-sheet" aria-labelledby="sheet-title"></dialog>
-        <!-- The assistant: over the icons, from the right, and never over an app. -->
-        <div class="chat-scrim" id="chat-scrim" hidden></div>
-        <aside class="chat-drawer" id="chat-drawer" aria-labelledby="chat-title" hidden>
-          <section class="pane" id="pane-chat" aria-labelledby="chat-title">
-            <header class="pane-head">
-              <h2 id="chat-title">Assistant</h2>
-              <div class="segmented" id="runtime-picker" role="radiogroup" aria-label="Agent"></div>
-              <button class="icon-button" id="chat-new" type="button" title="New conversation" aria-label="New conversation"></button>
-              <button class="icon-button" id="chat-close" type="button" title="Close" aria-label="Close"></button>
-            </header>
-            <p class="runtime-note" id="runtime-note" hidden></p>
-            <div class="messages" id="messages" role="log" aria-live="polite" aria-relevant="additions"></div>
-            <section class="held" id="held" aria-label="Waiting for you" hidden>
-              <h3 class="decided-head">Waiting for you</h3>
-              <div class="cards" id="held-cards"></div>
-              <p class="error-line" id="held-error" role="alert" hidden></p>
-            </section>
-            <div class="status-line" id="chat-status" aria-live="polite" hidden>
-              <span class="pulse" aria-hidden="true"></span><span id="chat-status-text"></span>
-            </div>
-            <form class="composer" id="composer">
-              <label class="visually-hidden" for="chat-input" id="chat-input-label">Message</label>
-              <textarea id="chat-input" rows="2" placeholder="Ask the agent…" autocomplete="off"></textarea>
-              <button class="send" id="chat-send" type="submit" title="Send (Enter)" aria-label="Send"></button>
-              <button class="send stop" id="chat-stop" type="button" title="Stop" aria-label="Stop" hidden></button>
-            </form>
-          </section>
-        </aside>
         <!-- The first time: what is where, a step at a time (tour.ts). -->
         <div class="tour" id="tour" role="dialog" aria-labelledby="tour-title" hidden></div>
-      </section>
+      </main>
 
       <!-- One app (or its maker) filling the page, or apps side by side (stage.ts). -->
       <main class="stage" id="stage" hidden></main>
+
+      <!-- The same panel opens over the home and the stage. The Creator uses its own conversation on the stage. -->
+      <dialog class="chat-drawer" id="chat-drawer" aria-labelledby="chat-title" hidden>
+        <button class="icon-button" id="chat-close" type="button" title="Close" aria-label="Close"></button>
+        <section class="held" id="held" aria-label="Waiting for you" hidden>
+          <h3 class="decided-head">Waiting for you</h3>
+          <div class="cards" id="held-cards"></div>
+          <p class="error-line" id="held-error" role="alert" hidden></p>
+        </section>
+      </dialog>
 
       <!-- A new app: its name first, then its maker, where the person's own agent makes it. -->
       <dialog class="make-dialog" id="make-dialog" aria-labelledby="make-title">
@@ -130,7 +112,7 @@
       <!-- Adding a device: the apps it reaches, then its one-time code; or changing a device's apps (remote.ts). -->
       <dialog class="make-dialog device-dialog" id="device-dialog" aria-labelledby="device-dialog-title"></dialog>
 
-      <section class="settings" id="settings" aria-labelledby="settings-title" hidden>
+      <main class="settings" id="settings" aria-labelledby="settings-title" hidden>
         <header class="bar">
           <h1 class="bar-title" id="settings-title">Settings</h1>
           <nav class="bar-nav">
@@ -205,15 +187,15 @@
             <p class="error-line" id="activity-error" role="alert" hidden></p>
           </section>
         </div>
-      </section>
+      </main>
 
-      <section class="no-token" id="no-token" hidden>
+      <main class="no-token" id="no-token" hidden>
         <div class="no-token-card">
           <h1 id="no-token-title"></h1>
           <p id="no-token-why"></p>
           <p id="no-token-how"></p>
         </div>
-      </section>
+      </main>
     </div>
   </body>
 </html>

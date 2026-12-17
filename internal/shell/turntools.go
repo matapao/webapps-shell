@@ -81,7 +81,9 @@ func (ts *turns) turnToolName(n *graph.Node, app string) string {
 func (ts *turns) validateTurnTools(spec *turnSpec) error {
 	names := map[string]bool{"graph_result": true}
 	if spec.App == "shell" {
-		for _, t := range ts.s.appTools() {
+		names["read_app"], names["deploy_app"], names[askUserTool] = true, true, true
+		names[reviewNetwork] = true
+		for _, t := range ts.s.appTools(nil) {
 			names[t.tool.Name] = true
 		}
 	}
@@ -221,6 +223,12 @@ const maxWait = 280
 func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, ask string) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version}, nil)
 	gs, g := ts.s.srv, ts.s.g
+	// A delegated question can share a connector with its caller. Sharing
+	// the connector never gives it the caller's paginated responses.
+	resultOwner := ask
+	if resultOwner == "" {
+		resultOwner = t.ID
+	}
 	generation := ts.s.appHost(origin.App)
 	_, installation, _ := strings.Cut(generation, ".")
 	var instances map[string]resources.Handle
@@ -266,7 +274,7 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 			if h != nil {
 				res = ts.awaitHeld(ctx, t, h.ID, u.wait)
 			}
-			out := gs.DeliverForTurn(res, t.ID, origin.App, u.instance)
+			out := gs.DeliverForTurn(res, resultOwner, origin.App, u.instance)
 			event := map[string]any{"name": tool.Name, "arguments": visible, "result": out}
 			if u.instance != "" {
 				event["instance"] = u.instance
@@ -276,7 +284,7 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 		})
 	}
 	if instances != nil {
-		gs.AddTurnResult(srv, t.ID, instances)
+		gs.AddTurnResult(srv, resultOwner, instances)
 	}
 	for _, f := range t.spec.Functions {
 		if !exposed[f.Name] {

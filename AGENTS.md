@@ -48,6 +48,8 @@ Stop it afterwards.
   was locked), an app replaced by one from elsewhere starting over (`reset.go`), connectors (`connectors.go`: the person's own, the apps
   that may use each, what their agents reach), AI chats (`assistants.go`: they make and change apps, and never use
   one), and enrolling at a hub (`enroll.go`, and the hub's enrollment service).
+- `internal/shell/work.go` handles app tasks. `ui/work.ts` routes the owner's panel, and `ui/actions.ts`
+  registers app operations. Creator's file editor and WebApps editing tools both use `deploy`.
 - `internal/resources` scopes grants and connector instances to an installation. The shell verifies the page's
   origin and token before opening its wires. Service and graph calls still pass through turns and both gates.
 - `github.com/matapao/indre/transport` provides NATS streams and gateway routing. The shell chooses which names
@@ -83,8 +85,10 @@ Stop it afterwards.
   where it came from. No signatures or keys of the shell's own.
 - An app replaced by one from elsewhere (another catalogue listing, or a file) keeps nothing of the one before: no
   data, versions, connections, permissions, rules or devices.
-- No assistant uses an app (the Assistant, an AI chat, a device): an app that wants one has its own. Its tools are its
-  own turns', and another app's only where the person lets it in Settings.
+- The local owner can use only an open app's registered UI actions through that app's conversation, after
+  reviewing each proposal. Keep its port, data and work separate from home, Creator, other apps, remote
+  chats and devices. No action may approve a call or bypass the outbox or inbox. Service tools stay scoped
+  to the app's turns and explicit grants in Settings.
 - Enrolling at a hub sends a key's public half alone, and the service keeps and logs nothing of an ask.
 - Nothing here names a particular app, or shapes one: what WebApps tells an agent is what an app can use, never how it
   looks.

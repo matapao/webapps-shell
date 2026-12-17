@@ -501,6 +501,16 @@ func TestShellTurn(t *testing.T) {
 	if _, b := e.do("GET", "/shell/turns?app=demo", "", nil); !strings.Contains(b, `"endedAt"`) {
 		t.Fatalf("list: %s", b)
 	}
+	// An app executes callbacks on receipt. Reopening the task must not
+	// repeat an action the page already answered. Owner history stays intact.
+	replay := "/shell/turns?turn=" + turnID
+	if res, b := e.do("GET", replay, "", e.as("demo", nil)); res.StatusCode != 200 ||
+		strings.Contains(b, "event: call\n") || !strings.Contains(b, "event: tool\n") || !strings.Contains(b, "event: done\n") {
+		t.Fatal("app replay repeated a settled action or lost later events")
+	}
+	if _, b := e.do("GET", replay, "", nil); strings.Count(b, "event: call\n") != 1 {
+		t.Fatal("owner history lost the original action")
+	}
 	// The files the run read are gone with it.
 	lines := strings.Split(args, "\n")
 	for i, l := range lines {
@@ -530,6 +540,9 @@ func TestShellGrantedAddress(t *testing.T) {
 	app := map[string]any{"id": "demo", "name": "Demo", "https": []map[string]any{{"name": "feedback", "method": "POST", "url": api.URL + "/v1/feedback"}}}
 	b, _ := json.Marshal(app)
 	if err := os.WriteFile(filepath.Join(e.data, "apps", "demo", "app.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installFolder(e.data, appDir(e.data, "demo"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, b := e.do("GET", "/shell/apps/demo/https", "", nil); !strings.Contains(b, `"name":"feedback"`) {
@@ -694,7 +707,7 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	slices.Sort(names)
-	if strings.Join(names, ",") != "add_connector,app_api,install_app,list_apps,list_connectors,permission,show_apps" {
+	if strings.Join(names, ",") != "add_connector,app_api,ask_user,deploy_app,install_app,list_apps,list_connectors,permission,read_app,show_apps" {
 		t.Fatalf("the chat's tools: %v", names)
 	}
 
@@ -714,6 +727,23 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 	}
 	if r, _ := c.CallTool(ctx, &mcp.CallToolParams{Name: "install_app", Arguments: map[string]any{"folder": "relative"}}); !r.IsError {
 		t.Fatalf("a relative folder installed: %q", textOf(r))
+	}
+
+	// Credentials in command arguments must never reach the owner page.
+	private, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "permission", Arguments: map[string]any{
+		"tool_name": "Bash", "input": map[string]any{"command": "test-run --token EXAMPLE_VALUE"},
+	}})
+	if err != nil || !strings.Contains(textOf(private), `"behavior":"deny"`) {
+		t.Fatal("sensitive command was not refused")
+	}
+	for {
+		notice := next(t, ch, "progress")
+		if strings.Contains(fmt.Sprint(notice.data), "EXAMPLE_VALUE") {
+			t.Fatal("sensitive command appeared in the conversation")
+		}
+		if notice.data["name"] == "private_command" {
+			break
+		}
 	}
 
 	// Its permission question: the person answers it in the chat.
@@ -737,7 +767,7 @@ func TestShellChatIsTheirOwnAgent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Made it\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if done := next(t, ch, "done"); done.data["ok"] != true {
+	if done := next(t, ch, "done"); done.data["ok"] != true || done.data["savedApp"] != "notes" {
 		t.Fatalf("done: %v", done.data)
 	}
 }

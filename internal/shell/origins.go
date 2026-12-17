@@ -233,12 +233,43 @@ func (s *shell) hosts(next http.Handler) http.Handler {
 		case app == "" && under("/apps"):
 			http.NotFound(w, r)
 		case app != "" && !under("/apps/"+app) && !under("/shell") && !under("/boxes") &&
-			p != roomsPath && p != roomsModule && p != roomsLegacy && p != wiresPath && p != wiresModule && p != resourcesModule:
+			p != roomsPath && p != roomsModule && p != roomsLegacy && p != wiresPath && p != wiresModule && p != resourcesModule && p != actionsModule:
 			http.NotFound(w, r)
 		default:
+			// A worker has the policy of its own response. Cover shell
+			// modules and folder files as well as the app's own files.
+			if app != "" && !under("/apps") && p != roomsPath && p != wiresPath && (r.Method == "GET" || r.Method == "HEAD") {
+				s.appPolicy(w.Header(), r, app)
+			}
 			next.ServeHTTP(w, r)
 		}
 	})
+}
+
+// Only the app's own origin can carry its requests and sockets. In particular
+// an HTTPS grant stays an exact method and URL through the shell. It never
+// grants the browser direct access to the rest of that host.
+func (s *shell) appPolicy(h http.Header, r *http.Request, app string) {
+	page, forwarded := r.Context().Value(pageOriginKey{}).(string)
+	if !forwarded {
+		page = s.appOrigin(app)
+	} else if r.Context().Value(deviceKey{}) == nil {
+		return // the public player serves files and rooms alone
+	}
+	// Keep inline apps and their self-contained game frames, including
+	// in-memory modules, workers and WebAssembly. Some browsers need the
+	// socket origin explicitly even when it is the page's own.
+	const policy = "default-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; " +
+		"script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' data: blob:; style-src 'self' 'unsafe-inline' data: blob:; " +
+		"img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data: blob:; " +
+		"worker-src 'self' blob:; frame-src 'self' blob:; connect-src 'self' data: blob: ws"
+	csp := h.Get("Content-Security-Policy")
+	if csp != "" {
+		csp += "; "
+	}
+	h.Set("Content-Security-Policy", csp+policy+strings.TrimPrefix(page, "http"))
+	h.Set("Referrer-Policy", "same-origin")
+	h.Set("X-DNS-Prefetch-Control", "off")
 }
 
 func (s *shell) appHost(id string) string {

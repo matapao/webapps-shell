@@ -48,8 +48,8 @@ func TestHeadlessArguments(t *testing.T) {
 	}
 }
 
-// The shell's own chat is the person's own harness: nothing of theirs is kept
-// out, and Claude Code's permission questions go to the shell's tool.
+// The owner's harness keeps its settings, with just Pages and Sites excluded
+// in Codex. Claude Code's permission questions go to the shell's tool.
 func TestOwnHarness(t *testing.T) {
 	files := t.TempDir()
 	h := Headless{Runtime: "claude-code", MCPURL: "http://127.0.0.1:1/mcp/turn/k", Own: true, PermissionTool: "mcp__webapps__permission"}
@@ -62,7 +62,6 @@ func TestOwnHarness(t *testing.T) {
 	if !slices.Equal(args, want) {
 		t.Fatalf("claude: %q", args)
 	}
-	// Making an app, it works in the app's files, whose settings are the app's, never its own.
 	h.AppFiles = true
 	args, _ = h.args(files)
 	want = slices.Insert(want, 6, "--setting-sources", "user")
@@ -71,11 +70,71 @@ func TestOwnHarness(t *testing.T) {
 	}
 	h.AppFiles = false
 	h.Runtime, h.PermissionTool = "codex", ""
-	args, _ = h.args(files)
-	want = []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps.url=http://127.0.0.1:1/mcp/turn/k",
-		"-c", "mcp_servers.webapps.default_tools_approval_mode=approve", "-"}
-	if !slices.Equal(args, want) {
-		t.Fatalf("codex: %q", args)
+	want = []string{"exec", "--json", "--skip-git-repo-check",
+		"-c", "apps.connector_openai_pages.enabled=false",
+		"-c", "apps.connector_20205bf7d4e99a89d7154bb849718324.enabled=false",
+		"-c", "mcp_servers.webapps.url=http://127.0.0.1:1/mcp/turn/k",
+		"-c", "mcp_servers.webapps.default_tools_approval_mode=approve"}
+	for _, session := range []string{"", "s-1"} {
+		h.Session = session
+		if session != "" {
+			want = append(want, "resume", session)
+		}
+		if args, err := h.args(files); err != nil || !slices.Equal(args, append(want, "-")) {
+			t.Fatalf("codex: %q, %v", args, err)
+		}
+	}
+}
+
+func TestActionTools(t *testing.T) {
+	dir := t.TempDir()
+	h := Headless{Runtime: "claude-code", DataOnly: true, MCPURL: "http://127.0.0.1:1/mcp/turn/k"}
+	args, err := h.args(dir)
+	if at := slices.Index(args, "--strict-mcp-config"); err != nil || at < 0 || !slices.Equal(args[at:], []string{
+		"--strict-mcp-config", "--allowedTools", "mcp__webapps", "--tools", "", "--disable-slash-commands", "--no-session-persistence",
+	}) {
+		t.Fatalf("Claude action tools: %q, %v", args, err)
+	}
+	h.Runtime = "codex"
+	args, err = h.args(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.Join(args, " ") + " "
+	for _, want := range []string{"--ignore-user-config", "features.apps=false", "--ephemeral", "web_search=disabled",
+		"--disable shell_tool", "--disable unified_exec", "--disable browser_use", "--disable computer_use", "--disable multi_agent", "--disable multi_agent_v2",
+		"--disable view_image", "--disable image_generation", "--disable goals", "mcp_servers.webapps.url=" + h.MCPURL} {
+		if !strings.Contains(line, " "+want+" ") {
+			t.Errorf("missing %s", want)
+		}
+	}
+	for _, extra := range []Headless{{AppFiles: true}, {Own: true}, {Helper: true}, {Model: "m"}, {Session: "old"}, {PermissionTool: "permission"}} {
+		extra.DataOnly = true
+		if _, err := extra.args(dir); err == nil {
+			t.Error("accepted additional action authority")
+		}
+	}
+}
+
+func TestHeadlessInput(t *testing.T) {
+	const instructed = "Build locally.\n\nInstall it.\n\nMake an app."
+	for _, tc := range []struct {
+		runtime string
+		own     bool
+		session string
+		want    string
+	}{
+		{"codex", true, "", instructed},
+		{"codex", true, "old", instructed},
+		{"codex", false, "", instructed},
+		{"codex", false, "old", "Make an app."},
+		{"claude-code", true, "old", "Make an app."},
+	} {
+		h := Headless{Runtime: tc.runtime, Own: tc.own, Session: tc.session,
+			Instructions: []string{"Build locally.", "Install it."}, Prompt: "Make an app."}
+		if got := h.input(); got != tc.want {
+			t.Errorf("%s own=%v session=%q: %q", tc.runtime, tc.own, tc.session, got)
+		}
 	}
 }
 

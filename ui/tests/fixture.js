@@ -16,6 +16,7 @@ const { openAdd } = await import("/shell/js/catalogue.js");
 const { makerKey } = await import("/shell/js/maker.js");
 const { openStorage } = await import("/shell/js/storage.js");
 const { Conversation, conversationDom } = await import("/shell/js/chat.js");
+const { actionFields } = await import("/shell/js/work.js");
 const query = (selector) => document.querySelector(selector);
 function check(ok, why) {
   if (!ok) throw new Error(why);
@@ -65,6 +66,8 @@ let savingDevice;
 let directCert;
 let directLink;
 let renaming;
+let delayedAnswers;
+let stopping;
 const older = Promise.withResolvers();
 let reaches = ["fixture.invalid"];
 const storagePath = "/shell/apps/a/storage";
@@ -77,6 +80,11 @@ window.fetch = async (path, { method, body, headers } = {}) => {
       if (role === "offline") throw new Error("offline");
       return new Response(null, { status: 204, headers: { "X-WebApps-Profile": profile } });
     case "/shell/apps": return json(seat ? { apps, edit } : { apps });
+    case "/shell/turns": return json({ turns: [] });
+    case "/shell/turns/answer":
+      if (delayedAnswers) await delayedAnswers.promise;
+      return new Response(null, { status: 204 });
+    case "/shell/turns/stop": return stopping.promise;
     case "/shell/name": return method === "PUT" ? renaming?.promise ?? json({ name: "New", error: "icon failed" }) : json({ name: "Fixture", named: seat });
     case "/shell/runtimes": return json({ runtimes: [
       { runtime: "codex", name: "Codex", installed: true, signedIn: false, login: "codex login" },
@@ -91,6 +99,8 @@ window.fetch = async (path, { method, body, headers } = {}) => {
     ] });
     case storagePath + "/review": return json({ name: "Old app", reaches, digest: "reviewed" });
     case storagePath + "/back": return json({ revision: "new", id: "copy" });
+    case "/shell/apps/b/source?path=index.html": return json({ fingerprint: "starter", paths: ["index.html", "app.json"], text: "<body></body>" });
+    case "/shell/apps/b/source": return json({ error: "stale" }, 409);
     case "/shell/apps/a/revisions": return json({ revisions: [
       { hash: "new", message: "latest" }, { hash: "old", message: "older" },
     ] });
@@ -481,6 +491,314 @@ async function composer() {
   check(calls === 1 && resumed.state.running?.lastId === "3" && !resumed.state.running.replies?.length, "history blocked the checkpoint");
   limited.dispose();
   resumed.dispose();
+  await permissionHistory(create, key);
+  for (const runtime of ["codex", "claude-code"]) await dialogue(runtime);
+  await teamComposer();
+}
+
+async function teamComposer() {
+  // A fresh runtime cache keeps the signed-out composer above unchanged.
+  const { Conversation } = await import("/shell/js/chat.js?team");
+  const key = "team-test", { root, els } = conversationDom(key);
+  const chat = new Conversation(els, { key, body: { folder: "chat" }, isStopped: () => false, empty: () => document.createElement("p") });
+  document.body.append(root);
+  const original = window.fetch, both = root.querySelector(".team-switch");
+  let request, output;
+  window.fetch = async (path, init) => {
+    if (path === "/shell/runtimes") return json({ runtimes: [
+      { runtime: "codex", name: "Codex", installed: true, signedIn: true },
+      { runtime: "claude-code", name: "Claude Code", installed: true, signedIn: true },
+    ] });
+    if (path !== "/shell/turns") return original(path, init);
+    request = JSON.parse(init.body);
+    return new Response(new ReadableStream({ start(controller) { output = controller; } }));
+  };
+  const emit = (event, data) => output.enqueue(new TextEncoder().encode("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n"));
+  const send = (runtime, helper) => {
+    request = undefined;
+    els.input.value = "Help";
+    els.input.dispatchEvent(new Event("input"));
+    els.send.click();
+    check(request?.runtime === runtime && (helper ? request.helper === helper : !("helper" in request)) &&
+      request.reviewNetwork === true && both.disabled && !els.picker.querySelector("input:enabled"), "wrong turn routing");
+    emit("turn", { turn: key, helper });
+  };
+  const finish = async () => {
+    emit("done", { ok: true, text: "Ready." });
+    output.close();
+    await until(() => !both.disabled, "team turn did not finish");
+  };
+  try {
+    chat.start();
+    await until(() => !both.hidden, "missing team switch");
+    check(both.getAttribute("aria-pressed") === "false", "team enabled by default");
+    both.click();
+    check(both.getAttribute("aria-pressed") === "true" && els.picker.getAttribute("aria-label") === w("coordinator") &&
+      els.note.textContent.includes("Codex"), "missing coordinator");
+    const claude = els.picker.querySelector('[value="claude-code"]');
+    claude.focus();
+    claude.click();
+    check(els.note.textContent.includes("Claude Code") && document.activeElement === els.picker.querySelector("input:checked"),
+      "coordinator did not switch or lost keyboard focus");
+    send("claude-code", "codex");
+    const advise = (fields) => emit("progress", { runtime: "codex", helper: true, kind: "status", state: "completed", ...fields });
+    advise({ event: "item.completed", name: "collab_tool_call", details: { agent: true }, activeAgents: 2 });
+    await until(() => els.statusText.textContent.includes(w("agentsRunning", "2")), "missing subagent count");
+    check(els.statusText.textContent.includes("Codex") && els.messages.textContent.includes(w("agentsRunning", "2")), "missing adviser status");
+    advise({ event: "item.completed", name: "collab_tool_call", activeAgents: 1 });
+    await until(() => els.statusText.textContent.includes(w("oneAgentRunning")), "stale subagent count");
+    advise({ event: "helper_result", kind: "message", text: "Ready." });
+    advise({ event: "helper", activeAgents: 0 });
+    await until(() => els.statusText.textContent.includes("Claude Code") && !els.statusText.textContent.includes(w("oneAgentRunning")),
+      "adviser count carried into coordinator");
+    await finish();
+    const replies = [...els.messages.querySelectorAll(".msg.agent")];
+    check(replies.length === 2 && replies.every((m) => m.querySelector(".msg-text").textContent === "Ready.") &&
+      replies[0].querySelector(".msg-meta").textContent.includes("Codex") && replies[0].textContent.includes(w("helper")) &&
+      replies[1].querySelector(".msg-meta").textContent.includes("Claude Code") && replies[1].textContent.includes(w("coordinator")),
+      "identical adviser and coordinator replies collapsed or lost their roles");
+    els.picker.querySelector('[value="codex"]').click();
+    send("codex", "claude-code");
+    await finish();
+    both.click();
+    check(els.picker.getAttribute("aria-label") === w("agent"), "still coordinating after opting out");
+    send("codex");
+    await finish();
+  } finally {
+    window.fetch = original;
+    chat.dispose();
+    root.remove();
+  }
+}
+
+async function permissionHistory(create, key) {
+  sessionStorage.setItem(key, JSON.stringify({ running: { turn: "review", runtime: "claude-code" }, messages: [] }));
+  const chat = create(), list = chat.els.messages, start = requests.length;
+  const root = list.parentElement;
+  document.body.append(root);
+  const review = (tool, input) => chat.askCard({ id: "review", runtime: "claude-code", tool, input });
+  const command = review("Bash", { command: "echo ok", description: "Test", timeout: 90000 });
+  check(!command.querySelector("details").open && command.textContent.includes("90 s") &&
+    command.querySelector(".primary").textContent === w("allowOnce"), "ordinary command review");
+  const files = [{ path: "index.html", text: "example" }, { path: "js/app.js", text: "" }];
+  const save = review("mcp__webapps__deploy_app", { app: "demo", files });
+  check([...save.querySelectorAll(".ask-path")].map((el) => el.textContent).join() === "index.html,js/app.js", "missing edit targets");
+  const remove = review("mcp__webapps__deploy_app", { app: "demo", files, remove: ["old.js"] });
+  check(remove.textContent.includes("old.js") && !remove.querySelector("details:not([open])"), "hidden file deletion");
+  const end = Promise.withResolvers();
+  let emit;
+  const stream = chat.follow((send) => { emit = send; return end.promise; });
+  emit({ event: "turn", data: { turn: "review", callReceipts: true } });
+  const ask = (id) => {
+    const input = { command: "echo '<b>review-only-" + id + "</b>'\necho done", token: "[redacted]" };
+    emit({ event: "call", data: { id, name: "permission", arguments: { tool_name: "Bash", input } } });
+    const card = list.querySelector(".ask-card:last-child"), command = card.querySelector(".ask-command");
+    check(command?.textContent === input.command && command.checkVisibility() && !command.querySelector("b"), "command hidden or changed");
+    check(JSON.stringify(JSON.parse(card.querySelector(".ask-detail").textContent)) === JSON.stringify(input), "wrong permission details");
+    return card;
+  };
+  const decide = async (card, allow) => {
+    const decision = card.querySelector(allow ? ".ask-actions .primary" : ".ask-actions button:nth-of-type(2)");
+    check(!decision.disabled, "permission not available");
+    decision.click();
+    await nextTask();
+    check(card.isConnected && decision.disabled, "permission settled before its receipt");
+    emit({ event: "call_end", data: { id: card.dataset.ask, state: allow ? "allowed" : "denied" } });
+    await until(() => !card.isConnected, "permission still pending");
+  };
+  const first = ask("a"), more = first.querySelector(".ask-detail").closest("details");
+  check(more.open, "unexpected command field hidden");
+  const button = first.querySelector(".ask-actions .primary");
+  button.focus();
+  const second = ask("b");
+  check(first.isConnected && more.open && document.activeElement === button, "another ask interrupted review");
+  await decide(second, true);
+  check(first.isConnected && more.open && document.activeElement === button, "a decision replaced another pending card");
+  await decide(first, true);
+  await decide(ask("c"), false);
+  const answers = requests.slice(start).filter((r) => r.path === "/shell/turns/answer").map((r) => r.body);
+  check(answers.map(({ id, result }) => id + ":" + result.behavior).join() === "b:allow,a:allow,c:deny", "crossed permission answers");
+  const history = (messages, groups) => {
+    const all = messages.querySelectorAll("details.ask-history");
+    check(all.length === groups && !messages.querySelector(".msg.note"), "wrong decision groups");
+    const summary = all[0].querySelector("summary").textContent;
+    const rows = [...all[0].querySelectorAll("li")];
+    check(summary.includes("2") && summary.includes("1") && rows.length === 3 &&
+      ["allowed", "allowed", "denied"].every((action, i) => rows[i].textContent.includes(w(action, "Bash"))), "wrong decision counts");
+    if (groups === 2) check(all[1].querySelectorAll("li").length === 2 && all[1].textContent.includes(w("denied", "Bash")), "lost later denial");
+  };
+  history(list, 1);
+  chat.add("user", "**Keep this literal**");
+  const pending = ask("d"), beforeStop = requests.length;
+  stopping = Promise.withResolvers();
+  chat.els.stop.click();
+  const arriving = ask("e");
+  for (const card of [pending, arriving]) {
+    card.querySelector(".primary").click();
+    check(!card.querySelector("button:enabled"), "permission enabled during Stop");
+  }
+  check(chat.els.statusText.textContent === w("stopping") && requests[beforeStop]?.path === "/shell/turns/stop" &&
+    requests.slice(beforeStop).every((r) => r.path !== "/shell/turns/answer"),
+    "late request interrupted Stop");
+  stopping.resolve(json({ error: "stop failed" }, 503));
+  await until(() => !chat.els.stop.disabled && root.textContent.includes("stop failed"), "failed Stop hidden");
+  await decide(pending, false);
+  await decide(arriving, false);
+  const text = "**Result** with `code`\n\n- item\n\n```js\nconst n = 1;\n```\n\n[link](https://example.invalid) <img> <script></script>";
+  emit({ event: "done", data: { ok: true, text } });
+  end.resolve();
+  await stream;
+  const agent = list.querySelector(".msg.agent");
+  check(["strong", "ul li", "pre"].every((tag) => agent.querySelector(tag)) && agent.querySelector("code")?.textContent === "code" &&
+    !agent.querySelector("a, img, script") && !list.querySelector(".msg.user strong"), "unsafe or missing message formatting");
+  const saved = sessionStorage.getItem(key + "/messages");
+  check(!saved.includes("review-only") && !saved.includes("[redacted]"), "stored a permission input in history");
+  const resumed = create();
+  resumed.renderMessages();
+  history(resumed.els.messages, 2);
+  resumed.add("note", w("allowed", "Edit"), { runtime: "claude-code" });
+  resumed.add("note", w("allowed", "Read"), { runtime: "claude-code" });
+  resumed.add("note", w("appSaved", "Demo"));
+  check(resumed.els.messages.querySelector(".ask-history:last-of-type ol")?.childElementCount === 2 &&
+    resumed.els.messages.lastElementChild.matches(".msg.note"), "older approvals hid a separate save confirmation");
+  root.remove();
+  chat.dispose();
+  resumed.dispose();
+}
+
+async function dialogue(runtime) {
+  const key = "questions-" + runtime, claude = runtime === "claude-code";
+  sessionStorage.setItem(key, JSON.stringify({ runtime, running: { turn: key, runtime, lastId: "0" } }));
+  const { root, els } = conversationDom(key);
+  root.style.cssText = "position:fixed;inset:0 auto auto 0;width:min(420px,100%);height:380px";
+  document.body.append(root);
+  const options = { key, body: {}, isStopped: () => false, empty: () => document.createElement("p") };
+  const chat = new Conversation(els, options);
+  const end = Promise.withResolvers(), start = requests.length;
+  let send, cursor = 0;
+  const stream = chat.follow((emit) => { send = emit; return end.promise; });
+  const emit = (event, data) => send({ event, id: String(++cursor), data });
+  emit("turn", { turn: key, callReceipts: true });
+  const progress = (kind, event, fields) => emit("progress", { kind, event, at: "2026-01-01T00:00:00Z", state: "completed", ...fields });
+  const message = (id, text) => progress("message", claude ? "assistant" : "item.completed", { id, text });
+  const ask = (id, args, native = false) => {
+    emit("call", { id, name: native ? "permission" : "ask_user",
+      arguments: native ? { tool_name: "AskUserQuestion", input: args } : args });
+    const card = root.querySelector('.question-card.ask-card[data-ask="' + id + '"]');
+    check(card && !card.querySelector("img") && card.querySelector(".primary").textContent === w("answerQuestion"),
+      runtime + " question missing or rendered as a permission");
+    return card;
+  };
+  const reply = async (card, skip = false) => {
+    card.querySelector(skip ? '.ask-actions button[type="button"]' : ".ask-actions .primary").click();
+    emit("call_end", { id: card.dataset.ask, state: skip ? "skipped" : "answered" });
+    await until(() => !card.isConnected, runtime + " answer not accepted");
+  };
+
+  const long = "Reviewing a long timer description. ".repeat(80) + "\nSecond line <img>";
+  message("first", long);
+  check(els.messages.querySelector(".msg.agent .msg-text")?.textContent === long, "truncated live reply");
+  els.messages.scrollTop = 0;
+  const first = ask("a", { question: "What to time?", options: ["Tea", "Dinner"], multiple: true });
+  const jump = root.querySelector(".jump-request");
+  check(jump?.checkVisibility(), "missing shortcut to the question");
+  jump.click();
+  check(first.contains(document.activeElement), "shortcut did not focus the pending question");
+  const checked = first.querySelector("input[type=checkbox]"), draft = first.querySelector("textarea");
+  first.querySelector(".primary").click();
+  check(document.activeElement === draft && draft.getAttribute("aria-invalid") === "true" &&
+    document.getElementById(draft.getAttribute("aria-describedby"))?.textContent === w("answerRequired"), "missing blank answer feedback");
+  checked.click();
+  check(!draft.hasAttribute("aria-describedby") && draft.validity.valid, "error persisted after choosing an answer");
+  draft.focus();
+  draft.value = "Cake <img>";
+  draft.dispatchEvent(new Event("input", { bubbles: true }));
+  const second = ask("b", claude ? { questions: [
+    { question: "Sound?", header: "Timer", options: [{ label: "Bell", description: "Ring once" }, { label: "Chime" }] },
+    { question: "Colors?", options: [{ label: "Blue" }, { label: "Teal" }], multiSelect: true },
+  ] } : { question: "Sound?", options: ["Bell", "Chime"] }, claude);
+  progress("tool", claude ? "assistant" : "item.started",
+    { id: "read", state: "started", name: "read_app", details: { path: "index.html" } });
+  check(document.activeElement === draft && root.querySelector(".progress-row")?.textContent.includes("index.html"),
+    "progress interrupted the pending answer");
+  second.querySelector("input[type=radio]").click();
+  for (const choice of second.querySelectorAll("input[type=checkbox]")) choice.click();
+  // The runtime can receive the answer and finish before the POST returns.
+  delayedAnswers = Promise.withResolvers();
+  await reply(second);
+  check(first.isConnected && draft.value === "Cake <img>" && checked.checked && jump.checkVisibility(), "second answer reset the first card");
+  await reply(first);
+  check(!jump.checkVisibility(), "request shortcut still visible without questions");
+  const skip = ask("c", claude ? { questions: [
+    { question: "Anything else?", options: [{ label: "A" }, { label: "B" }] },
+  ] } : { question: "Anything else?" }, claude);
+  await reply(skip, true);
+  ask("d", { question: "Timed out?" });
+  emit("call_end", { id: "d", state: "expired" });
+  check(!jump.checkVisibility(), "expired question still waiting");
+  const answers = requests.slice(start).filter((r) => r.path === "/shell/turns/answer").map((r) => r.body);
+  check(answers.map((a) => a.id).join() === "b,a,c" && answers[1].result === "Tea, Cake <img>", "crossed question answers");
+  const sound = answers[0].result;
+  if (claude) {
+    check(sound.behavior === "allow" && !sound.updatedInput && sound.answers["Sound?"] === "Bell" &&
+      sound.answers["Colors?"] === "Blue, Teal" && answers[2].result.behavior === "deny", "wrong native answers");
+  } else check(sound === "Bell" && answers[2].error && !answers[2].result, "wrong shared answers");
+
+  for (const allow of [true, false]) {
+    const id = "net-" + allow;
+    progress("tool", "start", { id, name: "deploy_app", state: "started" });
+    emit("call", { id, name: "review_network", arguments: { app: "timer", addresses: [{ method: "POST", host: "api.example.test" }] } });
+    const card = root.querySelector(".network-review");
+    check(els.statusText.textContent.includes(w("approvalNeeded")) && card?.dataset.ask === id && card.textContent.includes(w("networkReview", "timer")) &&
+      card.textContent.includes("https://api.example.test") && card.querySelector(".primary").textContent === w("networkApprove"),
+      "persistent access shown as an ordinary request");
+    const decision = card.querySelector(allow ? ".primary" : "button:not(.primary)");
+    const context = decision.getAttribute("aria-describedby")?.split(" ").map((id) => document.getElementById(id)?.textContent);
+    check(context?.some((text) => text?.includes("POST") && text.includes("api.example.test")), "approval lacks the network destination");
+    decision.focus();
+    decision.click();
+    const answer = requests.at(-1);
+    check(answer.path === "/shell/turns/answer" && answer.body.id === id && answer.body.result === allow,
+      "network answer was not a boolean");
+    emit("call_end", { id, state: allow ? "allowed" : "denied" });
+    check(document.activeElement === els.input, "approval receipt lost the keyboard");
+    progress("tool", "end", { id, name: "deploy_app", state: allow ? "completed" : "failed" });
+    check(!card.isConnected && els.messages.textContent.includes(w(allow ? "networkAllowed" : "networkDenied", "timer")),
+      "network decision not recorded");
+  }
+
+  const final = claude ? ["Timer ready.", "Enjoy your tea."] : ["Timer ready."];
+  for (const block of final) message("last", block);
+  emit("done", { ok: true, text: final.join("\n\n"), durationMs: 12000 });
+  end.resolve();
+  await stream;
+  const verify = (list) => {
+    const history = list.querySelectorAll(".question-history");
+    const replies = [...list.querySelectorAll(".question-answer")].map((el) => el.textContent);
+    const expected = claude ? ["Bell", "Blue, Teal", "Tea, Cake <img>"] : ["Bell", "Tea, Cake <img>"];
+    check(history.length === 4 && history[0].textContent.includes("Sound?") && history[1].textContent.includes("What to time?") &&
+      history[2].textContent.includes(w("questionSkipped")) && history[3].textContent.includes(w("requestEnded")) &&
+      replies.length === expected.length && expected.every((text, i) => replies[i].endsWith(text)) &&
+      !list.querySelector("img, .ask-card"), "lost or unsafe question history");
+    check(list.lastElementChild.textContent.includes("0:12"), "missing elapsed time");
+    for (const receipt of list.querySelectorAll('.progress-row[data-kind="network"]')) {
+      check(receipt.nextElementSibling?.dataset.kind === "tool", "save appeared before network review");
+    }
+    const messages = [...list.querySelectorAll(".msg.agent .msg-text")].map((el) => el.textContent);
+    check(messages.length === final.length + 1 && messages[0] === long && final.every((text, i) => messages[i + 1] === text),
+      "lost or duplicated agent reply");
+  };
+  verify(els.messages);
+  delayedAnswers.resolve();
+  delayedAnswers = undefined;
+  await nextTask();
+  verify(els.messages);
+  const resumed = new Conversation(conversationDom(key).els, options);
+  resumed.renderMessages();
+  verify(resumed.els.messages);
+  chat.dispose();
+  resumed.dispose();
+  root.remove();
 }
 
 async function welcome() {
@@ -553,14 +871,139 @@ async function resize() {
   divider.focus();
   divider.dispatchEvent(new KeyboardEvent("keydown", { key: divider.classList.contains("line-v") ? "ArrowRight" : "ArrowDown" }));
   check(divider === document.activeElement && divider.getAttribute("aria-valuenow") === "52" && seen() === first, "resize navigated away");
+  const old = location.hash;
+  divider.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+  const range = query("dialog.split-tools[open] .split-size input");
+  check(range?.value === "52" && range.getAttribute("aria-label") === divider.getAttribute("aria-label"), "wrong split range");
+  range.value = "68";
+  range.dispatchEvent(new Event("input"));
+  check(divider.getAttribute("aria-valuenow") === "68" && location.hash === old, "slider navigated while dragging");
+  range.dispatchEvent(new Event("change"));
+  query(".split-close").click();
+  check(location.hash !== old && document.activeElement === divider && seen() === first, "slider did not commit and restore focus");
   location.hash = "";
   await until(() => !query("#home").hidden, "home not restored");
+}
+
+async function assistantPanel() {
+  const open = query("#to-chat");
+  open.click();
+  const drawer = query("#chat-drawer");
+  await until(() => drawer.matches(":modal"), "Assistant did not open");
+  check(document.activeElement === query("#chat-input") && drawer.querySelector(".conv .composer") &&
+    !drawer.querySelector('[href="#create"], .creator-start, .maker'), "Assistant and Creator mixed");
+  const rect = drawer.getBoundingClientRect();
+  check(innerWidth - rect.right <= 20 && (innerWidth <= 660 || rect.left > 70), "Assistant left the right edge");
+  const form = query("#work-form");
+  const action = { name: "note", fields: ["task_id", "text"] };
+  const manual = actionFields(action);
+  const note = "\nFirst line\n" + "x".repeat(15000) + "\n  <last>  ";
+  const inputs = manual.el.querySelectorAll("textarea");
+  inputs[0].value = "one";
+  inputs[1].value = note;
+  const args = manual.read();
+  const proposal = actionFields(action, args);
+  args.text = "changed";
+  form.replaceChildren(proposal.el);
+  form.hidden = false;
+  const last = form.querySelector("dd:last-child pre");
+  check(!form.querySelector("textarea") && form.querySelector("dt").textContent === "task id" &&
+    last.textContent === note && proposal.read().text === note && proposal.read().task_id === "one", "action review omitted or changed input");
+  check(last.clientHeight > 0 && last.scrollHeight <= last.clientHeight + 1 && form.scrollHeight > form.clientHeight &&
+    form.scrollWidth <= form.clientWidth + 1, "action review clipped values or scrolled inside a field");
+  form.hidden = true;
+  form.replaceChildren();
+  query("#chat-close").click();
+  await until(() => !drawer.open && document.activeElement === open, "Assistant did not return focus");
+}
+
+async function blankStarter() {
+  apps[1].starter = true;
+  window.dispatchEvent(new Event("focus"));
+  await until(() => query('[data-app="b"]'), "no second app");
+  location.hash = "app=b";
+  await until(() => query(".starter .preview-empty button"), "reopened draft showed an empty page");
+  check(!query(".app-frame") && query(".preview-empty").textContent.includes(w("draftHint")), "draft without explanation");
+  query(".starter button").click();
+  await until(() => query(".maker .preview-empty") && query(".maker-frame").hidden, "draft did not open in Creator");
+  check(query(".maker-tab[aria-selected=true]").textContent === w("conversation") &&
+    !query(".maker .messages").textContent.includes("current") && query("#messages").textContent.includes("current"), "mixed chat histories");
+  query('.maker-tab[id$="-files"]').click();
+  const editor = query(".panel-files textarea");
+  await until(() => editor.value === "<body></body>", "no starter file");
+  const bodyText = "<h1>Hello</h1>" + " ".repeat(20000);
+  editor.value = bodyText;
+  editor.dispatchEvent(new Event("input"));
+  query('.maker-tab[id$="-chat"]').click();
+  query('.maker-tab[id$="-files"]').click();
+  check(editor.value === bodyText, "draft lost when switching tabs");
+  query(".panel-files .primary").click();
+  await until(() => query(".panel-files [role=status]").textContent === w("fileConflict"), "stale save not reported");
+  const sent = requests.find((r) => r.path === "/shell/apps/b/source");
+  check(sent.headers["X-WebApps-Installation"] === "second" && sent.body.fingerprint === "starter" &&
+    sent.body.edits.files[0].text === bodyText && editor.value === bodyText, "stale save lost text or identity");
+  query('.maker-tab[id$="-chat"]').click();
+  delete apps[1].starter;
+  window.dispatchEvent(new Event("focus"));
+  await until(() => !query(".preview-empty") && !query(".maker-frame").hidden, "draft hid a saved page");
+  query(".maker .close-pane").click();
+  await until(() => document.activeElement === query("#to-creator"), "Creator did not return focus");
+}
+
+async function creatorSplit() {
+  query("button#to-creator").click();
+  await until(() => location.hash === "#create" && query("#stage .creator-start"), "home did not open Creator");
+  check(!query("#stage iframe") && document.activeElement === query(".creator-new"), "standalone Creator opened an app or lost focus");
+  // Even a single installation can run beside its own editor.
+  const installed = apps;
+  apps = [installed[1]];
+  location.hash = "";
+  await until(() => !query("#home").hidden && !query('#app-grid [data-app="a"]') && query('#app-grid [data-app="b"]'), "single app not loaded");
+  const split = query("#to-split");
+  check(!split.disabled && !split.hidden, "one installation could not open Creator beside it");
+  split.click();
+  const creator = query("button#pick-creator");
+  check(creator && !creator.hasAttribute("data-app") && creator.getAttribute("aria-pressed") === "false", "Creator presented as an installed app");
+  creator.click();
+  check(query("#pick-creator").getAttribute("aria-pressed") === "true" && query("#mode-bar button.primary").disabled,
+    "Creator alone enabled a split");
+  query('#app-grid [data-app="b"]').click();
+  query("#mode-bar button.primary").click();
+  await until(() => query("#stage .creator-start") && query("#stage .app-frame")?.contentDocument?.title === "fixture",
+    "Creator did not open alongside the app");
+  const game = query("#stage .app-frame"), page = game.contentDocument;
+  const panes = () => new URLSearchParams(location.hash.slice(1)).get("p");
+  check(panes() === ":create,b" && query("#stage .creator-start .creator-new:enabled") &&
+    document.querySelectorAll("#stage iframe").length === 1 && !requests.some((r) => decodeURIComponent(r.path).includes(":create")),
+    "Creator missing actions or treated as an app");
+  query(".creator-new").click();
+  check(query("#make-dialog").open, "Creator did not offer a new app");
+  query("#make-cancel").click();
+  check(!query("#make-dialog").open && panes() === ":create,b" && game.contentDocument === page, "cancelling left the split");
+  query('.creator-start .creator-edit[data-edit="b"]').click();
+  await until(() => query("#stage .maker .maker-frame"), "Creator did not open the editor");
+  check(panes() === ":make=b,b" && !query(".creator-start") && new URL(query(".maker-frame").src).searchParams.has("second") &&
+    query("#stage .app-frame") === game && game.contentDocument === page, "editing replaced or reloaded the running app");
+  apps = installed;
+  location.hash = "";
+  await until(() => !query("#home").hidden && query('#app-grid [data-app="a"]'), "apps not restored after Creator");
+}
+
+async function noCreator() {
+  check(!query("#to-creator"), "non-owner received Creator on the home");
+  query("#to-split").click();
+  check(!query("#mode-bar").hidden && !query("#pick-creator"), "non-owner received Creator");
+  location.hash = "split=cols&p=a,:create";
+  await until(() => location.hash === "#app=a" && query("#stage .app-frame"), "non-owner retained a Creator route");
+  check(!query("#stage .creator-start, #stage .maker") && document.querySelectorAll("#stage iframe").length === 1,
+    "non-owner opened Creator by address");
 }
 
 async function layoutOrReplacement() {
   if (seat) {
     check(query("#to-edit").hidden, "Edit available to a read-only device");
     query("#to-split").click();
+    check(!query("#pick-creator"), "read-only device received Creator");
     query('[data-app="a"]').click();
     query('[data-app="b"]').click();
     [...document.querySelectorAll("#mode-bar .mode-actions > button")].find((button) => button.textContent === w("pickSave")).click();
@@ -573,12 +1016,16 @@ async function layoutOrReplacement() {
     edit = true;
     window.dispatchEvent(new Event("focus"));
     await until(() => !query("#to-edit").hidden, "device did not gain Edit");
+    await noCreator();
     location.hash = "make=a";
     await until(() => query(".maker-frame"), "device could not open the editor");
+    check(!query(".panel-files, #open-work, .work-target, #work-feed"), "device gained owner actions");
     edit = false;
     window.dispatchEvent(new Event("focus"));
     await until(() => query("#to-edit").hidden && !query(".maker-frame") && !query("#home").hidden, "editor survived revocation");
   } else {
+    await blankStarter();
+    await creatorSplit();
     const key = makerKey("a", "first");
     check(key === prefix + "make-a:first", "maker storage belongs to another profile");
     sessionStorage.setItem(key, JSON.stringify({ messages: [{ role: "user", text: "old message" }] }));
@@ -632,6 +1079,14 @@ async function installedWindow() {
   await until(() => !query("#home").hidden, "Back missed the overview");
   const nested = await open();
   nested.history.pushState(null, "", "/frame?deep");
+  const original = nested.document;
+  edge.click();
+  check(!query(".stage-creator").hidden, "no way to open Creator during play");
+  query(".stage-creator").click();
+  check(query(".creator-new") && query(".app-frame")?.contentDocument === original && !menu.open,
+    "opening Creator restarted the app");
+  query(".creator-start .close-pane").click();
+  check(query(".app-frame")?.contentDocument === original && nested.location.search === "?deep", "closing Creator interrupted the app");
   edge.click();
   query(".stage-home").click();
   check(!query("#home").hidden && !menu.open && !query(".app-frame"), "All apps did not leave the app");
@@ -647,7 +1102,9 @@ async function exercise() {
   check(lang === locale, "wrong language");
   if (role === "display" || role === "steer" || role === "mobile") {
     const { exerciseSteering } = await import("/steer-fixture.js");
-    return exerciseSteering(role === "steer", { query, check, until });
+    await exerciseSteering(role === "steer", { query, check, until });
+    if (role === "display") await noCreator();
+    return;
   }
   sessionStorage.setItem("webapps-shell-token", "previous");
   sessionStorage.setItem("webapps-shell-chat", JSON.stringify({
@@ -671,7 +1128,7 @@ async function exercise() {
     check(control.title && control.getAttribute("aria-label") === control.title, "unnamed home control");
   }
   if (seat) {
-    check(query("#dock").hidden && !query("#to-make, #to-add"), "device received the computer's dock");
+    check(query("#dock").hidden && !query("#to-make, #to-add, #to-creator"), "device received the computer's dock");
   } else {
     check(!query("#dock").hidden && query("#dock #to-make") && query("#dock #to-add"), "missing app controls");
     query("#to-add").click();
@@ -692,6 +1149,7 @@ async function exercise() {
     await catalogue();
     await approvals();
     await storage();
+    await assistantPanel();
     await composer();
     await welcome();
     await settings();

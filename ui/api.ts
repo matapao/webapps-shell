@@ -238,6 +238,7 @@ interface StreamOptions {
   body?: unknown;
   signal?: AbortSignal;
   onEvent: (ev: StreamEvent) => void;
+  onOpen?: () => void;
 }
 
 /**
@@ -245,9 +246,10 @@ interface StreamOptions {
  * onEvent({event, id, data}) for each event, data parsed as JSON when it is.
  * Resolves when the stream ends.
  */
-export async function stream(path: string, { body, signal, onEvent }: StreamOptions): Promise<void> {
+export async function stream(path: string, { body, signal, onEvent, onOpen }: StreamOptions): Promise<void> {
   const res = await apiResponse(path, { method: body === undefined ? "GET" : "POST", body, signal, accept: "text/event-stream" });
   if (!res.body) throw new ApiError(0, "The answer has no body to read.");
+  onOpen?.();
 
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   try {

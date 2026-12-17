@@ -23,10 +23,11 @@ export function declaredServices(reaches) {
 export function openAdd(o, start = {}) {
     dismiss?.();
     const d = h("dialog", { class: "make-dialog storage-dialog add-dialog", "aria-labelledby": "add-title" });
+    const title = h("h2", { id: "add-title", text: w("addTitle"), tabindex: -1, autofocus: true });
     const body = h("div", { class: "storage-body" });
     const error = h("p", { class: "error-line", role: "alert", hidden: true });
     const close = h("button", { type: "button", class: "button", text: w("close"), onclick: () => d.close() });
-    d.append(h("div", { class: "storage-frame" }, h("h2", { id: "add-title", text: w("addTitle") }), error, body, h("div", { class: "dialog-actions" }, close)));
+    d.append(h("div", { class: "storage-frame" }, title, error, body, h("div", { class: "dialog-actions" }, close)));
     let shown = null;
     let sequence = 0;
     let installing = false;
@@ -69,8 +70,8 @@ export function openAdd(o, start = {}) {
         const request = sequence;
         say(message);
         close.hidden = false;
-        body.replaceChildren();
-        body.append(h("p", { class: "note", text: w("addLooking") }));
+        body.replaceChildren(h("p", { class: "note", role: "status", text: w("addLooking") }));
+        title.focus();
         try {
             const got = await ask();
             const c = isRecord(got) ? objectOf(got.catalogue) : null;
@@ -103,8 +104,9 @@ export function openAdd(o, start = {}) {
         return h("ul", { class: "add-list" }, c.apps.map((l) => {
             const updates = l.here && l.update;
             const done = l.here && !updates;
+            const action = w(done ? "addAdded" : updates ? "addUpdate" : "addIt");
             return h("li", { class: "add-row" }, l.icon?.startsWith("data:image/") ? h("img", { class: "add-icon", src: l.icon, alt: "", width: 56, height: 56 }) : letterArt(l.name), h("span", { class: "add-names" }, h("b", { text: l.name }), l.description ? h("span", { class: "muted small", text: l.description }) : null, l.version ? h("span", { class: "muted small", text: updates && l.have ? `${l.have} → ${l.version}` : l.version }) : null), h("button", { type: "button", class: "button" + (done ? "" : " primary"), disabled: done,
-                text: w(done ? "addAdded" : updates ? "addUpdate" : "addIt"), onclick: () => void fromAddress(c.from, l.id) }));
+                text: action, "aria-label": action + " " + l.name, onclick: () => void fromAddress(c.from, l.id) }));
         }));
     }
     /** The start: updates, a catalogue (the shell's own, if it has one, or the one an address led to), an address, and a file. */
@@ -121,7 +123,7 @@ export function openAdd(o, start = {}) {
             if (address.value.trim())
                 void fromAddress(address.value.trim());
         });
-        const picker = h("input", { type: "file", accept: ".webapp,.zip", class: "visually-hidden", id: "add-file" });
+        const picker = h("input", { type: "file", accept: ".webapp,.zip", hidden: true, id: "add-file", "aria-label": w("addFile") });
         picker.addEventListener("change", () => {
             const f = picker.files?.[0];
             if (f)
@@ -129,12 +131,14 @@ export function openAdd(o, start = {}) {
         });
         const file = h("section", { class: "add-section add-file" }, h("span", { class: "add-label", text: w("addFile") }), h("span", { class: "add-address-row" }, h("button", { type: "button", class: "button", text: w("addChoose"), onclick: () => picker.click() }), picker, h("span", { class: "muted small", text: w("addDrop") })));
         body.append(updates, listed, look, file);
+        title.focus();
         void api("/shell/updates").then((got) => {
             const list = listIn(got, "updates");
             if (!list.length)
                 return;
             updates.hidden = false;
-            updates.append(h("h3", { text: w("addUpdates") }), h("ul", { class: "add-list" }, list.map((u) => h("li", { class: "add-row" }, letterArt(u.name), h("span", { class: "add-names" }, h("b", { text: u.name }), h("span", { class: "muted small", text: `${u.have ?? ""} → ${u.version}` })), h("button", { type: "button", class: "button primary", text: w("addUpdate"), onclick: () => void fromAddress(u.from, u.app ?? "") })))));
+            updates.append(h("h3", { text: w("addUpdates") }), h("ul", { class: "add-list" }, list.map((u) => h("li", { class: "add-row" }, letterArt(u.name), h("span", { class: "add-names" }, h("b", { text: u.name }), h("span", { class: "muted small", text: `${u.have ?? ""} → ${u.version}` })), h("button", { type: "button", class: "button primary", text: w("addUpdate"), "aria-label": w("addUpdate") + " " + u.name,
+                onclick: () => void fromAddress(u.from, u.app ?? "") })))));
         }).catch(() => undefined);
         let cat = c;
         if (!cat) {
@@ -160,8 +164,8 @@ export function openAdd(o, start = {}) {
     function showOffer(of, refresh) {
         shown = of;
         close.hidden = true;
-        body.replaceChildren();
         const a = of.app;
+        const heading = h("h3", { class: "add-label", tabindex: -1, text: (a.version ? `${a.name} ${a.version}` : a.name) + " (" + a.id + ")" });
         const art = of.icon ? h("img", { class: "add-icon", src: of.icon, alt: "", width: 56, height: 56 }) : letterArt(a.name);
         const has = of.installed;
         let keep = Boolean(has && !has.same);
@@ -215,9 +219,9 @@ export function openAdd(o, start = {}) {
                 }
             })();
         });
-        body.replaceChildren(h("div", { class: "storage-body" }, h("div", { class: "add-offer" }, art, h("span", { class: "add-names" }, h("b", { text: (a.version ? `${a.name} ${a.version}` : a.name) + " (" + a.id + ")" }), a.description ? h("span", { class: "muted small", text: a.description }) : null, h("span", { class: "muted small", text: of.site ? w("addFrom", of.site) : w("addFromFile") }))), declaredServices(of.reaches), a.editable === false ? h("p", { class: "note", text: w("addFixed") }) : null, has?.same ? h("p", { class: "note",
+        body.replaceChildren(h("div", { class: "storage-body" }, h("div", { class: "add-offer" }, art, h("div", { class: "add-names" }, heading, a.description ? h("span", { class: "muted small", text: a.description }) : null, h("span", { class: "muted small", text: of.site ? w("addFrom", of.site) : w("addFromFile") }))), declaredServices(of.reaches), a.editable === false ? h("p", { class: "note", text: w("addFixed") }) : null, has?.same ? h("p", { class: "note",
             text: w(blocked ? "addLockedNote" : has.update ? "addSame" : again ? "addAgain" : "addOtherVersion", has.version ? `${has.name} ${has.version}` : has.name) }) : null, choice, h("div", { class: "dialog-actions" }, cancel, install)));
-        (blocked ? cancel : install).focus();
+        heading.focus();
     }
     if (start.offer)
         void offerFrom(() => api("/shell/offers/" + encodeURIComponent(start.offer ?? "")), false);

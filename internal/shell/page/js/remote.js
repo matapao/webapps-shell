@@ -80,15 +80,15 @@ function remaining(c) {
     return Math.max(0, Math.ceil((Date.parse(c.until) - Date.now()) / 1000)) || 0;
 }
 /** Both a device and an AI chat show a code. Keep the input tied to the exact request on screen. */
-function confirmation(label, dataset, approve, decline) {
+function confirmation(label, name, dataset, approve, decline) {
     const code = h("input", { type: "text", class: "remote-confirm", inputmode: "numeric", autocomplete: "off", maxlength: 7,
-        placeholder: "000 000", "aria-label": w(label), dataset });
+        placeholder: "000 000", "aria-label": w(label) + " · " + name, dataset });
     const submit = () => approve(code.value);
     code.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.isComposing)
             submit();
     });
-    return h("span", { class: "remote-device-actions" }, code, h("button", { type: "button", class: "button primary", text: w("remoteApprove"), onclick: submit }), h("button", { type: "button", class: "button", text: w("remoteDecline"), onclick: decline }));
+    return h("span", { class: "remote-device-actions" }, code, h("button", { type: "button", class: "button primary", text: w("remoteApprove"), "aria-label": w("remoteApprove") + " " + name, onclick: submit }), h("button", { type: "button", class: "button", text: w("remoteDecline"), "aria-label": w("remoteDecline") + " " + name, onclick: decline }));
 }
 /** What the chat may do: change the apps chosen, and make new ones. It never reads or changes an app's data. */
 function chatApps(a, apps) {
@@ -113,7 +113,7 @@ function chatApps(a, apps) {
         saving.delete(a.id);
         render(last);
     };
-    return h("div", { class: "conn-use" }, h("p", { class: "muted small", text: w("aiManage") }), grantButtons(apps, manage, (next) => void change({ manage: next }), busy), h("button", { type: "button", class: "conn-chip", disabled: busy, "aria-pressed": String(create),
+    return h("div", { class: "conn-use", role: "group", "aria-label": a.label + " · " + w("aiManage") }, h("p", { class: "muted small", text: w("aiManage") }), grantButtons(apps, manage, (next) => void change({ manage: next }), busy), h("button", { type: "button", class: "conn-chip", disabled: busy, "aria-pressed": String(create),
         text: w("aiCreate"), onclick: () => void change({ create: !create }) }));
 }
 function assistantRow(a, apps) {
@@ -125,9 +125,9 @@ function assistantRow(a, apps) {
         status = [w("aiEnterCode")];
     else
         status = [w("aiNotUsed")];
-    return h("li", { class: "remote-device" + (!a.approved && a.asked ? " waiting" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: a.label, title: a.client ?? "" }), h("span", { class: "muted small remote-device-status" }, status), chatApps(a, apps)), !a.approved && a.asked
-        ? confirmation("aiCodeLabel", { key: "ai:" + a.id + ":" + a.version }, (code) => void act(path + "/approve", "POST", { code, version: a.version, ...drafts.get(a.id) }), () => void act(path, "DELETE"))
-        : h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("aiRemove"), onclick: () => void act(path, "DELETE") })));
+    return h("li", { class: "remote-device" + (!a.approved && a.asked ? " waiting" : ""), dataset: { row: "ai:" + a.id + ":" + a.version } }, h("span", { class: "remote-device-text" }, h("strong", { text: a.label, title: a.client ?? "" }), h("span", { class: "muted small remote-device-status" }, status), chatApps(a, apps)), !a.approved && a.asked
+        ? confirmation("aiCodeLabel", a.label, { key: "ai:" + a.id + ":" + a.version }, (code) => void act(path + "/approve", "POST", { code, version: a.version, ...drafts.get(a.id) }), () => void act(path, "DELETE"))
+        : h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("aiRemove"), "aria-label": w("aiRemove") + " " + a.label, onclick: () => void act(path, "DELETE") })));
 }
 /** The AI chats: the address of one just added (once), each one, and adding one. */
 function renderAssistants(r) {
@@ -161,8 +161,9 @@ function renderAssistants(r) {
                 render(last);
             } }))))
         : null;
+    const expanded = box.querySelector("details")?.open;
     box.replaceChildren(...[
-        h("h3", { text: w("aiTitle") }),
+        h("h3", { text: w("aiTitle"), tabindex: -1 }),
         h("p", { class: "muted small", text: w("aiHelp") }),
         r.connecting ? connectionBox(r.connecting, left) : null,
         shownAddress,
@@ -172,7 +173,7 @@ function renderAssistants(r) {
             : h("div", { class: "remote-device-actions ai-add" }, label, h("button", { type: "button", class: "button primary", text: w("aiConnect"), onclick: add })),
         made || left
             ? null
-            : h("details", { class: "ai-by-address" }, h("summary", { class: "muted small", text: w("aiByAddress") }), h("button", { type: "button", class: "button", text: w("aiAdd"), onclick: () => void addAssistant(label.value, true) })),
+            : h("details", { class: "ai-by-address", open: expanded }, h("summary", { class: "muted small", text: w("aiByAddress") }), h("button", { type: "button", class: "button", text: w("aiAdd"), onclick: () => void addAssistant(label.value, true) })),
     ].filter((p) => p !== null));
 }
 /** What went wrong last, shown in the settings and the menu until the next change goes through. */
@@ -248,7 +249,7 @@ function showStep(next, changed = false) {
             dialog.close();
         return;
     }
-    const error = h("p", { class: "error-line", role: "alert", hidden: true });
+    const error = h("p", { class: "error-line", id: "device-dialog-error", role: "alert", hidden: true });
     const fail = (text) => {
         error.textContent = text;
         error.hidden = false;
@@ -259,8 +260,8 @@ function showStep(next, changed = false) {
         const c = next.code;
         const ways = [...new Set(c.links.map((link) => link.way))];
         body = [
-            h("h2", { id: "device-dialog-title", text: w("scopeAddTitle") }),
-            h("p", { text: scopeSummary(c.scope, ways, c) }),
+            h("h2", { id: "device-dialog-title", text: w("scopeAddTitle"), tabindex: -1, autofocus: true, "aria-describedby": "device-scope" }),
+            h("p", { id: "device-scope", text: scopeSummary(c.scope, ways, c) }),
             h("p", { class: "muted small", text: w("scopeEditHelp") }),
             ...ways.map((way) => pairing(c, way)),
             h("code", { class: "remote-letters", text: c.code }),
@@ -302,7 +303,8 @@ function showStep(next, changed = false) {
         if (changed)
             fail(w("scopeChanged"));
         body = [
-            h("h2", { id: "device-dialog-title", text: editing ? w("scopeEditTitle", nameOf(editing)) : w("scopeAddTitle") }),
+            h("h2", { id: "device-dialog-title", text: editing ? w("scopeEditTitle", nameOf(editing)) : w("scopeAddTitle"),
+                tabindex: -1, "aria-describedby": changed ? error.id : null }),
             picker.el,
             error,
             h("div", { class: "dialog-actions" }, h("button", { type: "button", class: "button", text: w("cancel"), onclick: () => showStep(null) }), save),
@@ -311,6 +313,8 @@ function showStep(next, changed = false) {
     dialog.replaceChildren(h("div", { class: "device-dialog-body" }, ...body));
     if (!dialog.open)
         dialog.showModal();
+    else
+        $("device-dialog-title").focus();
 }
 async function requestCode(scope, apps) {
     const body = { ...scope, installations: installationsOf(apps, scope.apps) };
@@ -355,7 +359,7 @@ function nameOf(d) {
 /** Approve and Decline for a device asking to connect: approving takes the code the device shows. */
 function decide(d) {
     const path = "/shell/remote/devices/" + encodeURIComponent(d.id);
-    return confirmation("remoteCodeLabel", { device: d.id + ":" + d.revision }, (code) => void act(path + "/approve", "POST", { code, revision: d.revision }), () => void act(path, "DELETE", { revision: d.revision }));
+    return confirmation("remoteCodeLabel", nameOf(d), { device: d.id + ":" + d.revision }, (code) => void act(path + "/approve", "POST", { code, revision: d.revision }), () => void act(path, "DELETE", { revision: d.revision }));
 }
 /** The same access is shown at pairing, quick approval and in Settings. */
 function scopeSummary(d, ways, code) {
@@ -381,8 +385,9 @@ function deviceRow(d) {
         status = [w("remoteSeen"), " ", timeEl(d.seen)];
     else
         status = [w("remoteNotSeen")];
-    return h("li", { class: "remote-device" + (d.approved ? "" : " waiting") + (d.connected ? " live" : "") }, h("span", { class: "remote-device-text" }, h("strong", { text: nameOf(d) }), h("span", { class: "muted small", text: deviceSummary(d) }), h("span", { class: "muted small remote-device-status" }, status)), d.approved
-        ? h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("changeApps"), onclick: () => showStep({ kind: "edit", device: d }) }), h("button", { type: "button", class: "button", text: w("remoteForget"), onclick: () => void act(path, "DELETE", { revision: d.revision }) }))
+    return h("li", { class: "remote-device" + (d.approved ? "" : " waiting") + (d.connected ? " live" : ""), dataset: { row: d.id + ":" + d.revision } }, h("span", { class: "remote-device-text" }, h("strong", { text: nameOf(d) }), h("span", { class: "muted small", text: deviceSummary(d) }), h("span", { class: "muted small remote-device-status" }, status)), d.approved
+        ? h("span", { class: "remote-device-actions" }, h("button", { type: "button", class: "button", text: w("changeApps"), "aria-label": w("changeApps") + " · " + nameOf(d), onclick: () => showStep({ kind: "edit", device: d }) }), h("button", { type: "button", class: "button", text: w("remoteForget"), "aria-label": w("remoteForget") + " · " + nameOf(d),
+            onclick: () => void act(path, "DELETE", { revision: d.revision }) }))
         : decide(d));
 }
 /** Devices reach this computer some way now: directly, or through the hub. */
@@ -437,7 +442,7 @@ function renderMenu(r) {
             ? menuSwitch("on", w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch"), relay.split(": ").pop() ?? "", r.on === true, (on) => void act("/shell/remote", "PUT", { on }))
             : null,
         asking.length
-            ? h("section", null, h("h3", { text: w("remoteAsking") }), asking.map((d) => h("div", { class: "remote-menu-device asking" }, h("span", null, h("strong", { text: nameOf(d) }), h("span", { class: "muted small", text: deviceSummary(d) }), h("span", { class: "muted small", text: w("remoteEnterCode") })), decide(d))))
+            ? h("section", null, h("h3", { text: w("remoteAsking") }), asking.map((d) => h("div", { class: "remote-menu-device asking", dataset: { row: d.id + ":" + d.revision } }, h("span", null, h("strong", { text: nameOf(d) }), h("span", { class: "muted small", text: deviceSummary(d) }), h("span", { class: "muted small", text: w("remoteEnterCode") })), decide(d))))
             : null,
         live.length
             ? h("section", null, h("h3", { text: w("remoteLive") }), live.map((d) => h("div", { class: "remote-menu-device" }, h("span", null, h("strong", null, h("span", { class: "remote-dot", "aria-hidden": "true" }), nameOf(d)), h("span", { class: "muted small", text: deviceSummary(d) })))))
@@ -469,9 +474,9 @@ function renderStatus(r) {
     const label = stateWords(r);
     pill.className = "pill remote-pill " + state;
     pill.title = label;
-    pill.setAttribute("aria-label", label);
     const asking = (r.devices ?? []).filter((d) => !d.approved).length
         + (r.on ? (r.assistants ?? []).filter((a) => a.asked && !a.approved).length : 0);
+    pill.setAttribute("aria-label", asking ? label + " · " + w("remoteAsking") + " " + asking : label);
     pill.replaceChildren(icon(state === "off" ? icons.remoteOff : icons.remote), h("span", { class: "badge", "aria-hidden": "true", text: String(asking), hidden: asking === 0 }));
 }
 function render(r) {
@@ -490,7 +495,8 @@ function render(r) {
             typed.set(keyOf(el), el.value);
     }
     const active = document.activeElement;
-    const focused = active instanceof HTMLInputElement && active.closest("#remote-menu, #remote-devices, #remote-ai") ? keyOf(active) : "";
+    const region = active?.closest("#remote-menu, #remote-devices, #remote-ai");
+    const focused = region && active instanceof HTMLElement ? keyOf(active) : "";
     for (const el of document.querySelectorAll("#remote-ai input")) {
         if (el.value)
             typed.set(keyOf(el), el.value);
@@ -535,17 +541,23 @@ function render(r) {
         showStep({ kind: "add" }, true);
     for (const el of document.querySelectorAll("input.remote-confirm, #remote-ai input"))
         el.value = typed.get(keyOf(el)) ?? "";
-    if (focused) {
-        for (const el of document.querySelectorAll("#remote-menu input, #remote-devices input, #remote-ai input")) {
-            if (keyOf(el) === focused)
-                el.focus();
+    if (region && focused && !step) {
+        const controls = region.querySelectorAll("input, button:enabled, a, summary, h3[tabindex]");
+        const next = [...controls].find(el => keyOf(el) === focused);
+        const fallback = region.id === "remote-menu" ? $("to-remote")
+            : region.id === "remote-devices" ? $("remote-add") : region.querySelector("h3");
+        (next ?? fallback)?.focus();
+        if (next instanceof HTMLInputElement && active instanceof HTMLInputElement && active.selectionStart !== null) {
+            next.setSelectionRange(active.selectionStart, active.selectionEnd, active.selectionDirection ?? undefined);
         }
     }
 }
-/** Which input this is, in the menu or on the page, as each render makes it anew. */
+/** A refresh must never move a code or a focused approval to another request. */
 function keyOf(el) {
     const where = el.closest("#remote-menu") ? "menu:" : "page:";
-    return where + (el.dataset["key"] ?? "device:" + (el.dataset["device"] ?? ""));
+    if (el instanceof HTMLInputElement)
+        return where + (el.dataset["key"] ?? "device:" + el.dataset["device"]);
+    return JSON.stringify([el.closest("[data-row]")?.dataset.row, el.tagName, el.className, el.textContent]);
 }
 /** Hears the shell's other devices while the page shows; again a moment after the stream breaks. */
 async function listen() {

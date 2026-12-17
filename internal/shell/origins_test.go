@@ -3,8 +3,10 @@ package shell
 import (
 	"encoding/json"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,6 +31,60 @@ func (e *shellEnv) as(app string, h map[string]string) map[string]string {
 	out := map[string]string{"Host": strings.TrimPrefix(e.s.appOrigin(app), "http://"), "Authorization": "Bearer " + e.s.appToken(app)}
 	maps.Copy(out, h)
 	return out
+}
+
+func checkAppPolicy(t *testing.T, h http.Header, page, framing string) {
+	t.Helper()
+	csp := h.Get("Content-Security-Policy")
+	if framing != "" {
+		var ok bool
+		if csp, ok = strings.CutPrefix(csp, framing+"; "); !ok {
+			t.Fatalf("missing framing policy: %s", h.Get("Content-Security-Policy"))
+		}
+	}
+	parts := strings.Split(csp, "; ")
+	required := []string{
+		"default-src 'self'", "base-uri 'self'", "form-action 'self'", "object-src 'none'",
+		"connect-src 'self' data: blob: ws" + strings.TrimPrefix(page, "http"),
+		"script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' data: blob:", "style-src 'self' 'unsafe-inline' data: blob:",
+		"img-src 'self' data: blob:", "media-src 'self' data: blob:", "font-src 'self' data: blob:",
+		"worker-src 'self' blob:", "frame-src 'self' blob:",
+	}
+	for _, want := range required {
+		if !slices.Contains(parts, want) {
+			t.Fatalf("expected %q in %q", want, csp)
+		}
+	}
+	if len(parts) != len(required) || h.Get("Referrer-Policy") != "same-origin" || h.Get("X-DNS-Prefetch-Control") != "off" {
+		t.Fatalf("unexpected external access: %q", csp)
+	}
+}
+
+func TestAppPagePolicy(t *testing.T) {
+	e := newShell(t)
+	src := appFolder(t, map[string]string{
+		"app.json":   `{"id":"fixed","name":"Fixed","version":"1.0.0","editable":false,"https":[{"name":"submit","method":"POST","url":"https://api.example.test/submit"}]}`,
+		"index.html": "<script>run()</script>", "worker.js": "onmessage = () => {}",
+	})
+	if _, err := e.s.addApp(src, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := e.do("POST", "/shell/folders/demo/work?op=write&path=worker.js", "run()", e.as("demo", nil)); res.StatusCode != 204 {
+		t.Fatal("write worker")
+	}
+	for _, id := range []string{"demo", "fixed"} {
+		worker := "/apps/fixed/worker.js"
+		if id == "demo" {
+			worker = "/shell/folders/demo/work?op=read&path=worker.js"
+		}
+		for _, p := range []string{"/apps/" + id + "/", worker, roomsModule, roomsLegacy, wiresModule, resourcesModule, actionsModule} {
+			res, _ := e.do("GET", p, "", e.as(id, map[string]string{"X-Forwarded-Host": "outside.example"}))
+			if res.StatusCode != 200 {
+				t.Fatalf("%s: %d", p, res.StatusCode)
+			}
+			checkAppPolicy(t, res.Header, e.s.appOrigin(id), "")
+		}
+	}
 }
 
 // Each app on an origin of its own, with a token of its own: it reaches its
@@ -159,7 +215,7 @@ func TestAppGraphIsAnAppsOwn(t *testing.T) {
 		"app.json":   `{"id":"zoned","name":"Zoned","graph":{"clients":{"api":{"kind":"mcp","url":"https://mcp.example/mcp","zone":"internal"}},"nodes":{"zoned_tools":{"zone":"internal","behind":{"client":"api","discover":{}}}}}}`,
 		"index.html": "Zoned",
 	})
-	if _, err := s.addApp(dir, "test"); err != nil {
+	if _, err := s.addApp(dir, "test", false); err != nil {
 		t.Fatal(err)
 	}
 	n := s.g.Node("zoned_tools")

@@ -357,7 +357,7 @@ func retainedApps(next, previous []string) []string {
 
 // ------------------------------------------------------- its tools ---
 
-const assistantInstructions = `WebApps runs web apps on the person's own computer: each app a folder of static files (app.json, index.html and what it loads), with one JSON document of its data, which is the app's own: you never read or change it. With these tools you make apps and change their files, those the person lets you. Every change you deploy is kept as a version the person can go back to. app_api says what an app's page can use. The person sees an app in WebApps on their computer, and sees a deployed change the next time they open or reload the app: nothing more is needed from you.`
+const assistantInstructions = `WebApps runs web apps on the person's own computer: each app a folder of static files (app.json, index.html and what it loads), with one JSON document of its data, which is the app's own: you never read or change it. With these tools you make apps and change their files, those the person lets you. Every change you deploy is kept as a version the person can go back to. app_api says what an app's page can use. Use deploy_app to deliver the files locally. Never substitute a hosted page, preview or sharing link. Report success only after the tool confirms it.`
 
 // assistantServer is the chat's MCP server, made as it first asks.
 func (rm *remote) assistantServer(id string) *mcp.Server {
@@ -455,26 +455,10 @@ func (s *shell) assistantTools(id string) []appTool {
 				}
 				return textResult(b.String())
 			}},
-		{tool: &mcp.Tool{Name: "read_app", Title: "Read an app's files", Annotations: ro,
-			Description: "An app's files: without path, each file's path and size; with path, that file's text.",
-			InputSchema: objectSchema(map[string]any{"app": appProp(), "path": strProp("A file's path in the app, as the list says it")}, "app")},
-			run: func(args map[string]any) *mcp.CallToolResult { return s.readAppTool(args) }},
-		{tool: &mcp.Tool{Name: "deploy_app", Title: "Change or make an app",
-			Description: "Write files to an app and keep the result as a new version, which the person can go back from. " +
-				"Give app to change an installed one, or name alone to make a new one (WebApps gives it its id). files are written " +
-				"whole, each by its path in the app (app.json, index.html, and what it loads beside it); remove deletes files. " +
-				"An app's graph and https in app.json, what it reaches outside the computer, stay as they are: only the person changes them.",
-			InputSchema: objectSchema(map[string]any{
-				"app":  appProp(),
-				"name": strProp("For a new app: its name"),
-				"files": map[string]any{"type": "array", "description": "Files to write, whole", "items": objectSchema(map[string]any{
-					"path": strProp("Its path in the app, such as index.html or js/app.js"),
-					"text": strProp("Its whole content"),
-				}, "path", "text")},
-				"remove": map[string]any{"type": "array", "description": "Paths of files to delete", "items": map[string]any{"type": "string"}},
-				"note":   strProp("What changed, in a few words, for the person's list of versions"),
-			})},
-			run: func(args map[string]any) *mcp.CallToolResult { return s.deployTool(id, label(), args) }},
+		{tool: readAppDefinition(), run: s.readAppTool},
+		{tool: deployAppDefinition(false), run: func(args map[string]any) *mcp.CallToolResult {
+			return s.deployTool(appEditor{chat: id}, label(), args)
+		}},
 		{tool: &mcp.Tool{Name: "app_history", Title: "An app's versions", Annotations: ro,
 			Description: "An app's versions, the newest first: each one's revision, when, and what it changed.",
 			InputSchema: objectSchema(map[string]any{"app": appProp()}, "app")},
@@ -488,6 +472,34 @@ func (s *shell) assistantTools(id string) []appTool {
 			InputSchema: objectSchema(map[string]any{"app": appProp(), "revision": strProp("The revision, as app_history says it")}, "app", "revision")},
 			run: func(args map[string]any) *mcp.CallToolResult { return s.restoreTool(id, label(), args) }},
 	}
+}
+
+func readAppDefinition() *mcp.Tool {
+	return &mcp.Tool{Name: "read_app", Title: "Read an app's files", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		Description: "An app's files: without path, each file's path and size; with path, that file's text.",
+		InputSchema: objectSchema(map[string]any{"app": appProp(), "path": strProp("A file's path in the app, as the list says it")}, "app")}
+}
+
+func deployAppDefinition(canReviewNetwork bool) *mcp.Tool {
+	network := "Keep https grants unchanged."
+	if canReviewNetwork {
+		network = "To change https grants, include the exact HTTPS URLs and GET or POST methods in app.json. WebApps asks the owner for approval before saving."
+	}
+	return &mcp.Tool{Name: "deploy_app", Title: "Change or make an app",
+		Description: "Write files to an app and keep the result as a new version, which the person can go back from. " +
+			"Give app to change an installed one, or name alone to make a new one (WebApps gives it its id). files are written " +
+			"whole, each by its path in the app (app.json, index.html, and what it loads beside it); remove deletes files. " +
+			"Keep graph and localTools in app.json unchanged. " + network,
+		InputSchema: objectSchema(map[string]any{
+			"app":  appProp(),
+			"name": strProp("For a new app: its name"),
+			"files": map[string]any{"type": "array", "description": "Files to write, whole", "items": objectSchema(map[string]any{
+				"path": strProp("Its path in the app, such as index.html or js/app.js"),
+				"text": strProp("Its whole content"),
+			}, "path", "text")},
+			"remove": map[string]any{"type": "array", "description": "Paths of files to delete", "items": map[string]any{"type": "string"}},
+			"note":   strProp("What changed, in a few words, for the person's list of versions"),
+		})}
 }
 
 func str(args map[string]any, key string) string {
@@ -566,7 +578,16 @@ type deployFile struct {
 	Text string `json:"text"`
 }
 
-func (s *shell) deployTool(chatID, who string, args map[string]any) *mcp.CallToolResult {
+// Creator's file editor, an approved remote chat and a live local turn use the same transaction.
+// Neither a missing chat identifier nor an untrusted tool argument grants local access.
+type appEditor struct {
+	owner    *sourceVersion
+	chat     string
+	local    *turnEdits
+	approved *networkChange
+}
+
+func (s *shell) deployTool(editor appEditor, who string, args map[string]any) *mcp.CallToolResult {
 	files, remove, err := decodeEdits(args)
 	if err != nil {
 		return errorResult("%s", err)
@@ -583,15 +604,37 @@ func (s *shell) deployTool(chatID, who string, args map[string]any) *mcp.CallToo
 	if note == "" {
 		note = "changed it"
 	}
-	app, rev, err := s.deploy(chatID, id, made, files, remove, who+": "+note)
+	save := func() (AppInfo, string, error) {
+		message := who + ": " + note
+		app, rev, err := s.deploy(editor, id, made, files, remove, message)
+		// Wait outside the turn and revision locks, then repeat all identity,
+		// installation, fingerprint and permission checks before publishing.
+		var change *networkChange
+		if errors.As(err, &change) && editor.local != nil && editor.local.review != nil && editor.local.review(change) {
+			editor.approved = change
+			return s.deploy(editor, id, made, files, remove, message)
+		}
+		return app, rev, err
+	}
+	if local := editor.local; local != nil {
+		if made && !slices.ContainsFunc(files, func(f deployFile) bool { return f.Path == "index.html" && strings.TrimSpace(f.Text) != "" }) {
+			return errorResult("Include a complete index.html for the new app.")
+		}
+		if local.turn.spec.Make != "" {
+			return local.queue(s, id, made, save)
+		}
+	}
+	app, rev, err := save()
 	if err != nil {
 		return errorResult("%s", err.Error())
 	}
-	id = app.ID
-	s.storage.changed(id)
-	s.note(activity{Kind: "app", App: id, Text: fmt.Sprintf("%s changed %s: %s", who, app.Name, note)})
 	if rev == "" {
 		return textResult(fmt.Sprintf("%s (%s): nothing changed.", app.Name, app.ID))
+	}
+	s.storage.changed(app.ID)
+	s.note(activity{Kind: "app", App: app.ID, Text: fmt.Sprintf("%s changed %s: %s", who, app.Name, note)})
+	if editor.local != nil {
+		return textResult(fmt.Sprintf("Saved %s (%s) in WebApps. Revision %s.", app.Name, app.ID, rev))
 	}
 	return textResult(fmt.Sprintf("Deployed %s (%s) as version %s. The person sees it the next time they open or reload the app.", app.Name, app.ID, rev))
 }
@@ -623,26 +666,64 @@ func editAppFiles(tmp string, files []deployFile, remove []string) error {
 			return err
 		}
 	}
+	// Check the whole staged tree, including expanded size, entry count
+	// and the exact spelling left by case-insensitive file systems.
+	sums, err := scanPackage(root, nil)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		if _, ok := sums[file.Path]; !ok {
+			return errors.New("use the exact file name")
+		}
+	}
 	return nil
 }
 
 // deploy writes files to app id and removes remove, as one new revision:
 // all of it, or nothing when the app it makes isn't one, or reaches outside
 // the computer otherwise than it did.
-func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove []string, message string) (AppInfo, string, error) {
+func (s *shell) deploy(editor appEditor, id string, made bool, files []deployFile, remove []string, message string) (AppInfo, string, error) {
 	s.turns.mu.Lock()
 	defer s.turns.mu.Unlock()
-	if s.turns.makingLocked(id) {
+	local := editor.local
+	if local != nil {
+		t := local.turn
+		if t.spec.App != "shell" || s.turns.byID[t.ID] != t || t.ended() {
+			return AppInfo{}, "", errors.New("this editor is no longer active")
+		}
+	}
+	if s.turns.makingLocked(id) && (local == nil || local.turn.spec.Make != id || made) {
 		return AppInfo{}, "", errBusy
 	}
 	revMu.Lock()
 	defer revMu.Unlock()
+	if local != nil {
+		if err := local.check(s, id, made); err != nil {
+			return AppInfo{}, "", err
+		}
+	}
+	if v := editor.owner; v != nil {
+		if made || v.installation != metaOf(s.data, id).Installation || len(v.fingerprint) != 64 {
+			return AppInfo{}, "", errSourceChanged
+		}
+		version, paths := s.sourceSnapshot(id)
+		if version != v.fingerprint {
+			return AppInfo{}, "", errSourceChanged
+		}
+		for _, name := range remove {
+			if paths[name] == "" {
+				return AppInfo{}, "", errSourceChanged
+			}
+		}
+	}
 	work, err := os.MkdirTemp(s.data, ".deploying-")
 	if err != nil {
 		return AppInfo{}, "", err
 	}
 	defer func() { _ = os.RemoveAll(work) }()
 	var before AppInfo
+	var initial string
 	if made {
 		name := id
 		id, err = freeID(s.data, slug(name))
@@ -651,7 +732,7 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 		}
 		before, err = prepareApp(work, id, name)
 		if err == nil {
-			_, err = commitLocked(work, id, "Made "+before.Name)
+			initial, err = commitLocked(work, id, "Made "+before.Name)
 		}
 	} else {
 		var ok bool
@@ -685,8 +766,19 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 		return fail(fmt.Errorf("app.json's id stays %q", id))
 	case after.Editable != nil && !*after.Editable:
 		return fail(errMakerLocked)
+	case editor.approved != nil && (editor.approved.app != id || editor.approved.manifest != after.manifestSum):
+		return fail(errNewReach)
 	case !sameReach(before, after):
-		return fail(errors.New("what the app reaches outside the computer (graph and https in app.json) is the person's to change, in WebApps"))
+		if editor.owner == nil && (local == nil || local.review == nil) {
+			return fail(errNewReach)
+		}
+		change, reviewErr := networkReview(before, after)
+		if reviewErr != nil {
+			return fail(reviewErr)
+		}
+		if editor.approved == nil {
+			return fail(change)
+		}
 	}
 	if err := s.validateAppGraph(after); err != nil {
 		return fail(err)
@@ -702,18 +794,25 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 		incoming = append(incoming, "", "", revDir(work, id))
 	}
 	rm := s.remote
-	rm.mu.Lock()
-	defer rm.mu.Unlock()
-	a := rm.assistants[chatID]
-	if a == nil || !a.Approved || (made && !a.Create) || (!made && !slices.Contains(a.Manage, id)) {
-		return fail(errors.New("approval was revoked"))
+	var a *Assistant
+	var previous Assistant
+	if local == nil && editor.owner == nil {
+		if rm == nil || editor.chat == "" {
+			return fail(errors.New("approval was revoked"))
+		}
+		rm.mu.Lock()
+		defer rm.mu.Unlock()
+		a = rm.assistants[editor.chat]
+		if a == nil || !a.Approved || (made && !a.Create) || (!made && !slices.Contains(a.Manage, id)) {
+			return fail(errors.New("approval was revoked"))
+		}
+		previous = *a
 	}
 	if !made {
 		if _, err := commitLocked(s.data, id, "Before deployment"); err != nil {
 			return fail(err)
 		}
 	}
-	previous := *a
 	var rev string
 	err = replaceAll(s.data, id, incoming, func() error {
 		var e error
@@ -725,6 +824,13 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 			if e := recordLocalApp(s.data, id, ""); e != nil {
 				return e
 			}
+		}
+		if editor.approved != nil {
+			if e := approveReach(s.data, after); e != nil {
+				return e
+			}
+		}
+		if made && a != nil {
 			a.Manage = append(slices.Clone(a.Manage), id)
 			a.Version++
 			if e := rm.saveLocked(); e != nil {
@@ -735,13 +841,23 @@ func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove 
 		return nil
 	})
 	if err != nil {
-		if made && a.Version != previous.Version {
+		if made && a != nil && a.Version != previous.Version {
 			*a = previous
 			err = errors.Join(err, rm.saveLocked())
 		}
 		return fail(err)
 	}
+	if rev == "" {
+		rev = initial // A new app can be identical to the starter files.
+	}
+	if editor.approved != nil {
+		s.retirePageChannels(after)
+	}
 	s.published(id, rev, nil)
+	if local != nil && rev != "" {
+		local.savedApp, local.savedBuild = id, s.appAccess(id).build
+		delete(local.seen, id)
+	}
 	return after, rev, nil
 }
 

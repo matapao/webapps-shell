@@ -3,18 +3,21 @@
 // changed in the app's files, and the app's versions, each to go back to. Every turn that changed the app is
 // a version (the shell's revisions); the app reloads as one ends. WebApps shapes nothing of the app: what it
 // is and looks like is the person's and their agent's.
+import { sourceEditor } from "./source.js";
 import { w } from "./words.js";
 import { api, errorMessage, isRecord, listIn, profileKey, text } from "./api.js";
 import { h, icon, timeEl, refreshTimes, fullTime, reloadFrame } from "./dom.js";
 import { icons } from "./icons.js";
-import { Conversation, conversationDom } from "./chat.js";
+import { Conversation, conversationDom, emptyConversation } from "./chat.js";
+import { closePaneButton, creatorMark, starterPreview } from "./creator.js";
 const WIDTHS = [
-    { key: "full", word: "widthFull", px: 0 },
+    { key: "desktop", word: "widthFull", px: 0 },
     { key: "tablet", word: "widthTablet", px: 820 },
     { key: "phone", word: "widthPhone", px: 390 },
 ];
 const TABS = [
-    { key: "chat", word: "chat" },
+    { key: "chat", word: "conversation" },
+    { key: "files", word: "projectFiles" },
     { key: "changes", word: "tabChanges" },
     { key: "history", word: "tabHistory" },
 ];
@@ -84,6 +87,17 @@ export function makeMaker(id, o) {
     const frame = h("iframe", { class: "maker-frame" });
     const frameBox = h("div", { class: "maker-frame-box" }, frame);
     const reload = () => reloadFrame(frame, app().url);
+    const syncPreview = () => {
+        if (frame.hidden === !!app().starter)
+            return;
+        frame.hidden = !!app().starter;
+        if (frame.hidden)
+            frameBox.append(starterPreview(app().name));
+        else {
+            frameBox.querySelector(".preview-empty")?.remove();
+            reload();
+        }
+    };
     const widths = h("div", { class: "segmented", role: "radiogroup", "aria-label": w("previewWidth") });
     for (const wd of WIDTHS) {
         const rid = uid("w-" + wd.key);
@@ -91,21 +105,26 @@ export function makeMaker(id, o) {
             type: "radio",
             name: uid("width"),
             id: rid,
-            checked: wd.key === "full",
+            checked: wd.px === 0,
             onchange: () => {
                 frameBox.style.setProperty("--frame-w", wd.px ? wd.px + "px" : "100%");
                 frameBox.classList.toggle("framed", wd.px > 0);
             },
-        }), h("label", { for: rid, text: w(wd.word) }));
+        }), h("label", { for: rid, title: w(wd.word) }, icon(icons[wd.key]), h("span", { class: "visually-hidden", text: w(wd.word) })));
     }
     const side = h("aside", { class: "maker-side", id: uid("side"), "aria-label": w("panel") });
-    const panelButton = h("button", { class: "icon-button", type: "button", "aria-controls": side.id, "aria-expanded": "true", title: w("panel"), "aria-label": w("panel") }, icon(icons.panel));
+    const panelButton = h("button", { class: "icon-button maker-toggle", type: "button",
+        "aria-controls": side.id, "aria-expanded": "true", title: w("panel") }, h("span", { class: "wide-toggle" }, icon(icons.panel), h("span", { class: "visually-hidden", text: w("panel") })), h("span", { class: "narrow-toggle" }, icon(icons.preview), w("preview")));
     panelButton.addEventListener("click", () => {
         const open = side.hidden;
         side.hidden = !open;
         panelButton.setAttribute("aria-expanded", String(open));
+        panelButton.querySelector(".narrow-toggle")?.replaceChildren(icon(open ? icons.preview : icons.panel), w(open ? "preview" : o.agent ? "creator" : "tabHistory"));
+        if (open && tab === "chat")
+            conversation?.shown();
     });
-    const bar = h("div", { class: "maker-bar", role: "toolbar", "aria-label": w("previewOf", app().name) }, widths, h("button", { class: "icon-button", type: "button", title: w("reload"), "aria-label": w("reload"), onclick: reload }, icon(icons.reload)), h("span", { class: "maker-bar-gap" }), panelButton);
+    const bar = h("div", { class: "maker-bar", role: "group", "aria-label": w("previewOf", app().name) }, closePaneButton(o.close), o.agent && h("button", { class: "maker-projects", type: "button", title: w("openCreator"), "aria-label": w("openCreator"),
+        onclick: o.projects }, creatorMark(), h("span", { text: w("creator") })), h("span", { class: "maker-bar-gap" }), widths, h("button", { class: "icon-button", type: "button", title: w("reload"), "aria-label": w("reload"), onclick: () => frame.hidden ? void o.appsChanged() : reload() }, icon(icons.reload)), h("span", { class: "maker-bar-gap" }), panelButton);
     const view = h("div", { class: "maker-view" }, bar, frameBox);
     // ---------------------------------------------------------- the panel ---
     const title = h("h2", { class: "maker-title", id: uid("title") });
@@ -114,23 +133,23 @@ export function makeMaker(id, o) {
     const copyButton = h("button", { class: "button", type: "button" });
     const storage = o.storage;
     const storageButton = storage
-        ? h("button", { class: "button", type: "button", onclick: storage }, icon(icons.storage), w("storage"))
+        ? h("button", { class: "button", type: "button", onclick: storage, "aria-label": w("storage") }, icon(icons.storage))
         : null;
     const headError = h("p", { class: "error-line", role: "alert", hidden: true });
     const share = o.share;
     const shareButton = share
-        ? h("button", { class: "button", type: "button", title: w("shareOf", app().name), onclick: () => {
+        ? h("button", { class: "button", type: "button", title: w("shareOf", app().name), "aria-label": w("share"), onclick: () => {
                 void share().catch((err) => {
                     headError.textContent = errorMessage(err);
                     headError.hidden = false;
                 });
-            } }, icon(icons.share), w("share"))
+            } }, icon(icons.share))
         : null;
     const head = h("header", { class: "maker-head" }, h("div", { class: "maker-names" }, title, sub), h("div", { class: "maker-actions" }, lockButton, copyButton, storageButton, shareButton), headError);
     const tabButtons = new Map();
     const panels = new Map();
     const tablist = h("div", { class: "maker-tabs", role: "tablist", "aria-labelledby": title.id });
-    const tabs = TABS.filter((t) => o.agent || t.key !== "chat");
+    const tabs = TABS.filter((t) => o.agent || (t.key !== "chat" && t.key !== "files"));
     for (const t of tabs) {
         const b = h("button", { class: "maker-tab", type: "button", role: "tab", id: uid("tab-" + t.key), "aria-controls": uid("panel-" + t.key), text: w(t.word) });
         b.addEventListener("click", () => showTab(t.key));
@@ -164,11 +183,23 @@ export function makeMaker(id, o) {
         }
         for (const [key, p] of panels)
             p.hidden = key !== t;
+        if (t === "chat" && !side.hidden)
+            conversation?.shown();
+        if (t === "files")
+            files?.();
         if (t === "history")
             void loadVersions();
         if (t === "changes")
             void loadChanges();
     }
+    const blocked = () => app().maker ? w("makerLockedNote", app().name) : locked() ? w("lockedNote", app().name) : "";
+    const files = o.agent ? sourceEditor(panels.get("files"), id, installation, blocked, async () => {
+        selected = "";
+        await o.appsChanged();
+        syncPreview();
+        if (!frame.hidden)
+            reload();
+    }) : null;
     // The conversation: the person's agent, working in the app's own folder.
     let conversation = null;
     if (o.agent) {
@@ -177,15 +208,12 @@ export function makeMaker(id, o) {
             key: makerKey(id, installation),
             body: { make: id, installation },
             isStopped: o.isStopped,
-            blocked: () => {
-                if (app().maker)
-                    return w("makerLockedNote", app().name);
-                return locked() ? w("lockedNote", app().name) : "";
-            },
-            empty: () => h("div", { class: "chat-empty" }, h("p", { text: w("makeEmpty", app().name) }), h("p", { class: "muted small", text: w("makeEmptyMore") })),
+            blocked,
+            empty: () => emptyConversation(w("makeEmpty", app().name), w("makeEmptyMore")),
             onDone: (end) => {
                 // Whatever the turn did, the app as it is now.
-                reload();
+                if (!frame.hidden)
+                    reload();
                 if (!end.revision)
                     return;
                 conversation?.add("note", w("keptVersion"));
@@ -288,11 +316,14 @@ export function makeMaker(id, o) {
         title.textContent = w("making", a.name);
         sub.textContent = a.copyOf ? w("aCopy", o.nameOf(a.copyOf)) : "";
         sub.hidden = !a.copyOf;
-        lockButton.replaceChildren(icon(icons.lock), w(a.maker ? "makerLocked" : a.locked ? "locked" : "lock"));
+        const lockLabel = w(a.maker ? "makerLocked" : a.locked ? "locked" : "lock");
+        lockButton.replaceChildren(icon(icons.lock));
+        lockButton.setAttribute("aria-label", lockLabel);
         lockButton.setAttribute("aria-pressed", String(Boolean(a.locked)));
         lockButton.disabled = Boolean(a.maker);
-        lockButton.title = a.maker ? w("makerLockedNote", a.name) : "";
-        copyButton.replaceChildren(icon(icons.copy), w("makeCopy"));
+        lockButton.title = a.maker ? w("makerLockedNote", a.name) : lockLabel;
+        copyButton.replaceChildren(icon(icons.copy));
+        copyButton.setAttribute("aria-label", w("makeCopy"));
         copyButton.title = w("makeCopyOf", a.name);
         copyButton.disabled = Boolean(a.locked);
         if (storageButton)
@@ -322,7 +353,7 @@ export function makeMaker(id, o) {
             await o.appsChanged();
             const newId = isRecord(got) ? text(got.id) : "";
             if (newId)
-                o.open("make=" + encodeURIComponent(newId));
+                o.openCopy(newId);
         })
             .catch((err) => failed(w("copyError"), err))
             .finally(() => {
@@ -333,7 +364,9 @@ export function makeMaker(id, o) {
     const el = h("section", { class: "maker", "aria-labelledby": title.id }, view, side);
     renderHead();
     showTab(tab);
-    reload();
+    syncPreview();
+    if (!frame.hidden)
+        reload();
     conversation?.start();
     let shownLocked = locked();
     return {
@@ -344,10 +377,13 @@ export function makeMaker(id, o) {
         },
         shown() {
             renderHead();
+            syncPreview();
             conversation?.shown();
             if (shownLocked !== locked()) {
                 shownLocked = locked();
                 conversation?.refresh();
+                if (tab === "files")
+                    files?.();
                 if (tab === "history")
                     renderVersions(panels.get("history") ?? h("div"));
             }
@@ -358,6 +394,8 @@ export function makeMaker(id, o) {
             reload();
             if (tab === "changes")
                 void loadChanges();
+            else if (tab === "files")
+                files?.();
             else
                 void loadVersions();
         },

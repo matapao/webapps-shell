@@ -13,10 +13,12 @@ import { icons } from "./icons.js";
 import { forgetConversation, setupChat } from "./chat.js";
 import { setupActivity } from "./activity.js";
 import { savedArt, statusOf, tileFor, type App } from "./home.js";
+import { setupWork } from "./work.js";
 import { setupBoxes } from "./cards.js";
-import { LAYOUTS, MAX_PANES, hashOf, makeKey, makeOf, sizesFor, viewOf, type Layout, type View } from "./layout.js";
+import { CREATOR, LAYOUTS, MAX_PANES, hashOf, makeKey, makeOf, sizesFor, viewOf, type Layout, type View } from "./layout.js";
+import { creatorMark, creatorStart } from "./creator.js";
 import { screen, phone } from "./steer.js";
-import { setupStage, standalone, type Stage } from "./stage.js";
+import { paneLabel, setupStage, standalone, type Stage } from "./stage.js";
 import { makeMaker, makerKey, type Maker } from "./maker.js";
 import { setupTour, type Tour } from "./tour.js";
 import { assistantFunctions, type SavedView } from "./assistant.js";
@@ -65,6 +67,8 @@ function closeHomeMenus(): void {
 function showNoToken(): void {
   if (stopped) return;
   stopped = true;
+  work?.close();
+  void work?.refresh();
   for (const d of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) d.close();
   stage?.hide();
   closeHomeMenus();
@@ -117,6 +121,7 @@ function route(): void {
   if ((publicMode || seat) && v.kind === "settings") v = { kind: "home" };
   if (v.kind === "panes") {
     const known = v.panes.filter((k) => {
+      if (k === CREATOR) return canEdit() && appsLoaded;
       // A public home makes no app, nor a device that changes nothing.
       const made = makeOf(k);
       if (made && !canEdit() && !seat?.edit) return false;
@@ -131,6 +136,7 @@ function route(): void {
     }
   }
   if (!canEdit() && v.kind === "home" && v.chat) v = { kind: "home" }; // a public home has no chat, nor a device that changes nothing
+  const previous = view.kind === "panes" ? view.panes : [];
   const cameHome = v.kind === "home" && view.kind !== "home";
   // The chat opened from the home is closed by going back to it: so Back closes it too.
   if (v.kind !== "home" || !v.chat) chatPushed = false;
@@ -141,15 +147,26 @@ function route(): void {
   }
   if (v.kind === "panes") markSeen(v.panes);
   view = v;
+  if (v.kind !== "panes" || !v.panes.includes(CREATOR)) chooser = undefined;
   // Back on the home: the apps as they are now, one an agent installed meanwhile too.
   if (cameHome && appsLoaded) void loadApps();
   $("home").hidden = v.kind !== "home";
-  showChat(v.kind === "home" && v.chat === true);
+  showChat((v.kind === "home" && v.chat === true) || (v.kind === "panes" &&
+    previous.join() === v.panes.join() && $("chat-drawer", HTMLDialogElement).open));
   $("settings").hidden = v.kind !== "settings";
   if (v.kind === "panes") {
     stage?.show(v);
     for (const k of v.panes) if (makeOf(k)) makers.get(makeOf(k))?.shown();
-  } else stage?.hide();
+    if (chooser && previous.includes(CREATOR) && previous.join() !== v.panes.join()) refreshChooser();
+    const entered = v.panes.find((k) => !previous.includes(k) && (k === CREATOR || makeOf(k)));
+    if (entered) {
+      const pane = entered === CREATOR ? chooser?.el : makers.get(makeOf(entered))?.el;
+      pane?.querySelector<HTMLElement>(".creator-new, .maker-tab[aria-selected=true]")?.focus({ preventScroll: true });
+    }
+  } else {
+    stage?.hide();
+    if (cameHome && v.kind === "home" && !v.chat && previous.some((k) => k === CREATOR || makeOf(k))) document.getElementById("to-creator")?.focus();
+  }
   updateTour();
   if (v.kind === "settings") {
     const input = $("name-input", HTMLInputElement);
@@ -224,32 +241,21 @@ function setTitle(): void {
   if (view.kind === "settings") base = w("settings");
   else if (view.kind === "panes") {
     const panes = view.panes;
-    base = panes.map(paneName).join(" · ");
+    base = panes.map((key) => paneLabel(key, appOf)).join(" · ");
     const only = panes.length === 1 ? appOf(makeOf(panes[0] ?? "") || panes[0] || "") : undefined;
     if (only?.icon) favicon = only.icon;
   }
-  const pendingTotal = ownPending + appsPending;
+  const pendingTotal = pending;
   document.title = pendingTotal ? `(${pendingTotal}) ${base}` : base;
   const link = $("favicon", HTMLLinkElement);
   if (link.getAttribute("href") !== favicon) link.href = favicon;
 }
 
-/** A pane's name: an app, or an app being made. */
-function paneName(k: string): string {
-  const made = makeOf(k);
-  const name = appOf(made || k)?.name || made || k;
-  return made ? w("making", name) : name;
-}
-
-// The tab's count: the person's own calls waiting (the cards), and those of apps' turns (each tile's).
-let ownPending = 0;
-let appsPending = 0;
+// The owner's /boxes already includes work from individual apps.
+let pending = 0;
 function setPendingTotal(n: number): void {
-  ownPending = n;
-  setTitle();
-}
-function updateAppsPending(): void {
-  appsPending = apps.reduce((n, a) => n + (a.status?.waiting ?? 0), 0);
+  pending = n;
+  work?.pending(n);
   setTitle();
 }
 
@@ -257,19 +263,29 @@ function updateAppsPending(): void {
 
 /** Whether the chat was opened from the home in this tab, so closing it is going back. */
 let chatPushed = false;
+let work: ReturnType<typeof setupWork> | undefined;
 
 function showChat(open: boolean): void {
-  const drawer = $("chat-drawer");
+  const drawer = $("chat-drawer", HTMLDialogElement);
   if (drawer.hidden === !open) return;
-  drawer.hidden = !open;
-  $("chat-scrim").hidden = !open;
   $("to-chat").setAttribute("aria-expanded", String(open));
-  if (open) $("chat-input").focus();
-  else if (view.kind === "home") $("to-chat").focus();
+  if (open) {
+    closeHomeMenus();
+    drawer.hidden = false;
+    drawer.showModal();
+    work?.shown();
+  } else {
+    drawer.close();
+    drawer.hidden = true;
+    work?.close();
+    if (view.kind === "home") $("to-chat").focus();
+    else if (view.kind === "panes") work?.quick.focus();
+  }
 }
 
 function closeChat(): void {
-  if (chatPushed) history.back();
+  if (view.kind === "panes") showChat(false);
+  else if (chatPushed) history.back();
   else go({ kind: "home" }, true);
 }
 
@@ -293,7 +309,6 @@ function showStatus(): void {
     const mark = statusOf(app);
     if (mark) tile.append(mark);
   }
-  updateAppsPending();
 }
 
 // A preview is local to this tab. Reuse the private app list poll. A code
@@ -323,7 +338,7 @@ async function pollStatus(): Promise<void> {
       const now = indexApps(listIn<App>(got, "apps"));
       if (before === apps) {
         previewUpdates(now);
-        if (editChanged(got) || now.size !== apps.length || apps.some((a) => !sameInstallation(a, now.get(a.id)))) {
+        if (editChanged(got) || now.size !== apps.length || apps.some((a) => !sameInstallation(a, now.get(a.id)) || a.starter !== now.get(a.id)?.starter)) {
           await loadApps();
         } else if (view.kind === "home") {
           for (const app of apps) {
@@ -340,6 +355,7 @@ async function pollStatus(): Promise<void> {
       statusBusy = false;
     }
   }
+  void work?.refresh();
   statusTimer = window.setTimeout(() => void pollStatus(), 4000);
 }
 
@@ -349,7 +365,7 @@ function markSeen(panes: string[]): void {
   const idOf = (k: string): string => makeOf(k) || k;
   const previous = new Set(view.kind === "panes" ? view.panes.map(idOf) : []);
   for (const id of new Set(panes.map(idOf))) {
-    if (previous.has(id)) continue;
+    if (id === CREATOR || previous.has(id)) continue;
     const app = appOf(id);
     if (app?.status) {
       app.status.done = false;
@@ -425,22 +441,23 @@ function renderModeBar(): void {
     bar.replaceChildren(h("p", { text: w("editHint") }), h("span", { class: "mode-actions" }, done));
     return;
   }
+  const options = LAYOUTS.filter((l) => picked.length > 2 || l === "cols" || l === "rows");
+  if (!options.includes(pickLayout)) pickLayout = "cols";
   const layouts = picked.length > 1
     ? h("span", { class: "segmented icons", role: "radiogroup", "aria-label": w("layoutLabel") },
-        LAYOUTS.filter((l) => picked.length > 2 || l === "cols" || l === "rows").map((l) =>
-          h("button", { type: "button", role: "radio", class: "icon-button", title: w(LAYOUT_NAME[l]), "aria-label": w(LAYOUT_NAME[l]),
-            "aria-checked": String(pickLayout === l), onclick: () => {
-              pickLayout = l;
-              renderModeBar();
-            } }, icon(LAYOUT_ICON[l]))))
-    : null;
+        options.map((l) => [
+          h("input", { type: "radio", id: "layout-" + l, name: "pick-layout", checked: pickLayout === l,
+            onchange: () => { pickLayout = l; } }),
+          h("label", { for: "layout-" + l, title: w(LAYOUT_NAME[l]) }, icon(LAYOUT_ICON[l]),
+            h("span", { class: "visually-hidden", text: w(LAYOUT_NAME[l]) })),
+        ])) : null;
   const chosen = (): View => {
     const panes = [...picked];
-    const layout = panes.length > 2 || pickLayout === "cols" || pickLayout === "rows" ? pickLayout : "cols";
+    const layout = pickLayout;
     return { kind: "panes", layout, panes, sizes: sizesFor(layout, panes.length, []) };
   };
   // A public home keeps nothing of a visitor's: no arrangement saved.
-  const save = publicMode ? null : h("button", { type: "button", class: "button", text: w("pickSave"), disabled: picked.length < 2, onclick: () => openSaveDialog(chosen()) });
+  const save = publicMode || picked.includes(CREATOR) ? null : h("button", { type: "button", class: "button", text: w("pickSave"), disabled: picked.length < 2, onclick: () => openSaveDialog(chosen()) });
   const open = h("button", { type: "button", class: "button primary", text: w("pickOpen"), disabled: picked.length < 2, onclick: () => {
     const v = chosen();
     setMode("none");
@@ -452,8 +469,19 @@ function renderModeBar(): void {
   );
 }
 
+function pick(id: string): void {
+  const i = picked.indexOf(id);
+  if (i >= 0) picked.splice(i, 1);
+  else if (picked.length < MAX_PANES) picked.push(id);
+  renderApps();
+  $("app-grid").querySelector<HTMLElement>(id === CREATOR ? "#pick-creator" : '[data-app="' + CSS.escape(id) + '"]')?.focus();
+}
+
+const pickMark = (i: number) => i < 0 ? null : h("span", { class: "pick-mark", "aria-hidden": "true", text: String(i + 1) });
+
 function renderApps(): void {
   const grid = $("app-grid");
+  const focused = grid.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
   grid.replaceChildren();
   for (const app of apps) {
     // A plain link: a click opens the app in this tab, Cmd or Ctrl and click (or the middle button) in a new one,
@@ -466,7 +494,7 @@ function renderApps(): void {
         "aria-pressed": mode === "split" ? String(chosen >= 0) : null, role: mode === "split" ? "button" : null },
       tileFor(app, publicMode),
       h("span", { class: "app-name", text: app.name || app.id }),
-      mode === "split" && chosen >= 0 ? h("span", { class: "pick-mark", "aria-hidden": "true", text: String(chosen + 1) }) : null,
+      pickMark(chosen),
       mode === "edit" ? h("span", { class: "edit-mark" }, icon(icons.pencil), w("changeShort")) : null,
       app.locked ? h("span", { class: "visually-hidden", text: ", " + w("locked") }) : null,
       app.changed ? h("span", { class: "app-changed", text: w("changedOutside") }) : null,
@@ -474,16 +502,27 @@ function renderApps(): void {
     );
     link.dataset.app = app.id;
     if (mode === "split") {
+      link.addEventListener("keydown", (e) => {
+        if (e.key === " ") {
+          e.preventDefault();
+          if (!e.repeat) link.click();
+        }
+      });
       link.addEventListener("click", (e) => {
         e.preventDefault();
-        const i = picked.indexOf(app.id);
-        if (i >= 0) picked.splice(i, 1);
-        else if (picked.length < MAX_PANES) picked.push(app.id);
-        renderApps();
-        grid.querySelector<HTMLElement>(`a[href="#app=${CSS.escape(encodeURIComponent(app.id))}"]`)?.focus();
+        pick(app.id);
       });
     }
     grid.append(h("li", {}, link));
+  }
+  if (canEdit() && mode !== "edit") {
+    const choosing = mode === "split";
+    const selected = picked.indexOf(CREATOR);
+    grid.append(h("li", {}, h("button", {
+      class: "app-tile creator-tile" + (selected >= 0 ? " picked" : ""), type: "button",
+      id: choosing ? "pick-creator" : "to-creator", "aria-pressed": choosing ? String(selected >= 0) : null,
+      onclick: () => choosing ? pick(CREATOR) : go(viewOf("#create")),
+    }, h("span", { class: "app-art" }, creatorMark()), h("span", { class: "app-name", text: w("creator") }), pickMark(selected))));
   }
   // Apps saved together, as long as each is installed: opened as they were arranged, or in Edit, removed.
   if (mode !== "split") {
@@ -513,11 +552,13 @@ function renderApps(): void {
   }
   if (canEdit()) $("dock").hidden = mode === "split";
   $("apps-empty").hidden = apps.length > 0;
-  // Side by side takes two apps at least.
+  // The owner can use Creator beside the first app.
   const split = $("to-split", HTMLButtonElement);
-  split.disabled = apps.length < 2 || (publicMode && phoneScreen);
+  split.disabled = apps.length < (canEdit() ? 1 : 2) || (publicMode && phoneScreen);
   if (publicMode) split.hidden = split.disabled;
   renderModeBar();
+  if (focused?.id) document.getElementById(focused.id)?.focus({ preventScroll: true });
+  else if (focused?.dataset.app) grid.querySelector<HTMLElement>('[data-app="' + CSS.escape(focused.dataset.app) + '"]')?.focus({ preventScroll: true });
 }
 
 // ------------------------------------------------------------------ add ---
@@ -542,25 +583,57 @@ function takeAddStart(): AddStart | null {
 
 // ----------------------------------------------------------------- make ---
 
+// Replace only the editor the person used. A game in another slot keeps
+// its document, even when a new project is created or a copy opens.
+function changePane(from: string, to = ""): void {
+  if (stopped || view.kind !== "panes" || !view.panes.includes(from)) return;
+  const replace = to && !view.panes.includes(to);
+  const panes = replace ? view.panes.map((key) => key === from ? to : key) : view.panes.filter((key) => key !== from);
+  if (!panes.length) return go({ kind: "home" });
+  go({ ...view, panes, sizes: replace ? view.sizes : sizesFor(view.layout, panes.length, []) });
+}
+
+let chooser: ReturnType<typeof creatorStart> | undefined;
+
+function refreshChooser(): void {
+  if (!chooser || view.kind !== "panes") return;
+  const { panes } = view;
+  chooser.refresh(apps.filter((a) => !panes.includes(makeKey(a.id))));
+}
+
+function creatorFor(): HTMLElement {
+  chooser = creatorStart(() => changePane(CREATOR), openMake, (id) => changePane(CREATOR, makeKey(id)));
+  refreshChooser();
+  return chooser.el;
+}
+
 /** The dialog that asks a new app's name, and makes it. */
 function openMake(): void {
+  if (stopped || !canEdit()) return;
   const dialog = $("make-dialog", HTMLDialogElement);
-  $("make-name", HTMLInputElement).value = "";
+  const input = $("make-name", HTMLInputElement);
+  input.value = "";
+  input.setCustomValidity("");
   $("make-error").hidden = true;
   dialog.showModal();
 }
 
 async function makeApp(): Promise<void> {
   const name = $("make-name", HTMLInputElement).value.trim();
-  if (!name) return;
+  const dialog = $("make-dialog", HTMLDialogElement);
   const start = $("make-start", HTMLButtonElement);
+  if (!name || !canEdit() || stopped || !dialog.open || start.disabled) return;
+  const from = location.hash;
   start.disabled = true;
   try {
     const got = await api("/shell/apps/new", { method: "POST", body: { name } });
     const id = isRecord(got) ? text(got.id) : "";
     await loadApps();
-    $("make-dialog", HTMLDialogElement).close();
-    if (id) go({ kind: "panes", layout: "cols", panes: [makeKey(id)], sizes: [100] });
+    if (stopped || !dialog.open) return;
+    dialog.close();
+    if (!id || from !== location.hash || !appOf(id)) return;
+    if (view.kind === "panes") changePane(CREATOR, makeKey(id));
+    else go({ kind: "panes", layout: "cols", panes: [makeKey(id)], sizes: [100] });
   } catch (err) {
     $("make-error").textContent = w("makeError") + errorMessage(err);
     $("make-error").hidden = false;
@@ -582,7 +655,9 @@ function makerFor(id: string): HTMLElement {
       nameOf: (other) => appOf(other)?.name || other,
       isStopped: () => stopped,
       appsChanged: loadApps,
-      open: (hash) => go(viewOf(hash)),
+      openCopy: (copy) => changePane(makeKey(id), makeKey(copy)),
+      close: () => changePane(makeKey(id)),
+      projects: () => changePane(makeKey(id), CREATOR),
       // Where it is kept besides this computer is this computer's to choose.
       ...(seat
         ? {}
@@ -646,9 +721,9 @@ async function loadApps(): Promise<void> {
     }
     apps = next;
     byID = indexed;
+    if (chooser?.el.isConnected) refreshChooser();
     if (views) saved = listIn<SavedView>(views, "views");
     appsLoaded = true;
-    updateAppsPending();
     $("apps-error").hidden = true;
   } catch (err) {
     if (request !== loading || errorStatus(err) === 401) return;
@@ -740,11 +815,16 @@ async function start(): Promise<void> {
   $("chat-close").title = w("close");
   $("chat-close").setAttribute("aria-label", w("close"));
   $("chat-close").addEventListener("click", closeChat);
-  $("chat-scrim").addEventListener("click", closeChat);
+  const assistant = $("chat-drawer", HTMLDialogElement);
+  assistant.oncancel = (e) => { e.preventDefault(); closeChat(); };
+  assistant.onclick = (e) => {
+    if (e.target !== assistant) return;
+    const box = assistant.getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) closeChat();
+  };
   document.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape" || e.defaultPrevented) return;
-    if (view.kind === "home" && view.chat) closeChat();
-    else if (mode !== "none") setMode("none");
+    if (e.key !== "Escape" || e.defaultPrevented || document.querySelector("dialog[open]")) return;
+    if (mode !== "none") setMode("none");
   });
   tour = setupTour(() => prefs.set("tour", "done"));
   $("tour-again").addEventListener("click", showTour);
@@ -759,9 +839,14 @@ async function start(): Promise<void> {
     void saveName();
   });
 
-  stage = setupStage({ app: appOf, resized, home: () => go({ kind: "home" }), maker: makerFor });
-  const chatVisible = (): boolean => !stopped && view.kind === "home" && view.chat === true && document.visibilityState === "visible";
-  // The shell's own held calls are the computer's to decide: a device has none to show.
+  stage = setupStage({ app: appOf, resized, home: () => go({ kind: "home" }), maker: makerFor,
+    ...(canEdit() && {
+      creator: creatorFor,
+      openCreator: (app) => go({ kind: "panes", layout: "cols", panes: [app, CREATOR], sizes: [50, 50] }),
+      editStarter: (app) => changePane(app, makeKey(app)),
+    }) });
+  const chatVisible = (): boolean => !stopped && assistant.open && document.visibilityState === "visible";
+  // Only the owner may see a combined queue across apps.
   const boxes = seat ? null : setupBoxes({ visible: chatVisible, onPending: setPendingTotal, isStopped: () => stopped });
   const computer = seat
     ? {}
@@ -776,12 +861,23 @@ async function start(): Promise<void> {
   const chat = canEdit()
     ? setupChat({
         isStopped: () => stopped,
-        functions: assistantFunctions({ apps: () => apps, views: () => saved, go, saveView, removeView, tour: showTour, ...computer }),
+        onAppSaved: async (id) => {
+          const before = byID;
+          await loadApps();
+          return byID !== before ? appOf(id) : undefined;
+        },
+        functions: assistantFunctions({ apps: () => apps, loadApps, views: () => saved, current: () => view, go, saveView, removeView, tour: showTour, ...computer }),
       })
     : null;
+  if (chat) work = setupWork(appOf, () => stopped, () => {
+    showChat(true);
+    boxes?.viewChanged();
+    chat.shown();
+  });
   const pollActivity = setupActivity(() => !stopped && view.kind === "settings");
   viewListeners.push(() => {
     void pollActivity();
+    void work?.refresh();
     boxes?.viewChanged();
     if (chatVisible()) chat?.shown();
   });
@@ -860,6 +956,8 @@ interface Installer {
   system: string;
   arch?: string;
   url?: string; // none: coming soon
+  version?: string;
+  unsigned?: boolean;
 }
 
 const SYSTEMS: Record<string, string> = { macos: "macOS", windows: "Windows", linux: "Linux" };
@@ -905,14 +1003,20 @@ function renderDock(installers: readonly Installer[]): void {
         continue;
       }
       const label = [icon(icons.download), h("span", { text: name })];
-      const title = w("getFor").replace("{os}", name);
-      if (of.length === 1) {
+      const version = of[0]?.version;
+      const title = w("getFor").replace("{os}", name) + (version ? " · " + version : "");
+      const unsigned = of.some((i) => i.unsigned);
+      if (of.length === 1 && !unsigned) {
         dock.append(h("a", { class: cls, href: of[0]?.url, download: "", title }, ...label));
         continue;
       }
-      // Several, one for each kind of processor: a menu of them.
+      // Show signing information before a download, even for a single build.
       const menu = h("div", { class: "dock-menu", id: "dock-" + sys, popover: "" },
         of.map((i) => h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
+      if (unsigned) {
+        menu.classList.add("dock-note");
+        menu.prepend(h("p", { text: w("unsignedInstaller") }));
+      }
       const button = h("button", { class: cls, type: "button", title, popovertarget: "dock-" + sys }, ...label);
       aboveIt(button, menu);
       dock.append(button, menu);
@@ -1073,7 +1177,7 @@ function renderTopLine(): void {
 
 function publicTools(nav: HTMLElement): void {
   nav.append(barSign("steer", icons.qr, w("steer"),
-    h("figure", { class: "steer-qr", hidden: true }, h("img", { id: "steer-qr", alt: "", width: 228, height: 228 })),
+    h("figure", { class: "steer-qr", hidden: true }, h("img", { id: "steer-qr", alt: w("steer"), width: 228, height: 228 })),
     h("h2", { text: w("steer") }),
     h("p", { text: w("steerHow") }),
     h("p", { class: "steer-state", id: "steer-state", role: "status" }),

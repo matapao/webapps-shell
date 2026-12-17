@@ -28,12 +28,12 @@ export function setupTour(done) {
         const card = box.getBoundingClientRect();
         const gap = 12;
         const below = r.bottom + gap + card.height <= window.innerHeight;
-        const top = below ? r.bottom + gap : Math.max(gap, r.top - gap - card.height);
+        const top = below ? r.bottom + gap : Math.max(gap, Math.min(r.top, window.innerHeight) - gap - card.height);
         const left = Math.min(Math.max(gap, r.left + r.width / 2 - card.width / 2), window.innerWidth - card.width - gap);
         box.style.top = `${top}px`;
         box.style.left = `${left}px`;
     }
-    function show(i) {
+    function show(i, focus = true) {
         target?.classList.remove("tour-target");
         const step = STEPS[i];
         if (!step) {
@@ -43,7 +43,7 @@ export function setupTour(done) {
         at = i;
         target = shown(step.at);
         if (!target) {
-            show(i + 1); // what it names isn't here (a public home has no chat): the next
+            show(i + 1, focus); // what it names isn't here (a public home has no chat): the next
             return;
         }
         target.classList.add("tour-target");
@@ -51,14 +51,18 @@ export function setupTour(done) {
         const here = STEPS.filter((s) => shown(s.at));
         const n = here.indexOf(step) + 1;
         const last = n === here.length;
-        const next = h("button", { type: "button", class: "button primary", text: last ? w("tourDone") : w("tourNext"), onclick: () => show(i + 1) });
-        box.replaceChildren(h("p", { class: "tour-count muted small", text: w("tourCount").replace("{n}", String(n)).replace("{m}", String(here.length)) }), h("h2", { id: "tour-title", text: w(step.title) }), h("p", { text: w(step.text) }), h("div", { class: "tour-actions" }, last ? null : h("button", { type: "button", class: "button", text: w("tourSkip"), onclick: finish }), next));
+        const next = h("button", { type: "button", class: "button primary", "aria-describedby": "tour-count tour-title tour-text",
+            text: last ? w("tourDone") : w("tourNext"), onclick: () => show(i + 1) });
+        box.replaceChildren(h("p", { id: "tour-count", class: "tour-count muted small", text: w("tourCount").replace("{n}", String(n)).replace("{m}", String(here.length)) }), h("h2", { id: "tour-title", text: w(step.title) }), h("p", { id: "tour-text", text: w(step.text) }), h("div", { class: "tour-actions" }, last ? null : h("button", { type: "button", class: "button", text: w("tourSkip"), onclick: finish }), next));
         box.hidden = false;
         place();
-        next.focus();
+        if (focus)
+            next.focus();
     }
     function finish() {
+        const back = target?.matches("a, button") ? target : target?.querySelector("a, button");
         stop();
+        back?.focus();
         done();
     }
     function stop() {
@@ -69,15 +73,17 @@ export function setupTour(done) {
     }
     window.addEventListener("resize", place);
     box.addEventListener("keydown", (e) => {
-        if (e.key === "Escape")
+        if (e.key === "Escape") {
+            e.preventDefault();
             finish();
+        }
     });
     return {
         start: () => {
             if (at < 0)
                 show(0);
             else if (!target?.isConnected)
-                show(at);
+                show(at, box.contains(document.activeElement));
             else
                 place();
         },

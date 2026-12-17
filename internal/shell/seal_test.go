@@ -30,7 +30,7 @@ func TestMakerKeepsItAsItIs(t *testing.T) {
 	e := newShell(t)
 	fixed := map[string]string{"app.json": `{"id":"fixed","name":"Fixed","version":"1.0.0","editable":false}`,
 		"index.html": "<p>fixed</p>", "app.js": "go()"}
-	if _, err := e.s.addApp(appFolder(t, fixed), "a test"); err != nil {
+	if _, err := e.s.addApp(appFolder(t, fixed), "a test", false); err != nil {
 		t.Fatal(err)
 	}
 	if m := metaOf(e.data, "fixed"); !m.Locked || !m.Maker {

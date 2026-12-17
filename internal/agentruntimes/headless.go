@@ -10,9 +10,9 @@ package agentruntimes
 // set up for their own use (Claude Code's --strict-mcp-config, which leaves out
 // their claude.ai connectors too; Codex's --ignore-user-config, its config.toml
 // with its MCP servers and plugins, and features.apps=false, their ChatGPT
-// apps). The shell's own chat is the person's own Claude Code or Codex (Own):
-// their settings, permissions, MCP servers and plugins as they set them up,
-// with the shell's MCP server added; Claude Code asks its own permission
+// apps). The shell's own chat uses the person's Claude Code or Codex (Own)
+// with the shell's MCP server added. Codex keeps their settings except for
+// the Pages and Sites connectors. Claude Code asks its own permission
 // questions through PermissionTool. The shell reads the events, JSON lines, as
 // they come. What has quotes or many lines (Claude Code's MCP config and
 // instructions) goes in a file the command reads, so the arguments pass any
@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/matapao/webapps-shell/internal/textutil"
 )
@@ -57,13 +58,18 @@ type Headless struct {
 	MCPURL       string // the shell's MCP server for it
 	// Own: the person's own harness, as they set it up, for the shell's chat; not an app's turn.
 	Own bool
-	// AppFiles: Dir holds an app's files (a chat making the app works in them), which set nothing of the
-	// runtime's. An app's own turn's folder always is the app's.
+	// AppFiles means the owner's editor is working in app-provided files.
 	AppFiles bool
+	// Helper accepts owner progress but uses the isolated, fresh-turn configuration.
+	Helper bool
+	// DataOnly is a fresh action conversation, a delegated question or a choice from a fixed list.
+	// Limit native tools for this invocation. The CLI still owns its OS permissions.
+	DataOnly bool
 	// PermissionTool: the MCP tool that answers Claude Code's permission questions, or "".
 	PermissionTool string
-	OnSession      func(id string)   // told its session, as it starts
-	OnActivity     func(text string) // told what it does, a line at a time
+	OnSession      func(id string)      // told its session, as it starts
+	OnActivity     func(text string)    // told what it does, a line at a time
+	OnProgress     func(map[string]any) // owner only, replaces OnActivity
 }
 
 // Result is how a headless run ended.
@@ -76,6 +82,9 @@ type Result struct {
 // program's arguments, the prompt on stdin, its events as JSON lines. files is
 // a folder of the run's own for what the runtime reads from a file.
 func (h Headless) args(files string) ([]string, error) {
+	if h.DataOnly && (h.Own || h.Helper || h.AppFiles || h.Session != "" || h.Model != "" || h.PermissionTool != "") {
+		return nil, fmt.Errorf("invalid action configuration")
+	}
 	for _, v := range []string{h.Model, h.Session} {
 		if v != "" && !plainID.MatchString(v) {
 			return nil, fmt.Errorf("invalid model or session")
@@ -87,8 +96,18 @@ func (h Headless) args(files string) ([]string, error) {
 		// approved in Codex as Claude Code's --allowedTools allows them: headless, Codex refuses a tool it would
 		// ask about, and the shell's own gates hold whatever asks first.
 		args := []string{"exec", "--json", "--skip-git-repo-check"}
-		if !h.Own {
+		if h.Own {
+			// Keep app creation local. Disable only ChatGPT Pages and Sites for this invocation.
+			args = append(args, "-c", "apps.connector_openai_pages.enabled=false",
+				"-c", "apps.connector_20205bf7d4e99a89d7154bb849718324.enabled=false")
+		} else {
 			args = append(args, "--ignore-user-config", "-c", "features.apps=false")
+		}
+		if h.DataOnly {
+			args = append(args, "--ephemeral", "-c", "web_search=disabled")
+			for _, feature := range []string{"shell_tool", "unified_exec", "browser_use", "computer_use", "multi_agent", "multi_agent_v2", "view_image", "image_generation", "goals"} {
+				args = append(args, "--disable", feature)
+			}
 		}
 		args = append(args, "-c", "mcp_servers.webapps.url="+h.MCPURL, "-c", "mcp_servers.webapps.default_tools_approval_mode=approve")
 		if h.Model != "" {
@@ -105,11 +124,14 @@ func (h Headless) args(files string) ([]string, error) {
 			return nil, err
 		}
 		args := []string{"-p", "--output-format", "stream-json", "--verbose", "--mcp-config", mcpFile}
-		if !h.Own || h.AppFiles { // the folder's settings are an app's, never the runtime's
+		if !h.Own || h.AppFiles {
 			args = append(args, "--setting-sources", "user")
 		}
 		if !h.Own {
 			args = append(args, "--strict-mcp-config", "--allowedTools", "mcp__webapps")
+		}
+		if h.DataOnly {
+			args = append(args, "--tools", "", "--disable-slash-commands", "--no-session-persistence")
 		}
 		if h.PermissionTool != "" {
 			args = append(args, "--permission-prompt-tool", h.PermissionTool)
@@ -136,7 +158,18 @@ func (h Headless) Run(ctx context.Context) Result {
 	return h.run(ctx, 64<<20)
 }
 
+func (h Headless) input() string {
+	// Older chat and maker sessions may predate the current app instructions.
+	if h.Runtime == "codex" && len(h.Instructions) > 0 && (h.Own || h.Session == "") {
+		return strings.Join(h.Instructions, "\n\n") + "\n\n" + h.Prompt
+	}
+	return h.Prompt
+}
+
 func (h Headless) run(ctx context.Context, maxEvent int) Result {
+	if h.Helper && (h.Own || h.Dir == "" || h.Session != "" || h.Model != "" || h.PermissionTool != "" || h.OnSession != nil || h.MCPURL == "") {
+		return Result{Err: "Invalid helper configuration"}
+	}
 	rt, ok := ForTurn(h.Runtime)
 	if !ok {
 		return Result{Err: "unknown agent runtime"}
@@ -145,9 +178,23 @@ func (h Headless) run(ctx context.Context, maxEvent int) Result {
 	if err != nil {
 		return Result{Err: err.Error()}
 	}
-	prompt := h.Prompt
-	if h.Runtime == "codex" && len(h.Instructions) > 0 && h.Session == "" {
-		prompt = strings.Join(append(append([]string{}, h.Instructions...), h.Prompt), "\n\n")
+	env := os.Environ()
+	if !h.Own {
+		env = appEnvironment(env, h.Runtime)
+	}
+	if h.Helper {
+		// Check only this runtime, in the same scratch folder and with the
+		// same filtered environment. Discard both streams of the probe.
+		check, stop := context.WithTimeout(ctx, 20*time.Second)
+		cmd, err := Command(check, h.Dir, prog, rt.Auth...)
+		if err == nil {
+			cmd.Env = env
+			err = Ended(cmd, cmd.Run())
+		}
+		stop()
+		if err != nil {
+			return Result{Err: rt.Name + " is unavailable"}
+		}
 	}
 	files := ""
 	if h.Runtime != "codex" { // Claude Code reads its MCP config and instructions from files of the run
@@ -166,12 +213,8 @@ func (h Headless) run(ctx context.Context, maxEvent int) Result {
 	if err != nil {
 		return Result{Err: rt.Name + ": " + err.Error()}
 	}
-	cmd.Stdin = strings.NewReader(prompt)
-	cmd.Env = os.Environ()
-	if !h.Own {
-		cmd.Env = appEnvironment(cmd.Env, h.Runtime)
-	}
-	cmd.Env = explicitRepositories(cmd.Env)
+	cmd.Stdin = strings.NewReader(h.input())
+	cmd.Env = explicitRepositories(env)
 	return h.events(ctx, cmd, rt.Name, maxEvent, cancel)
 }
 
@@ -192,6 +235,11 @@ func (h Headless) events(ctx context.Context, cmd *exec.Cmd, name string, maxEve
 	}()
 	var end Result
 	var last string
+	var progress *reporter
+	if (h.Own || h.Helper || h.DataOnly) && h.OnProgress != nil {
+		progress = &reporter{emit: h.OnProgress, tools: make(map[string]string), endpoint: h.MCPURL}
+		h.OnActivity = nil
+	}
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, min(1<<20, maxEvent)), maxEvent)
 	var malformed bool
@@ -202,6 +250,9 @@ func (h Headless) events(ctx context.Context, cmd *exec.Cmd, name string, maxEve
 				malformed = true
 			}
 			continue
+		}
+		if progress != nil {
+			progress.read(h.Runtime, ev)
 		}
 		h.readEvent(ev, &end, &last)
 	}
@@ -236,7 +287,6 @@ func (h Headless) events(ctx context.Context, cmd *exec.Cmd, name string, maxEve
 
 // readEvent reads one line of a runtime's JSON events.
 func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
-	str := func(m map[string]any, k string) string { s, _ := m[k].(string); return s }
 	say := func(s string) {
 		if s = strings.TrimSpace(s); s != "" && h.OnActivity != nil {
 			h.OnActivity(textutil.Clip(textutil.FirstLine(s), 200))
@@ -264,6 +314,11 @@ func (h Headless) readEvent(ev map[string]any, end *Result, last *string) {
 		case "turn.completed":
 			end.OK, end.Text = true, *last
 		case "turn.failed", "error":
+			// Codex can reconnect and complete the same turn after this
+			// informational event. A real failure still wins over completion.
+			if ev["type"] == "error" && reconnect.MatchString(str(ev, "message")) {
+				return
+			}
 			end.Err = "Codex turn failed"
 		}
 		return

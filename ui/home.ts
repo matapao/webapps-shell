@@ -8,6 +8,7 @@ import { w } from "./words.js";
 export interface App extends AppIdentity {
   version?: string;
   build?: string;
+  starter?: boolean;
   icon?: string;
   url: string;
   /** What the shell keeps of it: the person's lock, and the app it is a copy of. */

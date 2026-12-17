@@ -362,19 +362,33 @@ func iconAt(ctx context.Context, addr string) string {
 }
 
 func (s *shell) installedFingerprint(id string) string {
+	hash, _ := s.sourceSnapshot(id)
+	return hash
+}
+
+func (s *shell) sourceSnapshot(id string) (string, map[string]string) {
 	if _, ok := s.installed(id); !ok {
 		if _, err := os.Lstat(appDir(s.data, id)); !errors.Is(err, fs.ErrNotExist) {
-			return "unavailable"
+			return "unavailable", nil
 		}
-		return ""
+		return "", nil
 	}
-	b, _ := json.Marshal(metaOf(s.data, id))
-	sum, err := packageSum(appDir(s.data, id))
+	// Only compare local snapshots. Hash the files without creating a ZIP.
+	root, err := confinedRoot(appDir(s.data, id))
 	if err != nil {
-		return "unavailable"
+		return "unavailable", nil
 	}
-	hash := sha256.Sum256(append(b, []byte(sum)...))
-	return hex.EncodeToString(hash[:])
+	defer func() { _ = root.Close() }()
+	files, err := scanPackage(root, nil)
+	if err != nil {
+		return "unavailable", nil
+	}
+	b, err := json.Marshal([]any{metaOf(s.data, id), files})
+	if err != nil {
+		return "unavailable", nil
+	}
+	hash := sha256.Sum256(b)
+	return hex.EncodeToString(hash[:]), files
 }
 
 func isPackage(b []byte) bool { return bytes.HasPrefix(b, []byte("PK\x03\x04")) }
@@ -748,7 +762,12 @@ func (s *shell) stage(f found) (*offer, error) {
 func reaches(app AppInfo) []string {
 	out := servicesIn(app)
 	for _, g := range app.HTTPS {
-		out = append(out, displayAddress(g.URL))
+		host, method, ok := reviewAddress(app, g)
+		if !ok {
+			out = append(out, "[unavailable]")
+			continue
+		}
+		out = append(out, method+" https://"+host)
 	}
 	sort.Strings(out)
 	return out
@@ -867,7 +886,7 @@ func latest(ctx context.Context, src source, seen map[string]looked) (string, er
 // addApp installs the app in folder, which came from where (said as it is
 // installed), and adds what its graph declares, as the shell does for its apps
 // as it starts.
-func (s *shell) addApp(folder, where string) (AppInfo, error) {
+func (s *shell) addApp(folder, where string, fromChat bool) (AppInfo, error) {
 	s.turns.mu.Lock()
 	defer s.turns.mu.Unlock()
 	have, err := readApp(folder)
@@ -877,7 +896,7 @@ func (s *shell) addApp(folder, where string) (AppInfo, error) {
 	if s.turns.makingLocked(have.ID) && !same(folder, appDir(s.data, have.ID)) {
 		return AppInfo{}, errBusy
 	}
-	return s.applyInstall(folder, where, installation{kind: "folder", id: have.ID})
+	return s.applyInstall(folder, where, installation{kind: "folder", id: have.ID, fromChat: fromChat})
 }
 func (s *shell) installWithSource(folder, where string, src *source) (AppInfo, error) {
 	kind := "file"

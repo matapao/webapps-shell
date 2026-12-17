@@ -4,7 +4,7 @@
 // shows the tour. What isn't here it never does: approve or forget a device, switch how devices reach the computer,
 // sign in, or touch keys. On a device, it renames nothing and adds no device either: those are the computer's. Making and changing apps are the shell's own tools of its turns (apptools.go). The
 // descriptions are the agent's, in English, whatever the page's language.
-import { LAYOUTS, MAX_PANES, sizesFor, viewOf } from "./layout.js";
+import { CREATOR, LAYOUTS, MAX_PANES, makeOf, sizesFor, viewOf } from "./layout.js";
 const LAYOUT_WORDS = {
     cols: "side by side",
     rows: "stacked",
@@ -28,13 +28,23 @@ export function assistantFunctions(host) {
     const textOf = (v) => (typeof v === "string" ? v.trim() : "");
     const idsOf = (v) => (Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === "string"))] : []);
     const { rename, addDevice } = host;
+    const editing = (v) => v.kind === "panes" && v.panes.some((k) => k === CREATOR || makeOf(k));
+    // An earlier reply can arrive after the person has moved into an editor.
+    const checkWindow = () => {
+        if (editing(host.current()))
+            throw new Error("Creator is open. Leave the current workspace in place.");
+    };
     /** The apps named, each installed, as a view: one alone, or several in a layout. */
-    const viewFor = (ids, layout) => {
-        const missing = ids.filter((id) => !host.apps().some((a) => a.id === id));
-        if (missing.length)
-            throw new Error("No app has the id " + missing.join(", ") + ". list_apps gives the ids.");
+    const viewFor = async (ids, layout) => {
         if (ids.length < 1 || ids.length > MAX_PANES)
             throw new Error("Give one app, or up to " + MAX_PANES + ".");
+        // The same turn may have installed an app since the home last refreshed.
+        const unknown = (id) => !host.apps().some((a) => a.id === id);
+        if (ids.some(unknown))
+            await host.loadApps();
+        const missing = ids.filter(unknown);
+        if (missing.length)
+            throw new Error("No app has the id " + missing.join(", ") + ". list_apps gives the ids.");
         if (ids.length === 1)
             return { kind: "panes", layout: "cols", panes: ids, sizes: [100] };
         const l = LAYOUTS.find((x) => x === layout) ?? "cols";
@@ -58,10 +68,11 @@ export function assistantFunctions(host) {
             description: "Shows the person apps in this window now: one app alone, filling it, or 2 to 4 together. " +
                 "The assistant's panel closes as they show; the browser's Back button brings the person to the home again.",
             input: { type: "object", properties: { apps: appsProp, layout: layoutProp }, required: ["apps"] },
-            run: (args) => {
-                const v = viewFor(idsOf(args.apps), args.layout);
+            run: async (args) => {
+                const v = await viewFor(idsOf(args.apps), args.layout);
+                checkWindow();
                 host.go(v);
-                return Promise.resolve("Showing " + describe(v) + ".");
+                return "Showing " + describe(v) + ".";
             },
         },
         {
@@ -77,7 +88,7 @@ export function assistantFunctions(host) {
                 const name = textOf(args.name);
                 if (!name)
                     throw new Error("Give it a name.");
-                const v = viewFor(idsOf(args.apps), args.layout);
+                const v = await viewFor(idsOf(args.apps), args.layout);
                 await host.saveView(name, v);
                 return `Saved "${name}" on the home: ${describe(v)}.`;
             },
@@ -95,10 +106,14 @@ export function assistantFunctions(host) {
             name: "open_saved",
             description: "Shows what is saved together under a name, in this window now. The assistant's panel closes as it shows.",
             input: { type: "object", properties: { name: nameProp("Its name") }, required: ["name"] },
-            run: (args) => {
+            run: async (args) => {
                 const v = viewNamed(textOf(args.name));
-                host.go(viewOf("#" + v.view));
-                return Promise.resolve(`Showing "${v.name}".`);
+                const target = viewOf("#" + v.view);
+                if (target.kind !== "panes" || editing(target))
+                    throw new Error("Open this layout from the home screen.");
+                checkWindow();
+                host.go(target);
+                return `Showing "${v.name}".`;
             },
         },
         {
@@ -142,6 +157,7 @@ export function assistantFunctions(host) {
                         throw new Error("No app has the id " + missing.join(", ") + ".");
                     if (!all && ids.length === 0)
                         throw new Error("Say every app (all), or which apps.");
+                    checkWindow();
                     await addDevice({ all, apps: ids });
                     return "The code is on the screen now, for five minutes. The person scans it with the device, then approves the device here.";
                 },
@@ -151,6 +167,7 @@ export function assistantFunctions(host) {
             description: "Shows the person the short tour of the home again: what is where, and that Back returns to it.",
             input: { type: "object" },
             run: () => {
+                checkWindow();
                 host.tour();
                 return Promise.resolve("The tour is showing.");
             },

@@ -57,7 +57,11 @@ func TestEditorHistoryFollowsInstallation(t *testing.T) {
 // back is a revision of its own; none of it is an app's to read.
 func TestRevisions(t *testing.T) {
 	e := newShell(t)
-	src := appFolder(t, map[string]string{"app.json": `{"id":"demo","name":"Demo","version":"1.1.0"}`, "index.html": "<p>demo 2</p>\n", "more.js": "x()\n"})
+	manifest, err := readAppFile(appDir(e.data, "demo"), "app.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := appFolder(t, map[string]string{"app.json": strings.Replace(string(manifest), "1.0.0", "1.1.0", 1), "index.html": "<p>demo 2</p>\n", "more.js": "x()\n"})
 	if _, err := installFolder(e.data, src, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -149,9 +153,13 @@ func TestCopiesAndLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	src := appFolder(t, map[string]string{"app.json": `{"id":"demo","name":"Demo","version":"9"}`, "index.html": "mine"})
-	if r, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "install_app", Arguments: map[string]any{"folder": src}}); err != nil || !r.IsError {
-		t.Fatalf("an agent installed over a locked app: %v", err)
+	src := t.TempDir()
+	if err := copyTree(appDir(e.data, "demo"), src); err != nil {
+		t.Fatal(err)
+	}
+	backupWrite(t, filepath.Join(src, "index.html"), "mine")
+	if r, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "install_app", Arguments: map[string]any{"folder": src}}); err != nil || !r.IsError || !strings.Contains(textOf(r), errLocked.Error()) {
+		t.Fatalf("expected a locked app refusal: %v", err)
 	}
 	if res, _ := e.do("PUT", "/shell/apps/demo/lock", `{"locked":false}`, nil); res.StatusCode != 200 {
 		t.Fatalf("unlock: %d", res.StatusCode)
@@ -184,6 +192,53 @@ func TestNewApp(t *testing.T) {
 	}
 }
 
+func TestStarterIsOnlyForOwnerAndExactFiles(t *testing.T) {
+	e := newShell(t)
+	if res, _ := e.do("POST", "/shell/apps/new", `{"name":"A & B"}`, nil); res.StatusCode != 200 {
+		t.Fatalf("new: %d", res.StatusCode)
+	}
+	check := func(headers map[string]string, want bool) {
+		t.Helper()
+		res, body := e.do("GET", "/shell/apps", "", headers)
+		var list struct {
+			Apps []struct {
+				ID      string
+				Starter *bool
+			}
+		}
+		if res.StatusCode != 200 || json.Unmarshal([]byte(body), &list) != nil {
+			t.Fatalf("apps: %d", res.StatusCode)
+		}
+		for _, a := range list.Apps {
+			if a.ID == "a-b" {
+				if (a.Starter != nil) != want || want && !*a.Starter {
+					t.Fatalf("expected starter present and true: %t", want)
+				}
+				return
+			}
+		}
+		t.Fatal("app missing")
+	}
+	check(nil, true)
+	check(e.as("a-b", nil), false)
+	for _, locked := range []string{"true", "false"} {
+		if res, _ := e.do("PUT", "/shell/apps/a-b/lock", `{"locked":`+locked+`}`, nil); res.StatusCode != 200 {
+			t.Fatalf("lock: %d", res.StatusCode)
+		}
+		check(nil, locked == "false")
+	}
+	_, page := starterFiles("a-b", "A & B")
+	e.touch("a-b", "index.html", string(page)+"<p>Ready</p>")
+	check(nil, false)
+	e.touch("a-b", "index.html", strings.Replace(string(page), "<body>\n", "<body>x", 1))
+	check(nil, false)
+	e.touch("a-b", "index.html", "<p>Ready</p>")
+	check(nil, false)
+	e.touch("a-b", "index.html", string(page))
+	e.touch("a-b", "app.json", `{"id":"a-b","name":"A & B","version":"0.1.0","starter":true}`)
+	check(nil, false)
+}
+
 // The maker: the person's own agent works in the app's own folder, and what
 // the turn changed is a revision with the person's words; only the shell's
 // own turns make an app.
@@ -200,7 +255,7 @@ func TestMakerTurn(t *testing.T) {
 	if got := strings.TrimSpace(waitFile(t, filepath.Join(out, "cwd"))); got != want {
 		t.Fatalf("it works in %s, not the app's folder %s", got, want)
 	}
-	if got := waitFile(t, filepath.Join(out, "instructions")); got != appRule {
+	if got := waitFile(t, filepath.Join(out, "instructions")); !strings.Contains(got, appRule) || !strings.Contains(got, "open app with id demo") {
 		t.Fatalf("instructions: %q", got)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<h1>Demo</h1>"), 0o600); err != nil {

@@ -132,6 +132,9 @@ func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 	if c == nil {
 		return nil, fmt.Errorf("%s: nothing reachable behind it", n.Name)
 	}
+	if c.Kind == "http" && len(b.Discover) == 0 && !closedHTTPFields(n.InputSchema, args) {
+		return nil, fmt.Errorf("the request does not match the HTTP tool's declared fields")
+	}
 	account := accountOf(c)
 	r := &Request{graph: g, node: n, client: c, account: account, Owner: g.AppOf(n), Target: digest([]any{n.Name, n.importer, n, c.Name, account}), Node: n.Name, Title: n.Title, Client: c.Name, Kind: c.Kind, conn: c.conn, timeout: timeoutOf(c),
 		Service: c.Service(), Summary: n.Summary(), lifetime: c.lifetime}
@@ -454,10 +457,9 @@ func humanize(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-// Both the tool signature and the approval form show required arguments first.
-func (n *Node) orderedArgs(args map[string]any) ([]string, map[string]bool) {
+func requiredFields(schema map[string]any) map[string]bool {
 	required := map[string]bool{}
-	switch r := n.InputSchema["required"].(type) {
+	switch r := schema["required"].(type) {
 	case []any:
 		for _, x := range r {
 			required[fmt.Sprint(x)] = true
@@ -467,6 +469,12 @@ func (n *Node) orderedArgs(args map[string]any) ([]string, map[string]bool) {
 			required[x] = true
 		}
 	}
+	return required
+}
+
+// Both the tool signature and the approval form show required arguments first.
+func (n *Node) orderedArgs(args map[string]any) ([]string, map[string]bool) {
+	required := requiredFields(n.InputSchema)
 	keys := slices.Collect(maps.Keys(args))
 	sort.Slice(keys, func(i, j int) bool {
 		if required[keys[i]] != required[keys[j]] {

@@ -233,6 +233,13 @@ func TestRoomAdmissionDuringReplacement(t *testing.T) {
 	if err := setMeta(e.data, "demo", func(m *appMeta) { m.Installation = id }); err != nil {
 		t.Fatal(err)
 	}
+	app, ok := e.s.installed("demo")
+	if !ok || e.s.activeApp("demo") {
+		t.Fatal("replacement inherited previous network approval")
+	}
+	if err := approveReach(e.data, app); err != nil {
+		t.Fatal(err)
+	}
 	_, status = open()
 	e.s.rooms.Forget("demo")
 	lease.Unlock()
@@ -356,10 +363,10 @@ func TestSandboxed(t *testing.T) {
 	}
 	host := map[string]string{"Host": strings.TrimPrefix(e.s.appOrigin("host"), "http://")}
 	res, _ := e.do("GET", "/apps/host/game/a.js", "", host)
-	if res.StatusCode != 200 || res.Header.Get("Content-Security-Policy") != "sandbox allow-scripts allow-pointer-lock; frame-ancestors 'self'" ||
-		res.Header.Get("Access-Control-Allow-Origin") != "*" {
+	if res.StatusCode != 200 || res.Header.Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatalf("sandboxed: %d %v", res.StatusCode, res.Header)
 	}
+	checkAppPolicy(t, res.Header, e.s.appOrigin("host"), "sandbox allow-scripts allow-pointer-lock; frame-ancestors 'self'")
 	if res, _ := e.do("GET", "/apps/host/b.js", "", host); res.StatusCode != 200 || res.Header.Get("Access-Control-Allow-Origin") != "" ||
 		strings.Contains(res.Header.Get("Content-Security-Policy"), "sandbox") {
 		t.Fatalf("its own page: %d %v", res.StatusCode, res.Header)

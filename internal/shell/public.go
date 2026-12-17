@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -56,9 +55,11 @@ func (rm *remote) publicApps() []publicApp {
 // for a system and a kind of processor, and where it is downloaded. Without a
 // URL, the system is shown as coming soon.
 type publicInstaller struct {
-	System string `json:"system"`
-	Arch   string `json:"arch,omitempty"`
-	URL    string `json:"url,omitempty"`
+	System   string `json:"system"`
+	Arch     string `json:"arch,omitempty"`
+	URL      string `json:"url,omitempty"`
+	Version  string `json:"version,omitempty"`
+	Unsigned bool   `json:"unsigned,omitempty"`
 }
 
 // The systems and processors an installer is for, as installers/build.sh names them.
@@ -105,13 +106,16 @@ func (rm *remote) listedInstaller(r *http.Request, name string) (file, media str
 		{"WebApps.dmg", "macos", "universal", "application/x-apple-diskimage"},
 		{"WebApps-linux-amd64.run", "linux", "amd64", "application/octet-stream"},
 		{"WebApps-linux-arm64.run", "linux", "arm64", "application/octet-stream"},
+		{"WebApps-windows-x64-setup.exe", "windows", "x64", "application/octet-stream"},
+		{"WebApps-windows-arm64-setup.exe", "windows", "arm64", "application/octet-stream"},
 	} {
-		if r.RequestURI != "/"+d.file {
+		if r.Host != name || r.RequestURI != "/"+d.file {
 			continue
 		}
-		listing := publicInstaller{System: d.system, Arch: d.arch, URL: "https://" + name + "/" + d.file}
-		if r.Host == name && slices.Contains(rm.publicInstallers(), listing) {
-			return d.file, d.media
+		for _, entry := range rm.publicInstallers() {
+			if entry.System == d.system && entry.Arch == d.arch && entry.URL == "https://"+name+"/"+d.file {
+				return d.file, d.media
+			}
 		}
 	}
 	return "", ""

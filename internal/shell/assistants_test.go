@@ -302,7 +302,7 @@ func TestAssistantReach(t *testing.T) {
 	if changed == string(b) {
 		t.Fatal("no demo URL")
 	}
-	if _, _, err := e.s.deploy("chat", "demo", false, []deployFile{{Path: "app.json", Text: changed}}, nil, "change"); err == nil || !strings.Contains(err.Error(), "reaches") {
+	if _, _, err := e.s.deploy(appEditor{chat: "chat"}, "demo", false, []deployFile{{Path: "app.json", Text: changed}}, nil, "change"); err == nil || !strings.Contains(err.Error(), "reaches") {
 		t.Fatalf("changing only a base URL: %v", err)
 	}
 	if err := root.WriteFile("app.json", []byte(changed), 0600); err != nil {
@@ -382,10 +382,10 @@ func TestDeployPreservesLocalEdits(t *testing.T) {
 	before := head(e.data, "demo")
 	page := filepath.Join(appDir(e.data, "demo"), "index.html")
 	backupWrite(t, page, "local edit")
-	if _, _, err := e.s.deploy("chat", "demo", false, nil, []string{"index.html"}, "invalid"); err == nil || head(e.data, "demo") != before {
+	if _, _, err := e.s.deploy(appEditor{chat: "chat"}, "demo", false, nil, []string{"index.html"}, "invalid"); err == nil || head(e.data, "demo") != before {
 		t.Fatal("invalid deploy changed history")
 	}
-	if _, _, err := e.s.deploy("chat", "demo", false, []deployFile{{Path: "index.html", Text: "new"}}, nil, "changed"); err != nil {
+	if _, _, err := e.s.deploy(appEditor{chat: "chat"}, "demo", false, []deployFile{{Path: "index.html", Text: "new"}}, nil, "changed"); err != nil {
 		t.Fatal(err)
 	}
 	list := e.revisions("demo")

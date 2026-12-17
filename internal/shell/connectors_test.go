@@ -225,7 +225,7 @@ func TestConnectorsByAddress(t *testing.T) {
 func TestConnectorTools(t *testing.T) {
 	e := newShell(t)
 	tools := map[string]appTool{}
-	for _, at := range e.s.appTools() {
+	for _, at := range e.s.appTools(nil) {
 		tools[at.tool.Name] = at
 	}
 	add, list := tools["add_connector"], tools["list_connectors"]

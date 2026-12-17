@@ -291,7 +291,7 @@ func TestAppFilesAndRevalidation(t *testing.T) {
 	e := newShell(t)
 	src := appFolder(t, map[string]string{"app.json": `{"id":"content","sandboxed":["public"]}`})
 	backupWrite(t, filepath.Join(src, "public", "index.html"), "text")
-	if _, err := e.s.addApp(src, "test"); err != nil {
+	if _, err := e.s.addApp(src, "test", false); err != nil {
 		t.Fatal(err)
 	}
 	res, _ := e.do("GET", "/apps/content/public/", "", e.as("content", nil))

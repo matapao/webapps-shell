@@ -84,10 +84,15 @@ func demoTurn(t *testing.T, e *shellEnv) (*turn, *mcp.ClientSession) {
 
 func connectTurn(t *testing.T, e *shellEnv, tr *turn) *mcp.ClientSession {
 	t.Helper()
+	return connectNode(t, e, tr, "")
+}
+
+func connectNode(t *testing.T, e *shellEnv, tr *turn, ask string) *mcp.ClientSession {
+	t.Helper()
 	tr.cond = sync.NewCond(&tr.mu)
 	origin := &graph.Origin{App: tr.spec.App, Turn: tr.ID}
 	exposed, _ := e.s.turns.exposed(tr)
-	server := e.s.turns.server(tr, origin, exposed, "")
+	server := e.s.turns.server(tr, origin, exposed, ask)
 	ct, st := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(t.Context(), st, nil)
 	if err != nil {

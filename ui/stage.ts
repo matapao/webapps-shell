@@ -3,8 +3,9 @@
 // navigation. Installed windows share one small handle across all panes.
 
 import { byId as $, h, icon, reloadFrame } from "./dom.js";
+import { starterPreview } from "./creator.js";
 import { icons } from "./icons.js";
-import { arrange, makeOf, viewOf, type Line, type View } from "./layout.js";
+import { CREATOR, MIN_SHARE, arrange, makeOf, viewOf, type Line, type View } from "./layout.js";
 import type { App } from "./home.js";
 import { w } from "./words.js";
 
@@ -17,6 +18,19 @@ interface StageOptions {
   resized: (v: Panes) => void;
   /** An app's maker, kept while the page is. */
   maker: (app: string) => HTMLElement;
+  /** Only the owner's shell supplies its new-app pane. */
+  creator?: () => HTMLElement;
+  /** Open Creator beside the running app without leaving the stage. */
+  openCreator?: (app: string) => void;
+  editStarter?: (app: string) => void;
+}
+
+/** The same name in the tab title and the split controls. */
+export function paneLabel(key: string, app: StageOptions["app"]): string {
+  if (key === CREATOR) return w("creator");
+  const made = makeOf(key);
+  const name = app(made || key)?.name || made || key;
+  return made ? w("making", name) : name;
 }
 
 export interface Stage {
@@ -38,7 +52,7 @@ export const standalone = matchMedia("(display-mode: standalone)").matches ||
 
 /** Back steps through the browser's joint history, including cross-origin frames.
  *  All apps always goes directly to the overview. No child message grants navigation. */
-function navigation(stage: HTMLElement, home: () => void): { menu: HTMLDialogElement; edge: HTMLButtonElement } {
+function navigation(stage: HTMLElement, home: () => void, creator: HTMLButtonElement | null): { menu: HTMLDialogElement; edge: HTMLButtonElement } {
   // A standalone deep link may have no earlier entry. Add the overview once.
   if (standalone && viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
     const target = location.href;
@@ -53,6 +67,7 @@ function navigation(stage: HTMLElement, home: () => void): { menu: HTMLDialogEle
       onclick: () => { menu.close(); history.back(); } }),
     h("button", { type: "button", class: "stage-home",
       onclick: () => { menu.close(); home(); } }, icon(icons.grid), w("stageHome")),
+    creator,
     h("button", { type: "button", "aria-label": w("close"), onclick: () => menu.close() }, icon(icons.cross)));
   menu.onclick = (e) => { if (e.target === menu) menu.close(); };
   stage.append(edge, menu);
@@ -83,25 +98,45 @@ function navigation(stage: HTMLElement, home: () => void): { menu: HTMLDialogEle
 
 export function setupStage(o: StageOptions): Stage {
   const stage = $("stage");
-  let nav = standalone ? navigation(stage, o.home) : null;
+  const creator = o.creator && o.openCreator
+    ? h("button", { type: "button", class: "stage-creator", hidden: true }, icon(icons.creator), w("openCreator"))
+    : null;
+  let nav = standalone ? navigation(stage, o.home, creator) : null;
   const slots = new Map<string, HTMLElement>();
   let lineEls: HTMLElement[] = [];
   let lines: Line[] = [];
   let view: Panes | null = null;
   let cancelDrag: (() => void) | undefined;
 
+  function singleApp(): string | undefined {
+    const key = view?.panes.length === 1 ? view.panes[0] : undefined;
+    return key && key !== CREATOR && !makeOf(key) && o.app(key) ? key : undefined;
+  }
+  if (creator) creator.onclick = () => {
+    const app = singleApp();
+    if (!app || !nav?.menu.open) return;
+    nav.menu.close();
+    o.openCreator?.(app);
+  };
+
   // The divider belongs to the shell. Turning a slot preserves its frame, origin and live session.
   const handle = h("button", { type: "button", class: "split-handle", title: w("splitTools"),
     "aria-label": w("splitTools"), "aria-haspopup": "dialog", hidden: true }, icon(icons.dots));
   const axis = h("button", { type: "button", class: "split-axis" });
   const tools = h("dialog", { class: "split-tools", "aria-label": w("splitTools") });
+  const range = h("input", { type: "range", min: MIN_SHARE, step: "any" });
+  const caption = h("span");
+  const size = h("label", { class: "split-size" }, caption, range);
+  let editing = 0;
   stage.append(handle, tools);
   let manualColumns = false;
   let dragged = false;
-  handle.onclick = (e) => {
-    if (!view || handle.hidden || (dragged && e.detail > 0)) return;
-    const turns = view.panes.map((key) => {
-      const label = w("turnPane", o.app(key)?.name || key);
+  function openTools(i: number, trigger: HTMLElement): void {
+    if (!view || !lines[i] || tools.open) return;
+    editing = i;
+    const pair = view.panes.length === 2;
+    const turns = (pair ? view.panes : []).map((key) => {
+      const label = w("turnPane", paneLabel(key, o.app));
       const turn = h("button", { type: "button", class: "split-turn",
         "aria-pressed": String(slots.get(key)?.classList.contains("turned") ?? false) }, icon(icons.turn), label);
       turn.onclick = () => {
@@ -110,12 +145,37 @@ export function setupStage(o: StageOptions): Stage {
       };
       return turn;
     });
-    tools.replaceChildren(axis, ...turns,
+    tools.replaceChildren(...(pair ? [axis] : []), size, ...turns,
       h("button", { type: "button", onclick: o.home }, icon(icons.grid), w("stageHome")),
       h("button", { type: "button", class: "split-close", onclick: () => tools.close() }, w("done")));
+    syncRange();
+    // Pointer capture prevented default focus. Native dialog dismissal
+    // restores it to the control that opened the dialog.
+    trigger.focus({ preventScroll: true });
     tools.showModal();
+  }
+  handle.onclick = (e) => {
+    if (!handle.hidden && (!dragged || e.detail === 0)) openTools(0, handle);
   };
   tools.onclick = (e) => { if (e.target === tools) tools.close(); };
+  range.oninput = () => resize(editing, range.valueAsNumber);
+  range.onchange = () => { if (view && tools.open) o.resized(view); };
+  function syncRange(): void {
+    const el = lineEls[editing];
+    if (!el) return;
+    const label = el.getAttribute("aria-label") ?? "";
+    range.max = el.getAttribute("aria-valuemax") ?? "";
+    range.value = el.getAttribute("aria-valuenow") ?? "";
+    range.setAttribute("aria-label", label);
+    range.setAttribute("aria-valuetext", range.value + "%");
+    caption.textContent = label + " · " + range.value + "%";
+  }
+  function resize(i: number, n: number): void {
+    const divider = lines[i];
+    if (!view || !divider || !Number.isFinite(n)) return;
+    view = { ...view, sizes: divider.resize(n) };
+    place(view.sizes);
+  }
   axis.onclick = () => {
     const line = lines[0];
     if (!view || !line || handle.hidden) return;
@@ -129,14 +189,21 @@ export function setupStage(o: StageOptions): Stage {
 
   function slotFor(key: string): HTMLElement {
     let slot = slots.get(key);
-    if (slot) return slot;
+    const app = o.app(key);
+    const edit = o.editStarter;
+    const starter = !!(app?.starter && edit);
+    if (slot && slot.classList.contains("starter") === starter) return slot;
+    slot?.remove();
     const made = makeOf(key);
-    if (made) {
+    if (key === CREATOR) {
+      slot = h("div", { class: "slot" }, o.creator?.());
+    } else if (made) {
       slot = h("div", { class: "slot" }, o.maker(made));
+    } else if (app?.starter && edit) {
+      slot = h("div", { class: "slot starter" }, starterPreview(app.name, () => edit(key)));
     } else {
-      const app = o.app(key);
       slot = h("div", { class: "slot" }, h("iframe", {
-        class: "app-frame",
+        class: "app-frame", dataset: { app: key },
         src: app?.url ?? "about:blank",
         title: app?.name || key,
         // An app may fill the screen, take a gamepad, play sound, copy to the clipboard and share, as it can in a tab
@@ -151,29 +218,42 @@ export function setupStage(o: StageOptions): Stage {
 
   function place(sizes: readonly number[]): void {
     if (!view) return;
+    const panes = view.panes;
     const stack = !manualColumns && narrow.matches && view.layout === "cols";
     const got = arrange(stack ? "rows" : view.layout, view.panes.length, sizes);
     view.panes.forEach((key, i) => {
       const r = got.rects[i];
       const slot = slots.get(key);
       if (!r || !slot) return;
+      slot.id = "stage-pane-" + i;
       Object.assign(slot.style, { left: r.x + "%", top: r.y + "%", width: r.w + "%", height: r.h + "%" });
     });
     lines = got.lines;
     lines.forEach((l, i) => {
       let el = lineEls[i];
-      if (!el || !el.classList.contains("line-" + l.dir)) {
-        el?.remove();
-        lineEls[i] = el = lineEl(i, l.dir);
+      if (!el) {
+        lineEls[i] = el = lineEl(i);
         stage.append(el);
       }
+      el.className = "line line-" + l.dir;
       if (l.dir === "v") Object.assign(el.style, { left: l.x + "%", top: l.y + "%", height: l.len + "%", width: "" });
       else Object.assign(el.style, { top: l.y + "%", left: l.x + "%", width: l.len + "%", height: "" });
-      el.setAttribute("aria-valuenow", String(Math.round(l.dir === "v" ? l.x : l.y)));
+      const name = paneLabel(panes[l.pane] ?? "", o.app);
+      const value = String(Math.round(l.size * 10) / 10);
+      el.setAttribute("aria-label", w(l.dir === "v" ? "paneWidth" : "paneHeight", name));
+      el.setAttribute("aria-controls", "stage-pane-" + l.pane);
+      el.setAttribute("aria-orientation", l.dir === "v" ? "vertical" : "horizontal");
+      el.setAttribute("aria-valuemax", String(Math.round(l.max * 10) / 10));
+      el.setAttribute("aria-valuenow", value);
+      el.setAttribute("aria-valuetext", value + "%");
     });
     for (const extra of lineEls.splice(lines.length)) extra.remove();
+    if (tools.open) {
+      if (lines[editing]) syncRange();
+      else tools.close();
+    }
     const divider = lines[0];
-    handle.hidden = !divider || view.panes.length !== 2 || view.panes.some(makeOf);
+    handle.hidden = !divider || view.panes.length !== 2;
     if (divider && !handle.hidden) {
       const vertical = divider.dir === "v";
       handle.style.left = vertical ? divider.x + "%" : "50%";
@@ -186,24 +266,24 @@ export function setupStage(o: StageOptions): Stage {
     }
   }
 
-  function lineEl(i: number, dir: "v" | "h"): HTMLElement {
+  function lineEl(i: number): HTMLElement {
     const el = h("div", {
-      class: "line line-" + dir,
       role: "separator",
       tabindex: "0",
-      "aria-orientation": dir === "v" ? "vertical" : "horizontal",
-      "aria-label": w("moveLine"),
-      "aria-valuemin": "0",
-      "aria-valuemax": "100",
+      title: w("moveLine"),
+      "aria-valuemin": MIN_SHARE,
+      "aria-haspopup": "dialog",
     });
+    el.onclick = (e) => { if (!dragged || e.detail === 0) openTools(i, el); };
     const moveTo = (pct: number): void => {
       const l = lines[i];
-      if (!l || !view) return;
+      if (!l || !view || !Number.isFinite(pct)) return;
       view = { ...view, sizes: l.move(pct) };
       place(view.sizes);
     };
     el.onpointerdown = (e) => {
-      if (!e.isPrimary || e.button !== 0) return;
+      const dir = lines[i]?.dir;
+      if (!dir || !e.isPrimary || e.button !== 0) return;
       e.preventDefault();
       cancelDrag?.();
       dragged = false;
@@ -238,15 +318,20 @@ export function setupStage(o: StageOptions): Stage {
     };
     el.addEventListener("keydown", (e) => {
       const l = lines[i];
-      if (!l || !view) return;
+      if (!l || !view || e.metaKey || e.altKey || e.ctrlKey) return;
       const step = e.shiftKey ? 10 : 2;
-      const at = l.dir === "v" ? l.x : l.y;
-      let to: number | null = null;
-      if (e.key === (dir === "v" ? "ArrowLeft" : "ArrowUp")) to = at - step;
-      else if (e.key === (dir === "v" ? "ArrowRight" : "ArrowDown")) to = at + step;
-      if (to === null) return;
+      let to: number;
+      if (e.key === (l.dir === "v" ? "ArrowLeft" : "ArrowUp")) to = l.size - step;
+      else if (e.key === (l.dir === "v" ? "ArrowRight" : "ArrowDown")) to = l.size + step;
+      else if (e.key === "Home") to = MIN_SHARE;
+      else if (e.key === "End") to = l.max;
+      else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openTools(i, el);
+        return;
+      } else return;
       e.preventDefault();
-      moveTo(to);
+      resize(i, to);
       o.resized(view);
     });
     return el;
@@ -259,17 +344,19 @@ export function setupStage(o: StageOptions): Stage {
       nav?.menu.close();
       nav?.menu.remove();
       nav?.edge.remove();
-      nav = active ? navigation(stage, o.home) : null;
+      nav = active ? navigation(stage, o.home, creator) : null;
     },
     show(v) {
       cancelDrag?.();
       if (nav && !history.state?.fromHome) history.replaceState({ fromHome: true }, "");
-      if (v.panes.length !== 2 || view?.panes.join() !== v.panes.join()) {
+      if (view?.panes.join() !== v.panes.join()) tools.close();
+      // When Creator becomes a maker, keep the other pane's orientation.
+      if (v.panes.length !== 2 || view?.panes.length !== 2 || !v.panes.some((key) => slots.has(key))) {
         manualColumns = false;
-        tools.close();
         for (const slot of slots.values()) slot.classList.remove("turned");
       }
       view = v;
+      if (creator) creator.hidden = !singleApp();
       stage.hidden = false;
       for (const [key, slot] of slots) {
         if (v.panes.includes(key)) continue;
@@ -303,8 +390,9 @@ export function setupStage(o: StageOptions): Stage {
     },
     reload(app) {
       const frame = slots.get(app)?.querySelector<HTMLIFrameElement>("iframe.app-frame");
+      if (!frame) return;
       const url = o.app(app)?.url;
-      if (frame && url) reloadFrame(frame, url);
+      if (url) reloadFrame(frame, url);
     },
   };
   // Turned, or the window made narrower: the same apps, placed again.

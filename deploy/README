@@ -100,9 +100,12 @@ Use the exact home name in each URL. A system with no URL shows its status.
       {"system":"macos","arch":"universal","url":"https://apps.example/WebApps.dmg"},
       {"system":"linux","arch":"amd64","url":"https://apps.example/WebApps-linux-amd64.run"},
       {"system":"linux","arch":"arm64","url":"https://apps.example/WebApps-linux-arm64.run"},
-      {"system":"windows"}
+      {"system":"windows","arch":"x64","url":"https://apps.example/WebApps-windows-x64-setup.exe","unsigned":true},
+      {"system":"windows","arch":"arm64","url":"https://apps.example/WebApps-windows-arm64-setup.exe","unsigned":true}
     ]
 
+Set version on each entry to identify the build. Set unsigned to true
+for unsigned Windows builds so the download menu warns before saving.
 Build WebApps.dmg on a Mac with Developer ID signing and notarization.
 Copy the verified builds under the filenames above as regular files readable
 by the service. Replace files atomically and publish the list last. Check the

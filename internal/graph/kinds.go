@@ -511,6 +511,7 @@ func (m *mcpConn) connect(ctx context.Context, u string) (*mcp.ClientSession, er
 		// Only the operator's graph can select a stdio program and arguments.
 		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 		cmd := exec.CommandContext(m.c.lifetime, argv[0], argv[1:]...) //nolint:gosec,contextcheck // operator-configured server lives until the client is retired
+		agentruntimes.NoConsole(cmd)
 		cmd.Env = append(os.Environ(), envOf(m.c.headers)...)
 		t = &mcp.CommandTransport{Command: cmd}
 	}

@@ -24,7 +24,7 @@ var plainID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@/+\[\]-]{0,199}$`)
 // Command is a runtime's official command, run as it is in dir: what cmd.exe
 // would read refused when it is a .cmd or .bat, as is a network folder, where
 // cmd.exe won't start (it starts in the Windows folder instead); and stopping
-// it ends what it started too (killTree), not only the launcher.
+// it ends the whole process tree.
 func Command(ctx context.Context, dir, prog string, args ...string) (*exec.Cmd, error) {
 	switch strings.ToLower(filepath.Ext(prog)) {
 	case ".cmd", ".bat":
@@ -41,8 +41,7 @@ func Command(ctx context.Context, dir, prog string, args ...string) (*exec.Cmd, 
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, prog, args...) //nolint:gosec // an agent runtime's official command, found on PATH or where its installer puts it
 	cmd.Dir = dir
-	ownGroup(cmd)
-	cmd.Cancel = func() error { return killTree(cmd) }
+	prepareRuntime(ctx, cmd)
 	cmd.WaitDelay = 5 * time.Second
 	return cmd, nil
 }

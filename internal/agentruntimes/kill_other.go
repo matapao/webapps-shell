@@ -3,13 +3,20 @@
 package agentruntimes
 
 import (
+	"context"
 	"os/exec"
 	"syscall"
 )
 
-// ownGroup starts the runtime as a process group of its own, so killTree
+// NoConsole is only needed on Windows.
+func NoConsole(*exec.Cmd) {}
+
+// prepareRuntime starts the runtime as a process group of its own, so killTree
 // reaches what it starts: npm's codex is node starting the codex program.
-func ownGroup(cmd *exec.Cmd) { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
+func prepareRuntime(_ context.Context, cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return killTree(cmd) }
+}
 
 // killTree ends the runtime's process group.
 func killTree(cmd *exec.Cmd) error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }

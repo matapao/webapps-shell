@@ -43,4 +43,14 @@ function localURL(text, origin) {
     /^[a-z0-9][a-z0-9-]{0,62}(?:\.[a-f0-9]{32})?\.localhost$/.test(u.hostname));
 }
 
-module.exports = { launchURL, offer, externalURL, localURL };
+function safeSwitches(commandLine, testing) {
+  // Electron sets this switch before loading the launcher. Remove the
+  // default before checking the effective flags or creating a window.
+  commandLine.removeSwitch("allow-file-access-from-files");
+  const forbidden = ["no-sandbox", "disable-web-security", "disable-site-isolation-trials", "allow-file-access-from-files",
+    "ignore-certificate-errors", "proxy-server", "proxy-pac-url", "remote-debugging-pipe", "remote-debugging-address"];
+  if (!testing) forbidden.push("remote-debugging-port");
+  return !forbidden.some(flag => commandLine.hasSwitch(flag));
+}
+
+module.exports = { launchURL, offer, externalURL, localURL, safeSwitches };

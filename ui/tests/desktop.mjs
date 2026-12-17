@@ -60,3 +60,18 @@ test("only the shell and its installation-shaped app origins share local HTTP an
     assert.equal(policy.localURL(`http://${host}:47123/`, origin), false, host);
   }
 });
+
+test("the Electron default is cleared before enforcing launch restrictions", () => {
+  const flags = new Set(["allow-file-access-from-files"]);
+  const args = { removeSwitch: key => flags.delete(key), hasSwitch: key => flags.has(key) };
+  assert(policy.safeSwitches(args, false));
+  assert.equal(flags.size, 0);
+  flags.add("remote-debugging-port");
+  assert(!policy.safeSwitches(args, false));
+  assert(policy.safeSwitches(args, true));
+  flags.add("disable-web-security");
+  assert(!policy.safeSwitches(args, true));
+  flags.clear();
+  flags.add("allow-file-access-from-files");
+  assert(!policy.safeSwitches({ ...args, removeSwitch() {} }, false));
+});

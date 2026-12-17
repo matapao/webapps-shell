@@ -51,8 +51,8 @@ export async function exerciseSteering(phone, { query, check, until }) {
     if (method === "GET" && path === "/shell/seat") return new Response(null, { status: 404 });
     if (method === "GET" && path === "/shell/public") return Response.json({
       apps: [app, other], installers: [
-        { system: "macos", arch: "universal", url: location.origin + "/WebApps-Desktop.dmg", version: "0.1.5", signing: "notarized" },
-        { system: "macos", arch: "universal", url: location.origin + "/WebApps.dmg", version: "0.1.5", signing: "notarized" },
+        { system: "macos", arch: "universal", url: location.origin + "/WebApps.dmg", version: "0.1.5", bytes: 20409664 },
+        { system: "macos", arch: "universal", url: location.origin + "/WebApps-Desktop.dmg", version: "0.1.5", bytes: 263104094 },
         { system: "linux", arch: "amd64", url: location.origin + "/WebApps-linux-amd64.run", signing: "unsigned" },
         { system: "linux", arch: "arm64", url: location.origin + "/WebApps-linux-arm64.run", signing: "unsigned" },
         { system: "windows" },
@@ -97,15 +97,23 @@ export async function exerciseSteering(phone, { query, check, until }) {
     location.hash = "split=cols&p=a,b";
     await until(() => all(".app-frame").length === 2, "shared split link stopped working on a phone");
   } else if (!phone) {
-    for (const [file, edition] of [["WebApps.dmg", "Browser"], ["WebApps-Desktop.dmg", "Desktop"]]) {
-      const link = query(`#dock a[download][href$="/${file}"]`);
-      check(link?.textContent === "macOS " + edition && link.title.includes("0.1.5") && link.offsetWidth,
-        "missing direct Mac " + edition + " download");
+    const mac = query('#dock button[popovertarget="dock-macos"]');
+    check(mac?.textContent === "macOS" && mac.title.includes("0.1.5") && mac.querySelector(".icon"), "Mac menu");
+    mac.click();
+    for (const [file, edition, hint, size] of [
+      ["WebApps.dmg", "Browser", "default browser", "19.5 MiB"],
+      ["WebApps-Desktop.dmg", "Desktop", "own WebApps window", "251 MiB"],
+    ]) {
+      const link = query(`#dock-macos a[download][href$="/${file}"]`);
+      check(link?.querySelector("strong")?.textContent === edition && link.offsetWidth &&
+        link.querySelector("small").textContent.includes(hint) && link.querySelector("span").textContent === size,
+        "missing Mac " + edition + " download details");
     }
+    mac.click();
     check(query("#dock .soon")?.textContent === "Windows Coming soon" && !query("#dock .soon:is(a,button)"),
       "Windows availability should be visible without a download action");
     check(!/Notarized|Unsigned/i.test(query("#dock").textContent), "unexpected signing labels");
-    check(query('#dock button[popovertarget="dock-linux"]')?.textContent === "Linux Browser" &&
+    check(query('#dock button[popovertarget="dock-linux"]')?.textContent === "Linux" &&
       query('#dock-linux [href$="/WebApps-linux-amd64.run"][download]')?.textContent === "Intel or AMD" &&
       query('#dock-linux [href$="/WebApps-linux-arm64.run"][download]')?.textContent === "Arm", "Linux processor menu");
     tools();

@@ -22,7 +22,7 @@ func TestRemotePublicDownloads(t *testing.T) {
 	}
 	const mac = "/WebApps.dmg"
 	const desktop = "/WebApps-Desktop.dmg"
-	const browser = `{"system":"macos","arch":"universal","url":"https://` + homeName + mac + `","version":"0.1.5","signing":"notarized"}`
+	const browser = `{"system":"macos","arch":"universal","url":"https://` + homeName + mac + `","version":"0.1.5","signing":"notarized","bytes":123}`
 	const list = `[` + browser + `,
 		{"system":"macos","arch":"universal","url":"https://` + homeName + desktop + `","version":"0.1.5","signing":"notarized"},
 		{"system":"linux","arch":"amd64","url":"https://` + homeName + `/WebApps-linux-amd64.run","version":"0.1.3","signing":"unsigned"},
@@ -31,6 +31,7 @@ func TestRemotePublicDownloads(t *testing.T) {
 		{"system":"windows","arch":"arm64","url":"https://` + homeName + `/WebApps-windows-arm64-setup.exe","version":"0.1.3","signing":"unsigned"}]`
 	write("installers.json", list)
 	if status, body, _ := r.fetch("GET", homeName, "/shell/public"); status != 200 ||
+		!strings.Contains(body, `"bytes":123`) || strings.Contains(body, `"bytes":0`) ||
 		strings.Count(body, `"signing":"notarized"`) != 2 || strings.Count(body, `"signing":"unsigned"`) != 4 ||
 		strings.Count(body, `"version":"0.1.5"`) != 2 || strings.Count(body, `"version":"0.1.3"`) != 4 {
 		t.Errorf("installer versions and signing status: %d %s", status, body)

@@ -6,7 +6,7 @@ const { app, BrowserWindow, dialog, Menu, session, shell } = require("electron")
 const { execFile } = require("node:child_process");
 const path = require("node:path");
 const { promisify } = require("node:util");
-const { launchURL, offer, externalURL, localURL } = require("./policy.cjs");
+const { launchURL, offer, externalURL, localURL, safeSwitches } = require("./policy.cjs");
 
 const mac = process.platform === "darwin";
 // The shell can rename its enclosing .app while this window is running.
@@ -24,12 +24,8 @@ if (data !== undefined || addr !== undefined) {
   app.setPath("userData", path.join(data, "desktop"));
   flags.push("-data", data, "-addr", addr);
 }
-// A file or protocol activation cannot enable an inspector. Local test
-// automation has a separate data directory and never uses the default port.
-const forbidden = ["no-sandbox", "disable-web-security", "disable-site-isolation-trials", "allow-file-access-from-files",
-  "ignore-certificate-errors", "proxy-server", "proxy-pac-url", "remote-debugging-pipe", "remote-debugging-address"];
-if (!data || addr === "127.0.0.1:8099") forbidden.push("remote-debugging-port");
-if (forbidden.some(flag => app.commandLine.hasSwitch(flag))) app.exit(1);
+// Local automation uses a disposable profile and a separate port.
+if (!safeSwitches(app.commandLine, !!data && addr !== "127.0.0.1:8099")) app.exit(1);
 
 // Only the Go launcher may receive a configured owner credential.
 const approver = process.env.WEBAPPS_SHELL_APPROVER_TOKEN;

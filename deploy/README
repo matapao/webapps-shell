@@ -99,16 +99,19 @@ Keep private installers out of both this list and the public downloads folder.
 
     [
       {"system":"macos","arch":"universal","url":"https://apps.example/WebApps.dmg","signing":"notarized"},
+      {"system":"macos","arch":"universal","url":"https://apps.example/WebApps-Desktop.dmg","signing":"notarized"},
       {"system":"linux","arch":"amd64","url":"https://apps.example/WebApps-linux-amd64.run","signing":"unsigned"},
       {"system":"linux","arch":"arm64","url":"https://apps.example/WebApps-linux-arm64.run","signing":"unsigned"},
       {"system":"windows"}
     ]
 
-Set version on each entry to identify the build. Set signing to unsigned
-for an unsigned build. The list keeps this metadata. The dock shows the system name.
+Set version on each entry to identify the build. Add bytes with the exact
+file size to show download sizes in the Mac menu. Set signing to unsigned
+for an unsigned build. WebApps.dmg and both Linux builds open in a browser.
+WebApps-Desktop.dmg opens in its own window. List each Mac edition separately.
 An entry without a URL shows its availability without a download link.
 Use notarized only after verifying the Developer ID signature and Apple
-notarization of WebApps.dmg on a Mac.
+notarization of each disk image on a Mac.
 Copy the verified builds under the filenames above as regular files readable
 by the service. Replace files atomically and publish the list last. Check the
 SHA-256 of each download against its build. Removing an entry stops serving it.

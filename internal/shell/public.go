@@ -60,6 +60,7 @@ type publicInstaller struct {
 	URL     string `json:"url,omitempty"`
 	Version string `json:"version,omitempty"`
 	Signing string `json:"signing,omitempty"`
+	Bytes   uint64 `json:"bytes,omitempty"`
 }
 
 // The systems and processors an installer is for, as installers/build.sh names them.

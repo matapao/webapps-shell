@@ -968,8 +968,13 @@ function showTour() {
     go({ kind: "home" });
 }
 const SYSTEMS = { macos: "macOS", linux: "Linux", windows: "Windows" };
-// Both Mac editions are universal. Only processor choices belong in a menu.
-const desktopMac = (i) => i.system === "macos" && i.url?.endsWith("/WebApps-Desktop.dmg");
+/** Both Mac editions are universal, so the choice is how WebApps opens. */
+function macEdition(i) {
+    const desktop = i.url?.endsWith("/WebApps-Desktop.dmg");
+    const size = i.bytes && i.bytes > 0
+        ? (i.bytes / 1048576).toLocaleString(lang, { maximumSignificantDigits: 3 }) + " MiB" : "";
+    return h("a", { href: i.url, download: "" }, h("strong", { text: desktop ? w("desktopEdition") : w("browserEdition") }), size && h("span", { text: size }), h("small", { text: desktop ? w("desktopHint") : w("browserHint") }));
+}
 /** The system this browser runs on, as the installers name it, or ios or android on a phone or tablet. */
 function systemHere() {
     const ua = navigator.userAgent;
@@ -1010,24 +1015,18 @@ function renderDock(installers) {
                 dock.append(h("span", { class: "dock-item soon" }, h("span", {}, name + " ", h("small", { text: w("soon") }))));
                 continue;
             }
-            for (const builds of [of.filter(i => !desktopMac(i)), of.filter(desktopMac)]) {
-                const first = builds[0];
-                if (!first)
-                    continue;
-                const desktop = desktopMac(first);
-                const edition = desktop ? w("desktopEdition") : w("browserEdition");
-                const label = [icon(icons.download), h("span", {}, name + " ", h("span", { class: "dock-edition", text: edition }))];
-                const title = [w("getFor").replace("{os}", name), first.version, desktop ? w("desktopHint") : w("browserHint")]
-                    .filter(Boolean).join(" · ");
-                if (builds.length === 1) {
-                    dock.append(h("a", { class: cls, href: first.url, download: "", title }, ...label));
-                    continue;
-                }
-                const menu = h("div", { class: "dock-menu", id: "dock-" + sys, popover: "" }, builds.map((i) => h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
-                const button = h("button", { class: cls, type: "button", title, popovertarget: "dock-" + sys }, ...label);
-                aboveIt(button, menu);
-                dock.append(button, menu);
+            const label = [icon(icons.download), h("span", { text: name })];
+            const version = of[0]?.version;
+            const title = w("getFor").replace("{os}", name) + (version ? " · " + version : "");
+            if (of.length === 1) {
+                dock.append(h("a", { class: cls, href: of[0]?.url, download: "", title }, ...label));
+                continue;
             }
+            const editions = sys === "macos" && of.every(i => i.arch === "universal");
+            const menu = h("div", { class: "dock-menu", id: "dock-" + sys, popover: "" }, editions ? of.map(macEdition) : of.map((i) => h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
+            const button = h("button", { class: cls, type: "button", title, popovertarget: menu.id }, ...label);
+            aboveIt(button, menu);
+            dock.append(button, menu);
         }
         if (systems.length)
             dock.setAttribute("aria-label", w("getWebApps"));
@@ -1036,12 +1035,19 @@ function renderDock(installers) {
 }
 /** A dock's menu opens over its button, as a dock's menus do. */
 function aboveIt(button, menu) {
-    menu.addEventListener("beforetoggle", (e) => {
-        if (e.newState !== "open")
-            return;
+    function place() {
         const at = button.getBoundingClientRect();
         menu.style.setProperty("--button-center", `${at.left + at.width / 2}px`);
         menu.style.bottom = `${window.innerHeight - at.top + 10}px`;
+        menu.style.maxHeight = `${Math.max(0, at.top - 22)}px`;
+    }
+    menu.addEventListener("beforetoggle", (e) => {
+        if (e.newState !== "open") {
+            window.removeEventListener("resize", place);
+            return;
+        }
+        place();
+        window.addEventListener("resize", place);
     });
 }
 /** WebApps' license, at the foot of a public home: a link to its page (license.html). */

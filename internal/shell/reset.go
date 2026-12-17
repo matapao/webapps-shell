@@ -82,7 +82,7 @@ func (s *shell) clearInstallation(id string, st *appState) {
 	delete(s.seen, id)
 	s.seenMu.Unlock()
 	s.amu.Lock()
-	s.activities = slices.DeleteFunc(s.activities, func(a activity) bool { return a.App == id || a.Folder == "make:"+id })
+	s.activities = slices.DeleteFunc(s.activities, func(a activity) bool { return a.App == id || a.Folder == makeFolder(id) })
 	s.amu.Unlock()
 }
 

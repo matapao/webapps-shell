@@ -2,10 +2,12 @@ package shell
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -173,18 +175,17 @@ func TestStorageTidies(t *testing.T) {
 	if err := setMeta(e.data, "demo", func(m *appMeta) { m.Storage = there }); err != nil {
 		t.Fatal(err)
 	}
-	p, err := openFolder(there)
+	p, err := e.s.storage.destination(there, "demo")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = p.close() }()
-	base := "WebApps/demo"
 	// Older times kept, by this computer and another, listing a file that is no more.
-	gone, err := p.put(base+"/files", strings.NewReader("gone"))
+	gone, err := p.put(strings.NewReader("gone"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	young, err := p.put(base+"/files", strings.NewReader("young"))
+	young, err := p.put(strings.NewReader("young"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,12 +200,12 @@ func TestStorageTidies(t *testing.T) {
 		}
 		k, _ := json.Marshal(keptApp{App: "demo", Lineage: e.s.storage.lineage("demo"), Computer: e.s.storage.computer, Owner: e.s.storage.owner, Files: files})
 		name := time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC).Format("20060102T150405Z") + "-" + e.s.storage.computer + ".json"
-		if err := p.write(base+"/kept/"+name, k); err != nil {
+		if err := p.write("kept/"+name, k); err != nil {
 			t.Fatal(err)
 		}
 	}
 	k, _ := json.Marshal(keptApp{App: "demo", Computer: "another", Files: map[string]string{"x": young}})
-	if err := p.write(base+"/kept/20250101T000000Z-another.json", k); err != nil {
+	if err := p.write("kept/20250101T000000Z-another.json", k); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.s.storage.keep("demo", ""); err != nil {
@@ -214,11 +215,43 @@ func TestStorageTidies(t *testing.T) {
 	if len(kept) != keepNewest+1 || kept[len(kept)-1].Computer != "another" {
 		t.Fatalf("kept: %d", len(kept))
 	}
-	if p.has(base + "/files/" + gone[:2] + "/" + gone) {
+	if p.has(blob(gone)) {
 		t.Fatal("an old file nothing lists is still there")
 	}
-	if !p.has(base + "/files/" + young[:2] + "/" + young) {
+	if !p.has(blob(young)) {
 		t.Fatal("another computer's file went")
+	}
+}
+
+// A file kept again is as new as the snapshot that lists it: another
+// computer, which may not have that snapshot yet, doesn't take it as old.
+func TestStorageRenewsAReusedFile(t *testing.T) {
+	there := t.TempDir()
+	p, err := openFolder(there)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.close() }()
+	sum, err := p.put(strings.NewReader("shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(there, "files", sum[:2], sum)
+	old := time.Now().Add(-2 * removeAfter)
+	for _, again := range []func() (string, error){
+		func() (string, error) { return p.put(strings.NewReader("shared")) },
+		// Known by its sum, a whole file there is neither read nor written again.
+		func() (string, error) { return p.store(sum, iotest.ErrReader(io.ErrUnexpectedEOF)) },
+	} {
+		if err := os.Chtimes(name, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := again(); err != nil || got != sum {
+			t.Fatalf("kept again: %q %v", got, err)
+		}
+		if info, err := os.Stat(name); err != nil || time.Since(info.ModTime()) > removeAfter/2 {
+			t.Fatalf("still old: %v %v", info.ModTime(), err)
+		}
 	}
 }
 
@@ -298,7 +331,7 @@ func TestRestoreAcrossInstallations(t *testing.T) {
 	}
 	b, _ = json.Marshal(map[string]string{"name": old[0].Name, "copy": review.Digest})
 	// Another computer may have replaced the index after the review.
-	file := "WebApps/demo/kept/" + old[0].Name
+	file := "kept/" + old[0].Name
 	original, err := p.read(file)
 	if err != nil {
 		t.Fatal(err)

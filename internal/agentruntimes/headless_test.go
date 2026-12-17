@@ -20,7 +20,7 @@ func TestHeadlessArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"-p", "--output-format", "stream-json", "--verbose", "--mcp-config", filepath.Join(files, "mcp.json"),
-		"--strict-mcp-config", "--allowedTools", "mcp__webapps", "--append-system-prompt-file", filepath.Join(files, "instructions.md"),
+		"--setting-sources", "user", "--strict-mcp-config", "--allowedTools", "mcp__webapps", "--append-system-prompt-file", filepath.Join(files, "instructions.md"),
 		"--model", "m-1", "--resume", "s-1"}
 	if !slices.Equal(args, want) {
 		t.Fatalf("claude: %q", args)
@@ -62,6 +62,14 @@ func TestOwnHarness(t *testing.T) {
 	if !slices.Equal(args, want) {
 		t.Fatalf("claude: %q", args)
 	}
+	// Making an app, it works in the app's files, whose settings are the app's, never its own.
+	h.AppFiles = true
+	args, _ = h.args(files)
+	want = slices.Insert(want, 6, "--setting-sources", "user")
+	if !slices.Equal(args, want) {
+		t.Fatalf("claude making an app: %q", args)
+	}
+	h.AppFiles = false
 	h.Runtime, h.PermissionTool = "codex", ""
 	args, _ = h.args(files)
 	want = []string{"exec", "--json", "--skip-git-repo-check", "-c", "mcp_servers.webapps.url=http://127.0.0.1:1/mcp/turn/k",

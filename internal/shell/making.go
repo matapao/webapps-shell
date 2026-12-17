@@ -41,7 +41,7 @@ func (s *shell) edit(w http.ResponseWriter, r *http.Request, id string, change f
 		if code, reason := s.checkEditor(r, id); code != 0 {
 			return code, reason
 		}
-		if s.turns.busyLocked("shell", "make:"+id) {
+		if s.turns.makingLocked(id) {
 			return 409, errBusy
 		}
 		return change()

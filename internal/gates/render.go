@@ -73,7 +73,7 @@ func (r *resultStore) Put(text string, scope pageScope) string {
 		delete(r.data, id)
 		r.ord = slices.Delete(r.ord, i, i+1)
 	}
-	id := "r-" + randID()
+	id := "r-" + RandID()
 	r.data[id] = resultPage{text, scope, now.Add(heldLifetime)}
 	r.ord = append(r.ord, id)
 	r.bytes += len(text)

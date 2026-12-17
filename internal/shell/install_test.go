@@ -64,16 +64,16 @@ func TestBackupRepairsDamagedFile(t *testing.T) {
 	if err := st.keep("demo", ""); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := keptList(p, "WebApps/demo")
+	entries, err := keptList(p)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("setup error %v", err)
 	}
-	k, err := readKept(p, "WebApps/demo", entries[0].Name())
+	k, err := readKept(p, entries[0].Name())
 	if err != nil {
 		t.Fatal(err)
 	}
 	hash := k.Files["index.html"]
-	path := "WebApps/demo/files/" + hash[:2] + "/" + hash
+	path := blob(hash)
 	if err := p.root.WriteFile(path, []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestBackupPrunesOnlyOwnSnapshots(t *testing.T) {
 	if err := st.keep("demo", ""); err != nil {
 		t.Fatal(err)
 	}
-	if list, err := keptList(p, "WebApps/demo"); err != nil || len(list) != 2 {
+	if list, err := keptList(p); err != nil || len(list) != 2 {
 		t.Fatal("duplicate snapshot displaced history", len(list), err)
 	}
 	for i := range keepNewest {
@@ -167,12 +167,12 @@ func TestBackupPrunesOnlyOwnSnapshots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	entries, err := keptList(p, "WebApps/demo")
+	entries, err := keptList(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, ent := range entries {
-		k, err := readKept(p, "WebApps/demo", ent.Name())
+		k, err := readKept(p, ent.Name())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -550,7 +550,7 @@ func TestCatalogueConsistency(t *testing.T) {
 func TestBackupWriteLimits(t *testing.T) {
 	e, p := backupFixture(t)
 	for _, l := range []snapshotLimit{{bytes: 1, entries: maxAppEntries}, {bytes: maxBackupBytes, entries: 1}} {
-		if err := l.add(p, "WebApps/demo", appDir(e.data, "demo"), map[string]string{}); err == nil {
+		if err := l.add(p, appDir(e.data, "demo"), map[string]string{}); err == nil {
 			t.Fatal("unrestorable backup accepted")
 		}
 	}
@@ -597,9 +597,9 @@ func TestTurnBudgetsAndAskFailure(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	tr := &turn{ID: "ask", spec: turnSpec{App: "demo", Folder: "bad/name"}, cancel: cancel, asks: make(chan struct{}, 1)}
+	tr := &turn{ID: "ask", spec: turnSpec{App: "demo", Runtime: "none"}, cancel: cancel, asks: make(chan struct{}, 1)}
 	tr.cond = sync.NewCond(&tr.mu)
-	res := ts.askNode(ctx, tr, &graph.Origin{App: "demo", Turn: tr.ID}, graphNode{ID: "one"}, nil)
+	res := ts.askNode(ctx, tr, &graph.Origin{App: "demo", Turn: tr.ID}, askedNode(t), nil)
 	if !res.IsError || len(tr.events) != 2 || !strings.Contains(string(tr.events[1].Data), `"state":"done"`) {
 		t.Fatal("missing ask completion")
 	}
@@ -610,6 +610,42 @@ func TestTurnBudgetsAndAskFailure(t *testing.T) {
 		t.Fatal("overflow was not stopped and reported")
 	}
 }
+
+// askedNode is a node a turn may ask, run by the turn's runtime.
+func askedNode(t *testing.T) graphNode {
+	var n graphNode
+	if err := json.Unmarshal([]byte(`{"id":"one","run":{"runtime":""}}`), &n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// An agent a turn asks works in the turn's own folder, reading what the turn
+// made there, even when that folder is the turn's scratch one.
+func TestAskedAgentWorksInTheTurnsFolder(t *testing.T) {
+	out := standIn(t)
+	e := newShell(t)
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tr := &turn{ID: "asks", spec: turnSpec{App: "demo", Folder: "none", Runtime: "claude-code"}, cancel: cancel, asks: make(chan struct{}, 1), dir: dir}
+	tr.cond = sync.NewCond(&tr.mu)
+	n, done := askedNode(t), make(chan *mcp.CallToolResult, 1)
+	go func() {
+		done <- e.s.turns.askNode(ctx, tr, &graph.Origin{App: "demo", Turn: tr.ID}, n, map[string]any{"question": "What's there?"})
+	}()
+	cwd := strings.TrimSpace(waitFile(t, filepath.Join(out, "cwd")))
+	if err := os.WriteFile(filepath.Join(out, "go"), []byte("Notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := <-done; res.IsError {
+		t.Fatalf("ask failed: %+v", res.Content)
+	}
+	if want, _ := filepath.EvalSymlinks(dir); cwd != want && cwd != dir {
+		t.Fatalf("asked agent worked in %q, not the turn's %q", cwd, dir)
+	}
+}
+
 func TestTurnServerClosesOutstandingCalls(t *testing.T) {
 	e := newShell(t)
 	server := mcp.NewServer(&mcp.Implementation{Name: "lifetime", Version: "1"}, nil)
@@ -702,11 +738,11 @@ func TestBackupRequiresRestorableIdentity(t *testing.T) {
 	if err := st.keep("demo", ""); err != nil {
 		t.Fatal(err)
 	}
-	list, err := keptList(p, "WebApps/demo")
+	list, err := keptList(p)
 	if err != nil || len(list) != 1 {
 		t.Fatal(err)
 	}
-	k, err := readKept(p, "WebApps/demo", list[0].Name())
+	k, err := readKept(p, list[0].Name())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,13 +751,13 @@ func TestBackupRequiresRestorableIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.write("WebApps/demo/kept/"+list[0].Name(), b); err != nil {
+	if err := p.write("kept/"+list[0].Name(), b); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.keep("demo", ""); err != nil {
 		t.Fatal(err)
 	}
-	if list, err := keptList(p, "WebApps/demo"); err != nil || len(list) != 2 {
+	if list, err := keptList(p); err != nil || len(list) != 2 {
 		t.Fatal("wrong identity counted as a duplicate")
 	}
 }

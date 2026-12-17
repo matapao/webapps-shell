@@ -314,6 +314,8 @@ func (ts *turns) server(t *turn, origin *graph.Origin, exposed map[string]bool, 
 func (ts *turns) awaitHeld(ctx context.Context, t *turn, id string, wait time.Duration) *mcp.CallToolResult {
 	deadline := time.Now().Add(wait)
 	lastStage := ""
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		h, ok := ts.s.srv.Held(id)
 		if !ok || h.Owner != t.ID {
@@ -335,7 +337,7 @@ func (ts *turns) awaitHeld(ctx context.Context, t *turn, id string, wait time.Du
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(500 * time.Millisecond):
+		case <-tick.C:
 		}
 	}
 }

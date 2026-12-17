@@ -143,7 +143,7 @@ func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 		p, err = c.conn.PlanDiscover(b.Discover)
 		r.Discover, r.spec = true, b.Discover
 	case b.Template != "":
-		p, err = c.conn.Plan(b.Call, map[string]any{"input": fillTemplate(b.Template, args)})
+		p, err = c.conn.Plan(b.Call, map[string]any{"input": FillTemplate(b.Template, args)})
 	default:
 		p, err = c.conn.Plan(b.Call, args)
 	}
@@ -181,7 +181,7 @@ func (g *Graph) Plan(n *Node, args map[string]any) (*Request, error) {
 		u, _ := p.Payload["url"].(string)
 		display := h.display(u)
 		if r.Secret {
-			display = displayEndpoint(u)
+			display = DisplayEndpoint(u)
 		}
 		r.Payload["url"] = display
 		r.Line = fmt.Sprint(p.Payload["method"]) + " " + display
@@ -409,14 +409,21 @@ func (g *Graph) Children(n *Node) []*Node {
 	return out
 }
 
-func fillTemplate(tmpl string, args map[string]any) string {
-	out := pathParam.ReplaceAllStringFunc(tmpl, func(m string) string {
-		if v, ok := args[m[1:len(m)-1]]; ok {
-			return fmt.Sprint(v)
+// FillTemplate puts each {name} in tmpl that args has as its text: a string as
+// it is, a number as it was written, anything else as JSON. Another {name}
+// stays as it was.
+func FillTemplate[V any](tmpl string, args map[string]V) string {
+	return pathParam.ReplaceAllStringFunc(tmpl, func(m string) string {
+		v, ok := args[m[1:len(m)-1]]
+		if !ok {
+			return m
 		}
-		return m
+		if text, ok := paramText(v); ok {
+			return text
+		}
+		b, _ := json.Marshal(v)
+		return string(b)
 	})
-	return out
 }
 
 func joinText(r *mcp.CallToolResult) string {

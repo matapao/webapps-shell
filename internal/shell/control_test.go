@@ -24,8 +24,10 @@ import (
 
 // With the control channel, the connector's name is made from a key of its
 // own, kept readable by the shell alone; a chat reaches it at the control edge
-// alone, with public roots alone, over HTTP/2, signs in and makes an app; the
-// data edge doesn't reach it; read again, the name stays while its key does.
+// alone, with public roots alone, over HTTP/1.1 (a browser shares an HTTP/2
+// connection between names, whatever host the first reached), signs in and
+// makes an app; the data edge doesn't reach it; read again, the name stays
+// while its key does.
 func TestControlConnector(t *testing.T) {
 	r := newRemoteControl(t)
 	res, b := r.do("POST", "/shell/remote/assistants/connect", `{"label":"Claude","create":true}`, nil)
@@ -49,7 +51,7 @@ func TestControlConnector(t *testing.T) {
 		t.Fatalf("the name isn't its key's: %v", err)
 	}
 
-	// Discovery over HTTP/2, as chats' providers connect.
+	// Discovery as chats' providers connect, asking for HTTP/2 and given HTTP/1.1.
 	get, _ := http.NewRequestWithContext(t.Context(), "GET", "https://"+name+"/.well-known/oauth-protected-resource/mcp", nil)
 	meta, err := r.control.Do(get)
 	if err != nil {
@@ -57,7 +59,7 @@ func TestControlConnector(t *testing.T) {
 	}
 	prm, _ := io.ReadAll(meta.Body)
 	_ = meta.Body.Close()
-	if meta.StatusCode != 200 || meta.ProtoMajor != 2 || !strings.Contains(string(prm), `"resource":"`+got.URL+`"`) {
+	if meta.StatusCode != 200 || meta.ProtoMajor != 1 || !strings.Contains(string(prm), `"resource":"`+got.URL+`"`) {
 		t.Fatalf("the resource's metadata at the control edge: %d %s %s", meta.StatusCode, meta.Proto, prm)
 	}
 

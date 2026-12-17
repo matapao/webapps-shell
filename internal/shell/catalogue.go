@@ -247,16 +247,6 @@ var fetcher = &http.Client{
 	},
 }
 
-// fetch is what an address answers, as anyone asking it gets it: nothing of
-// the person or this computer goes with the request.
-func readLimit(r io.Reader, limit int64) ([]byte, error) {
-	b, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if int64(len(b)) > limit {
-		return nil, errors.New("file is too large")
-	}
-	return b, err
-}
-
 func safeReference(base, target *url.URL) bool {
 	if base == nil || target == nil || !reachable(target) || target.Fragment != "" {
 		return false
@@ -269,6 +259,8 @@ func safeReference(base, target *url.URL) bool {
 	return true
 }
 
+// fetch is what an address answers, as anyone asking it gets it: nothing of
+// the person or this computer goes with the request.
 func fetch(ctx context.Context, addr string) ([]byte, string, error) {
 	return fetchUpTo(ctx, addr, maxPackage)
 }
@@ -712,26 +704,29 @@ func (s *shell) stage(f found) (*offer, error) {
 	if err != nil {
 		return nil, err
 	}
+	staged := false
+	defer func() {
+		if !staged {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	app, err := unpackApp(f.pkg, dir)
 	if err != nil {
-		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	if _, existing := s.installed(app.ID); existing {
 		if err := entryPage(dir); err != nil {
-			_ = os.RemoveAll(dir)
 			return nil, err
 		}
 	}
 	if f.src != nil && f.src.ID != "" && f.src.ID != app.ID {
-		_ = os.RemoveAll(dir)
 		return nil, errors.New("the package is for a different app")
 	}
 	fingerprint, err := packageSum(dir)
 	if err != nil {
-		_ = os.RemoveAll(dir)
 		return nil, err
 	}
+	staged = true
 	of := &offer{fingerprint: fingerprint, ID: rand.Text(), App: app, Site: f.site, Reaches: reaches(app), dir: dir, src: f.src}
 	of.Icon = iconData(dir, app)
 	of.App.Graph, of.App.HTTPS = nil, nil
@@ -837,17 +832,33 @@ type update struct {
 }
 
 // latest is the version where src is now.
-func latest(ctx context.Context, src source) (string, error) {
-	pkg, c, _, err := look(ctx, src.From, false)
-	if err != nil {
-		return "", err
+// looked is what an address answered, for one check of updates: the apps
+// from one catalogue ask it once.
+type looked struct {
+	c       *catalogue
+	version string // a package's own
+	err     error
+}
+
+func latest(ctx context.Context, src source, seen map[string]looked) (string, error) {
+	l, ok := seen[src.From]
+	if !ok {
+		var pkg []byte
+		pkg, l.c, _, l.err = look(ctx, src.From, false)
+		if l.err == nil && pkg != nil {
+			l.version, l.err = versionIn(pkg)
+		}
+		seen[src.From] = l
 	}
-	if pkg != nil {
-		return versionIn(pkg)
+	if l.err != nil {
+		return "", l.err
 	}
-	for _, l := range c.Apps {
-		if l.ID == src.ID {
-			return l.Version, nil
+	if l.c == nil {
+		return l.version, nil
+	}
+	for _, a := range l.c.Apps {
+		if a.ID == src.ID {
+			return a.Version, nil
 		}
 	}
 	return "", fmt.Errorf("the catalogue at %s no longer offers %q", src.From, src.ID)
@@ -863,7 +874,7 @@ func (s *shell) addApp(folder, where string) (AppInfo, error) {
 	if err != nil {
 		return AppInfo{}, err
 	}
-	if s.turns.busyLocked("shell", "make:"+have.ID) && !same(folder, appDir(s.data, have.ID)) {
+	if s.turns.makingLocked(have.ID) && !same(folder, appDir(s.data, have.ID)) {
 		return AppInfo{}, errBusy
 	}
 	return s.applyInstall(folder, where, installation{kind: "folder", id: have.ID})
@@ -1087,12 +1098,13 @@ func (s *shell) catalogueRoutes(mux *http.ServeMux) {
 	// What came after the installed apps where each came from.
 	mux.HandleFunc("GET /shell/updates", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
 		out := []update{}
+		seen := map[string]looked{}
 		for id, m := range readMeta(s.data) {
 			app, ok := s.installed(id)
 			if !ok || m.Source == nil || (m.Locked && !m.Maker) {
 				continue
 			}
-			v, err := latest(r.Context(), *m.Source)
+			v, err := latest(r.Context(), *m.Source, seen)
 			if err != nil || !newer(v, app.Version) {
 				continue
 			}

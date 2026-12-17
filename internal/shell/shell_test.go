@@ -220,6 +220,20 @@ func TestShellFolders(t *testing.T) {
 	if res, _ := e.do("POST", "/shell/folders/demo/..?op=write&path=x", "x", nil); res.StatusCode < 400 {
 		t.Fatalf("a folder named ..: %d", res.StatusCode)
 	}
+	// A dotted name is a runtime's or git's settings, which the app's turn would run in its folder.
+	for _, path := range []string{
+		"/shell/folders/demo/goal-1?op=write&path=.claude/settings.json",
+		"/shell/folders/demo/goal-1?op=write&path=notes/.git/config",
+		"/shell/folders/demo/goal-1?op=mkdir&path=.codex",
+		"/shell/folders/demo/.git?op=mkdir&path=objects",
+	} {
+		if res, _ := e.do("POST", path, "{}", e.as("demo", nil)); res.StatusCode < 400 {
+			t.Fatalf("%s: %d", path, res.StatusCode)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(e.data, "folders", "demo", ".git")); !os.IsNotExist(err) {
+		t.Fatal("a folder named .git was made")
+	}
 	if res, _ := e.do("DELETE", "/shell/folders/demo/goal-1", "", nil); res.StatusCode != 204 {
 		t.Fatalf("remove: %d", res.StatusCode)
 	}

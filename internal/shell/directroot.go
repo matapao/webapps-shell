@@ -102,10 +102,15 @@ func (o *ownRoot) sameDirectScope(c *x509.Certificate) (bool, error) {
 			return false, errors.New("invalid local root address")
 		}
 	}
+	return o.sameAddresses(c), nil
+}
+
+// sameAddresses says whether c limits IP addresses as o's roots do now.
+func (o *ownRoot) sameAddresses(c *x509.Certificate) bool {
 	want := &x509.Certificate{}
 	o.constrain(want)
 	equal := func(a, b *net.IPNet) bool { return a.IP.Equal(b.IP) && bytes.Equal(a.Mask, b.Mask) }
-	return slices.EqualFunc(c.PermittedIPRanges, want.PermittedIPRanges, equal) && slices.EqualFunc(c.ExcludedIPRanges, want.ExcludedIPRanges, equal), nil
+	return slices.EqualFunc(c.PermittedIPRanges, want.PermittedIPRanges, equal) && slices.EqualFunc(c.ExcludedIPRanges, want.ExcludedIPRanges, equal)
 }
 
 // A browser omits SNI for IP literals. The local end of the accepted socket

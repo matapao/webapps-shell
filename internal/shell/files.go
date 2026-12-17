@@ -97,6 +97,15 @@ func readAppFile(dir, rel string) ([]byte, error) {
 
 // Stored app data, session markers and device grants may not use a
 // symlink for either the directory itself or an entry inside it.
+// readLimit reads r to its end, or fails if it holds more than limit bytes.
+func readLimit(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(b)) > limit {
+		return nil, errors.New("file is too large")
+	}
+	return b, err
+}
+
 func readStored(file string, limit int64) ([]byte, error) {
 	return readConfined(filepath.Dir(file), filepath.Base(file), limit)
 }

@@ -108,8 +108,11 @@ func (o *ownRoot) restore(dir *os.Root, now time.Time) (bool, error) {
 	} else if !transport.ValidName(domain) || len(c.ExcludedDNSDomains) != 0 {
 		return false, errors.New("invalid root name constraint")
 	}
-	if domain != o.scope || c.NotAfter.Sub(now) <= 30*24*time.Hour {
-		return false, nil // a new host, zone or renewal needs a fresh root
+	if domain != o.scope || !o.sameAddresses(c) || c.NotAfter.Sub(now) <= 30*24*time.Hour {
+		// A new host, zone or renewal needs a fresh root, as does one from
+		// before roots excluded IP addresses: devices are offered none that
+		// could vouch for more than this shell.
+		return false, nil
 	}
 	o.root, o.key = c, k
 	return true, nil

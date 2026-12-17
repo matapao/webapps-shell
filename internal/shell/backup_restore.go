@@ -66,7 +66,7 @@ func (k keptApp) validate(p *folderPlace, id string) error {
 	if err := validateKeptFolders(k.Folders); err != nil {
 		return err
 	}
-	has := func(sum string) bool { return sumName.MatchString(sum) && p.has("files/"+sum[:2]+"/"+sum) }
+	has := func(sum string) bool { return sumName.MatchString(sum) && p.has(blob(sum)) }
 	if k.Document != "" && !has(k.Document) {
 		return errNotHere
 	}
@@ -99,7 +99,7 @@ func (st *storage) restore(id string, req restoreRequest, review bool) (restored
 		return result, err
 	}
 	defer func() { _ = p.close() }()
-	k, err := readKept(p, ".", name)
+	k, err := readKept(p, name)
 	if err != nil {
 		return result, errors.New("no such time it was kept")
 	}
@@ -243,7 +243,7 @@ func unpack(p *folderPlace, files map[string]string, to string, budget *int64) e
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil { //nolint:gosec // an app's folders hold its page, served as web files
 			return err
 		}
-		r, err := treeFile(p.root, "files/"+sum[:2]+"/"+sum)
+		r, err := treeFile(p.root, blob(sum))
 		if err == nil {
 			h := sha256.New()
 			limited := &io.LimitedReader{R: r, N: *budget + 1}

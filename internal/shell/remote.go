@@ -229,19 +229,28 @@ type remote struct {
 
 // gone says whether a device is no longer one: past its life, or not approved
 // in time.
-func gone(d *Device) bool {
-	age := time.Since(d.Added)
-	return age > deviceLife || (!d.Approved && age > pendingLife)
-}
+func gone(d *Device) bool { return time.Now().After(ends(d)) }
 
 // confirmCode is what a device that asks to connect shows, and the person
 // enters on this computer to approve it: so the device approved is the one in
 // front of them, not whoever else got hold of the one-time code.
-func (rm *remote) confirmCode(id string) string {
+func (rm *remote) confirmCode(id string) string { return rm.shownCode("confirm", id) }
+
+// shownCode is the code shown for id, for purpose: six digits from the
+// shell's token, the same each time.
+func (rm *remote) shownCode(purpose, id string) string {
 	m := hmac.New(sha256.New, []byte(rm.s.token))
-	m.Write([]byte("confirm:" + id))
-	n := binary.BigEndian.Uint32(m.Sum(nil)) % 1_000_000
-	return fmt.Sprintf("%03d %03d", n/1000, n%1000)
+	m.Write([]byte(purpose + ":" + id))
+	return grouped(int64(binary.BigEndian.Uint32(m.Sum(nil)) % 1_000_000))
+}
+
+// grouped is n, below a million, as six digits in two groups of three.
+func grouped(n int64) string { return fmt.Sprintf("%03d %03d", n/1000, n%1000) }
+
+// sameCode says whether typed, its spaces aside, is the code shown.
+func sameCode(typed, shown string) bool {
+	digits := strings.Join(strings.Fields(typed), "")
+	return subtle.ConstantTimeCompare([]byte(digits), []byte(strings.ReplaceAll(shown, " ", ""))) == 1
 }
 
 // changedLocked tells whoever waits on ring (a stream) that something changed.
@@ -960,7 +969,7 @@ func (p pictureOnly) Write(b []byte) (int, error) {
 func (rm *remote) enter(w http.ResponseWriter, r *http.Request, app string, wy way) {
 	p := r.URL.Query().Get("pass")
 	secret := randID() + randID()
-	sum := sha256.Sum256([]byte(secret))
+	hash := hashOf(secret)
 	rm.mu.Lock()
 	ps, ok := rm.passes[p]
 	delete(rm.passes, p)
@@ -975,7 +984,7 @@ func (rm *remote) enter(w http.ResponseWriter, r *http.Request, app string, wy w
 		d.Keys = map[string]string{}
 	}
 	old := maps.Clone(d.Keys)
-	d.Keys[app] = hex.EncodeToString(sum[:])
+	d.Keys[app] = hash
 	id := d.ID
 	err := rm.saveLocked()
 	if err != nil {
@@ -1206,14 +1215,14 @@ func (rm *remote) deviceOf(r *http.Request, key string, wy way) *Device {
 	if !ok {
 		return nil
 	}
-	sum := sha256.Sum256([]byte(secret))
+	hash := hashOf(secret)
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	d := rm.devices[id]
 	if d == nil || d.Direct != wy.direct || gone(d) || (key != deviceHome && !d.reaches(key)) {
 		return nil
 	}
-	if want := d.Keys[key]; want == "" || subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(want)) != 1 {
+	if want := d.Keys[key]; want == "" || subtle.ConstantTimeCompare([]byte(hash), []byte(want)) != 1 {
 		return nil
 	}
 	cp := *d
@@ -1252,7 +1261,7 @@ func (rm *remote) pair(w http.ResponseWriter, r *http.Request, wy way) {
 		if rm.codeLive(code) {
 			text = rm.fill(words.pair)
 		}
-		devicePage(w, 200, text, pairForm(words, code, ""), false)
+		devicePage(w, 200, text, pairForm(words, code), false)
 	case http.MethodPost:
 		if !originMatchesOrAbsent(r, wy.origin) {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
@@ -1261,7 +1270,7 @@ func (rm *remote) pair(w http.ResponseWriter, r *http.Request, wy way) {
 		code := pairingCode(r.PostFormValue("code"))
 		label := deviceLabel(r.PostFormValue("name"))
 		if label == "" { // asked again, the code still good: it is how both ends will know the device
-			devicePage(w, http.StatusBadRequest, words.needName, pairForm(words, code, ""), false)
+			devicePage(w, http.StatusBadRequest, words.needName, pairForm(words, code), false)
 			return
 		}
 		id, secret, err := rm.redeem(code, label, wy)
@@ -1310,7 +1319,8 @@ func (rm *remote) codeLive(code string) bool {
 }
 
 // pairingCode is s as a one-time code, made of the code's own letters, or ""
-// if it isn't one.
+// if it isn't one. Built from codeLetters rather than returning s, so gosec's
+// taint check (G705) sees nothing of the request reach the page.
 func pairingCode(s string) string {
 	s = strings.ToUpper(strings.TrimSpace(s))
 	if len(s) != codeLen {
@@ -1342,9 +1352,9 @@ func oneLine(s string, n int) string {
 
 // pairForm is the form a device pairs with: its name, as the person gives it,
 // and the code.
-func pairForm(words deviceWords, code, name string) string {
+func pairForm(words deviceWords, code string) string {
 	return `<form method="post" action="` + pairPath + `">` +
-		`<label>` + words.label + ` <input name="name" maxlength="40" autocomplete="off" required value="` + html.EscapeString(name) + `"></label>` +
+		`<label>` + words.label + ` <input name="name" maxlength="40" autocomplete="off" required></label>` +
 		`<label>` + words.codeLabel + ` <input name="code" class="code" autocomplete="one-time-code" autocapitalize="characters" maxlength="8" value="` + html.EscapeString(code) + `"></label>` +
 		`<button>` + words.pairButton + `</button></form>`
 }
@@ -1362,9 +1372,8 @@ func (rm *remote) redeem(code, label string, wy way) (id, secret string, err err
 	}
 	rm.code = pairCode{}
 	id, secret = randID(), randID()+randID()
-	sum := sha256.Sum256([]byte(secret))
 	rm.devices[id] = &Device{ID: id, Revision: 1, Label: label, All: pc.All, Apps: slices.Clone(pc.Apps), Edit: pc.Edit,
-		Keys: map[string]string{deviceHome: hex.EncodeToString(sum[:])}, Added: time.Now(), Direct: wy.direct}
+		Keys: map[string]string{deviceHome: hashOf(secret)}, Added: time.Now(), Direct: wy.direct}
 	if err := rm.saveLocked(); err != nil {
 		delete(rm.devices, id)
 		return "", "", err
@@ -1710,8 +1719,7 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 			return
 		}
 		rm, id := s.remote, r.PathValue("d")
-		digits := strings.Join(strings.Fields(body.Code), "")
-		if subtle.ConstantTimeCompare([]byte(digits), []byte(strings.ReplaceAll(rm.confirmCode(id), " ", ""))) != 1 {
+		if !sameCode(body.Code, rm.confirmCode(id)) {
 			writeJSON(w, 403, map[string]any{"error": "that isn't the code the device shows"})
 			return
 		}
@@ -1735,43 +1743,35 @@ func (s *shell) remoteRoutes(mux *http.ServeMux) {
 }
 
 func (rm *remote) change(w http.ResponseWriter, id string, revision uint64, f func(*remote, *Device)) {
-	rm.mu.Lock()
-	d := rm.devices[id]
-	if d == nil || gone(d) {
-		rm.mu.Unlock()
-		writeJSON(w, 404, map[string]any{"error": "no such device"})
-		return
-	}
-	if revision == 0 || d.Revision != revision {
-		rm.mu.Unlock()
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "the device's permissions have changed"})
-		return
-	}
-	before := *d
-	d.Revision++
-	f(rm, d)
-	err := rm.saveLocked()
-	if err != nil {
-		if rm.devices[id] != nil {
-			d.Approved = d.Approved && before.Approved
-			d.Edit = d.Edit && before.Edit
-			if !before.All {
-				if d.All {
-					d.Apps = before.Apps
-				} else {
-					d.Apps = slices.DeleteFunc(slices.Clone(d.Apps), func(app string) bool { return !before.reaches(app) })
-				}
-				d.All = false
-			}
+	lockedReply(w, &rm.mu, func() (int, any) {
+		d := rm.devices[id]
+		if d == nil || gone(d) {
+			return 404, errors.New("no such device")
 		}
-		rm.revokedLocked()
-	}
-	rm.mu.Unlock()
-	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
-		return
-	}
-	w.WriteHeader(204)
+		if revision == 0 || d.Revision != revision {
+			return http.StatusConflict, errors.New("the device's permissions have changed")
+		}
+		before := *d
+		d.Revision++
+		f(rm, d)
+		if err := rm.saveLocked(); err != nil {
+			if rm.devices[id] != nil {
+				d.Approved = d.Approved && before.Approved
+				d.Edit = d.Edit && before.Edit
+				if !before.All {
+					if d.All {
+						d.Apps = before.Apps
+					} else {
+						d.Apps = slices.DeleteFunc(slices.Clone(d.Apps), func(app string) bool { return !before.reaches(app) })
+					}
+					d.All = false
+				}
+			}
+			rm.revokedLocked()
+			return 500, err
+		}
+		return 204, nil
+	})
 }
 
 // ------------------------------------------------- the device's pages ---

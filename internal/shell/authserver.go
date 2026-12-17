@@ -214,8 +214,7 @@ func cleanName(s string) string {
 // sixDigits is a connection's code: random, in two groups of three.
 func sixDigits() string {
 	n, _ := rand.Int(rand.Reader, big.NewInt(1_000_000))
-	v := n.Int64()
-	return fmt.Sprintf("%03d %03d", v/1000, v%1000)
+	return grouped(n.Int64())
 }
 
 // ------------------------------------------------------ public addresses ---
@@ -392,26 +391,27 @@ func (rm *remote) serveOAuth(w http.ResponseWriter, r *http.Request, name string
 	return true
 }
 
-// cors lets a client in a browser read these answers too: they carry nothing
-// a cookie gives, so any origin may.
-func cors(w http.ResponseWriter, r *http.Request, methods string) bool {
+// methodAllowed says whether r is method's, having answered any other. A
+// client in a browser may read these answers too: they carry nothing a cookie
+// gives, so any origin may.
+func methodAllowed(w http.ResponseWriter, r *http.Request, method string) bool {
 	h := w.Header()
 	h.Set("Access-Control-Allow-Origin", "*")
-	h.Set("Access-Control-Allow-Methods", methods+", OPTIONS")
+	h.Set("Access-Control-Allow-Methods", method+", OPTIONS")
 	h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version")
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
+	switch r.Method {
+	case method:
 		return true
+	case http.MethodOptions:
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 	return false
 }
 
 func (rm *remote) serveASMetadata(w http.ResponseWriter, r *http.Request, name string) {
-	if cors(w, r, "GET") {
-		return
-	}
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !methodAllowed(w, r, http.MethodGet) {
 		return
 	}
 	iss := issuerOf(name)
@@ -641,14 +641,13 @@ func (rm *remote) authorizeAnswer(w http.ResponseWriter, r *http.Request, name s
 		return
 	}
 	c := rm.connectOpenLocked()
-	digits := strings.Join(strings.Fields(form.Get("code")), "")
 	switch {
 	case c == nil:
 		rm.mu.Unlock()
 		showSignIn(w, 403, req.redirect, signInData(form.Get("request"), req.client, req.redirect,
 			"No connection is open in WebApps. Open Settings, AI chats, Connect a chat, then enter its code here."))
 		return
-	case subtle.ConstantTimeCompare([]byte(digits), []byte(strings.ReplaceAll(c.code, " ", ""))) != 1:
+	case !sameCode(form.Get("code"), c.code):
 		c.tries++
 		problem := "That isn't the code WebApps shows."
 		if c.tries >= connectTries {
@@ -680,11 +679,7 @@ func (rm *remote) authorizeAnswer(w http.ResponseWriter, r *http.Request, name s
 // ---------------------------------------------------------------- tokens ---
 
 func (rm *remote) serveTokenEndpoint(w http.ResponseWriter, r *http.Request, name string) {
-	if cors(w, r, "POST") {
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !methodAllowed(w, r, http.MethodPost) {
 		return
 	}
 	form, ok := formOf(w, r)
@@ -855,11 +850,7 @@ func (rm *remote) removeChatLocked(chat string) error {
 // serveRevoke: RFC 7009. A refresh token ends the chat's sign-in; an access
 // token goes alone. Unknown tokens are answered as revoked ones are.
 func (rm *remote) serveRevoke(w http.ResponseWriter, r *http.Request) {
-	if cors(w, r, "POST") {
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !methodAllowed(w, r, http.MethodPost) {
 		return
 	}
 	form, ok := formOf(w, r)
@@ -891,11 +882,7 @@ func (rm *remote) serveRevoke(w http.ResponseWriter, r *http.Request) {
 // needed for a chat with a metadata document). Every client is public: the
 // method is none, whatever was asked (3.2.1 lets a server say what it gives).
 func (rm *remote) serveRegister(w http.ResponseWriter, r *http.Request) {
-	if cors(w, r, "POST") {
-		return
-	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !methodAllowed(w, r, http.MethodPost) {
 		return
 	}
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {

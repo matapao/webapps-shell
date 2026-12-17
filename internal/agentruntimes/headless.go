@@ -27,6 +27,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/matapao/webapps-shell/internal/textutil"
@@ -55,6 +57,9 @@ type Headless struct {
 	MCPURL       string // the shell's MCP server for it
 	// Own: the person's own harness, as they set it up, for the shell's chat; not an app's turn.
 	Own bool
+	// AppFiles: Dir holds an app's files (a chat making the app works in them), which set nothing of the
+	// runtime's. An app's own turn's folder always is the app's.
+	AppFiles bool
 	// PermissionTool: the MCP tool that answers Claude Code's permission questions, or "".
 	PermissionTool string
 	OnSession      func(id string)   // told its session, as it starts
@@ -100,6 +105,9 @@ func (h Headless) args(files string) ([]string, error) {
 			return nil, err
 		}
 		args := []string{"-p", "--output-format", "stream-json", "--verbose", "--mcp-config", mcpFile}
+		if !h.Own || h.AppFiles { // the folder's settings are an app's, never the runtime's
+			args = append(args, "--setting-sources", "user")
+		}
 		if !h.Own {
 			args = append(args, "--strict-mcp-config", "--allowedTools", "mcp__webapps")
 		}
@@ -163,6 +171,7 @@ func (h Headless) run(ctx context.Context, maxEvent int) Result {
 	if !h.Own {
 		cmd.Env = appEnvironment(cmd.Env, h.Runtime)
 	}
+	cmd.Env = explicitRepositories(cmd.Env)
 	return h.events(ctx, cmd, rt.Name, maxEvent, cancel)
 }
 
@@ -315,4 +324,22 @@ func appEnvironment(env []string, runtime string) []string {
 		out = append(out, line)
 	}
 	return out
+}
+
+// explicitRepositories has git, as a runtime asks it what changed in its folder, read only a repository named as
+// one, never one it finds: an app's files can be a repository's (HEAD, config, objects, refs), whose settings can
+// run a program. It goes after any settings of the person's own in env.
+func explicitRepositories(env []string) []string {
+	n := 0
+	for _, line := range env {
+		if key, value, _ := strings.Cut(line, "="); strings.EqualFold(key, "GIT_CONFIG_COUNT") {
+			n, _ = strconv.Atoi(value)
+		}
+	}
+	env = slices.DeleteFunc(slices.Clone(env), func(line string) bool {
+		key, _, _ := strings.Cut(line, "=")
+		return strings.EqualFold(key, "GIT_CONFIG_COUNT")
+	})
+	i := strconv.Itoa(n)
+	return append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(n+1), "GIT_CONFIG_KEY_"+i+"=safe.bareRepository", "GIT_CONFIG_VALUE_"+i+"=explicit")
 }

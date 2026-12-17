@@ -22,7 +22,7 @@ func backupFixture(t *testing.T) (*shellEnv, *folderPlace) {
 	if err := setMeta(e.data, "demo", func(m *appMeta) { m.Storage = folder }); err != nil {
 		t.Fatal(err)
 	}
-	p, err := openFolder(folder)
+	p, err := e.s.storage.destination(folder, "demo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,11 +101,32 @@ func TestBackupSafetySameSecond(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, v := range list {
-		k, err := readKept(p, "WebApps/demo", v.Name)
+		k, err := readKept(p, v.Name)
 		if err != nil || !k.At.Equal(fixed) || k.Document == "" || seen[k.Document] || len(k.Folders) != 0 {
 			t.Fatalf("invalid snapshot: %+v %v", k, err)
 		}
 		seen[k.Document] = true
+	}
+}
+
+// A name a dot starts is never an app's: a folder or file so named, as one
+// made before such folder names were refused, is left out and stops nothing.
+func TestBackupLeavesOutDotNames(t *testing.T) {
+	e, p := backupFixture(t)
+	backupWrite(t, filepath.Join(e.data, "folders", "demo", ".old", "a.txt"), "older")
+	backupWrite(t, filepath.Join(e.data, "folders", "demo", "notes", ".DS_Store"), "finder")
+	backupWrite(t, filepath.Join(e.data, "folders", "demo", "notes", "a.txt"), "a note")
+	backupWrite(t, filepath.Join(appDir(e.data, "demo"), ".env"), "secret")
+	if err := e.s.storage.keep("demo", ""); err != nil {
+		t.Fatal(err)
+	}
+	list, err := keptList(p)
+	if err != nil || len(list) != 1 {
+		t.Fatal(list, err)
+	}
+	k, err := readKept(p, list[0].Name())
+	if err != nil || len(k.Folders) != 1 || k.Folders["notes/a.txt"] == "" || k.Files[".env"] != "" || k.Files["index.html"] == "" {
+		t.Fatalf("kept: %+v %v", k, err)
 	}
 }
 
@@ -128,7 +149,7 @@ func TestBackupSafetyFolderDeletion(t *testing.T) {
 		if err != nil || len(list) != i+1 {
 			t.Fatalf("%s did not schedule storage: %v %v", op.method, list, err)
 		}
-		k, err := readKept(p, "WebApps/demo", list[0].Name)
+		k, err := readKept(p, list[0].Name)
 		if err != nil || len(k.Folders) != op.count {
 			t.Fatalf("folders after %s: %v %v", op.method, k.Folders, err)
 		}
@@ -151,8 +172,7 @@ func TestBackupSafetyCorruptRestore(t *testing.T) {
 	if err != nil || len(list) != 1 {
 		t.Fatal(list, err)
 	}
-	const base = "WebApps/demo"
-	k, err := readKept(p, base, list[0].Name)
+	k, err := readKept(p, list[0].Name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +192,7 @@ func TestBackupSafetyCorruptRestore(t *testing.T) {
 		if len(sum) != 64 {
 			t.Fatal("missing blob")
 		}
-		path := base + "/files/" + sum[:2] + "/" + sum
+		path := blob(sum)
 		original, err := p.read(path)
 		if err != nil {
 			t.Fatal(err)
@@ -190,7 +210,7 @@ func TestBackupSafetyCorruptRestore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := p.write(base+"/kept/"+list[0].Name, raw); err != nil {
+		if err := p.write("kept/"+list[0].Name, raw); err != nil {
 			t.Fatal(err)
 		}
 		check()
@@ -199,12 +219,12 @@ func TestBackupSafetyCorruptRestore(t *testing.T) {
 	foreign.App = "other"
 	rewrite(foreign)
 	invalid := k
-	invalid.Document, err = p.put(base+"/files", strings.NewReader("{"))
+	invalid.Document, err = p.put(strings.NewReader("{"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	rewrite(invalid)
-	k.Files["app.json"], err = p.put(base+"/files", strings.NewReader(`{"id":"another","name":"Another"}`))
+	k.Files["app.json"], err = p.put(strings.NewReader(`{"id":"another","name":"Another"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +298,6 @@ func TestBackupSafetyPruning(t *testing.T) {
 	st := e.s.storage
 	st.computer = "pc"
 	st.now = func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) }
-	const base = "WebApps/demo"
 	for i := range keepNewest + 2 {
 		owner, computer := st.owner, st.computer
 		switch i {
@@ -289,7 +308,7 @@ func TestBackupSafetyPruning(t *testing.T) {
 		}
 		k, _ := json.Marshal(keptApp{App: "demo", Lineage: st.lineage("demo"), Owner: owner, Computer: computer, Files: map[string]string{}})
 		name := time.Date(2025, 1, 1, 0, 0, i, 0, time.UTC).Format("20060102T150405Z") + "-" + computer + ".json"
-		if err := p.write(base+"/kept/"+name, k); err != nil {
+		if err := p.write("kept/"+name, k); err != nil {
 			t.Fatal(err)
 		}
 	}

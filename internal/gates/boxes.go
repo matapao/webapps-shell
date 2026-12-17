@@ -214,7 +214,7 @@ func (b *boxStore) Hold(h *Held, stage, box string, r *graph.Request, held *mcp.
 	}
 	prefix := map[string]string{"outbox": "ob", "inbox": "ib"}[box]
 	b.seq[prefix]++
-	it.ID = fmt.Sprintf("%s-%d-%s", prefix, b.seq[prefix], randID())
+	it.ID = fmt.Sprintf("%s-%d-%s", prefix, b.seq[prefix], RandID())
 	it.Created = time.Now()
 	b.items[it.ID] = it
 	if onDeliver != nil {
@@ -486,7 +486,7 @@ func (b *boxStore) newHeldFor(node, owner, scope, provider string) *Held {
 		b.expire(oldest)
 	}
 	now := time.Now()
-	h := &Held{ID: "call-" + randID(), Node: node, Owner: owner, scope: scope, provider: provider, Created: now, Updated: now}
+	h := &Held{ID: "call-" + RandID(), Node: node, Owner: owner, scope: scope, provider: provider, Created: now, Updated: now}
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 	b.helds[h.ID] = h
 	h.timer = time.AfterFunc(heldLifetime, func() {
@@ -608,7 +608,7 @@ func (b *boxStore) Settle(id string) Held {
 // A named instance lasts at most one server run. "Always" for one of its
 // calls lasts only until that instance or its underlying grant is withdrawn.
 func (b *boxStore) allowInstance(r *graph.Rule, it *BoxItem) {
-	r.ID, r.Created = "i-"+randID(), time.Now()
+	r.ID, r.Created = "i-"+RandID(), time.Now()
 	b.temporary[r] = it.Request.OnWithdrawal(func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()

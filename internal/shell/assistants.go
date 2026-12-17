@@ -14,10 +14,8 @@ package shell
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -76,12 +74,7 @@ func (rm *remote) isConnector(name string) bool {
 // assistantCode is what the chat shows the person, until they approve it,
 // and what they enter here to: so the chat approved is the one in front of
 // them, not whoever else got hold of its address.
-func (rm *remote) assistantCode(id string) string {
-	m := hmac.New(sha256.New, []byte(rm.s.token))
-	m.Write([]byte("assistant:" + id))
-	n := binary.BigEndian.Uint32(m.Sum(nil)) % 1_000_000
-	return fmt.Sprintf("%03d %03d", n/1000, n%1000)
-}
+func (rm *remote) assistantCode(id string) string { return rm.shownCode("assistant", id) }
 
 // assistantOf is the chat whose key the request's path is, nil for none.
 func (rm *remote) assistantOf(r *http.Request) *Assistant {
@@ -94,11 +87,11 @@ func (rm *remote) assistantOf(r *http.Request) *Assistant {
 	if !ok || secret == "" || strings.Trim(secret, lowerHex) != "" {
 		return nil
 	}
-	sum := sha256.Sum256([]byte(secret))
+	hash := hashOf(secret)
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	a := rm.assistants[id]
-	if a == nil || subtle.ConstantTimeCompare([]byte(hex.EncodeToString(sum[:])), []byte(a.Hash)) != 1 {
+	if a == nil || subtle.ConstantTimeCompare([]byte(hash), []byte(a.Hash)) != 1 {
 		return nil
 	}
 	cp := *a
@@ -244,7 +237,7 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 			label = "AI chat"
 		}
 		id, secret := randID()[:16], randID()+randID()
-		sum := sha256.Sum256([]byte(secret))
+		hash := hashOf(secret)
 		rm.mu.Lock()
 		var err error
 		if rm.conn == "" || !rm.connectorOursLocked(rm.conn) {
@@ -255,7 +248,7 @@ func (s *shell) assistantRoutes(mux *http.ServeMux, joined func(http.HandlerFunc
 			}
 		}
 		conn := rm.conn
-		rm.assistants[id] = &Assistant{ID: id, Version: 1, Label: label, Hash: hex.EncodeToString(sum[:]), Added: time.Now()}
+		rm.assistants[id] = &Assistant{ID: id, Version: 1, Label: label, Hash: hash, Added: time.Now()}
 		err = rm.saveLocked()
 		if err != nil {
 			delete(rm.assistants, id)
@@ -302,7 +295,6 @@ func (s *shell) assistantAccess(approve bool) http.HandlerFunc {
 			return
 		}
 		rm, id := s.remote, r.PathValue("a")
-		digits := strings.Join(strings.Fields(body.Code), "")
 		lockedReply(w, &rm.mu, func() (int, any) {
 			a := rm.assistants[id]
 			switch {
@@ -312,7 +304,7 @@ func (s *shell) assistantAccess(approve bool) http.HandlerFunc {
 				return 409, errors.New("already approved")
 			case !approve && !a.Approved:
 				return 403, errors.New("approve this AI chat first")
-			case approve && subtle.ConstantTimeCompare([]byte(digits), []byte(strings.ReplaceAll(rm.assistantCode(id), " ", ""))) != 1:
+			case approve && !sameCode(body.Code, rm.assistantCode(id)):
 				return 403, errors.New("that isn't the code the chat shows")
 			case body.Version != a.Version:
 				return 409, errors.New("the chat's permissions have changed")
@@ -640,7 +632,7 @@ func editAppFiles(tmp string, files []deployFile, remove []string) error {
 func (s *shell) deploy(chatID, id string, made bool, files []deployFile, remove []string, message string) (AppInfo, string, error) {
 	s.turns.mu.Lock()
 	defer s.turns.mu.Unlock()
-	if s.turns.busyLocked("shell", "make:"+id) {
+	if s.turns.makingLocked(id) {
 		return AppInfo{}, "", errBusy
 	}
 	revMu.Lock()
@@ -814,7 +806,7 @@ func (s *shell) restoreTool(chatID, who string, args map[string]any) *mcp.CallTo
 		return errorResult("%s", errLocked.Error())
 	}
 	s.turns.mu.Lock()
-	if s.turns.busyLocked("shell", "make:"+app.ID) {
+	if s.turns.makingLocked(app.ID) {
 		s.turns.mu.Unlock()
 		return errorResult("%s", errBusy)
 	}

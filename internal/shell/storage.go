@@ -73,11 +73,41 @@ func (f *folderPlace) has(name string) bool {
 	return err == nil
 }
 
-func (f *folderPlace) put(dir string, r io.Reader) (string, error) {
-	if err := f.root.MkdirAll(dir, 0o700); err != nil {
+// blob is where the file whose content has the SHA-256 sum is stored.
+func blob(sum string) string { return "files/" + sum[:2] + "/" + sum }
+
+// reuse says whether the file whose content is sum is there, whole. One
+// can have been damaged after it was stored: only a whole one is reused, and
+// one that isn't is written again. Its age is what keeps it while a snapshot
+// that lists it may still be syncing from another computer: reused, it is as
+// new as the snapshot (renewed at most twice a grace period).
+func (f *folderPlace) reuse(sum string) (bool, error) {
+	file, err := treeFile(f.root, blob(sum))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	h := sha256.New()
+	_, err = io.Copy(h, io.LimitReader(file, maxBackupBytes+1))
+	info, statErr := file.Stat()
+	if err = errors.Join(err, statErr, file.Close()); err != nil || hex.EncodeToString(h.Sum(nil)) != sum {
+		return false, err
+	}
+	if time.Since(info.ModTime()) > removeAfter/2 {
+		now := time.Now()
+		return true, f.root.Chtimes(blob(sum), now, now)
+	}
+	return true, nil
+}
+
+// put stores what r reads, by its SHA-256, unless a whole copy is there.
+func (f *folderPlace) put(r io.Reader) (string, error) {
+	if err := f.root.MkdirAll("files", 0o700); err != nil {
 		return "", err
 	}
-	tmp := path.Join(dir, ".adding-"+randID())
+	tmp := "files/.adding-" + randID()
 	out, err := f.root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", err
@@ -88,33 +118,32 @@ func (f *folderPlace) put(dir string, r io.Reader) (string, error) {
 		err = cerr
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
-	name := path.Join(dir, sum[:2], sum)
-	if err == nil && f.has(name) {
-		// A content-addressed file can have been damaged after it was stored.
-		// Preserve healthy shared blobs and replace only a verified mismatch.
-		prev, openErr := treeFile(f.root, path.Clean(name))
-		if openErr != nil {
-			_ = f.root.Remove(tmp)
-			return "", openErr
-		}
-		check := sha256.New()
-		_, readErr := io.Copy(check, io.LimitReader(prev, maxBackupBytes+1))
-		err = errors.Join(readErr, prev.Close())
-		if err == nil && hex.EncodeToString(check.Sum(nil)) == sum {
+	if err == nil {
+		var whole bool
+		if whole, err = f.reuse(sum); whole && err == nil {
 			return sum, f.root.Remove(tmp)
 		}
 	}
 	if err == nil {
-		err = f.root.MkdirAll(path.Dir(name), 0o700)
+		err = f.root.MkdirAll(path.Dir(blob(sum)), 0o700)
 	}
 	if err == nil {
-		err = f.root.Rename(tmp, name)
+		err = f.root.Rename(tmp, blob(sum))
 	}
 	if err != nil {
 		_ = f.root.Remove(tmp)
 		return "", err
 	}
 	return sum, nil
+}
+
+// store is put for what is known by its SHA-256 already: r is read only when
+// no whole copy is there, which most files have from the last time.
+func (f *folderPlace) store(sum string, r io.Reader) (string, error) {
+	if whole, err := f.reuse(sum); err != nil || whole {
+		return sum, err
+	}
+	return f.put(r)
 }
 
 func (f *folderPlace) read(name string) ([]byte, error) {
@@ -127,7 +156,7 @@ func (f *folderPlace) read(name string) ([]byte, error) {
 }
 
 func (f *folderPlace) list(dir string) ([]fs.DirEntry, error) {
-	list, err := fs.ReadDir(f.root.FS(), strings.TrimPrefix(dir, "./"))
+	list, err := fs.ReadDir(f.root.FS(), dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -325,15 +354,14 @@ func (st *storage) keepIn(id, folder string) error {
 		return err
 	}
 	defer func() { _ = p.close() }()
-	base := "."
 	k := keptApp{Lineage: lineage, App: id, Name: app.Name, Version: app.Version, Revision: head(st.s.data, id),
 		At: st.now().UTC(), Owner: st.owner, Computer: st.computer, Files: map[string]string{}}
 	budget := snapshotLimit{bytes: maxBackupBytes, entries: maxAppEntries}
-	if err := budget.add(p, base, appDir(st.s.data, id), k.Files); err != nil {
+	if err := budget.add(p, appDir(st.s.data, id), k.Files); err != nil {
 		return err
 	}
 	folders := map[string]string{}
-	if err := budget.add(p, base, filepath.Join(st.s.data, "folders", id), folders); err != nil {
+	if err := budget.add(p, filepath.Join(st.s.data, "folders", id), folders); err != nil {
 		return err
 	}
 	if err := validateKeptFolders(folders); err != nil {
@@ -345,21 +373,22 @@ func (st *storage) keepIn(id, folder string) error {
 		if !json.Valid(b) {
 			return errors.New("the document cannot be restored")
 		}
-		k.Document, err = p.put(base+"/files", bytes.NewReader(b))
+		sum := sha256.Sum256(b)
+		k.Document, err = p.store(hex.EncodeToString(sum[:]), bytes.NewReader(b))
 		if err != nil {
 			return err
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	list, err := keptList(p, base)
+	list, err := keptList(p)
 	if err != nil {
 		return err
 	}
 	// Other computers may have saved since this profile's last backup.
 	// Duplicates must not push distinct recovery points out of retention.
 	for _, entry := range list {
-		newest, err := readKept(p, base, entry.Name())
+		newest, err := readKept(p, entry.Name())
 		if err != nil || !newest.belongs(k.Owner, lineage) || newest.Computer != k.Computer {
 			continue
 		}
@@ -378,20 +407,22 @@ func (st *storage) keepIn(id, folder string) error {
 	if st.lineage(id) != lineage || head(st.s.data, id) != k.Revision {
 		return errChanged
 	}
-	if err := p.write(base+"/kept/"+k.At.Format("20060102T150405Z")+fmt.Sprintf("-%09d-%s-%s.json", k.At.Nanosecond(), randID(), st.computer), b); err != nil {
+	if err := p.write("kept/"+k.At.Format("20060102T150405Z")+fmt.Sprintf("-%09d-%s-%s.json", k.At.Nanosecond(), randID(), st.computer), b); err != nil {
 		return err
 	}
-	return st.tidy(p, base, list, lineage)
+	return st.tidy(p, list, lineage)
 }
 
-// add stores every file below dir, by its path below dir, but .git, which says
-// where the app's versions are on this computer.
+// snapshotLimit is what a time kept may still hold, so it can be brought back.
 type snapshotLimit struct {
 	bytes   int64
 	entries int
 }
 
-func (st *snapshotLimit) add(p *folderPlace, base, dir string, into map[string]string) error {
+// add stores every file below dir, by its path below dir, but those a dot
+// starts and what is in folders so named: .git, which says where the app's
+// versions are on this computer, and others that are never an app's.
+func (st *snapshotLimit) add(p *folderPlace, dir string, into map[string]string) error {
 	root, err := confinedRoot(dir)
 	if errors.Is(err, fs.ErrNotExist) && filepath.Base(filepath.Dir(dir)) == "folders" {
 		return nil
@@ -404,7 +435,7 @@ func (st *snapshotLimit) add(p *folderPlace, base, dir string, into map[string]s
 		if err != nil {
 			return err
 		}
-		if strings.EqualFold(d.Name(), ".git") {
+		if rel != "." && strings.HasPrefix(d.Name(), ".") {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -416,11 +447,13 @@ func (st *snapshotLimit) add(p *folderPlace, base, dir string, into map[string]s
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("not a regular file: %s", rel)
 		}
-		return st.addFile(p, base, root, rel, into)
+		return st.addFile(p, root, rel, into)
 	})
 }
 
-func (st *snapshotLimit) addFile(p *folderPlace, base string, root *os.Root, rel string, into map[string]string) error {
+// addFile reads the file once to know it, and again only to store it when
+// the place doesn't hold it already.
+func (st *snapshotLimit) addFile(p *folderPlace, root *os.Root, rel string, into map[string]string) error {
 	f, err := treeFile(root, rel)
 	if err != nil {
 		return err
@@ -435,13 +468,20 @@ func (st *snapshotLimit) addFile(p *folderPlace, base string, root *os.Root, rel
 	}
 	st.bytes -= info.Size()
 	st.entries--
-	body := io.LimitReader(f, info.Size()+1)
-	sum, err := p.put(base+"/files", body)
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, info.Size()+1)); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	stored, err := p.store(sum, io.LimitReader(f, info.Size()+1))
 	if err != nil {
 		return err
 	}
 	after, err := f.Stat()
-	if err != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+	if err != nil || stored != sum || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
 		return errors.New("file changed while saving")
 	}
 	into[rel] = sum
@@ -451,11 +491,11 @@ func (st *snapshotLimit) addFile(p *folderPlace, base string, root *os.Root, rel
 // tidy removes what this computer kept beyond the newest, and then the files
 // nothing lists any more that are old enough not to be another computer's,
 // still on its way.
-func (st *storage) tidy(p *folderPlace, base string, list []fs.DirEntry, lineage string) error {
+func (st *storage) tidy(p *folderPlace, list []fs.DirEntry, lineage string) error {
 	mine := 1 // the one just kept
 	removed := false
 	for _, e := range list {
-		snapshot, err := readKept(p, base, e.Name())
+		snapshot, err := readKept(p, e.Name())
 		if err != nil {
 			return err
 		}
@@ -463,7 +503,7 @@ func (st *storage) tidy(p *folderPlace, base string, list []fs.DirEntry, lineage
 			continue
 		}
 		if mine++; mine > keepNewest {
-			if err := p.remove(base + "/kept/" + e.Name()); err != nil {
+			if err := p.remove("kept/" + e.Name()); err != nil {
 				return err
 			}
 			removed = true
@@ -473,12 +513,12 @@ func (st *storage) tidy(p *folderPlace, base string, list []fs.DirEntry, lineage
 		return nil
 	}
 	used := map[string]bool{}
-	list, err := keptList(p, base)
+	list, err := keptList(p)
 	if err != nil {
 		return err
 	}
 	for _, e := range list {
-		k, err := readKept(p, base, e.Name())
+		k, err := readKept(p, e.Name())
 		if err != nil {
 			used = nil // An unreadable snapshot could reference any blob.
 			break
@@ -494,12 +534,15 @@ func (st *storage) tidy(p *folderPlace, base string, list []fs.DirEntry, lineage
 	if used == nil {
 		return nil
 	}
-	dirs, err := p.list(base + "/files")
+	dirs, err := p.list("files")
 	if err != nil {
 		return err
 	}
 	for _, d := range dirs {
-		files, err := p.list(base + "/files/" + d.Name())
+		if !d.IsDir() { // what put was still adding when it stopped
+			continue
+		}
+		files, err := p.list("files/" + d.Name())
 		if err != nil {
 			return err
 		}
@@ -508,7 +551,7 @@ func (st *storage) tidy(p *folderPlace, base string, list []fs.DirEntry, lineage
 				continue
 			}
 			if info, err := f.Info(); err == nil && time.Since(info.ModTime()) > removeAfter {
-				if err := p.remove(base + "/files/" + d.Name() + "/" + f.Name()); err != nil {
+				if err := p.remove("files/" + d.Name() + "/" + f.Name()); err != nil {
 					return err
 				}
 			}
@@ -518,8 +561,8 @@ func (st *storage) tidy(p *folderPlace, base string, list []fs.DirEntry, lineage
 }
 
 // keptList is every time the app was kept in the place, the newest first.
-func keptList(p *folderPlace, base string) ([]fs.DirEntry, error) {
-	all, err := p.list(base + "/kept")
+func keptList(p *folderPlace) ([]fs.DirEntry, error) {
+	all, err := p.list("kept")
 	if err != nil {
 		return nil, err
 	}
@@ -528,9 +571,9 @@ func keptList(p *folderPlace, base string) ([]fs.DirEntry, error) {
 	return list, nil
 }
 
-func readKept(p *folderPlace, base, name string) (keptApp, error) {
+func readKept(p *folderPlace, name string) (keptApp, error) {
 	var k keptApp
-	b, err := p.read(base + "/kept/" + name)
+	b, err := p.read("kept/" + name)
 	if err == nil {
 		err = jsonutil.DecodeObject(b, &k)
 	}
@@ -548,15 +591,14 @@ func (st *storage) kept(id string) ([]keptView, error) {
 		return nil, err
 	}
 	defer func() { _ = p.close() }()
-	base := "."
-	list, err := keptList(p, base)
+	list, err := keptList(p)
 	if err != nil {
 		return nil, err
 	}
 	lineage := st.lineage(id)
 	out := []keptView{}
 	for _, e := range list {
-		if k, err := readKept(p, base, e.Name()); err == nil {
+		if k, err := readKept(p, e.Name()); err == nil {
 			out = append(out, keptView{Foreign: !k.belongs(st.owner, lineage), AppName: k.Name, Name: e.Name(), At: k.At, Computer: k.Computer, Files: len(k.Files) + len(k.Folders),
 				Here: k.Computer == st.computer && k.Owner == st.owner})
 		}

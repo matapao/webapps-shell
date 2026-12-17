@@ -17,6 +17,7 @@ package shell
 // when that page goes, and any page of the app attaches to it again.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,11 +119,11 @@ type turn struct {
 	eventBytes   int
 	requestBytes int
 	overflow     bool
-	done         bool
 	cancel       context.CancelFunc
 	calls        map[string]chan funcAnswer
 	nCalls       int
 	asks         chan struct{}
+	dir          string // the folder it works in, where the agents it asks work too
 }
 
 type funcAnswer struct {
@@ -139,7 +140,7 @@ func (t *turn) emit(name string, data map[string]any) {
 func (t *turn) ended() bool { t.mu.Lock(); defer t.mu.Unlock(); return !t.Ended.IsZero() }
 
 func (t *turn) emitLocked(name string, data map[string]any) {
-	if t.done {
+	if !t.Ended.IsZero() { // its "done" is its last
 		return
 	}
 	if t.overflow && name != "done" {
@@ -200,6 +201,12 @@ func (ts *turns) busyLocked(app, folder string) bool {
 	return false
 }
 
+// makeFolder is the folder a turn that makes the app works in: the app's own.
+func makeFolder(id string) string { return "make:" + id }
+
+// makingLocked says whether a turn makes the app now.
+func (ts *turns) makingLocked(id string) bool { return ts.busyLocked("shell", makeFolder(id)) }
+
 // appStatus is what the home shows on an app's tile: calls that wait for the
 // person, turns that work now, and how the last turn ended since the person
 // last opened it.
@@ -230,10 +237,7 @@ func (ts *turns) status(waiting map[string]int, seen func(app string) time.Time)
 		if t == nil {
 			continue
 		}
-		app := t.spec.App
-		if t.spec.Make != "" {
-			app = t.spec.Make
-		}
+		app := cmp.Or(t.spec.Make, t.spec.App)
 		t.mu.Lock()
 		e := end{t.Ended, t.failed}
 		t.mu.Unlock()
@@ -283,16 +287,17 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 		if spec.App != "shell" {
 			return nil, errors.New("only WebApps' own turns make apps")
 		}
-		if spec.Installation != nil && *spec.Installation != metaOf(ts.s.data, spec.Make).Installation {
-			return nil, errors.New("the app was replaced, reload it")
-		}
 		if _, ok := ts.s.installed(spec.Make); !ok {
 			return nil, errors.New("no such app")
 		}
-		if metaOf(ts.s.data, spec.Make).Locked {
+		m := metaOf(ts.s.data, spec.Make)
+		if spec.Installation != nil && *spec.Installation != m.Installation {
+			return nil, errors.New("the app was replaced, reload it")
+		}
+		if m.Locked {
 			return nil, errLocked
 		}
-		spec.Folder = "make:" + spec.Make
+		spec.Folder = makeFolder(spec.Make)
 	}
 	if spec.Folder == "" || spec.Folder == "none" {
 		spec.Folder = "none"
@@ -315,9 +320,11 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	}
 	t := &turn{requestBytes: len(encoded), ID: "turn-" + randID()[:12], spec: spec, Started: time.Now(), calls: map[string]chan funcAnswer{}}
 	t.cond = sync.NewCond(&t.mu)
-	most := 4
-	if spec.Graph != nil && spec.Graph.MostAsks > 0 {
-		most = min(spec.Graph.MostAsks, maxAsks)
+	most := 4 // asks at once: four, or as many as the app asks for up to maxAsks
+	if g := spec.Graph; g != nil && g.MostAsks > maxAsks {
+		most = maxAsks
+	} else if g != nil && g.MostAsks > 0 {
+		most = g.MostAsks
 	}
 	t.asks = make(chan struct{}, most)
 	ctx, cancel := context.WithTimeout(ts.base, 3*time.Hour)
@@ -404,9 +411,8 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 			word = "failed"
 		}
 		ts.s.note(activity{Kind: "turn", App: spec.App, Folder: spec.Folder, Text: "A turn " + word + ": " + textutil.Clip(textutil.FirstLine(text+failure), 160)})
-		t.Ended = time.Now()
 		t.emitLocked("done", data)
-		t.done = true
+		t.Ended = time.Now()
 		t.failed = !ok || t.overflow
 		t.mu.Unlock()
 		t.cancel()
@@ -418,8 +424,8 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		dir = appDir(ts.s.data, spec.Make)
 	case spec.Folder == "none":
 		dir, err = os.MkdirTemp("", "webapps-shell-turn-")
-		if err == nil {
-			defer func() { _ = os.RemoveAll(dir) }()
+		if temp := dir; err == nil {
+			defer func() { _ = os.RemoveAll(temp) }()
 		}
 	default:
 		dir, err = ts.s.folder(spec.App, spec.Folder, true)
@@ -429,6 +435,9 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		ended(false, "", "Could not open the working folder.")
 		return
 	}
+	t.mu.Lock()
+	t.dir = dir
+	t.mu.Unlock()
 	before := "" // a maker's app's newest revision as the turn starts
 	if spec.Make != "" {
 		before = head(ts.s.data, spec.Make)
@@ -474,7 +483,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	}
 	res := agentruntimes.Headless{Runtime: spec.Runtime, Dir: dir, Prompt: prompt, Instructions: instructions,
 		Session: spec.Session, Model: spec.Model, MCPURL: url,
-		Own: own, PermissionTool: permissionTool,
+		Own: own, AppFiles: spec.Make != "", PermissionTool: permissionTool,
 		OnSession: func(id string) {
 			if spec.Folder != "none" && ts.rememberSession(spec, id) {
 				t.emit("session", map[string]any{"session": id})
@@ -500,11 +509,7 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 		}
 	}
 	// What the turn wrote in the app's folders, or in the app it made, is kept where the app is kept.
-	if spec.Make != "" {
-		ts.s.storage.changed(spec.Make)
-	} else {
-		ts.s.storage.changed(spec.App)
-	}
+	ts.s.storage.changed(cmp.Or(spec.Make, spec.App))
 	ended(res.OK, res.Text, res.Err)
 }
 
@@ -604,23 +609,11 @@ func (ts *turns) askNode(ctx context.Context, t *turn, origin *graph.Origin, n g
 	}
 	key, stop := ts.serve(ctx, ts.server(t, origin, exposed, id))
 	defer stop()
-	var dir string
-	var err error
-	switch {
-	case t.spec.Make != "":
-		dir = appDir(ts.s.data, t.spec.Make)
-	case t.spec.Folder == "none":
-		dir, err = os.MkdirTemp("", "webapps-shell-ask-")
-		if err == nil {
-			defer func() { _ = os.RemoveAll(dir) }()
-		}
-	default:
-		dir, err = ts.s.folder(t.spec.App, t.spec.Folder, true)
-	}
-	if err != nil {
-		t.emit("ask", map[string]any{"state": "done", "node": n.ID, "ask": id, "ok": false, "error": "Could not open the working folder."})
-		return errorResult("Could not open the working folder.")
-	}
+	// It answers in the turn's folder, reading what the turn made there; the turn waits for it before the
+	// folder goes.
+	t.mu.Lock()
+	dir := t.dir
+	t.mu.Unlock()
 	runtime := t.spec.Runtime
 	if _, ok := agentruntimes.ForTurn(n.Run.Runtime); ok {
 		runtime = n.Run.Runtime
@@ -669,10 +662,6 @@ func (ts *turns) serve(parent context.Context, srv *mcp.Server) (string, func())
 		active.Lock()
 		defer active.Unlock()
 	}
-}
-
-func strProp(desc string) map[string]any {
-	return map[string]any{"type": "string", "description": desc}
 }
 
 // ------------------------------------------------------------ routes ---
@@ -823,20 +812,20 @@ func (ts *turns) stream(w http.ResponseWriter, r *http.Request, t *turn, after i
 		fl.Flush()
 	}
 	gone := r.Context()
-	go func() {
-		<-gone.Done()
+	stop := context.AfterFunc(gone, func() {
 		t.mu.Lock()
 		t.cond.Broadcast()
 		t.mu.Unlock()
-	}()
+	})
+	defer stop()
 	i := after
 	for {
 		t.mu.Lock()
-		for i >= len(t.events) && !t.done && gone.Err() == nil {
+		for i >= len(t.events) && t.Ended.IsZero() && gone.Err() == nil {
 			t.cond.Wait()
 		}
 		batch := append([]event(nil), t.events[min(i, len(t.events)):]...)
-		done := t.done && i+len(batch) >= len(t.events)
+		done := !t.Ended.IsZero() && i+len(batch) >= len(t.events)
 		t.mu.Unlock()
 		for _, e := range batch {
 			// The event type is server-defined and its data is JSON, never HTML.

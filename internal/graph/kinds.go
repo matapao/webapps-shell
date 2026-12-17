@@ -29,6 +29,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -160,9 +161,28 @@ func (h *httpConn) display(address string) string {
 	base := strings.TrimRight(h.base, "/")
 	path, ok := strings.CutPrefix(address, base)
 	if !ok || strings.Contains(base, "?") {
-		return displayEndpoint(address)
+		return DisplayEndpoint(address)
 	}
-	return displayEndpoint(base) + privateText.ReplaceAllString(path, "[redacted]")
+	return DisplayEndpoint(base) + privateText.ReplaceAllString(path, "[redacted]")
+}
+
+// paramText is an argument as a URL's path or query carries it: a string,
+// a number as it was written, or true or false; never a list, an object or
+// null in Go's print form.
+func paramText(v any) (string, bool) {
+	switch v := v.(type) {
+	case string:
+		return v, true
+	case json.Number:
+		return v.String(), true
+	case bool:
+		return strconv.FormatBool(v), true
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64), true
+	case int:
+		return strconv.Itoa(v), true
+	}
+	return "", false
 }
 
 func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, error) {
@@ -181,7 +201,7 @@ func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, err
 	}
 	rest := map[string]any{}
 	maps.Copy(rest, args)
-	var missing []string
+	var missing, bad []string
 	path := pathParam.ReplaceAllStringFunc(c.Path, func(m string) string {
 		k := m[1 : len(m)-1]
 		v, ok := args[k]
@@ -190,10 +210,19 @@ func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, err
 			return m
 		}
 		delete(rest, k)
-		return url.PathEscape(fmt.Sprint(v))
+		// One segment of the path, never one that leaves it ("." or "..").
+		text, ok := paramText(v)
+		if !ok || text == "" || text == "." || text == ".." {
+			bad = append(bad, k)
+			return m
+		}
+		return url.PathEscape(text)
 	})
 	if len(missing) > 0 {
 		return planned{}, fmt.Errorf("missing argument(s): %s", strings.Join(missing, ", "))
+	}
+	if len(bad) > 0 {
+		return planned{}, fmt.Errorf("invalid path argument(s): %s", strings.Join(bad, ", "))
 	}
 	named := func(k string) string {
 		if n := c.Rename[k]; n != "" {
@@ -207,8 +236,19 @@ func (h *httpConn) Plan(call json.RawMessage, args map[string]any) (planned, err
 			if q.Has(named(k)) {
 				return planned{}, fmt.Errorf("ambiguous query parameter %s", named(k))
 			}
-			q.Set(named(k), fmt.Sprint(v))
 			delete(rest, k)
+			// A list is the parameter once for each of its values; null is the parameter not given.
+			values, isList := v.([]any)
+			if !isList && v != nil {
+				values = []any{v}
+			}
+			for _, each := range values {
+				text, ok := paramText(each)
+				if !ok {
+					return planned{}, fmt.Errorf("invalid query argument %s", k)
+				}
+				q.Add(named(k), text)
+			}
 		}
 	}
 	mapped := make(map[string]any, len(rest))
@@ -388,7 +428,7 @@ func (m *mcpConn) where() string {
 	if argv := m.command; len(argv) > 0 {
 		return "stdio:" + filepath.Base(argv[0])
 	}
-	return displayEndpoint(m.url)
+	return DisplayEndpoint(m.url)
 }
 
 // mcpCall is the JSON of an mcp node's call: {"tool": "lookup"}.

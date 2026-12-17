@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -95,7 +94,7 @@ func NewServer(g *graph.Graph, o Options) (*Server, error) {
 	if askIn != "none" && askIn != "both" && askIn != "outbox" {
 		return nil, fmt.Errorf("invalid elicitation mode")
 	}
-	s := &Server{g: g, maxChars: o.MaxChars, graphTools: o.GraphTools, key: k, registered: map[string]*graph.Node{}, boxes: boxes, askIn: askIn, instance: randID()[:8]}
+	s := &Server{g: g, maxChars: o.MaxChars, graphTools: o.GraphTools, key: k, registered: map[string]*graph.Node{}, boxes: boxes, askIn: askIn, instance: RandID()[:8]}
 	s.boxes.instance = s.instance
 	s.server = mcp.NewServer(&mcp.Implementation{Name: "webapps", Title: "WebApps", Version: graph.Version}, &mcp.ServerOptions{
 		Instructions: s.instructions(),
@@ -362,7 +361,8 @@ func (s *Server) removeAttachments(n *graph.Node) {
 	}
 }
 
-func strProp(desc string) map[string]any {
+// StrProp is a tool input's string property, described.
+func StrProp(desc string) map[string]any {
 	return map[string]any{"type": "string", "description": desc}
 }
 
@@ -371,7 +371,7 @@ func resultTool() *mcp.Tool {
 	return &mcp.Tool{Name: "graph_result", Title: "Read more of a result",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &no},
 		Description: "Continue reading a result using its result ID and byte offset.",
-		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"id": strProp("Result ID"),
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"id": StrProp("Result ID"),
 			"offset": map[string]any{"type": "integer", "minimum": 0}}, "required": []string{"id"}}}
 }
 
@@ -401,17 +401,17 @@ func (s *Server) registerStatic() {
 	if s.graphTools {
 		no := false
 		ro := &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &no}
-		call := map[string]any{"type": "object", "properties": map[string]any{"name": strProp("Tool name; any order of its terms"),
+		call := map[string]any{"type": "object", "properties": map[string]any{"name": StrProp("Tool name; any order of its terms"),
 			"arguments": map[string]any{"type": "object", "description": "Arguments matching the tool's input schema"}}, "required": []string{"name"}}
 		yes := true
 		defs := []*mcp.Tool{
 			{Name: "graph_find", Title: "Find tools", Annotations: ro,
 				Description: "Find tools by terms. A tool's name is a set of terms; names containing every term come first, then the closest matches by name and description. No terms lists the entry points.",
-				InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terms": strProp("For example \"order refund\""),
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{"terms": StrProp("For example \"order refund\""),
 					"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}}}},
 			{Name: "graph_describe", Title: "Describe a tool", Annotations: ro,
 				Description: "The MCP contract of one tool: description, input schema, output schema and annotations.",
-				InputSchema: map[string]any{"type": "object", "properties": map[string]any{"name": strProp("Tool name")}, "required": []string{"name"}}},
+				InputSchema: map[string]any{"type": "object", "properties": map[string]any{"name": StrProp("Tool name")}, "required": []string{"name"}}},
 			{Name: "graph_call", Title: "Call a read-only tool by name", Annotations: ro, InputSchema: call,
 				Description: "Call a tool marked read-only, by name. Any other tool: graph_run, or call it directly."},
 			{Name: "graph_run", Title: "Call any tool by name", InputSchema: call,
@@ -489,12 +489,7 @@ func (s *Server) registerAttachments(n *graph.Node) {
 						return nil, fmt.Errorf("missing argument: %s", x.Name)
 					}
 				}
-				text := promptParam.ReplaceAllStringFunc(p.Template, func(m string) string {
-					if v, ok := req.Params.Arguments[m[1:len(m)-1]]; ok {
-						return v
-					}
-					return m
-				})
+				text := graph.FillTemplate(p.Template, req.Params.Arguments)
 				return &mcp.GetPromptResult{Description: p.Description,
 					Messages: []*mcp.PromptMessage{{Role: "user", Content: &mcp.TextContent{Text: text}}}}, nil
 			})
@@ -618,10 +613,8 @@ func (s *Server) readContract(_ context.Context, req *mcp.ReadResourceRequest) (
 
 // ------------------------------------------------------------ helpers ---
 
-// promptParam is a {name} in a prompt's template.
-var promptParam = regexp.MustCompile(`\{([^}]+)\}`)
-
-func randID() string {
+// RandID is a new random id: 32 hex digits.
+func RandID() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)

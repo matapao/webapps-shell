@@ -129,7 +129,7 @@ func (m *Manager) enqueue(targets []*client, f frame, droppable bool) (int, bool
 	// Each reader appears once. flowMu excludes other writers, so after
 	// preflight only a reader freeing space can change a queue.
 	for i, c := range ready {
-		if err := c.out.Offer(f, 0); err != nil {
+		if err := c.out.Offer(f, false); err != nil {
 			return i, false
 		}
 		c.account(n, n)

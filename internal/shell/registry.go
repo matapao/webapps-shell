@@ -419,15 +419,10 @@ func displayAddress(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+	if u, err := url.Parse(raw); err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return "[redacted]"
 	}
-	out := u.Scheme + "://" + u.Host
-	if u.Path != "" && u.Path != "/" || u.RawQuery != "" {
-		out += "/…"
-	}
-	return out
+	return graph.DisplayEndpoint(raw)
 }
 
 // connTool is one of a connection's tools: as its server or the app names it,
@@ -721,7 +716,7 @@ func (r *registry) putLocked(c *connection) (connView, error) {
 		}
 	} else {
 		// A removed connector can later be recreated under the same name.
-		rev, _ := strconv.ParseUint(c.Generation[:7], 16, 32)
+		rev, _ := strconv.ParseInt(c.Generation[:7], 16, 32)
 		c.Revision, c.Names = int(rev)+1, r.named(c)
 	}
 	if err := c.checkEndpoint(); err != nil {

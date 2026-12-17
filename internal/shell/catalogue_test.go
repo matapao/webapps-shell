@@ -41,6 +41,7 @@ type site struct {
 	pkgs     map[string][]byte // by path
 	cat      map[string]any
 	wrongSum bool
+	reads    int // of the catalogue
 }
 
 func newSite(t *testing.T) *site {
@@ -51,6 +52,7 @@ func newSite(t *testing.T) *site {
 		defer s.mu.Unlock()
 		switch {
 		case r.URL.Path == wellKnown:
+			s.reads++
 			writeJSON(w, 200, s.cat)
 		case r.URL.Path == "/about":
 			_, _ = w.Write([]byte("<!doctype html><p>our apps</p>"))
@@ -173,6 +175,35 @@ func TestCatalogueInstall(t *testing.T) {
 	}
 	if res, b := e.do("GET", "/shell/updates", "", nil); res.StatusCode != 200 || strings.Contains(b, `"notes"`) {
 		t.Fatalf("updates after it: %s", b)
+	}
+}
+
+// Apps from one catalogue: a check of updates asks it once for them all.
+func TestUpdatesAskACatalogueOnce(t *testing.T) {
+	e := newShell(t)
+	s := newSite(t)
+	s.offer(t, "1.0.0", "1.0.0")
+	for _, id := range []string{"notes", "timer"} {
+		_, got := e.offer(t, `{"from":"`+s.URL+wellKnown+`","id":"`+id+`"}`, asJSON)
+		if got.Offer == nil {
+			t.Fatalf("%s: %+v", id, got)
+		}
+		if res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false}`, asJSON); res.StatusCode != 200 {
+			t.Fatalf("install %s: %d %s", id, res.StatusCode, b)
+		}
+	}
+	s.offer(t, "1.1.0", "1.2.0")
+	s.mu.Lock()
+	s.reads = 0
+	s.mu.Unlock()
+	res, b := e.do("GET", "/shell/updates", "", nil)
+	if res.StatusCode != 200 || !strings.Contains(b, `"version":"1.1.0"`) || !strings.Contains(b, `"version":"1.2.0"`) {
+		t.Fatalf("updates: %d %s", res.StatusCode, b)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reads != 1 {
+		t.Fatalf("the catalogue read %d times for one check", s.reads)
 	}
 }
 

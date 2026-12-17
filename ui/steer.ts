@@ -1,5 +1,6 @@
 // A screen keeps each phone in its own sealed room, with a single-use ticket.
 // Only the active app supplies its controller. The home never handles the controller's input.
+import { isRecord } from "./api.js";
 import { byId as $, h, icon } from "./dom.js";
 import { icons } from "./icons.js";
 import { MAX_PANES } from "./layout.js";
@@ -13,7 +14,6 @@ type Apps = (id: string) => App | undefined;
 type Pad = { id: string; url: string };
 
 const dot = () => h("span", { class: "steer-dot", "aria-hidden": "true" });
-const record = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null;
 
 // Check the exact installed public origin and directory on BOTH devices. Only a fragment
 // carries the invitation. No cross-app URLs, credentials, queries, or encoded path tricks.
@@ -31,12 +31,12 @@ export function controllerURL(app: App, value: unknown): string | undefined {
 
 export function announcement(app: App, frame: HTMLIFrameElement, event: MessageEvent<unknown>): string | undefined {
   if (!event.source || event.source !== frame.contentWindow || frame.src !== app.url ||
-      event.origin !== new URL(app.url).origin || !record(event.data) || event.data.type !== "webapps.controller") return;
+      event.origin !== new URL(app.url).origin || !isRecord(event.data) || event.data.type !== "webapps.controller") return;
   return controllerURL(app, event.data.url);
 }
 
 export function command(data: unknown, sender: Member | undefined, app: Apps): string | undefined {
-  if (!sender?.observer || !sender.connected || !record(data) || typeof data.id !== "string") return;
+  if (!sender?.observer || !sender.connected || !isRecord(data) || typeof data.id !== "string") return;
   return data.id === "" || app(data.id) ? data.id : undefined;
 }
 
@@ -157,12 +157,12 @@ export function invitation() {
 }
 
 export function controls(data: unknown, app: Apps): Pad[] | undefined {
-  if (!record(data)) return;
+  if (!isRecord(data)) return;
   const list: unknown[] = Array.isArray(data.pads) ? data.pads : [data];
   if (!list.length || list.length > MAX_PANES) return;
   const pads: Pad[] = [];
   for (const value of list) {
-    if (!record(value) || typeof value.id !== "string") return;
+    if (!isRecord(value) || typeof value.id !== "string") return;
     if (list.length === 1 && value.id === "" && value.url === "") return [];
     const a = app(value.id);
     const url = a && controllerURL(a, value.url);
@@ -240,7 +240,7 @@ export async function phone(app: Apps): Promise<void> {
     if (!screen) return wait(true);
     if (!screen.connected || leader !== r.leader) return wait(false);
     const value = data ?? screen.state;
-    if (!live && record(value) && typeof value.compare === "string" && /^[0-9]{6}$/.test(value.compare)) {
+    if (!live && isRecord(value) && typeof value.compare === "string" && /^[0-9]{6}$/.test(value.compare)) {
       match.replaceChildren(h("h2", { text: w("pairTitle") }), number(value.compare), h("p", { text: w("pairWait") }));
       match.hidden = false;
       status.replaceChildren(dot(), w("pairPending"));

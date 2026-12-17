@@ -3,6 +3,16 @@
 import { Rooms } from "./rooms.js";
 export const socket = () => new Rooms("wss://" + location.host + "/shell/steer");
 const limit = 8;
+// sixDigits is a number to compare, each as likely as another: twenty random
+// bits, drawn again when they make a million or more.
+export function sixDigits() {
+    const bits = new Uint32Array(1);
+    for (;;) {
+        const n = crypto.getRandomValues(bits)[0] & 0xfffff;
+        if (n < 1_000_000)
+            return String(n).padStart(6, "0");
+    }
+}
 export function pairing(display) {
     const sessions = new Map();
     let pending;
@@ -76,7 +86,7 @@ export function pairing(display) {
             clearTimeout(timer);
             const deadline = Date.now() + 60_000;
             timer = window.setTimeout(close, 60_000);
-            const digits = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1_000_000).padStart(6, "0");
+            const digits = sixDigits();
             try {
                 r.state({ compare: digits });
                 dismiss = display.confirm(digits, allow => {

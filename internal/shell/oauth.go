@@ -417,8 +417,8 @@ func send(req *http.Request) ([]byte, int, error) {
 		return nil, 0, errors.New("the sign-in service was unreachable")
 	}
 	defer func() { _ = res.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, (1<<20)+1))
-	if err != nil || len(raw) > 1<<20 {
+	raw, err := readLimit(res.Body, 1<<20)
+	if err != nil {
 		return nil, 0, errors.New("incomplete or oversized sign-in response")
 	}
 	return raw, res.StatusCode, nil

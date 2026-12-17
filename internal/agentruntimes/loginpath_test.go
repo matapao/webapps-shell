@@ -13,8 +13,16 @@ import (
 )
 
 func TestMergePath(t *testing.T) {
-	if got := mergePath("/a:/b", "/usr/bin:/b::/c"); got != "/a:/b:/usr/bin:/c" {
-		t.Fatalf("mergePath = %q", got)
+	for _, c := range []struct{ login, start, want string }{
+		// Opened from the Dock: the system's folders, which the person's shell has too.
+		{"/person/bin:/usr/bin:/bin", "/usr/bin:/bin", "/person/bin:/usr/bin:/bin"},
+		// A folder chosen for this start, as a test's stand-in for a runtime, comes first.
+		{"/person/bin:/usr/bin:/bin", "/stand-in:/usr/bin::/bin:/stand-in", "/stand-in:/person/bin:/usr/bin:/bin"},
+		{"/a:/b::/a", "", "/a:/b"},
+	} {
+		if got := mergePath(c.login, c.start); got != c.want {
+			t.Fatalf("mergePath(%q, %q) = %q, want %q", c.login, c.start, got, c.want)
+		}
 	}
 }
 
@@ -50,12 +58,14 @@ func TestLoginDiagnosticsStayPrivate(t *testing.T) {
 	}
 }
 
-// The person's shell is asked for its PATH, and its folders come first.
+// The person's shell is asked for its PATH, and its folders come before the
+// system's; a folder chosen for this start comes before both.
 func TestUseLoginPath(t *testing.T) {
 	dir := t.TempDir()
 	sh := filepath.Join(dir, "sh")
 	// A stand-in for the person's shell: it prints its argument's script as sh runs it, with a PATH of its own.
-	if err := os.WriteFile(sh, []byte("#!/bin/sh\nPATH=/person/bin:/usr/bin\nexport PATH\nshift\nexec /bin/sh -c \"$1\"\n"), 0o700); err != nil { //nolint:gosec // a script the test runs
+	// It adds its folder before the PATH it was started with, as a version manager's setup does.
+	if err := os.WriteFile(sh, []byte("#!/bin/sh\nPATH=/person/bin:$PATH\nexport PATH\nshift\nexec /bin/sh -c \"$1\"\n"), 0o700); err != nil { //nolint:gosec // a script the test runs
 		t.Fatal(err)
 	}
 	t.Setenv("SHELL", sh)
@@ -63,8 +73,17 @@ func TestUseLoginPath(t *testing.T) {
 	if err := UseLoginPath(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got := os.Getenv("PATH"); got != "/person/bin:/usr/bin:/bin" {
+	if got := os.Getenv("PATH"); got != "/person/bin:"+systemPath {
 		t.Fatalf("PATH = %q", got)
+	}
+	// Asked from the system's PATH, the person's shell doesn't pass on the
+	// stand-in, which stays first.
+	t.Setenv("PATH", "/stand-in:/usr/bin:/bin")
+	if err := UseLoginPath(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("PATH"); got != "/stand-in:/person/bin:"+systemPath {
+		t.Fatalf("PATH with a stand-in = %q", got)
 	}
 	t.Setenv("SHELL", "relative")
 	t.Setenv("PATH", "/usr/bin")

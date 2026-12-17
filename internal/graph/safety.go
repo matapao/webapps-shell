@@ -45,8 +45,9 @@ func sameOrigin(base, address string) bool {
 	return u.Scheme == v.Scheme && strings.EqualFold(u.Hostname(), v.Hostname()) && port(u) == port(v)
 }
 
-// A configured service address can contain a key anywhere after the host.
-func displayEndpoint(address string) string {
+// DisplayEndpoint is a service address as it is shown: its origin alone, as a
+// configured one can contain a key anywhere after the host.
+func DisplayEndpoint(address string) string {
 	u, err := url.Parse(address)
 	if err != nil || u.Host == "" {
 		return "[redacted]"
@@ -91,7 +92,7 @@ func copyValue(v any, hide bool) any {
 		return out
 	case string:
 		if hide {
-			return privateText.ReplaceAllString(addressText.ReplaceAllStringFunc(x, displayEndpoint), "[redacted]")
+			return privateText.ReplaceAllString(addressText.ReplaceAllStringFunc(x, DisplayEndpoint), "[redacted]")
 		}
 	}
 	return v

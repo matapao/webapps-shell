@@ -180,9 +180,10 @@ func newHost() string {
 func hostClaims(key, host string) *jwt.UserClaims {
 	uc := jwt.NewUserClaims(key)
 	uc.Name = host
+	dataOpen, dataUp, dataDown := transport.DataSubjects(host)
 	open, up, down := transport.ControlSubjects(host)
-	uc.Sub.Allow.Add("tunnel."+host+".open", "tunnel."+host+".*.up", open, up)
-	uc.Pub.Allow.Add("tunnel."+host+".*.down", down)
+	uc.Sub.Allow.Add(dataOpen, dataUp, open, up)
+	uc.Pub.Allow.Add(dataDown, down)
 	uc.Resp = &jwt.ResponsePermission{MaxMsgs: 1} // its answer to each open
 	return uc
 }

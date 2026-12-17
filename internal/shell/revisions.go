@@ -67,6 +67,9 @@ func revDir(data, id string) string { return filepath.Join(data, "revisions", id
 
 // repoOf is the app's repository, made the first time.
 func repoOf(data, id string) (*git.Repository, error) {
+	if !appID.MatchString(id) {
+		return nil, errors.New("no such app")
+	}
 	dir := revDir(data, id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -698,6 +701,11 @@ func checkedMeta(data, id string, all map[string]appMeta) appMeta {
 	m, ok := all[id]
 	if all == nil || m.Maker && !m.Locked {
 		return appMeta{Locked: true, Maker: true, Installation: "unavailable"}
+	}
+	if !appID.MatchString(id) {
+		// No app's id, so no app's files to look at (on a disk that ignores
+		// case, "App" would be another's), and nothing of an app's changed by it.
+		return appMeta{Locked: true, Maker: true, Installation: m.Installation}
 	}
 	marker, e := readStored(installationFile(data, id), int64(len(m.Installation)))
 	needsMarker := m.Installation != "" && m.Kind != ""

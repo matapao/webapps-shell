@@ -13,7 +13,6 @@ package shell
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -140,8 +139,9 @@ type Grant struct {
 var appID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 // folderName is what an app's folder may be named: one plain name, never a
-// path ("." and ".." are refused besides).
-var folderName = regexp.MustCompile(`^[^/\\\x00]{1,128}$`)
+// path, nor one a dot starts (".", "..", and what a runtime or git would read
+// as its own settings).
+var folderName = regexp.MustCompile(`^[^./\\\x00][^/\\\x00]{0,127}$`)
 
 // DefaultData is where the shell keeps its data when not told: the person's
 // config folder, and on Windows their local one, which never roams to a
@@ -317,7 +317,7 @@ func readApp(dir string) (AppInfo, error) {
 		app.Name = app.ID
 	}
 	for _, f := range app.Sandboxed {
-		if !folderName.MatchString(f) || f == "." || f == ".." {
+		if !folderName.MatchString(f) {
 			return app, fmt.Errorf("app.json: sandboxed %q must be one of its folders, by its name", f)
 		}
 	}
@@ -590,7 +590,7 @@ func (s *shell) folder(app, name string, make bool) (string, error) {
 	if !appID.MatchString(app) { // the shell's own ("shell") is one too
 		return "", errors.New("no such app")
 	}
-	if !folderName.MatchString(name) || name == "." || name == ".." {
+	if !folderName.MatchString(name) {
 		return "", errors.New("a folder is named by one plain name")
 	}
 	dir := s.data
@@ -889,7 +889,7 @@ func (s *shell) writeFolder(w http.ResponseWriter, r *http.Request) {
 		defer func() { _ = root.Close() }()
 	}
 	p := folderPath(r)
-	if err != nil || p == "" || p == "." {
+	if err != nil || p == "" || dotted(filepath.ToSlash(p)) { // a dotted name is a runtime's or git's settings
 		writeJSON(w, 403, map[string]any{"error": "outside the folder"})
 		return
 	}
@@ -921,10 +921,6 @@ var (
 	writeJSON   = gates.WriteJSON
 	textResult  = gates.TextResult
 	errorResult = gates.ErrorResult
+	randID      = gates.RandID
+	strProp     = gates.StrProp
 )
-
-func randID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
-}

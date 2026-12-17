@@ -260,3 +260,29 @@ func TestOwnRootDamaged(t *testing.T) {
 		})
 	}
 }
+
+// A root from before roots excluded IP addresses could vouch for any address,
+// so the gateway's pairing page won't offer it: the shell makes a new one.
+func TestOwnRootWithoutAddressLimitsIsMadeAgain(t *testing.T) {
+	dir := t.TempDir()
+	o, err := loadOwnRoot(dir, "h1testhost", "d.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := *o.root
+	c.ExcludedIPRanges = nil
+	b, err := x509.CreateCertificate(rand.Reader, &c, &c, &o.key.PublicKey, o.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(filepath.Join(dir, "root.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b})); err != nil {
+		t.Fatal(err)
+	}
+	again, err := loadOwnRoot(dir, "h1testhost", "d.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Fingerprint() == o.Fingerprint() || len(again.root.ExcludedIPRanges) != 2 {
+		t.Fatalf("kept a root without address limits: %v", again.root.ExcludedIPRanges)
+	}
+}

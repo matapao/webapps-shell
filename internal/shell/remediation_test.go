@@ -415,9 +415,8 @@ func TestTurnAdmissionAndReplay(t *testing.T) {
 	}
 	item.mu.Lock()
 	item.emitLocked("activity", nil)
-	item.Ended = time.Now()
 	item.emitLocked("done", map[string]any{"ok": true})
-	item.done = true
+	item.Ended = time.Now()
 	item.mu.Unlock()
 	for _, cursor := range []string{"-1", "bad", "3"} {
 		if res, _ := e.do("GET", "/shell/turns?turn=turn-test&after="+cursor, "", nil); res.StatusCode != 400 {

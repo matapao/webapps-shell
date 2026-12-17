@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -541,6 +542,7 @@ func TestDirectAndSealedRelay(t *testing.T) {
 		c.Links[1].Way != "direct" || !strings.HasPrefix(c.Links[1].Link, "https://127.0.0.1:") {
 		t.Fatal("direct and relay identities crossed")
 	}
+	pairRootFits(t, c.Links[0].Link)
 	if status, _, _ := r.home("GET", "/", "", nil); status != 200 {
 		t.Fatal("enabling direct access invalidated a relay pairing")
 	}
@@ -552,6 +554,45 @@ func TestDirectAndSealedRelay(t *testing.T) {
 	}
 	if res, _ := r.do("PUT", "/shell/remote/direct", `{"on":false}`, nil); res.StatusCode != 204 || rm.codeLive(code) {
 		t.Fatal("a code survived the transport change")
+	}
+}
+
+// pairRootFits: the gateway's pairing page (Indre's pair.js) offers a root
+// only as one vouching for the shell the link goes to alone, and no other
+// site: a critical limit to that host's names, and no IP address of either
+// family. The root in a relay link is one.
+func pairRootFits(t *testing.T, link string) {
+	t.Helper()
+	u, err := url.Parse(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fragment, err := url.ParseQuery(u.EscapedFragment())
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := base64.RawURLEncoding.DecodeString(fragment.Get("r"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := url.Parse(fragment.Get("n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, scope, _ := strings.Cut(next.Hostname(), ".")
+	var excluded []string
+	for _, r := range root.ExcludedIPRanges {
+		excluded = append(excluded, r.String())
+	}
+	others := len(root.ExcludedDNSDomains) + len(root.PermittedIPRanges) + len(root.PermittedEmailAddresses) +
+		len(root.ExcludedEmailAddresses) + len(root.PermittedURIDomains) + len(root.ExcludedURIDomains)
+	if !root.PermittedDNSDomainsCritical || !slices.Equal(root.PermittedDNSDomains, []string{scope}) || others != 0 ||
+		!slices.Equal(excluded, []string{"0.0.0.0/0", "::/0"}) {
+		t.Fatalf("the pairing page would refuse the root for %s: %v %v %v", scope, root.PermittedDNSDomains, excluded, others)
 	}
 }
 

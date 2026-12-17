@@ -119,6 +119,26 @@ func TestStaleGrants(t *testing.T) {
 	}
 }
 
+// A web call's path and query carry its arguments' values: a list as the
+// parameter once per value, a number as it was written, null as nothing; a
+// path parameter stays one segment of the path.
+func TestHTTPArgumentsInTheAddress(t *testing.T) {
+	h := &httpConn{base: "https://example.test/tenants/123"}
+	call := json.RawMessage(`{"method":"GET","path":"/items/{id}","query":["labels","cursor","limit"]}`)
+	p, err := h.Plan(call, map[string]any{"id": json.Number("12345678901"), "labels": []any{"bug", "ui"}, "cursor": nil, "limit": json.Number("50")})
+	if err != nil || p.Payload["url"] != "https://example.test/tenants/123/items/12345678901?labels=bug&labels=ui&limit=50" {
+		t.Fatalf("%v %v", p.Payload["url"], err)
+	}
+	for _, id := range []any{"..", ".", "", nil, []any{"a"}, map[string]any{"a": "b"}} {
+		if _, err := h.Plan(call, map[string]any{"id": id}); err == nil {
+			t.Fatalf("path argument %#v planned", id)
+		}
+	}
+	if _, err := h.Plan(call, map[string]any{"id": "a", "labels": map[string]any{"a": "b"}}); err == nil {
+		t.Fatal("an object in the query planned")
+	}
+}
+
 func TestHTTPPlanningAndCredentials(t *testing.T) {
 	const marker = "fixture-value"
 	withUser := url.URL{Scheme: "https", Host: "test.invalid", User: url.UserPassword("name", marker)}

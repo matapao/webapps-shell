@@ -2,6 +2,7 @@ package agentruntimes
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -15,6 +16,43 @@ func TestAppEnvironment(t *testing.T) {
 		if got := appEnvironment(env, name); !slices.Equal(got, []string{"HOME=/home", "Path=bin", key}) {
 			t.Errorf("%s env: %v", name, got)
 		}
+	}
+}
+
+// An app's files can be a repository's (HEAD, config, objects, refs), with
+// settings git runs as a program, such as core.fsmonitor: a runtime's git
+// finds no repository there, after any settings of the person's own.
+func TestAppFolderIsNoRepository(t *testing.T) {
+	if got := explicitRepositories([]string{"HOME=/home", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=user.name", "GIT_CONFIG_VALUE_0=x"}); !slices.Equal(got,
+		[]string{"HOME=/home", "GIT_CONFIG_KEY_0=user.name", "GIT_CONFIG_VALUE_0=x", "GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_1=safe.bareRepository", "GIT_CONFIG_VALUE_1=explicit"}) {
+		t.Fatalf("env: %v", got)
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git here")
+	}
+	dir := t.TempDir()
+	for _, d := range []string{"objects", "refs"} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, text := range map[string]string{"HEAD": "ref: refs/heads/main\n", "config": "[core]\n\tbare = false\n\tworktree = .\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	find := func(env []string) error {
+		cmd := exec.CommandContext(t.Context(), git, "rev-parse", "--git-dir")
+		cmd.Dir, cmd.Env = dir, env
+		return cmd.Run()
+	}
+	base := appEnvironment(os.Environ(), "claude-code")
+	if err := find(base); err != nil {
+		t.Skipf("this git finds no repository there either: %v", err)
+	}
+	if err := find(explicitRepositories(base)); err == nil {
+		t.Fatal("the runtime's git used a repository the app wrote")
 	}
 }
 

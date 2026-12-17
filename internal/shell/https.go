@@ -184,8 +184,8 @@ func (s *shell) reach(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	raw, err := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
-	if err != nil || len(raw) > 8<<20 || !ch.Active() {
+	raw, err := readLimit(res.Body, 8<<20)
+	if err != nil || !ch.Active() {
 		refuse(http.StatusBadGateway, "incomplete or oversized service response")
 		return
 	}

@@ -8,11 +8,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
 
 const pathMark = "@@webapps-shell-path@@"
+
+// systemPath is the PATH a program opened from the Dock or a desktop menu
+// starts with: the person's shell is asked from it, so what it answers is
+// what their setup adds, not what started this shell.
+const systemPath = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 // UseLoginPath puts on this process's PATH the folders the person's own shell
 // puts there. Opened from the Dock, Finder or a desktop menu, the shell gets the
@@ -37,6 +43,7 @@ func UseLoginPath(ctx context.Context) error {
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, sh, "-ilc", script) //nolint:gosec // the person's own shell, from their own SHELL
 	cmd.WaitDelay = time.Second
+	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "PATH=") }), "PATH="+systemPath)
 	var out strings.Builder
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
@@ -50,15 +57,31 @@ func UseLoginPath(ctx context.Context) error {
 	return os.Setenv("PATH", mergePath(login, os.Getenv("PATH")))
 }
 
-// mergePath is first's folders in their order, then those of then it lacks.
-func mergePath(first, then string) string {
+// mergePath is the PATH of a shell started with start, whose person's shell
+// has login. A folder only start has was chosen for this start (another
+// version in that terminal, a test's stand-in for a runtime): those come
+// first, then login's folders in their order. Opened from the Dock, start has
+// the system's folders alone, which login has too.
+func mergePath(login, start string) string {
+	inLogin := map[string]bool{}
+	for _, d := range filepath.SplitList(login) {
+		inLogin[d] = true
+	}
 	seen := map[string]bool{}
 	var dirs []string
-	for _, d := range filepath.SplitList(first + string(os.PathListSeparator) + then) {
+	add := func(d string) {
 		if d != "" && !seen[d] {
 			seen[d] = true
 			dirs = append(dirs, d)
 		}
+	}
+	for _, d := range filepath.SplitList(start) {
+		if !inLogin[d] {
+			add(d)
+		}
+	}
+	for _, d := range filepath.SplitList(login) {
+		add(d)
 	}
 	return strings.Join(dirs, string(os.PathListSeparator))
 }

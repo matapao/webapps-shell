@@ -100,13 +100,13 @@ export async function exerciseSteering(phone, { query, check, until }) {
     const mac = query('#dock button[popovertarget="dock-macos"]');
     check(mac?.textContent === "macOS" && mac.title.includes("0.1.5") && mac.querySelector(".icon"), "Mac menu");
     mac.click();
-    for (const [file, edition, hint, size] of [
-      ["WebApps.dmg", "Browser", "default browser", "19.5 MiB"],
-      ["WebApps-Desktop.dmg", "Desktop", "own WebApps window", "251 MiB"],
+    for (const [file, edition, hint] of [
+      ["WebApps.dmg", "Browser", "default browser"],
+      ["WebApps-Desktop.dmg", "Desktop", "own WebApps window"],
     ]) {
       const link = query(`#dock-macos a[download][href$="/${file}"]`);
       check(link?.querySelector("strong")?.textContent === edition && link.offsetWidth &&
-        link.querySelector("small").textContent.includes(hint) && link.querySelector("span").textContent === size,
+        link.querySelector("small").textContent.includes(hint) && !/\b(?:MiB|MB)\b/.test(link.textContent),
         "missing Mac " + edition + " download details");
     }
     mac.click();

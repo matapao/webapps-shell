@@ -1028,9 +1028,7 @@ const SYSTEMS = { macos: "macOS", linux: "Linux", windows: "Windows" };
 /** Both Mac editions are universal, so the choice is how WebApps opens. */
 function macEdition(i) {
     const desktop = i.url?.endsWith("/WebApps-Desktop.dmg");
-    const size = i.bytes && i.bytes > 0
-        ? (i.bytes / 1048576).toLocaleString(lang, { maximumSignificantDigits: 3 }) + " MiB" : "";
-    return h("a", { href: i.url, download: "" }, h("strong", { text: desktop ? w("desktopEdition") : w("browserEdition") }), size && h("span", { text: size }), h("small", { text: desktop ? w("desktopHint") : w("browserHint") }));
+    return h("a", { href: i.url, download: "" }, h("strong", { text: desktop ? w("desktopEdition") : w("browserEdition") }), h("small", { text: desktop ? w("desktopHint") : w("browserHint") }));
 }
 /** The system this browser runs on, as the installers name it, or ios or android on a phone or tablet. */
 function systemHere() {

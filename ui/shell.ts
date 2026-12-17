@@ -1015,7 +1015,6 @@ interface Installer {
   arch?: string;
   url?: string; // none: coming soon
   version?: string;
-  bytes?: number;
 }
 
 const SYSTEMS: Record<string, string> = { macos: "macOS", linux: "Linux", windows: "Windows" };
@@ -1023,11 +1022,8 @@ const SYSTEMS: Record<string, string> = { macos: "macOS", linux: "Linux", window
 /** Both Mac editions are universal, so the choice is how WebApps opens. */
 function macEdition(i: Installer): HTMLAnchorElement {
   const desktop = i.url?.endsWith("/WebApps-Desktop.dmg");
-  const size = i.bytes && i.bytes > 0
-    ? (i.bytes / 1048576).toLocaleString(lang, { maximumSignificantDigits: 3 }) + " MiB" : "";
   return h("a", { href: i.url, download: "" },
     h("strong", { text: desktop ? w("desktopEdition") : w("browserEdition") }),
-    size && h("span", { text: size }),
     h("small", { text: desktop ? w("desktopHint") : w("browserHint") }));
 }
 

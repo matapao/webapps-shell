@@ -22,12 +22,11 @@ const narrow = matchMedia("(max-width: 640px)");
 export const standalone = matchMedia("(display-mode: standalone)").matches ||
     matchMedia("(display-mode: window-controls-overlay)").matches ||
     navigator.standalone === true;
-const windowed = standalone || /\bElectron\/\d/.test(navigator.userAgent);
 /** Back steps through the browser's joint history, including cross-origin frames.
  *  All apps always goes directly to the overview. No child message grants navigation. */
 function navigation(stage, home, creator) {
     // A standalone deep link may have no earlier entry. Add the overview once.
-    if (windowed && viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
+    if (standalone && viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
         const target = location.href;
         history.replaceState(null, "", location.pathname + location.search);
         history.pushState({ fromHome: true }, "", target);
@@ -47,7 +46,7 @@ function navigation(stage, home, creator) {
     // One set of controls, in the window bar on desktop and a swipe menu
     // on smaller displays. Moving them never reloads a running app.
     function arrangeControls() {
-        const bar = windowed && !narrow.matches;
+        const bar = standalone && !narrow.matches;
         menu.close();
         edge.hidden = bar;
         close.hidden = bar;
@@ -59,7 +58,7 @@ function navigation(stage, home, creator) {
             menu.append(controls);
     }
     arrangeControls();
-    if (windowed)
+    if (standalone)
         narrow.addEventListener("change", arrangeControls);
     // Listen only on this small target. The app keeps its gestures everywhere else.
     let start;
@@ -93,7 +92,7 @@ export function setupStage(o) {
     const creator = o.creator && o.openCreator
         ? h("button", { type: "button", class: "stage-creator", hidden: true }, icon(icons.creator), w("openCreator"))
         : null;
-    let nav = windowed ? navigation(stage, o.home, creator) : null;
+    let nav = standalone ? navigation(stage, o.home, creator) : null;
     const slots = new Map();
     let lineEls = [];
     let lines = [];
@@ -363,7 +362,7 @@ export function setupStage(o) {
     const shown = {
         // The home entered fullscreen, hiding the browser's Back button.
         fullscreen(active) {
-            if (windowed || active === !!nav)
+            if (standalone || active === !!nav)
                 return;
             nav?.menu.close();
             nav?.menu.remove();

@@ -60,7 +60,6 @@ type publicInstaller struct {
 	URL     string `json:"url,omitempty"`
 	Version string `json:"version,omitempty"`
 	Signing string `json:"signing,omitempty"`
-	Bytes   uint64 `json:"bytes,omitempty"`
 }
 
 // The systems and processors an installer is for, as installers/build.sh names them.
@@ -85,19 +84,19 @@ func (rm *remote) publicInstallers() []publicInstaller {
 	}
 	for _, in := range list {
 		signingOK := in.Signing == "" || in.Signing == "unsigned" || in.Signing == "notarized" && in.System == "macos"
-		if !signingOK || !installerSystems[in.System] || !installerArchs[in.Arch] || in.URL != "" && !downloadURL(in.URL) {
+		u, err := url.Parse(in.URL)
+		if !signingOK || !installerSystems[in.System] || !installerArchs[in.Arch] ||
+			in.URL != "" && (err != nil || len(in.URL) > 2048 || u.Scheme != "https" || u.Host == "" || u.User != nil) {
 			slog.Warn("installers.json has an installer it can't offer", "system", in.System, "arch", in.Arch)
 			return []publicInstaller{}
 		}
+		// An old manifest can still point to a retired build, including on a release host.
+		if strings.HasPrefix(strings.ToLower(path.Base(u.Path)), "webapps-desktop") {
+			continue
+		}
+		out = append(out, in)
 	}
-	return append(out, list...)
-}
-
-// downloadURL is an address a visitor's browser may download from: https, with
-// a host and nothing of anyone's sign-in.
-func downloadURL(s string) bool {
-	u, err := url.Parse(s)
-	return err == nil && len(s) <= 2048 && u.Scheme == "https" && u.Host != "" && u.User == nil
+	return out
 }
 
 // Only WebApps' own installers, and only while the operator lists them for
@@ -106,7 +105,6 @@ func downloadURL(s string) bool {
 func (rm *remote) listedInstaller(r *http.Request, name string) (file, media string) {
 	for _, d := range [...]struct{ file, system, arch, media string }{
 		{"WebApps.dmg", "macos", "universal", "application/x-apple-diskimage"},
-		{"WebApps-Desktop.dmg", "macos", "universal", "application/x-apple-diskimage"},
 		{"WebApps-linux-amd64.run", "linux", "amd64", "application/octet-stream"},
 		{"WebApps-linux-arm64.run", "linux", "arm64", "application/octet-stream"},
 		{"WebApps-windows-x64-setup.exe", "windows", "x64", "application/octet-stream"},

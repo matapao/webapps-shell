@@ -192,24 +192,15 @@ func Serve(ctx context.Context, o Options) error {
 // webapps: link) opened with WebApps, it opens on what that offers, to install
 // at the person's word.
 func Open(ctx context.Context, addr, data, app, what string) error {
-	return open(ctx, addr, data, app, what, nil, true)
+	return open(ctx, addr, data, app, what, true)
 }
 
 // OpenBrowser explicitly uses the person's default browser.
 func OpenBrowser(ctx context.Context, addr, data, app, what string) error {
-	return open(ctx, addr, data, app, what, nil, false)
+	return open(ctx, addr, data, app, what, false)
 }
 
-// OpenDesktop gives the same one-use launch address to the desktop window.
-// Check the output before touching the profile or starting a server.
-func OpenDesktop(ctx context.Context, addr, data, app, what string, out *os.File) error {
-	if !desktopPipe(out) {
-		return errors.New("desktop launch requires a private pipe")
-	}
-	return open(ctx, addr, data, app, what, out, false)
-}
-
-func open(ctx context.Context, addr, data, app, what string, out *os.File, window bool) error {
+func open(ctx context.Context, addr, data, app, what string, window bool) error {
 	if !localAddr(addr) {
 		return errors.New("WebApps opens at a loopback address only")
 	}
@@ -226,7 +217,7 @@ func open(ctx context.Context, addr, data, app, what string, out *os.File, windo
 	// Only the serving process installs bundled updates, before it loads
 	// tools: a shell already running steps down for them (launch.go), and
 	// for the program that replaced its own.
-	var me launcher
+	me := launcher{window: window && what == ""}
 	_, me.program = thisProgram()
 	pending, _ := shippedApps(data, nil, nil) // what can't be read is the shell's to say as it starts
 	me.update = len(pending) > 0
@@ -297,8 +288,16 @@ func open(ctx context.Context, addr, data, app, what string, out *os.File, windo
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
-	if window && openWindow(ctx, data, addr, app, what) {
-		return nil
+	// A dedicated window signs in through the OS account check. An older
+	// shell always issues a ticket, so open that one in the default browser.
+	if ticket == "" {
+		if openWindow(ctx, data, addr, app) {
+			return nil
+		}
+		ticket, err = launchTicket(ctx, client, addr, tok, data, launcher{})
+		if err != nil {
+			return err
+		}
 	}
 	page := "http://" + addr + "/#launch=" + url.QueryEscape(ticket)
 	if app != "" {
@@ -315,10 +314,6 @@ func open(ctx context.Context, addr, data, app, what string, out *os.File, windo
 		page += "&offer=" + url.QueryEscape(id)
 	default:
 		page += "&add=" + url.QueryEscape(what)
-	}
-	if out != nil {
-		_, err := out.WriteString(page + "\n")
-		return err
 	}
 	return browse(ctx, page)
 }

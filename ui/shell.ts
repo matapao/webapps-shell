@@ -1019,14 +1019,6 @@ interface Installer {
 
 const SYSTEMS: Record<string, string> = { macos: "macOS", linux: "Linux", windows: "Windows" };
 
-/** Both Mac editions are universal, so the choice is how WebApps opens. */
-function macEdition(i: Installer): HTMLAnchorElement {
-  const desktop = i.url?.endsWith("/WebApps-Desktop.dmg");
-  return h("a", { href: i.url, download: "" },
-    h("strong", { text: desktop ? w("desktopEdition") : w("browserEdition") }),
-    h("small", { text: desktop ? w("desktopHint") : w("browserHint") }));
-}
-
 /** The system this browser runs on, as the installers name it, or ios or android on a phone or tablet. */
 function systemHere(): string {
   const ua = navigator.userAgent;
@@ -1051,6 +1043,7 @@ function renderDock(installers: readonly Installer[]): void {
     }
   } else {
     // Only an available download moves to the front on its own platform.
+    const choices = h("div", { class: "download-options" });
     const systems = Object.keys(SYSTEMS).filter((k) => installers.some((i) => i.system === k));
     if (installers.some((i) => i.system === here && i.url)) {
       systems.sort((a, b) => Number(b === here) - Number(a === here));
@@ -1060,25 +1053,27 @@ function renderDock(installers: readonly Installer[]): void {
       const of = installers.filter((i) => i.system === sys && typeof i.url === "string" && i.url !== "");
       const cls = "dock-item" + (sys === here ? " here" : "");
       if (of.length === 0) {
-        dock.append(h("span", { class: "dock-item soon" }, h("span", {}, name + " ", h("small", { text: w("soon") }))));
+        choices.append(h("span", { class: "dock-item soon" }, h("span", {}, name + " ", h("small", { text: w("soon") }))));
         continue;
       }
       const label = [icon(icons.download), h("span", { text: name })];
       const version = of[0]?.version;
       const title = w("getFor").replace("{os}", name) + (version ? " · " + version : "");
       if (of.length === 1) {
-        dock.append(h("a", { class: cls, href: of[0]?.url, download: "", title }, ...label));
+        choices.append(h("a", { class: cls, href: of[0]?.url, download: "", title }, ...label));
         continue;
       }
-      const editions = sys === "macos" && of.every(i => i.arch === "universal");
       const menu = h("div", { class: "dock-menu", id: "dock-" + sys, popover: "" },
-        editions ? of.map(macEdition) : of.map((i) =>
-          h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
+        of.map((i) => h("a", { href: i.url, download: "", text: i.arch === "arm64" ? w("archArm") : w("archX64") })));
       const button = h("button", { class: cls, type: "button", title, popovertarget: menu.id }, ...label);
       aboveIt(button, menu);
-      dock.append(button, menu);
+      choices.append(button, menu);
     }
-    if (systems.length) dock.setAttribute("aria-label", w("getWebApps"));
+    if (systems.length) {
+      dock.setAttribute("aria-label", w("getWebApps"));
+      dock.append(choices);
+      if (installers.some(i => i.url)) dock.append(h("p", { class: "download-hint", text: w("launchHint") }));
+    }
   }
   dock.hidden = dock.childElementCount === 0;
 }

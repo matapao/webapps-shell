@@ -14,8 +14,6 @@
 #   installers/build.sh macos linux        only those
 #   installers/build.sh icons              icon-256.png and icon.ico into ICONS, from its icon.svg (macOS)
 # Environment:
-#   EDITION    browser (default) or desktop (Electron, standalone macOS and Windows only)
-#   ELECTRON_CACHE  optional offline directory containing the ZIPs in desktop/SHA256SUMS
 #   ENROLL_FILE     optional absolute external path to public installer enrollment settings
 #   APP        an app's folder, as `webapps-shell install` takes it: the installers carry it in apps/ beside the
 #              program and are named after it, at its version
@@ -35,25 +33,14 @@ DIST="${DIST:-$ROOT/dist}"
 SRC="${SRC:-$ROOT}"
 INNO_IMAGE="${INNO_IMAGE:-amake/innosetup@sha256:26a5d82c288fb243aacb5919e528fe3a35a11ec510cbcd79131b32d2c28a2d19}"
 APP="${APP:-}"
-EDITION="${EDITION:-browser}"
 TARGETS=("$@")
-case "$EDITION" in
-browser) [ ${#TARGETS[@]} -gt 0 ] || TARGETS=(macos windows linux) ;;
-desktop)
-	[ -z "$APP" ] || { echo "Desktop is a standalone installer" >&2; exit 2; }
-	[ ${#TARGETS[@]} -gt 0 ] || TARGETS=(macos windows)
-	for t in "${TARGETS[@]}"; do
-		[[ "$t" = macos || "$t" = windows ]] || { echo "Desktop supports macos and windows" >&2; exit 2; }
-	done ;;
-*) echo "Unknown edition: $EDITION" >&2; exit 2 ;;
-esac
+[ ${#TARGETS[@]} -gt 0 ] || TARGETS=(macos windows linux)
 
 # What is installed is WebApps, whichever installer it is: its name, its bundle, its folder and its menu entries are
 # the same, so an installer updates the WebApps already there. Its icon opens WebApps (OPEN); an app's installer
 # opens the app in it once installed (FIRST). CARRIES says in the installers' words what it carries.
 NAME=WebApps OPEN=open VERSION="${VERSION:-0.1.0}"
 FILE=webapps-shell FILE_VERSION="$VERSION" FIRST=open CARRIES="" APP_NAME=WebApps
-if [ "$EDITION" = desktop ]; then FILE=WebApps-Desktop; fi
 BUNDLE_ID="${BUNDLE_ID:-sh.webapps.shell}"
 ICONS="${ICONS:-$HERE/icon}"
 SVG="$ICONS/icon.svg"
@@ -166,8 +153,7 @@ mac_image() {
 mac_package() {
 	local root="$1" pkg="$2" page pkgsign=()
 	shift 2
-	local subs=("$@" "FILE=$FILE" "WITH=, with <b>$CARRIES</b> in it"
-		"ADDED=<p>$CARRIES is in it: open $NAME, then $CARRIES. If $NAME was already installed, it is updated and $CARRIES added to the apps it has.</p>")
+	local subs=("$@" "FILE=$FILE")
 	say "macOS: package"
 	pkgbuild --analyze --root "$root" "$WORK/component.plist" >/dev/null
 	# An update goes where WebApps is, by its bundle id, whatever the person named it (its folder's name).
@@ -205,24 +191,19 @@ build_macos() {
 	local min
 	min="$(for f in "$WORK"/darwin-*; do otool -l "$f" | awk '/minos/ { print $2; exit }'; done | sort -V | tail -1)"
 
-	say "macOS: $NAME.app ($EDITION)"
+	say "macOS: $NAME.app (macOS $min or later)"
 	local root="$WORK/mac-root" app="$WORK/mac-root/$NAME.app"
 	mkdir -p "$root"
-	local subs=("NAME=$NAME" "BUNDLE_ID=$BUNDLE_ID" "VERSION=$VERSION" "MIN_MACOS=$min")
-	fill "$HERE/macos/Info.plist" "$WORK/Info.plist" "${subs[@]}"
-	if [ "$EDITION" = desktop ]; then
-		python3 -I "$HERE/desktop/bundle.py" darwin "$app" "$WORK" "$VERSION"
-	else
-		# The droplet hands .webapp files and webapps: links to the browser launcher.
-		fill "$HERE/macos/launcher.applescript" "$WORK/launcher.applescript" "OPEN=$OPEN"
-		osacompile -o "$app" "$WORK/launcher.applescript"
-		rm -rf "$app/Contents/_CodeSignature" "$app/Contents/Resources/droplet.icns" "$app/Contents/Resources/Assets.car"
-		cp "$WORK/Info.plist" "$app/Contents/Info.plist"
-	fi
+	# The droplet hands .webapp files and webapps: links to the launcher.
+	fill "$HERE/macos/launcher.applescript" "$WORK/launcher.applescript" "OPEN=$OPEN"
+	osacompile -o "$app" "$WORK/launcher.applescript"
+	rm -rf "$app/Contents/_CodeSignature" "$app/Contents/Resources/droplet.icns" "$app/Contents/Resources/Assets.car"
 	mkdir -p "$app/Contents/Helpers"
 	lipo -create -output "$app/Contents/Helpers/webapps-shell" "$WORK/darwin-arm64" "$WORK/darwin-amd64"
 	# What it carries is in its Resources, where a signed bundle keeps files that aren't code.
 	ship "$app/Contents/Resources"
+	local subs=("NAME=$NAME" "BUNDLE_ID=$BUNDLE_ID" "VERSION=$VERSION" "MIN_MACOS=$min")
+	fill "$HERE/macos/Info.plist" "$app/Contents/Info.plist" "${subs[@]}"
 	plutil -lint "$app/Contents/Info.plist" >/dev/null
 	local set="$WORK/AppIcon.iconset" s
 	mkdir -p "$set"
@@ -234,14 +215,6 @@ build_macos() {
 	xattr -cr "$root"
 	# Signed anew for itself, as its Info.plist and files are now: the program first, then the app (never --deep).
 	codesign "${sign[@]}" "$app/Contents/Helpers/webapps-shell"
-	if [ "$EDITION" = desktop ]; then
-		local fw="$app/Contents/Frameworks" nested
-		for nested in "$fw"/*.framework/Versions/A/{Libraries/*.dylib,Helpers/*,Resources/ShipIt} "$fw"/*.framework; do
-			codesign "${sign[@]}" "$nested"
-		done
-		sign+=(--entitlements "$HERE/desktop/entitlements.plist")
-		for nested in "$fw"/*.app; do codesign "${sign[@]}" "$nested"; done
-	fi
 	codesign "${sign[@]}" "$app"
 	codesign --verify --strict --deep "$app"
 
@@ -252,7 +225,6 @@ build_macos() {
 		mac_package "$root" "$download" "${subs[@]}"
 	else
 		download="$WORK/$NAME.dmg"
-		if [ "$EDITION" = desktop ]; then download="$WORK/$FILE.dmg"; fi
 		mac_image "$root" "$download"
 	fi
 	if [ -n "$MAC_NOTARY" ]; then
@@ -287,7 +259,7 @@ print(r.get("status", "").replace(" ", "_"), r.get("id", ""))' "$WORK/notary.jso
 }
 
 build_windows() {
-	local stage="$WORK/win" arch goarch file defines=()
+	local stage="$WORK/win" arch goarch file
 	mkdir -p "$stage/out"
 	chmod a+rwx "$stage/out" # the image runs Inno Setup as a user of its own, which writes the setups here
 	if [ -f "$WORK/icon-square.png" ]; then
@@ -303,13 +275,9 @@ build_windows() {
 		gobuild windows "$goarch" "$stage/$arch/webapps-shell.exe"
 		cp "$stage/icon.ico" "$stage/$arch/"
 		ship "$stage/$arch"
-		if [ "$EDITION" = desktop ]; then
-			python3 -I "$HERE/desktop/bundle.py" win32 "$stage/$arch" "$arch" "$VERSION"
-			defines=(/DDesktop=1)
-		fi
 		docker run --rm --platform linux/amd64 -v "$stage:/work" -w /work "$INNO_IMAGE" \
 			/Qp "/DArch=$arch" "/DVersion=$VERSION" "/DFileVersion=$FILE_VERSION" "/DStage=$arch" "/DStem=$FILE" \
-			"/DFirstArgs=$FIRST" "/DFirstTitle=$APP_NAME" ${defines[@]+"${defines[@]}"} webapps-shell.iss
+			"/DFirstArgs=$FIRST" "/DFirstTitle=$APP_NAME" webapps-shell.iss
 	done
 	for file in "$stage"/out/*.exe; do
 		cp "$file" "$DIST/"

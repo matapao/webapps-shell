@@ -1,7 +1,4 @@
--- The app's executable (build.sh compiles it with osacompile): what its icon runs, and what a .webapp file or a
--- webapps: link opened with it runs, the file or the link given to the program, which is in Contents/Helpers with any
--- app it carries. "webapps-shell open" starts WebApps if it isn't running and opens it in the browser; when it can't,
--- the person is shown why.
+-- The droplet sends launches, .webapp files and webapps: links to the local WebApps program.
 on run
 	helper("@OPEN@")
 end run

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 type windowBrowser struct{ name, path string }
@@ -44,9 +45,9 @@ var windowBrowsers = map[string][]windowBrowser{
 
 // Build the address from checked fields. This window proves its account on
 // the loopback socket, so the native launch ticket stays out of its arguments.
-func tryWindow(platform, addr, app, what string, start func(windowBrowser, string) bool) bool {
+func tryWindow(platform, addr, app string, start func(windowBrowser, string) bool) bool {
 	port, ok := strings.CutPrefix(addr, "127.0.0.1:")
-	if what != "" || !ok || strings.HasPrefix(port, "0") || !localAddr(addr) {
+	if !ok || strings.HasPrefix(port, "0") || !localAddr(addr) {
 		return false
 	}
 	page := "http://" + addr + "/"
@@ -115,11 +116,11 @@ func windowCommand(ctx context.Context, browser windowBrowser, dir, page string,
 	return cmd
 }
 
-func openWindow(ctx context.Context, data, addr, app, what string) bool {
+func openWindow(ctx context.Context, data, addr, app string) bool {
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		return false
 	}
-	return tryWindow(runtime.GOOS, addr, app, what, func(browser windowBrowser, page string) bool {
+	return tryWindow(runtime.GOOS, addr, app, func(browser windowBrowser, page string) bool {
 		st, err := os.Stat(browser.path)
 		if err != nil || !st.Mode().IsRegular() || runtime.GOOS != "windows" && st.Mode().Perm()&0111 == 0 {
 			return false
@@ -132,11 +133,22 @@ func openWindow(ctx context.Context, data, addr, app, what string) bool {
 		if dir == "" {
 			return false
 		}
-		cmd := windowCommand(ctx, browser, dir, page, os.Environ())
-		if cmd.Start() != nil {
-			return false
-		}
-		_ = cmd.Process.Release()
-		return true
+		return startWindow(windowCommand(ctx, browser, dir, page, os.Environ()))
 	})
+}
+
+// A launcher can start and then reject the profile or fail to open a display.
+// A clean exit can mean it handed the window to an existing browser process.
+func startWindow(cmd *exec.Cmd) bool {
+	if cmd.Start() != nil {
+		return false
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err == nil
+	case <-time.After(500 * time.Millisecond):
+		return true
+	}
 }

@@ -69,45 +69,37 @@ def check(program, work, data, app, child, addr):
     if b"claude-code" not in request("/shell/runtimes", auth=True):
         raise SystemExit("Missing runtime")
     request("/shell/apps", denied=True)
-    # Desktop and Browser use the same installed helper. Only the private
-    # pipe gets a launch URL, which must work once on this exact listener.
-    launch = subprocess.run([program, "open", "-desktop", "-data", data, "-addr", addr, "-app", app],
-                            check=True, capture_output=True, text=True, timeout=30)
-    match = re.fullmatch(re.escape("http://" + addr + "/#launch=") + "([0-9a-f]{64})&app=" + re.escape(app) + "\n",
-                         launch.stdout)
-    if not match:
-        raise SystemExit("Invalid desktop launch response.")
-    for status in (200, 401):
-        conn = HTTPConnection(addr, timeout=10)
-        try:
-            conn.request("POST", "/shell/launch", headers={"Authorization": "Bearer " + match[1]})
-            if conn.getresponse().status != status:
-                raise SystemExit("The desktop ticket did not work exactly once.")
-        finally:
-            conn.close()
     name = os.getenv("NAME")
     if name:
         result = json.loads(request("/shell/name", auth=True, body={"name": name}))
         if result.get("error") or result.get("name") != name:
             raise SystemExit("The menu entry did not take its new name.")
     if sys.platform.startswith("linux"):
-        # Check desktop launches without opening a browser or reading a catalogue.
+        # Exercise automatic fallback and explicit tab launches without starting a browser.
         opener = work / "xdg-open"
-        for link in ([], ["webapps:example"]):
-            opener.write_text(f'''#!/bin/sh
+        opener.write_text(r'''#!/bin/sh
 test -z "$ANTHROPIC_API_KEY" && test "$BROWSER" = preferred || exit 1
-linked={"yes" if link else "no"}
-case "$1" in
-    "http://{addr}/#launch="*"&add=webapps%3Aexample") test "$linked" = yes ;;
-    "http://{addr}/#launch="*) test "$linked" = no ;;
-    *) exit 1 ;;
-esac
+printf '%s\n' "$1" > "$0.url"
 ''')
-            opener.chmod(0o700)
-            env = dict(os.environ, PATH=str(work) + ":" + os.environ["PATH"],
-                       BROWSER="preferred", ANTHROPIC_API_KEY="not-for-browser")
-            subprocess.run([program, "open", "-browser", "-data", data, "-addr", addr, *link],
+        opener.chmod(0o700)
+        env = dict(os.environ, PATH=str(work) + ":" + os.environ["PATH"], DISPLAY="", WAYLAND_DISPLAY="",
+                   BROWSER="preferred", ANTHROPIC_API_KEY="not-for-browser")
+        for args, suffix in (([], ""), (["-browser", "-app", app], "&app=" + app),
+                             (["webapps:example"], "&add=webapps%3Aexample")):
+            subprocess.run([program, "open", "-data", data, "-addr", addr, *args],
                            check=True, timeout=30, env=env)
+            page = (work / "xdg-open.url").read_text()
+            match = re.fullmatch(re.escape("http://" + addr + "/#launch=") + "([0-9a-f]{64})" + re.escape(suffix) + "\n", page)
+            if not match:
+                raise SystemExit("Invalid browser launch address.")
+            for status in (200, 401):
+                conn = HTTPConnection(addr, timeout=10)
+                try:
+                    conn.request("POST", "/shell/launch", headers={"Authorization": "Bearer " + match[1]})
+                    if conn.getresponse().status != status:
+                        raise SystemExit("The browser ticket did not work exactly once.")
+                finally:
+                    conn.close()
 
 
 def smoke(program, work, addr="127.0.0.1:0"):

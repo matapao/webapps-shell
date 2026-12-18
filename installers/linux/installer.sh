@@ -306,7 +306,7 @@ do_install() {
 	step "1. Welcome"
 	echo "This installs $NAME $VERSION for you ($(id -un)) only. No root, nothing starts at login."
 	[ -z "$CARRIES" ] || echo "With $CARRIES, which $NAME adds to the apps it has as it starts. If $NAME is installed, it is updated."
-	echo "Opening it starts $NAME on this computer only (127.0.0.1) and opens it in your browser."
+	echo "$NAME opens in its own window when possible. Otherwise, it opens in your default browser at a local address."
 
 	step "2. Where"
 	DIR="$(ask "Install the program in" "$DIR")"
@@ -362,7 +362,7 @@ do_install() {
 Type=Application
 Version=1.0
 Name=${menu_name:-$NAME}
-Comment=$NAME, in your browser
+Comment=Open your web apps on this computer
 Exec=$(desktop_quote "$DIR/webapps-shell") $OPEN %u
 Icon=$DIR/icon.png
 Terminal=false

@@ -87,23 +87,41 @@ class InstallerTests(unittest.TestCase):
                 child.kill.assert_called_once()
                 self.assertEqual(child.wait.call_args_list, [call(timeout=15), call(timeout=5)])
 
-    def test_rename_refused_by_desktop(self):
+    def test_rename_refused_by_operating_system(self):
         with TemporaryDirectory() as tmp, patch.dict("os.environ", NAME="Office", SHIPPED=""):
             root = Path(tmp)
             (root / "token").write_text("fixture")
-            ticket = "http://127.0.0.1:4721/#launch=" + "a" * 64 + "&app=demo\n"
-            with patch.object(smoke, "HTTPConnection") as request, \
-                    patch.object(subprocess, "run", return_value=Mock(stdout=ticket)):
+            with patch.object(smoke, "HTTPConnection") as request:
                 responses = [
                     (200, b""), (200, b'{"apps":[{"id":"demo","url":"http://demo.localhost:4721/"}]}'),
                     (200, b"demo page"), (404, b""), (200, b"claude-code"), (401, b""),
-                    (200, b""), (401, b""), (200, b'{"name":"Office","error":"rename failed"}'),
+                    (200, b'{"name":"Office","error":"rename failed"}'),
                 ]
                 request.return_value.getresponse.side_effect = [
                     Mock(status=status, read=Mock(return_value=body)) for status, body in responses
                 ]
                 with self.assertRaisesRegex(SystemExit, "menu entry"):
                     smoke.check("fixture", root, root, "demo", Mock(**{"poll.return_value": None}), "127.0.0.1:4721")
+
+    def test_windows_uses_one_launcher(self):
+        script = Path(__file__).with_name("windows") / "webapps-shell.iss"
+        setup = script.read_text(encoding="utf-8").split("[Code]", 1)[0].splitlines()
+        self.assertIn("AppId=webapps-shell", setup)
+        self.assertIn("UninstallLogMode=overwrite", setup)
+        shortcut, = (line for line in setup if line.startswith("Name:"))
+        finish, = (line for line in setup if line.startswith("Filename:"))
+        for entry in (shortcut, finish):
+            self.assertIn(r'Filename: "{app}\webapps-shell.exe"', entry)
+            self.assertIn("runminimized", entry)
+        self.assertIn('Parameters: "open"', shortcut)
+        self.assertIn("AfterInstall: PinShortcut", shortcut)
+        self.assertIn('Parameters: "{#FirstArgs}"', finish)
+        handlers = [line for line in setup if r"\shell\open\command" in line]
+        self.assertEqual(len(handlers), 2)
+        for entry in handlers:
+            self.assertIn(r'ValueData: """{app}\webapps-shell.exe"" open ""%1"""', entry)
+            self.assertIn("Check: Register", entry)
+        self.assertFalse(any(r"\desktop" in line for line in setup if line.startswith("Source:")))
 
     @unittest.skipIf(os.name == "nt", "POSIX installer script")
     def test_macos_downloads(self):

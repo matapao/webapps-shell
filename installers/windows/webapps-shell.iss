@@ -5,7 +5,6 @@
 ; Stage: the folder with webapps-shell.exe, icon.ico and, for an app, apps\<its id>, which WebApps adds to the apps it
 ; has as it starts. Stem and FileVersion: the setup's file name (webapps-shell, or the app's id and version). FirstArgs
 ; and FirstTitle: what the Finished page opens (open, or open -app <its id>), and its name.
-; /DDesktop=1 stages the standalone desktop\ runtime and its desktop-files receipt instead of carrying an app.
 ; Steps: Welcome, Select Destination, Ready, Installing, Finished (with "Open <FirstTitle>").
 
 #ifndef Arch
@@ -30,16 +29,6 @@
   #define FirstTitle "WebApps"
 #endif
 #define Title "WebApps"
-#ifdef Desktop
-  #if FirstArgs != "open"
-    #error Desktop cannot carry an app
-  #endif
-  #define Launcher "desktop\WebApps.exe"
-  #define OpenArg "--"
-#else
-  #define Launcher "webapps-shell.exe"
-  #define OpenArg "open"
-#endif
 #if Arch == "arm64"
   #define Allowed "arm64"
 #else
@@ -70,12 +59,7 @@ UninstallDisplayName={#Title}
 CloseApplications=no
 ; A .webapp file and a webapps: link open with WebApps (the [Registry] entries, the user's own).
 ChangesAssociations=yes
-#ifdef Desktop
-; The Chromium payload is large. Keep cross-builds practical under emulation.
-Compression=zip/6
-#else
 Compression=lzma2/max
-#endif
 SolidCompression=yes
 OutputDir=out
 OutputBaseFilename={#Stem}-{#FileVersion}-windows-{#Arch}-setup
@@ -83,40 +67,27 @@ OutputBaseFilename={#Stem}-{#FileVersion}-windows-{#Arch}-setup
 [Files]
 Source: "{#Stage}\webapps-shell.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
-#ifdef Desktop
-Source: "{#Stage}\desktop-files"; DestDir: "{app}\.webapps-update\new"; Flags: ignoreversion uninsneveruninstall
-Source: "{#Stage}\desktop\*"; DestDir: "{app}\.webapps-update\new\desktop"; Flags: ignoreversion recursesubdirs uninsneveruninstall
-#else
 ; The app it carries, which the program installs when it opens.
 Source: "{#Stage}\carried-files"; DestDir: "{app}\.webapps-update\new"; Flags: ignoreversion uninsneveruninstall skipifsourcedoesntexist
 Source: "{#Stage}\apps\*"; DestDir: "{app}\.webapps-update\new\apps"; Flags: ignoreversion recursesubdirs uninsneveruninstall skipifsourcedoesntexist
-#endif
 
 [Icons]
-; Keep the verified shortcut's name when switching between Browser and Desktop.
-#ifdef Desktop
-Name: "{autoprograms}\{code:ShortcutName}"; Filename: "{app}\{#Launcher}"; WorkingDir: "{app}\desktop"; IconFilename: "{app}\icon.ico"; Flags: uninsneveruninstall; AfterInstall: PinShortcut
-#else
-Name: "{autoprograms}\{code:ShortcutName}"; Filename: "{app}\{#Launcher}"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized uninsneveruninstall; AfterInstall: PinShortcut
-#endif
+; Keep the verified shortcut's name when updating.
+Name: "{autoprograms}\{code:ShortcutName}"; Filename: "{app}\webapps-shell.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized uninsneveruninstall; AfterInstall: PinShortcut
 
 [Registry]
 ; Leave any other application's handlers alone.
 Root: HKCU; Subkey: "Software\Classes\.webapp"; ValueType: string; ValueName: ""; ValueData: "WebApps.App"; Check: RegisterExtension
 Root: HKCU; Subkey: "Software\Classes\WebApps.App"; ValueType: string; ValueName: ""; ValueData: "WebApps app"; Check: RegisterPackages
 Root: HKCU; Subkey: "Software\Classes\WebApps.App\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"; Check: RegisterPackages
-Root: HKCU; Subkey: "Software\Classes\WebApps.App\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#Launcher}"" {#OpenArg} ""%1"""; Check: RegisterPackages
+Root: HKCU; Subkey: "Software\Classes\WebApps.App\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\webapps-shell.exe"" open ""%1"""; Check: RegisterPackages
 Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: ""; ValueData: "URL:WebApps link"; Check: RegisterLinks
 Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Check: RegisterLinks
 Root: HKCU; Subkey: "Software\Classes\webapps\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"; Check: RegisterLinks
-Root: HKCU; Subkey: "Software\Classes\webapps\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#Launcher}"" {#OpenArg} ""%1"""; Check: RegisterLinks
+Root: HKCU; Subkey: "Software\Classes\webapps\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\webapps-shell.exe"" open ""%1"""; Check: RegisterLinks
 
 [Run]
-#ifdef Desktop
-Filename: "{app}\{#Launcher}"; WorkingDir: "{app}\desktop"; Description: "Open WebApps"; Flags: postinstall nowait skipifsilent
-#else
 Filename: "{app}\webapps-shell.exe"; Parameters: "{#FirstArgs}"; Description: "Open {#FirstTitle}"; Flags: postinstall nowait skipifsilent runminimized
-#endif
 
 [UninstallDelete]
 Type: files; Name: "{app}\start-menu-name"
@@ -211,6 +182,8 @@ begin
   end;
 end;
 
+// An older installation can also contain a bundled launcher. Retire it
+// only after checking its receipt, with the same rollback as carried apps.
 function Payloads(const Base: String; Remove: Boolean): Boolean;
 begin
   Result := Payload(Base, 'apps', 'carried-files', Remove) and
@@ -284,14 +257,10 @@ var
 begin
   Result := False;
   Tx := Dir + '\.webapps-update';
-  if not Payloads(Dir, False) or not Payloads(Tx + '\new', False) then Exit;
-#ifdef Desktop
-  if not FileExists(Tx + '\new\desktop\WebApps.exe') or
-     not FileExists(Tx + '\new\desktop\resources\app\package.json') then Exit;
-#endif
+  if not Payloads(Dir, False) or not Payload(Tx + '\new', 'apps', 'carried-files', False) then Exit;
   if not MovePayloads(Dir, Tx + '\old') then Exit;
   if not SaveStringToFile(Tx + '\publishing', '1', False) then Exit;
-  if not MovePayloads(Tx + '\new', Dir) then Exit;
+  if not MovePayload(Tx + '\new', Dir, 'apps', 'carried-files') then Exit;
   Result := RenameFile(Tx + '\publishing', Tx + '\committed');
 end;
 

@@ -21,19 +21,16 @@ func TestRemotePublicDownloads(t *testing.T) {
 		}
 	}
 	const mac = "/WebApps.dmg"
-	const desktop = "/WebApps-Desktop.dmg"
-	const browser = `{"system":"macos","arch":"universal","url":"https://` + homeName + mac + `","version":"0.1.5","signing":"notarized","bytes":123}`
-	const list = `[` + browser + `,
-		{"system":"macos","arch":"universal","url":"https://` + homeName + desktop + `","version":"0.1.5","signing":"notarized"},
+	const image = `{"system":"macos","arch":"universal","url":"https://` + homeName + mac + `","version":"0.1.5","signing":"notarized"}`
+	const list = `[` + image + `,
 		{"system":"linux","arch":"amd64","url":"https://` + homeName + `/WebApps-linux-amd64.run","version":"0.1.3","signing":"unsigned"},
 		{"system":"linux","arch":"arm64","url":"https://` + homeName + `/WebApps-linux-arm64.run","version":"0.1.3","signing":"unsigned"},
 		{"system":"windows","arch":"x64","url":"https://` + homeName + `/WebApps-windows-x64-setup.exe","version":"0.1.3","signing":"unsigned"},
 		{"system":"windows","arch":"arm64","url":"https://` + homeName + `/WebApps-windows-arm64-setup.exe","version":"0.1.3","signing":"unsigned"}]`
 	write("installers.json", list)
 	if status, body, _ := r.fetch("GET", homeName, "/shell/public"); status != 200 ||
-		!strings.Contains(body, `"bytes":123`) || strings.Contains(body, `"bytes":0`) ||
-		strings.Count(body, `"signing":"notarized"`) != 2 || strings.Count(body, `"signing":"unsigned"`) != 4 ||
-		strings.Count(body, `"version":"0.1.5"`) != 2 || strings.Count(body, `"version":"0.1.3"`) != 4 {
+		strings.Count(body, `"signing":"notarized"`) != 1 || strings.Count(body, `"signing":"unsigned"`) != 4 ||
+		strings.Count(body, `"version":"0.1.5"`) != 1 || strings.Count(body, `"version":"0.1.3"`) != 4 {
 		t.Errorf("installer versions and signing status: %d %s", status, body)
 	}
 	if st, _, _ := r.fetch("GET", homeName, mac); st != 404 {
@@ -41,7 +38,6 @@ func TestRemotePublicDownloads(t *testing.T) {
 	}
 	for _, item := range []struct{ path, media string }{
 		{mac, "application/x-apple-diskimage"},
-		{desktop, "application/x-apple-diskimage"},
 		{"/WebApps-linux-amd64.run", "application/octet-stream"},
 		{"/WebApps-linux-arm64.run", "application/octet-stream"},
 		{"/WebApps-windows-x64-setup.exe", "application/octet-stream"},
@@ -100,11 +96,22 @@ func TestRemotePublicDownloads(t *testing.T) {
 	if st, _, _ := r.fetch("GET", homeName, "/WebApps-windows-x64-setup.exe"); st != 404 {
 		t.Fatalf("Windows download with the wrong architecture: %d", st)
 	}
-	// Editions with the same system and architecture still need separate listings.
-	write("installers.json", `[`+browser+`,{"system":"windows"}]`)
-	for _, path := range []string{desktop, "/WebApps-windows-x64-setup.exe", "/WebApps-windows-arm64-setup.exe"} {
-		if st, _, _ := r.fetch("GET", homeName, path); st != 404 {
-			t.Errorf("unlisted download %s: %d", path, st)
+	// Retired files must remain unavailable even before an operator replaces an old manifest.
+	const retired = "/WebApps-Desktop.dmg"
+	write("downloads"+retired, "old build")
+	write("installers.json", `[`+image+`,
+		{"system":"macos","arch":"universal","url":"https://`+homeName+retired+`","bytes":123},
+		{"system":"windows","arch":"x64","url":"https://example.com/release/WebApps%2DDesktop-windows-x64-setup.exe?old"},
+		{"system":"windows"}]`)
+	if status, body, _ := r.fetch("GET", homeName, "/shell/public"); status != 200 ||
+		!strings.Contains(body, `"installers":[`+image+`,{"system":"windows"}]`) {
+		t.Fatalf("expected the current Mac build and Windows placeholder: %d %s", status, body)
+	}
+	for _, path := range []string{retired, "/WebApps-windows-x64-setup.exe", "/WebApps-windows-arm64-setup.exe"} {
+		for _, method := range []string{"GET", "HEAD"} {
+			if st, _, _ := r.fetch(method, homeName, path); st != 404 {
+				t.Errorf("unexpected %s download %s: %d", method, path, st)
+			}
 		}
 	}
 	// Even a listed URL cannot publish another file from the same directory.

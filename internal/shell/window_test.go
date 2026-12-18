@@ -1,12 +1,15 @@
 package shell
 
 import (
+	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Fake starts only: even on machines with browsers installed no UI is opened.
@@ -19,7 +22,7 @@ func TestWindowSelection(t *testing.T) {
 				want[0], want[1] = want[1], want[0]
 			}
 			var attempts []string
-			if tryWindow(platform, addr, "notes-2", "", func(b windowBrowser, page string) bool {
+			if tryWindow(platform, addr, "notes-2", func(b windowBrowser, page string) bool {
 				if page != "http://"+addr+"/#app=notes-2" {
 					t.Fatalf("unexpected app target %s", page)
 				}
@@ -43,7 +46,7 @@ func TestWindowSelection(t *testing.T) {
 				t.Fatalf("no browser starts, expected fallback after %v, attempted %v", want, attempts)
 			}
 			var winner string
-			if !tryWindow(platform, addr, "", "", func(b windowBrowser, page string) bool {
+			if !tryWindow(platform, addr, "", func(b windowBrowser, page string) bool {
 				if winner != "" || page != "http://"+addr+"/" {
 					t.Fatal("unexpected retry or home target")
 				}
@@ -57,14 +60,13 @@ func TestWindowSelection(t *testing.T) {
 			}
 		})
 	}
-	for _, tc := range []struct{ addr, app, what string }{
-		{"localhost:36721", "", ""}, {"127.0.0.2:36721", "", ""}, {"[::1]:36721", "", ""}, {"127.0.0.1:0", "", ""}, {"127.0.0.1:02", "", ""},
-		{"127.0.0.1:65536", "", ""}, {"127.0.0.1:1/#launch=bad", "", ""},
-		{addr, "app&launch=bad", ""}, {addr, "../escape", ""}, {addr, "shell", ""}, {addr, "--flag", ""},
-		{addr, "", "sample.webapp"}, {addr, "demo", "webapps:demo"}, {addr, "", "https://example.test/private"},
+	for _, tc := range []struct{ addr, app string }{
+		{"localhost:36721", ""}, {"127.0.0.2:36721", ""}, {"[::1]:36721", ""}, {"127.0.0.1:0", ""}, {"127.0.0.1:02", ""},
+		{"127.0.0.1:65536", ""}, {"127.0.0.1:1/#launch=bad", ""},
+		{addr, "app&launch=bad"}, {addr, "../escape"}, {addr, "shell"}, {addr, "--flag"},
 	} {
-		if tryWindow("darwin", tc.addr, tc.app, tc.what, func(windowBrowser, string) bool {
-			t.Fatal("attempted an app window for an invalid target or external handoff")
+		if tryWindow("darwin", tc.addr, tc.app, func(windowBrowser, string) bool {
+			t.Fatal("attempted an app window for an invalid target")
 			return true
 		}) {
 			t.Fatal("expected default browser")
@@ -72,31 +74,112 @@ func TestWindowSelection(t *testing.T) {
 	}
 }
 
+func TestWindowChecksProfileWithoutSpendingTickets(t *testing.T) {
+	e := newShell(t)
+	client := launcherClient()
+	defer client.CloseIdleConnections()
+	probe := launcher{window: true}
+	if _, err := launchTicket(t.Context(), client, e.s.addr, e.token, t.TempDir(), probe); !errors.Is(err, errWrongShell) {
+		t.Fatal("window accepted another profile")
+	}
+	for range 64 {
+		if ticket, err := launchTicket(t.Context(), client, e.s.addr, e.token, e.data, probe); err != nil || ticket != "" {
+			t.Fatalf("expected a verified profile without a ticket: %v", err)
+		}
+	}
+	e.s.launches.mu.Lock()
+	defer e.s.launches.mu.Unlock()
+	if len(e.s.launches.tickets) != 0 {
+		t.Fatal("window launches left unused tickets")
+	}
+	if status, _ := e.s.browserReply(browserRequest{Op: "start"}, true, time.Now()); status != 200 {
+		t.Fatalf("same-user browser start returned %d", status)
+	}
+}
+
 func TestWindowBrowserFallback(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake system opener is a shell script")
 	}
+	e := newShell(t)
 	dir := t.TempDir()
+	t.Chdir(dir)
 	name := "xdg-open"
 	if runtime.GOOS == "darwin" {
 		name = "open"
 	}
 	const opener = `#!/bin/sh
-test "$1" = "http://127.0.0.1:37621/#app=notes" &&
 test "$HOME" = "$PATH" && test "$DISPLAY" = ":5" &&
-test -z "$WEBAPPS_SHELL_APPROVER_TOKEN$OPENAI_API_KEY$CODEX_HOME"
+test -z "$WEBAPPS_SHELL_APPROVER_TOKEN$OPENAI_API_KEY$CODEX_HOME" &&
+printf '%s' "$1" > "$HOME/tab"
 `
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(opener), 0700); err != nil { //nolint:gosec // executable stand-in for the system opener
-		t.Fatal(err)
+	const failed = `#!/bin/sh
+printf '%s' "$4" >> "$HOME/window"
+exit 1
+`
+	for file, script := range map[string]string{name: opener, "browser": failed} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(script), 0700); err != nil { //nolint:gosec // executable stand-ins for the browser and system opener
+			t.Fatal(err)
+		}
 	}
+	previous := windowBrowsers[runtime.GOOS]
+	t.Cleanup(func() { windowBrowsers[runtime.GOOS] = previous })
+	windowBrowsers[runtime.GOOS] = []windowBrowser{{"test", filepath.Join(dir, "browser")}}
 	t.Setenv("PATH", dir)
 	t.Setenv("HOME", dir)
 	t.Setenv("DISPLAY", ":5")
-	for _, key := range []string{"WEBAPPS_SHELL_APPROVER_TOKEN", "OPENAI_API_KEY", "CODEX_HOME"} {
+	for _, key := range []string{"OPENAI_API_KEY", "CODEX_HOME"} {
 		t.Setenv(key, "not-for-browser")
 	}
-	if err := browse(t.Context(), "http://127.0.0.1:37621/#app=notes"); err != nil {
+	file := filepath.Join(dir, "sample.webapp")
+	if err := os.WriteFile(file, zipOf(t, map[string]string{"app.json": `{"id":"sample"}`, "index.html": "sample"}), 0600); err != nil {
 		t.Fatal(err)
+	}
+	const link = "webapps:example?query=test&fragment=#place"
+	for _, tc := range []struct {
+		useBrowser        bool
+		app, what, suffix string
+	}{
+		{false, "demo", "", "&app=demo"},
+		{true, "", "", ""},
+		{false, "demo", link, "&app=demo&add=" + url.QueryEscape(link)},
+		{false, "", file, "&offer="},
+	} {
+		t.Setenv("WEBAPPS_SHELL_APPROVER_TOKEN", e.token)
+		launch := Open
+		if tc.useBrowser {
+			launch = OpenBrowser
+		}
+		if err := launch(t.Context(), e.s.addr, e.data, tc.app, tc.what); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile("tab")
+		if err != nil {
+			t.Fatal(err)
+		}
+		params, err := url.ParseQuery(strings.TrimPrefix(string(raw), e.base+"/#"))
+		if err != nil {
+			t.Fatal("bad launch parameters")
+		}
+		ticket := params.Get("launch")
+		if tc.what == file {
+			if params.Get("offer") == "" {
+				t.Fatal("no private package offer")
+			}
+			tc.suffix += params.Get("offer")
+		}
+		if ticket == "" || strings.Contains(string(raw), e.token) || string(raw) != e.base+"/#launch="+ticket+tc.suffix {
+			t.Fatal("expected one browser ticket and the original destination")
+		}
+		for _, want := range []int{200, 401} {
+			res, _ := e.do("POST", "/shell/launch", "", map[string]string{"Authorization": "Bearer " + ticket})
+			if res.StatusCode != want {
+				t.Fatalf("browser ticket exchange returned %d, want %d", res.StatusCode, want)
+			}
+		}
+	}
+	if page, err := os.ReadFile("window"); err != nil || string(page) != "--app="+e.base+"/#app=demo" {
+		t.Fatal("expected one window attempt without a secret, file or link")
 	}
 }
 

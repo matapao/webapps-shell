@@ -51,8 +51,7 @@ export async function exerciseSteering(phone, { query, check, until }) {
     if (method === "GET" && path === "/shell/seat") return new Response(null, { status: 404 });
     if (method === "GET" && path === "/shell/public") return Response.json({
       apps: [app, other], installers: [
-        { system: "macos", arch: "universal", url: location.origin + "/WebApps.dmg", version: "0.1.5", bytes: 20409664 },
-        { system: "macos", arch: "universal", url: location.origin + "/WebApps-Desktop.dmg", version: "0.1.5", bytes: 263104094 },
+        { system: "macos", arch: "universal", url: location.origin + "/WebApps.dmg", version: "0.1.5", signing: "notarized" },
         { system: "linux", arch: "amd64", url: location.origin + "/WebApps-linux-amd64.run", signing: "unsigned" },
         { system: "linux", arch: "arm64", url: location.origin + "/WebApps-linux-arm64.run", signing: "unsigned" },
         { system: "windows" },
@@ -91,28 +90,22 @@ export async function exerciseSteering(phone, { query, check, until }) {
   check(!query("#to-make, #to-add, #to-preview") && query("#to-settings").hidden, "private controls on public home");
   check(!query("#to-mcp, .mcp-guide"), "public home offered MCP setup");
   if (mobile) {
-    check(!query("#dock a[download]"), "desktop downloads on a phone");
+    check(!query("#dock a[download], .download-hint"), "computer downloads on a phone");
     check(query("#to-split").hidden && query("#to-split").disabled, "split offered on a phone");
     check(!query("#steer-preview, #steer-pop, #to-steer") && !opened && !joined, "phone offered a QR code");
     location.hash = "split=cols&p=a,b";
     await until(() => all(".app-frame").length === 2, "shared split link stopped working on a phone");
   } else if (!phone) {
-    const mac = query('#dock button[popovertarget="dock-macos"]');
-    check(mac?.textContent === "macOS" && mac.title.includes("0.1.5") && mac.querySelector(".icon"), "Mac menu");
-    mac.click();
-    for (const [file, edition, hint] of [
-      ["WebApps.dmg", "Browser", "default browser"],
-      ["WebApps-Desktop.dmg", "Desktop", "own WebApps window"],
-    ]) {
-      const link = query(`#dock-macos a[download][href$="/${file}"]`);
-      check(link?.querySelector("strong")?.textContent === edition && link.offsetWidth &&
-        link.querySelector("small").textContent.includes(hint) && !/\b(?:MiB|MB)\b/.test(link.textContent),
-        "missing Mac " + edition + " download details");
-    }
-    mac.click();
+    const mac = query('#dock a[download][href$="/WebApps.dmg"]');
+    check(mac?.textContent === "macOS" && mac.title.includes("0.1.5") && mac.querySelector(".icon") && mac.offsetWidth &&
+      !query("#dock-macos") && all('#dock a[href$=".dmg"]').length === 1, "expected a single direct Mac download");
+    const hint = query("#dock .download-hint");
+    check(hint?.offsetWidth && /own window.*local address.*default browser/.test(hint.textContent),
+      "missing window and browser guidance");
     check(query("#dock .soon")?.textContent === "Windows Coming soon" && !query("#dock .soon:is(a,button)"),
       "Windows availability should be visible without a download action");
-    check(!/Notarized|Unsigned/i.test(query("#dock").textContent), "unexpected signing labels");
+    check(!/Notarized|Unsigned|127\.0\.0\.1|localhost|\b(?:MiB|MB)\b/i.test(query("#dock").textContent),
+      "unexpected installer metadata or numeric address");
     check(query('#dock button[popovertarget="dock-linux"]')?.textContent === "Linux" &&
       query('#dock-linux [href$="/WebApps-linux-amd64.run"][download]')?.textContent === "Intel or AMD" &&
       query('#dock-linux [href$="/WebApps-linux-arm64.run"][download]')?.textContent === "Arm", "Linux processor menu");

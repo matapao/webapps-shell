@@ -74,6 +74,10 @@ func launchMAC(token, data, kind, nonce string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// The authenticated nonce tells the shell when to prove its identity
+// without issuing a one-use ticket that a dedicated window would never use.
+const windowProbe = "window-"
+
 func (s *shell) launch(w http.ResponseWriter, r *http.Request) {
 	if !gates.LocalOnly(w, r) {
 		return
@@ -102,7 +106,10 @@ func (s *shell) launch(w http.ResponseWriter, r *http.Request) {
 			s.stepDown()
 			return
 		}
-		ticket := s.launches.issue(now, false)
+		var ticket string
+		if !strings.HasPrefix(nonce, windowProbe) {
+			ticket = s.launches.issue(now, false)
+		}
 		writeJSON(w, 200, map[string]string{"ticket": ticket, "proof": launchMAC(s.token, s.data, "response", nonce+":"+ticket)})
 		return
 	}
@@ -186,11 +193,10 @@ var (
 	errOlderWebApp = errors.New("another WebApps is already running, perhaps an older one: restart the computer, then open WebApps again")
 )
 
-// launcher is what the launcher tells the shell it asks: its own program,
-// and whether it carries app updates for the data folder.
 type launcher struct {
 	program string
-	update  bool
+	update  bool // the launcher carries app updates
+	window  bool // the browser can verify its OS account
 }
 
 // Keep the verified connection for the optional upload. Never retry an
@@ -217,6 +223,9 @@ func launchTicket(ctx context.Context, c *http.Client, addr, token, data string,
 		return "", err
 	}
 	nonce := randID() + randID()
+	if me.window {
+		nonce = windowProbe + nonce
+	}
 	req.Header.Set("X-WebApps-Nonce", nonce)
 	req.Header.Set("X-WebApps-Proof", launchMAC(token, data, "request", nonce))
 	if me.program != "" {
@@ -236,7 +245,7 @@ func launchTicket(ctx context.Context, c *http.Client, addr, token, data string,
 		hmac.Equal([]byte(got.Handover), []byte(launchMAC(token, data, "handover", nonce))) {
 		return "", errHandedOver
 	}
-	if res.StatusCode != 200 || err != nil || json.Unmarshal(body, &got) != nil || got.Ticket == "" || got.Proof == "" ||
+	if res.StatusCode != 200 || err != nil || json.Unmarshal(body, &got) != nil || !me.window && got.Ticket == "" || got.Proof == "" ||
 		!hmac.Equal([]byte(got.Proof), []byte(launchMAC(token, data, "response", nonce+":"+got.Ticket))) {
 		return "", errWrongShell
 	}

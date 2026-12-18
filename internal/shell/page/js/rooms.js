@@ -136,7 +136,8 @@ function controlled() {
     const worker = (_b = (_a = navigator.serviceWorker) === null || _a === void 0 ? void 0 : _a.controller) === null || _b === void 0 ? void 0 : _b.scriptURL;
     return !!worker && worker.startsWith(location.origin + "/") && /^\/sw-[\w-]{43}\.js$/.test(worker.slice(location.origin.length));
 }
-const wrapped = controlled() || (typeof location !== "undefined" && /^a[a-z2-7]{26}\./.test(location.hostname));
+const wrapped = controlled() || (typeof location !== "undefined" && location.protocol === "https:" &&
+    /^a[a-z2-7]{26}\./.test(location.hostname));
 // Share through Home so a device can prove access even before opening
 // the app for the first time. Only the root path reaches the page host.
 async function homeLink(page, fields) {

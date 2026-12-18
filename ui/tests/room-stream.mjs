@@ -101,3 +101,20 @@ test("an app invitation starts at Home with its whole private destination in the
     page.href + "#token=private", page.href + "#launch=private", page.href]) await assert.rejects(pageLink(bad));
   assert.equal(fetch.mock.callCount(), 1);
 });
+
+test("a local app ID that resembles a wrapped name keeps its room links", async t => {
+  const local = new URL("http://a" + "b".repeat(26) + "." + "f".repeat(32) + ".localhost:4721/apps/demo/");
+  const previous = navigator.serviceWorker.controller;
+  t.after(() => {
+    globalThis.location = page;
+    navigator.serviceWorker.controller = previous;
+  });
+  navigator.serviceWorker.controller = null;
+  globalThis.location = local;
+  const localRooms = await import("../../internal/shell/page/js/rooms.js?local");
+  const link = local.href + "#room=one";
+  assert.equal(await localRooms.pageLink(link), link);
+  globalThis.location = page;
+  const offline = await import("../../internal/shell/page/js/rooms.js?offline");
+  await assert.rejects(offline.pageLink(page.href + "#room=one"), { code: "invalid" });
+});

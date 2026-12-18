@@ -151,6 +151,12 @@ func DefaultData() string {
 	if runtime.GOOS == "windows" {
 		where = os.UserCacheDir // %LocalAppData%
 	}
+	// A Windows app package keeps its AppData from the browser and the agents, and loses it when removed.
+	if packaged() {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, ".webapps-shell")
+		}
+	}
 	dir, err := where()
 	if err != nil {
 		dir = os.TempDir()

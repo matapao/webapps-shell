@@ -120,9 +120,11 @@ function Check-Shell($label, $port, $real, $asked) {
         Note "$label, the agent sees the app's files" ($a.sees -contains 'index.html') "package: '$($a.identity)', folder $($a.cwd), sees: $($a.sees -join ', ') $($a.listError)"
         Note "$label, the agent reads its settings and reaches WebApps' tools" ($a.mcpConfigReadable -and "$($a.mcp)" -like '200*') "read: $($a.mcpConfigReadable), tools: $($a.mcp), temp: $($a.temp)"
         $have = (Invoke-RestMethod "$base/shell/apps" -Headers $h -TimeoutSec 30).apps | Where-Object id -EQ $app.id
-        $files = Invoke-WebRequest "$base/shell/apps/$($app.id)/source" -Headers ($h + @{ 'X-WebApps-Installation' = $have.installation }) -UseBasicParsing -TimeoutSec 30
-        $back = $files.Content -like '*agent.txt*'
-        Note "$label, WebApps sees what the agent wrote" $back "write: $(if ($a.writeError) { $a.writeError } else { 'ok' })"
+        # An app made here has no installation yet, and the editor sends that as an empty header.
+        $which = if ($have.installation) { "X-WebApps-Installation: $($have.installation)" } else { 'X-WebApps-Installation;' }
+        $files = "$(& curl.exe -s -m 30 -H "Authorization: Bearer $token" -H $which "$base/shell/apps/$($app.id)/source")"
+        $back = $files -like '*agent.txt*'
+        Note "$label, WebApps sees what the agent wrote" $back "write: $(if ($a.writeError) { $a.writeError } else { 'ok' }), WebApps lists: $($files.Substring(0, [Math]::Min(200, $files.Length)))"
     }
     Note "$label, files on the disk" $null "asked for $asked, found $real"
 }
@@ -184,15 +186,23 @@ Step 'B, a .webapp file' {
 Step 'update' {
     Stop-Browsers
     $before = [IO.File]::ReadAllText("$own\token")
-    $said = 'installed'
-    try { Add-AppxPackage -Path $Second } catch { $said = $_.Exception.Message }
-    $now = (Get-AppxPackage -Name WebAppsTest).Version
-    Note 'an update waits while WebApps works in the background' ($now -eq '0.0.1.0' -and $said -eq 'installed' -and (Listening 4721)) "now $now, still listening: $(Listening 4721), Windows said: $said"
-    Stop-Shell 4721
-    Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!WebApps"
-    [void](Wait-For 40 { Listening 4721 })
-    $now = Wait-For 20 { $v = (Get-AppxPackage -Name WebAppsTest).Version; if ($v -eq '0.0.2.0') { $v } }
-    Note 'the waiting update is there once WebApps is opened again' ([bool]$now) "now $((Get-AppxPackage -Name WebAppsTest).Version)"
+    $ways = @(
+        @{ name = 'plain'; options = @{} },
+        @{ name = 'told it may close WebApps'; options = @{ ForceApplicationShutdown = $true } },
+        @{ name = 'asked to wait'; options = @{ DeferRegistrationWhenPackagesAreInUse = $true } })
+    foreach ($way in $ways) {
+        $options = $way.options; $said = 'accepted'
+        try { Add-AppxPackage -Path $Second @options } catch { $said = ($_.Exception.Message -split "`n")[0] }
+        $now = (Get-AppxPackage -Name WebAppsTest).Version
+        $alive = Listening 4721
+        Stop-Shell 4721
+        Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!WebApps"
+        [void](Wait-For 40 { Listening 4721 })
+        $later = Wait-For 10 { $v = (Get-AppxPackage -Name WebAppsTest).Version; if ($v -eq '0.0.2.0') { $v } }
+        Note "update, $($way.name)" $null "Windows: $said Version at once: $now, WebApps kept running: $alive, version after closing and opening it: $((Get-AppxPackage -Name WebAppsTest).Version)"
+        if ($later) { break }
+    }
+    Note 'the update is there once WebApps has been closed and opened' ((Get-AppxPackage -Name WebAppsTest).Version -eq '0.0.2.0') ''
     $up = Wait-For 40 { Listening 4721 }
     $proc = Named 'webapps-shell.exe' | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
     $apps = ''

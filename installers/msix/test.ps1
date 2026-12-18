@@ -106,7 +106,11 @@ function Check-Shell($label, $port, $real, $asked) {
         $turn = @{ app = 'shell'; runtime = 'claude-code'; make = $app.id; prompt = 'Edit it' } | ConvertTo-Json
         $stream = ''
         try { $stream = (Invoke-WebRequest "$base/shell/turns" -Method Post -Headers $h -ContentType 'application/json' -Body $turn -UseBasicParsing -TimeoutSec 60).Content }
-        catch { $stream = "request: $($_.Exception.Message)" }
+        catch {
+            $stream = "request: $($_.Exception.Message) $($_.ErrorDetails.Message)"
+            $body = $_.Exception.Response
+            if ($body) { try { $s = $body.GetResponseStream(); $s.Position = 0; $stream += (New-Object IO.StreamReader $s).ReadToEnd() } catch { } }
+        }
         if ($stream -is [byte[]]) { $stream = [Text.Encoding]::UTF8.GetString($stream) }
         [IO.File]::WriteAllText((Join-Path $Out "$($label -replace '\W+', '-')-turn.txt"), $stream)
         if (-not (Test-Path $report)) { throw "the agent did not report: $($stream.Substring(0, [Math]::Min(400, $stream.Length)))" }
@@ -115,7 +119,8 @@ function Check-Shell($label, $port, $real, $asked) {
         $a = $raw | ConvertFrom-Json
         Note "$label, the agent sees the app's files" ($a.sees -contains 'index.html') "package: '$($a.identity)', folder $($a.cwd), sees: $($a.sees -join ', ') $($a.listError)"
         Note "$label, the agent reads its settings and reaches WebApps' tools" ($a.mcpConfigReadable -and "$($a.mcp)" -like '200*') "read: $($a.mcpConfigReadable), tools: $($a.mcp), temp: $($a.temp)"
-        $files = Invoke-WebRequest "$base/shell/apps/$($app.id)/source" -Headers $h -UseBasicParsing -TimeoutSec 30
+        $have = (Invoke-RestMethod "$base/shell/apps" -Headers $h -TimeoutSec 30).apps | Where-Object id -EQ $app.id
+        $files = Invoke-WebRequest "$base/shell/apps/$($app.id)/source" -Headers ($h + @{ 'X-WebApps-Installation' = $have.installation }) -UseBasicParsing -TimeoutSec 30
         $back = $files.Content -like '*agent.txt*'
         Note "$label, WebApps sees what the agent wrote" $back "write: $(if ($a.writeError) { $a.writeError } else { 'ok' })"
     }
@@ -182,11 +187,12 @@ Step 'update' {
     $said = 'installed'
     try { Add-AppxPackage -Path $Second } catch { $said = $_.Exception.Message }
     $now = (Get-AppxPackage -Name WebAppsTest).Version
-    Note 'update while WebApps runs in the background' $null "now $now, still listening: $(Listening 4721). $said"
-    if ($now -ne '0.0.2.0') { Add-AppxPackage -Path $Second -ForceApplicationShutdown }
-    $now = (Get-AppxPackage -Name WebAppsTest).Version
-    Note 'update that may close WebApps' ($now -eq '0.0.2.0') "now $now, still listening: $(Listening 4721)"
+    Note 'an update waits while WebApps works in the background' ($now -eq '0.0.1.0' -and $said -eq 'installed' -and (Listening 4721)) "now $now, still listening: $(Listening 4721), Windows said: $said"
+    Stop-Shell 4721
     Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!WebApps"
+    [void](Wait-For 40 { Listening 4721 })
+    $now = Wait-For 20 { $v = (Get-AppxPackage -Name WebAppsTest).Version; if ($v -eq '0.0.2.0') { $v } }
+    Note 'the waiting update is there once WebApps is opened again' ([bool]$now) "now $((Get-AppxPackage -Name WebAppsTest).Version)"
     $up = Wait-For 40 { Listening 4721 }
     $proc = Named 'webapps-shell.exe' | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
     $apps = ''

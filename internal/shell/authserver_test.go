@@ -534,6 +534,11 @@ func TestOAuthRules(t *testing.T) {
 	if st, got := r.tokenReq(t, base, http.Header{"Authorization": {"Basic eDp5"}}); st != 401 || got["error"] != "invalid_client" {
 		t.Fatalf("with a secret: %d %v", st, got)
 	}
+	for _, key := range []string{"client_secret", "client_assertion", "client_assertion_type"} {
+		if st, got := r.tokenReq(t, with(key, "unsupported"), nil); st != 401 || got["error"] != "invalid_client" {
+			t.Fatalf("accepted unsupported authentication via %s: %d", key, st)
+		}
+	}
 	for k, v := range map[string]string{"code_verifier": strings.Repeat("a", 43), "client_id": "another", "redirect_uri": "https://chat.example.test/other",
 		"resource": "https://elsewhere.example/mcp", "grant_type": "password"} {
 		if st, got := r.tokenReq(t, with(k, v), nil); st/100 != 4 || got["error"] == nil {
@@ -759,14 +764,35 @@ func TestOAuthClientMetadata(t *testing.T) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(response))}, nil
 	})}
 	rm.mu.Unlock()
-	for _, extra := range []string{`}`, `,"client_name":" "}`, `,"client_name":"Chat","client_secret":"unused"}`, `,"client_name":"Chat","client_secret_expires_at":0}`} {
+	for _, extra := range []string{
+		`}`, `,"client_name":" "}`, `,"client_name":"Chat","client_secret":"unused"}`, `,"client_name":"Chat","client_secret_expires_at":0}`,
+		`,"client_name":"Chat","token_endpoint_auth_method":"private_key_jwt"}`,
+		`,"client_name":"Chat","token_endpoint_auth_methods_supported":["private_key_jwt"]}`,
+		`,"client_name":"Chat","token_endpoint_auth_method":"none","token_endpoint_auth_methods_supported":["private_key_jwt"]}`,
+		`,"client_name":"Chat","token_endpoint_auth_methods_supported":[]}`,
+		`,"client_name":"Chat","token_endpoint_auth_methods_supported":null}`,
+		`,"client_name":"Chat","token_endpoint_auth_methods_supported":"none"}`,
+		`,"client_name":"Chat","token_endpoint_auth_methods_supported":["none",null]}`,
+		`,"client_name":"Chat","token_endpoint_auth_methods_supported":["none"],"client_secret":"unused"}`,
+	} {
 		response = client + extra
 		if _, err := rm.documentClient(t.Context(), doc); err == nil {
-			t.Error("accepted incomplete or confidential metadata")
+			t.Errorf("accepted invalid client metadata %s", extra)
 		}
 	}
 	if _, ok := rm.oauth.documents[doc]; ok {
 		t.Error("cached invalid client metadata")
+	}
+	_, challenge := pkcePair()
+	address := authURL(doc, challenge, nil)
+	if res, body := r.browse(address); res.StatusCode != 400 || res.Header.Get("Location") != "" ||
+		!strings.Contains(body, "verify") || strings.Contains(body, doc) || strings.Contains(body, "unused") {
+		t.Fatal("failed metadata must explain verification locally without exposing the document")
+	}
+	// Retrying a corrected document needs no registration or credential.
+	response = client + `,"client_name":"Chat","token_endpoint_auth_methods_supported":["private_key_jwt","none"]}`
+	if res, body := r.browse(address); res.StatusCode != 200 || !requestID.MatchString(body) {
+		t.Fatal("supported methods without a legacy preference did not reach sign-in")
 	}
 	r.openConnect(`{}`)
 	for _, body := range []string{
@@ -840,6 +866,7 @@ func TestOAuthUnlocksBeforeReply(t *testing.T) {
 		{tokenPath, "grant_type=authorization_code&client_id=unknown&code=unknown", 400},
 		{tokenPath, "grant_type=refresh_token&client_id=unknown&refresh_token=unknown", 400},
 		{revokePath, "token=unknown", 200},
+		{revokePath, "token=unknown&client_assertion=unsupported", 401},
 	} {
 		req := httptest.NewRequestWithContext(t.Context(), "POST", issuerURL+tc.path, strings.NewReader(tc.body))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

@@ -620,6 +620,40 @@ body:not(.public) .home .pill[aria-pressed="true"] {
   height: 13px;
 }
 
+.app-grid li:has(.delete-app) {
+  position: relative;
+}
+
+.delete-app {
+  position: absolute;
+  inset-block-start: -10px;
+  inset-inline-end: max(-4px, calc((100% - var(--app-size)) / 2 - 15px));
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--danger);
+  cursor: pointer;
+}
+
+.delete-app .icon {
+  width: 32px;
+  height: 32px;
+  padding: 7px;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 20%);
+  transition: background-color 0.15s;
+}
+
+.delete-app:is(:hover, :focus-visible) .icon {
+  background: var(--danger-soft);
+}
+
 /* Apps saved together: each one's icon or letter, two by two. */
 .view-art {
   display: grid;
@@ -762,6 +796,23 @@ body:not(.public) .home .pill[aria-pressed="true"] {
   background: var(--surface);
   display: block;
 }
+
+.app-opening {
+  display: flex;
+  flex-direction: column;
+  justify-content: safe center;
+  align-items: center;
+  gap: 12px;
+  height: 100%;
+  padding: 24px;
+  overflow: auto;
+  text-align: center;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.app-opening span { max-width: 38ch; }
+.app-opening button { min-height: 44px; }
 
 /* The line between two panes: 1px to see, 9px to take hold of. */
 .line {
@@ -1258,8 +1309,6 @@ body.resizing .app-frame {
 .work-runs button time { color: var(--muted); text-align: right; }
 .card-route { font-size: 13px; font-weight: 600; margin-bottom: 6px; overflow-wrap: anywhere; }
 .chat-drawer .conv-head { min-height: 44px; padding: 4px 14px 6px 20px; }
-.chat-drawer .conv-head .segmented { margin-left: 0; }
-.chat-drawer .conv-head .expand-chat { margin-left: auto; }
 @media (width <= 400px) {
   .work-bar { padding-inline: 8px; }
   .work-bar > button:not(.icon-button) { font-size: 12px; padding-inline: 6px; }
@@ -1275,6 +1324,7 @@ body.resizing .app-frame {
 }
 
 .conv-head .segmented {
+  margin-inline: 0 auto;
   flex-wrap: wrap;
 }
 
@@ -1282,32 +1332,6 @@ body.resizing .app-frame {
   min-height: 30px;
   flex-wrap: wrap;
   white-space: normal;
-}
-
-.team-switch {
-  padding: 5px 10px;
-  min-height: 34px;
-  background: transparent;
-  border: 0;
-  color: var(--muted);
-  border-radius: 100px;
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 550;
-}
-
-.team-switch:not(:disabled):hover,
-.team-switch[aria-pressed="true"] {
-  background: var(--creator-wash);
-  color: var(--creator);
-}
-
-.team-switch[aria-pressed="true"]::before {
-  content: "✓ ";
-}
-
-.team-switch:disabled {
-  cursor: default;
 }
 
 .ask-card.network-review {
@@ -2879,6 +2903,28 @@ body.resizing .app-frame {
   min-height: 44px;
 }
 
+#delete-app-dialog {
+  overflow-wrap: anywhere;
+}
+
+#delete-app-dialog .dialog-actions {
+  flex-wrap: wrap;
+}
+
+#delete-app-dialog [role="alert"] {
+  color: var(--danger);
+}
+
+.button.delete-confirm {
+  background: var(--danger);
+  color: var(--surface);
+  border-color: transparent;
+}
+
+.button.delete-confirm:enabled:hover {
+  background: color-mix(in srgb, var(--danger) 85%, var(--text));
+}
+
 /* The built-in Creator shares the home's wallpaper and follows the size
    of its pane, including when the other pane is a running app. */
 .slot:has(> .maker, > .creator-start) {
@@ -3265,9 +3311,6 @@ body.resizing .maker-frame { pointer-events: none; }
   flex-direction: column;
 }
 
-.maker .conv-head .segmented { margin-left: 0; }
-.maker .conv-head .team-switch { margin-right: auto; }
-.maker .conv-head .team-switch[hidden] + button { margin-left: auto; }
 .maker .chat-empty h3 { font-size: 22px; }
 .maker .chat-empty p { font-size: 13px; }
 .maker .chat-emblem { width: 44px; height: 44px; }
@@ -3582,15 +3625,6 @@ body.resizing .maker-frame { pointer-events: none; }
   #pane-chat > .conv-head {
     padding: 8px 10px;
   }
-
-
-  #runtime-picker {
-    margin-left: 0;
-  }
-
-  #chat-new {
-    margin-left: auto;
-  }
 }
 
 @media (width <= 380px) {
@@ -3600,7 +3634,6 @@ body.resizing .maker-frame { pointer-events: none; }
     gap: 2px;
   }
 
-  .team-switch,
   .conv-head .segmented label {
     padding-inline: 6px;
     font-size: 12px;

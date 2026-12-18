@@ -158,6 +158,9 @@ func (ts *turns) validateTurnTools(spec *turnSpec) error {
 			}
 			nodes[n.ID] = true
 			if n.Run != nil {
+				if n.Run.Runtime != "" && n.Run.Runtime != spec.Runtime {
+					return errors.New("graph nodes must use the turn's runtime")
+				}
 				if err := validate(n.ID, n.Input); err != nil {
 					return err
 				}

@@ -1,6 +1,7 @@
 // Inline icons (24 x 24, stroked with currentColor). Trusted, static markup.
 const svg = (body) => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
 export const icons = {
+    trash: svg('<path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/>'),
     creator: svg('<path d="M3.5 6.4 12 2l8.5 4.4L12 11z" fill="currentColor"/><path d="M3 11.8l9 4.7 9-4.7M3 17l9 4.7 9-4.7"/>'),
     desktop: svg('<rect x="2.5" y="4" width="19" height="13.5" rx="2"/><path d="M12 18v3m-4 0h8"/>'),
     tablet: svg('<rect x="4" y="2.5" width="16" height="19" rx="2.5"/><path d="M11 18h2"/>'),

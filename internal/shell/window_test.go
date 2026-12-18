@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -113,10 +114,9 @@ test "$HOME" = "$PATH" && test "$DISPLAY" = ":5" &&
 test -z "$WEBAPPS_SHELL_APPROVER_TOKEN$OPENAI_API_KEY$CODEX_HOME" &&
 printf '%s' "$1" > "$HOME/tab"
 `
-	const failed = `#!/bin/sh
-printf '%s' "$4" >> "$HOME/window"
-exit 1
-`
+	// Make Start fail synchronously. A script that exits 1 can still be
+	// running when startWindow decides it handed off to a running browser.
+	const failed = "#!/dev/null\n"
 	for file, script := range map[string]string{name: opener, "browser": failed} {
 		if err := os.WriteFile(filepath.Join(dir, file), []byte(script), 0700); err != nil { //nolint:gosec // executable stand-ins for the browser and system opener
 			t.Fatal(err)
@@ -124,7 +124,6 @@ exit 1
 	}
 	previous := windowBrowsers[runtime.GOOS]
 	t.Cleanup(func() { windowBrowsers[runtime.GOOS] = previous })
-	windowBrowsers[runtime.GOOS] = []windowBrowser{{"test", filepath.Join(dir, "browser")}}
 	t.Setenv("PATH", dir)
 	t.Setenv("HOME", dir)
 	t.Setenv("DISPLAY", ":5")
@@ -136,7 +135,7 @@ exit 1
 		t.Fatal(err)
 	}
 	const link = "webapps:example?query=test&fragment=#place"
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		useBrowser        bool
 		app, what, suffix string
 	}{
@@ -145,6 +144,8 @@ exit 1
 		{false, "demo", link, "&app=demo&add=" + url.QueryEscape(link)},
 		{false, "", file, "&offer="},
 	} {
+		// Each attempted browser leaves a distinct profile, even on failed start.
+		windowBrowsers[runtime.GOOS] = []windowBrowser{{"test" + strconv.Itoa(i), filepath.Join(dir, "browser")}}
 		t.Setenv("WEBAPPS_SHELL_APPROVER_TOKEN", e.token)
 		launch := Open
 		if tc.useBrowser {
@@ -178,8 +179,9 @@ exit 1
 			}
 		}
 	}
-	if page, err := os.ReadFile("window"); err != nil || string(page) != "--app="+e.base+"/#app=demo" {
-		t.Fatal("expected one window attempt without a secret, file or link")
+	profiles, err := filepath.Glob(filepath.Join(e.data, "window-test*-*"))
+	if err != nil || len(profiles) != 1 || !strings.HasPrefix(filepath.Base(profiles[0]), "window-test0-") {
+		t.Fatal("only opening an app without a file or link should try a window")
 	}
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CREATOR, LAYOUTS, MIN_SHARE, arrange, hashOf, makeKey, makeOf, sizesFor, viewOf } from "../../internal/shell/page/js/layout.js";
+import { CREATOR, LAYOUTS, MIN_SHARE, arrange, roomPage, hashOf, makeKey, makeOf, sizesFor, viewOf } from "../../internal/shell/page/js/layout.js";
 
 test("Creator has its own route even if an app is named create", () => {
   assert.equal(CREATOR, ":create");
@@ -67,4 +67,20 @@ test("a middle divider changes only adjacent panes and reports their available s
   assert.deepEqual(lines[1].resize(50), [15, 50, 10, 25]);
   assert.deepEqual(lines[1].resize(10), [15, 10, 50, 25]);
   assert.deepEqual(lines[1].resize(27), lines[1].move(42));
+});
+
+test("room invitations stay inside the indicated installation and carry only room fields", () => {
+  const origin = "https://a" + "b".repeat(26) + ".p.example.test";
+  const hash = (page, extra = "") => "#webapps.open=" + encodeURIComponent(page) +
+    "&webapps.room=test&webapps.ticket=ticket&webapps.key=key" + extra;
+  const target = origin + "/apps/demo/board/?state=1";
+  const got = roomPage(hash(target));
+  assert.equal(got.app, "demo");
+  assert.equal(got.page.href, target + "#webapps.room=test&webapps.ticket=ticket&webapps.key=key");
+  for (const bad of ["", "https://other.test/apps/demo/", target.replace("https:", "http:"),
+    target.replace("https://", "https://user@"), target + "#token=bad", origin + "/shell/seat",
+    origin + "/apps/demo/../../shell/", origin + "/apps/shell/"]) assert.equal(roomPage(hash(bad)), undefined);
+  for (const extra of ["&token=no", "&app=different", "&webapps.room=two", "&webapps.ticket=two"]) {
+    assert.equal(roomPage(hash(target, extra)), undefined);
+  }
 });

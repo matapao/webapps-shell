@@ -6,7 +6,10 @@ package shell
 // on another device meet in them.
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -24,6 +27,14 @@ const (
 // pageOriginKey is the origin a page that reached the shell through the
 // gateway has: its links are of it.
 type pageOriginKey struct{}
+
+// Only the authenticated browser channel sets this value. Neither an
+// Origin header nor a device cookie can select the stream transport.
+type roomDeviceKey struct{}
+
+func withRoomDevice(ctx context.Context, device []byte) context.Context {
+	return context.WithValue(ctx, roomDeviceKey{}, sha256.Sum256(device))
+}
 
 // roomsSocket takes the app from its current host, never from a join event.
 func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +58,7 @@ func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
 			page = "http://" + strings.ToLower(r.Host)
 		}
 	}
-	s.rooms.ServeCurrent(w, r, app, page, func() bool {
+	current := func() bool {
 		// A reset publishes the new host before retiring the previous rooms.
 		// Never wait while holding the rooms lock or keep a lease for the socket.
 		lease := s.appAccess(app)
@@ -57,7 +68,22 @@ func (s *shell) roomsSocket(w http.ResponseWriter, r *http.Request) {
 		defer lease.RUnlock()
 		a, ok := s.hostApp(r.Host)
 		return ok && a == app
-	})
+	}
+	if key, ok := r.Context().Value(roomDeviceKey{}).([32]byte); ok {
+		d, _ := r.Context().Value(deviceKey{}).(*Device)
+		if d == nil || d.Direct || !d.Approved || d.GuestView != "" || !s.deviceCurrent(r, app) {
+			http.NotFound(w, r)
+			return
+		}
+		binding := fmt.Sprintf("%s:%d:%x", d.ID, d.Revision, key)
+		s.rooms.ServeStream(w, r, app, page, binding, current)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.NotFound(w, r)
+		return
+	}
+	s.rooms.ServeCurrent(w, r, app, page, current)
 }
 
 // qrImage is a QR code of text, as a PNG data URL.

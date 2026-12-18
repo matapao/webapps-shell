@@ -106,6 +106,84 @@ func TestDeviceAppDispatch(t *testing.T) {
 	}
 }
 
+// An app has a cookie of its own. If the browser loses that cookie, home
+// can still issue passes, so following the old redirect would never end.
+func TestDeviceAppLaunch(t *testing.T) {
+	r := newRemote(t)
+	code, _ := r.code()
+	if r.pair(code) != http.StatusSeeOther {
+		t.Fatal("pair")
+	}
+	r.approve()
+	st, _, head := r.home("HEAD", openPath+"demo", "", nil)
+	if st != 303 || head.Get("Location") != "https://"+remoteName+launchPath || head.Get("Set-Cookie") != "" {
+		t.Fatal("connection check should only point at the app address")
+	}
+	if st, b, h := r.get("HEAD", launchPath, "", nil); st != 204 || b != "" || h.Get("Set-Cookie") != "" || h.Get("Location") != "" {
+		t.Fatal("connection check issued credentials")
+	}
+	if st, _, h := r.home("HEAD", openPath+"other", "", nil); st != 404 || h.Get("Location") != "" {
+		t.Fatal("connection check disclosed another app")
+	}
+	st, _, opened := r.home("GET", openPath+"demo", "", nil)
+	link, err := url.Parse(opened.Get("Location"))
+	if st != 303 || err != nil || link.Host != remoteName || opened.Get("Content-Security-Policy") != "frame-ancestors 'self'" {
+		t.Fatal("home could not frame its app launch")
+	}
+	st, _, entered := r.get("GET", link.RequestURI(), "", nil)
+	check := entered.Get("Location")
+	const frame = "frame-ancestors 'self' https://" + deviceName
+	if st != 303 || check == "" || check == "/" || entered.Get("Content-Security-Policy") != frame {
+		t.Fatal("pass did not lead to a framed cookie check")
+	}
+	if st, _, h := r.get("GET", check, "", nil); st != 302 || !strings.HasPrefix(h.Get("Location"), "/apps/demo/#token=") {
+		t.Fatal("app cookie did not open the app")
+	}
+	r.device.Jar.SetCookies(link, []*http.Cookie{{Name: deviceCookie, Path: "/", MaxAge: -1,
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode}})
+	st, body, h := r.get("GET", check, "", nil)
+	if st != 401 || h.Get("Location") != "" || !strings.Contains(h.Get("Content-Security-Policy"), frame) ||
+		!strings.Contains(body, "Retry") || strings.Contains(body, "#token=") || strings.Contains(body, "pass=") {
+		t.Fatal("missing app cookie must stop in the frame without a new pass or token")
+	}
+	if r.open("demo") != remoteName {
+		t.Fatal("retry lost the pairing")
+	}
+}
+
+func TestRepairedBrowserConnection(t *testing.T) {
+	s := &shell{data: t.TempDir(), addr: "127.0.0.1:1", token: "fixture"}
+	rm, err := openRemote(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wy := grantDemoDevice(rm)
+	rm.names[deviceHome] = deviceName
+	d := rm.devices["phone"]
+	d.Keys[deviceHome] = d.Keys["demo"]
+	c, peer := net.Pipe()
+	defer func() { _ = c.Close(); _ = peer.Close() }()
+	rm.conns[c] = "previous"
+	ctx := context.WithValue(t.Context(), connKey{}, c)
+	for _, home := range []bool{true, false} {
+		target := wy.origin + launchPath
+		if home {
+			target = "https://" + deviceName + "/"
+		}
+		req := httptest.NewRequestWithContext(ctx, "GET", target, nil)
+		req.Header.Set("Cookie", deviceCookie+"=phone.fixture")
+		w := httptest.NewRecorder()
+		if home {
+			rm.serveHome(w, req, way{origin: "https://" + deviceName})
+		} else {
+			rm.serveApp(w, req, http.NotFoundHandler(), "demo", wy)
+		}
+		if w.Code != 421 || w.Header().Get("Location") != "" || rm.conns[c] != "previous" {
+			t.Fatal("a reused connection must not switch devices or start another sign-in")
+		}
+	}
+}
+
 func (e *shellEnv) writeOnDevice(method, path, body string, withdraw bool, want int) string {
 	e.t.Helper()
 	rm := e.s.remote
@@ -229,8 +307,8 @@ type remoteEnv struct {
 	dataEdge func(conf transport.GatewayConf) *http.Client
 }
 
-// controlZone is the control edge's, for the connector (newRemoteControl).
-const controlZone = "c." + zone
+// The product's connector domain is independent of the hub and device domain.
+const controlZone = "connect.product.example"
 
 func newRemote(t *testing.T) *remoteEnv {
 	t.Helper()
@@ -634,6 +712,30 @@ func TestRemoteDevice(t *testing.T) {
 		t.Fatalf("its page: %d %q %v", st, b, h)
 	} else {
 		checkAppPolicy(t, h, "https://"+remoteName, "frame-ancestors 'self' https://"+deviceName)
+	}
+	// Browser imports send the app cookie, but cannot set an Authorization header.
+	for _, module := range []string{actionsModule, resourcesModule, wiresModule} {
+		for _, method := range []string{"GET", "HEAD"} {
+			status, body, headers := r.get(method, module, "", map[string]string{"Origin": "https://" + remoteName})
+			if status != 200 || !strings.HasPrefix(headers.Get("Content-Type"), "text/javascript") || (body != "") != (method == "GET") {
+				t.Fatalf("%s %s: status %d, %d bytes", method, module, status, len(body))
+			}
+			checkAppPolicy(t, headers, "https://"+remoteName, "frame-ancestors 'self' https://"+deviceName)
+		}
+	}
+	if st, _, _ := r.get("GET", actionsModule, "", map[string]string{"Origin": "https://" + deviceName}); st != 403 {
+		t.Fatalf("another origin imported the app module: %d", st)
+	}
+	if st, _, _ := r.get("POST", actionsModule, "", nil); st != 401 {
+		t.Fatalf("module write bypassed authentication: %d", st)
+	}
+	for _, p := range []string{wiresPath, actionsModule + "/extra", "/.webapps/%61ctions.js", "/.webapps/unknown.js"} {
+		if st, _, _ := r.get("GET", p, "", nil); st != 401 {
+			t.Fatalf("treated %s as an app module: %d", p, st)
+		}
+	}
+	if st, _, _ := r.get("GET", wiresPath, "", token); st != 403 {
+		t.Fatalf("device reached a local wire: %d", st)
 	}
 	st, _, h = r.get("GET", "/shell/apps/demo/state", "", token)
 	if st != 200 || h.Get("ETag") == "" || h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Cache-Control") != "no-store" {

@@ -1,11 +1,9 @@
 package shell
 
 // The control channel, the shell's end (indre/transport/control.go has the hub's and
-// the gateway's): with RemoteConf.Control, AI chats' connector is served on
-// control streams alone, in TLS this shell ends with a key of the connector's
-// own, which its name is made from (transport.PinnedName). A new connector, as
-// when the one it had is no longer under its zone, has a new key, and so a
-// new name: a new random link to add to a chat.
+// the gateway's). Control streams use a shell key pinned by the hostname.
+// Wrapped devices share this one listener with OAuth and MCP. They also
+// require an independently pinned gateway and end-to-end browser encryption.
 
 import (
 	"context"
@@ -39,6 +37,24 @@ const connectorKeyFile = "connector-key.pem"
 type connectorKey struct {
 	name string
 	cert *tls.Certificate
+}
+
+// Called with mu held. Wrapped devices need an address even before a chat
+// signs in. Opening a second connection must never replace that identity.
+func (rm *remote) ensureConnectorLocked() error {
+	if rm.conn != "" && rm.connectorOursLocked(rm.conn) {
+		return nil
+	}
+	name, err := rm.newConnectorLocked()
+	if err != nil {
+		return err
+	}
+	rm.conn = name
+	if err := rm.saveLocked(); err != nil {
+		rm.conn, rm.connPin = "", nil
+		return err
+	}
+	return nil
 }
 
 // newConnectorLocked makes a new connector name: a random one, or, on the
@@ -125,6 +141,13 @@ func scopedHost(uc *jwt.UserClaims, host, signer string) bool {
 	return !results.IsBlocking(true)
 }
 
+func (conf RemoteConf) checkControlCredentials(dir string) error {
+	if conf.Wrap != "" && conf.HostSigner == "" {
+		return errors.New("wrapped access requires a pinned host signer")
+	}
+	return checkControl(conf.hubFile(dir, "host.creds"), conf.Host, conf.HostSigner)
+}
+
 func checkControl(file, host, signer string) error {
 	b, err := readStored(file, 1<<20)
 	if err != nil {
@@ -155,7 +178,7 @@ func checkControl(file, host, signer string) error {
 // controlTLS ends the gateway's TLS on a control stream: with the connector's
 // key, for its name alone, as the stream was opened for it.
 func (rm *remote) controlTLS() *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1"},
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"h2", "http/1.1"},
 		GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			name := strings.ToLower(h.ServerName)
 			rm.mu.Lock()
@@ -166,13 +189,24 @@ func (rm *remote) controlTLS() *tls.Config {
 			}
 			return ck.cert, nil
 		}}
+	if conf, _ := rm.confNow(); conf.Wrap != "" {
+		cfg.NextProtos = []string{"http/1.1"}
+		cfg.ClientAuth = tls.RequireAnyClientCert
+		cfg.VerifyConnection = conf.verifyGateway
+	}
+	return cfg
 }
 
 // Control handlers share the device server's cancellation and shutdown tracking.
 func (rm *remote) controlServer(ctx context.Context) *http.Server {
+	conf, _ := rm.confNow()
 	return rm.deviceServer(ctx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || !rm.isConnector(r.TLS.ServerName) {
 			http.NotFound(w, r)
+			return
+		}
+		if conf.Wrap != "" {
+			rm.serveChannel(w, r, r.TLS.ServerName)
 			return
 		}
 		rm.serveAssistant(w, r, strings.ToLower(r.TLS.ServerName))
@@ -182,7 +216,7 @@ func (rm *remote) controlServer(ctx context.Context) *http.Server {
 // listenControl takes the control streams for host on the hub, for settings
 // with the control channel.
 func (rm *remote) listenControl(conf RemoteConf, take func(host string) (net.Listener, error)) (net.Listener, error) {
-	if err := checkControl(conf.hubFile(rm.dir, "host.creds"), conf.Host, conf.HostSigner); err != nil {
+	if err := conf.checkControlCredentials(rm.dir); err != nil {
 		return nil, err
 	}
 	l, err := take(conf.Host)

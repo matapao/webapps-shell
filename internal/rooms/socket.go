@@ -27,6 +27,7 @@ type client struct {
 	origin   string
 	source   string
 	ws       *websocket.Conn
+	stream   *stream
 	out      port.Queue[frame]
 	done     chan struct{}
 	gone     sync.Once
@@ -170,7 +171,9 @@ func (c *client) end(code websocket.StatusCode, reason string) {
 		c.releaseLocked(c.traffic.queued)
 		close(c.done)
 		c.m.flowMu.Unlock()
-		_ = c.ws.Close(code, reason)
+		if c.ws != nil {
+			_ = c.ws.Close(code, reason)
+		}
 	})
 }
 
@@ -211,28 +214,36 @@ func (c *client) reader(ctx context.Context) (websocket.StatusCode, string) {
 		if err != nil {
 			return CloseNormal, "" // what the peer did wrong, the library has answered
 		}
-		if typ == websocket.MessageText && len(msg) > maxText {
-			return CloseTooBig, "text message too large"
+		if code, reason := c.receive(typ, msg); code != 0 {
+			return code, reason
 		}
-		if !c.accept(len(msg)) {
-			return ClosePolicy, "room traffic limit"
+	}
+}
+
+// receive enforces the same protocol and budgets on both transports.
+func (c *client) receive(typ websocket.MessageType, msg []byte) (websocket.StatusCode, string) {
+	if typ == websocket.MessageText && len(msg) > maxText {
+		return CloseTooBig, "text message too large"
+	}
+	if !c.accept(len(msg)) {
+		return ClosePolicy, "room traffic limit"
+	}
+	if typ == websocket.MessageBinary {
+		if err := c.binary(msg); err != nil {
+			return ClosePolicy, err.Error()
 		}
-		if typ == websocket.MessageBinary {
-			if err := c.binary(msg); err != nil {
-				return ClosePolicy, err.Error()
-			}
-			continue
-		}
-		e, err := readEvent(msg)
-		if errors.Is(err, errNotJSON) {
-			return CloseData, err.Error()
-		}
-		if err != nil {
-			c.sendEvent(c.answer(e, TypeError, map[string]string{"code": "invalid", "message": err.Error()}))
-			continue
-		}
+		return 0, ""
+	}
+	e, err := readEvent(msg)
+	if errors.Is(err, errNotJSON) {
+		return CloseData, err.Error()
+	}
+	if err != nil {
+		c.sendEvent(c.answer(e, TypeError, map[string]string{"code": "invalid", "message": err.Error()}))
+	} else {
 		c.handle(e)
 	}
+	return 0, ""
 }
 
 func (c *client) answer(to event.Event, typ string, data any) event.Event {

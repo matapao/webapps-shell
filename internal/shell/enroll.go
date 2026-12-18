@@ -1,7 +1,7 @@
 package shell
 
-// Enrolling: a shell that was never at a hub joins one as the person turns
-// its hub switch on, with nothing to set up. It makes a key of its own, asks
+// Enrolling: a shell joins as the person turns its hub switch on. A change
+// of hub identity requires confirmation. It makes a key of its own, asks
 // the hub's enrollment service (ServeEnroll, which the hub's owner runs) with
 // public credentials that may ask that and nothing else, and is given its
 // credentials: a random name of its own, which may take only the streams to
@@ -9,6 +9,7 @@ package shell
 // the shell or the person is sent or kept: the key's public half alone.
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -33,9 +34,6 @@ import (
 	"github.com/nats-io/nkeys"
 )
 
-// enrollSubject is where the enrollment service hears.
-const enrollSubject = "webapps.enroll"
-
 // Empty in ordinary builds. The installer overlays only the validated public enrollment file.
 //
 //go:embed enroll.empty
@@ -58,6 +56,9 @@ type EnrollConf struct {
 	ConnZone string `json:"connZone,omitempty"`
 	// Control: the connector on the hub's control channel (RemoteConf.Control).
 	Control bool `json:"control,omitempty"`
+	// Wrap routes paired pages and MCP through one gateway-authenticated listener.
+	Wrap       string `json:"wrap,omitempty"`
+	GatewayPin string `json:"gatewayPin,omitempty"`
 	// HostSigner pins the service's dedicated signing key for new hosts.
 	HostSigner string `json:"hostSigner,omitempty"`
 }
@@ -79,7 +80,24 @@ func (s *shell) loadEnrollment(file string, bundled []byte) error {
 	case len(bundled) != 0:
 		s.enroll, err = decodeEnroll("installer enrollment", bundled)
 	}
+	// Before any listener starts, leave the old identity dormant. Keep its
+	// credentials and grants until the owner confirms and enrollment succeeds.
+	if rm := s.remote; err == nil && rm != nil && rm.joined && s.enroll.replaces(rm.conf) {
+		rm.joined, rm.reconnect = false, randID()
+	}
 	return err
+}
+
+func (ec *EnrollConf) replaces(c RemoteConf) bool {
+	// Never take over a public host or an unrelated self-hosted setup.
+	if ec == nil || ec.Wrap == "" || c.Home != "" || len(c.Public) != 0 {
+		return false
+	}
+	sameZone := c.Control && strings.EqualFold(c.ConnZone, ec.ConnZone)
+	if c.Hub != ec.Hub {
+		return sameZone
+	}
+	return !sameZone || c.HostSigner != ec.HostSigner || c.Wrap != ec.Wrap || c.GatewayPin != ec.GatewayPin
 }
 
 func decodeEnroll(file string, b []byte) (*EnrollConf, error) {
@@ -100,11 +118,16 @@ func (ec *EnrollConf) check() error {
 	if err := transport.CheckHub(ec.Hub); err != nil {
 		return err
 	}
-	if ec.HostSigner != "" && !nkeys.IsValidPublicAccountKey(ec.HostSigner) {
+	if (ec.Wrap != "" || ec.HostSigner != "") && !nkeys.IsValidPublicAccountKey(ec.HostSigner) {
 		return errors.New("hostSigner must be a public account key")
 	}
 	ec.Zone = strings.ToLower(ec.Zone)
-	return nil
+	return ec.remoteConf().checkChannel()
+}
+
+func (ec *EnrollConf) remoteConf() RemoteConf {
+	return RemoteConf{Hub: ec.Hub, Zone: ec.Zone, Own: ec.Own, Pair: ec.Pair, ConnZone: ec.ConnZone,
+		Control: ec.Control, Wrap: ec.Wrap, GatewayPin: ec.GatewayPin, HostSigner: ec.HostSigner}
 }
 
 var errNoEnroll = errors.New("this shell has no hub to join: webapps-shell remote join")
@@ -135,6 +158,20 @@ func (ec *EnrollConf) credentials() (string, []byte, error) {
 	return tok, pubSeed, nil
 }
 
+func enrollmentClaims(token, role string) *jwt.UserClaims {
+	uc, err := jwt.DecodeUserClaims(token)
+	if err != nil || uc.BearerToken {
+		return nil
+	}
+	validation := jwt.CreateValidationResults()
+	uc.Validate(validation)
+	want, err := hubconfig.Permissions(role)
+	if err != nil || validation.IsBlocking(true) || !reflect.DeepEqual(uc.Permissions, want) {
+		return nil
+	}
+	return uc
+}
+
 // InstallerEnrollment releases only a public enrollment user's credentials.
 // Never copy an unchecked file, comments, extra seeds or private PEM blocks.
 func InstallerEnrollment(b []byte) ([]byte, error) {
@@ -163,14 +200,7 @@ func InstallerEnrollment(b []byte) ([]byte, error) {
 		return nil, invalid
 	}
 	defer clear(seed)
-	uc, err := jwt.DecodeUserClaims(tok)
-	if err != nil || uc.BearerToken {
-		return nil, invalid
-	}
-	validation := jwt.CreateValidationResults()
-	uc.Validate(validation)
-	want, err := hubconfig.Permissions("enroll-public")
-	if err != nil || validation.IsBlocking(true) || !reflect.DeepEqual(uc.Permissions, want) {
+	if enrollmentClaims(tok, hubconfig.EnrollmentFor(ec.Wrap != "").Public) == nil {
 		return nil, invalid
 	}
 	creds, err := jwt.FormatUserConfig(tok, seed)
@@ -190,8 +220,12 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 		return err
 	}
 	defer clear(pubSeed)
-	opts := []nats.Option{nats.UserJWTAndSeed(tok, string(pubSeed)), nats.Name("webapps-shell"),
-		nats.CustomInboxPrefix(hubconfig.EnrollInbox), nats.Timeout(15 * time.Second)}
+	channelUser := enrollmentClaims(tok, hubconfig.EnrollmentFor(true).Public)
+	if (channelUser != nil) != (ec.Wrap != "") {
+		return errors.New("public credential does not match the enrollment route")
+	}
+	route := hubconfig.EnrollmentFor(ec.Wrap != "")
+	opts := []nats.Option{nats.Name("webapps-shell"), nats.Timeout(15 * time.Second)}
 	if ec.CA != "" {
 		o, err := hubTLS([]byte(ec.CA))
 		if err != nil {
@@ -199,7 +233,7 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 		}
 		opts = append(opts, o)
 	}
-	nc, err := transport.ConnectHub(ec.Hub, opts...)
+	nc, err := transport.ConnectHub(ec.Hub, append(opts, nats.UserJWTAndSeed(tok, string(pubSeed)), nats.CustomInboxPrefix(route.Inbox()))...)
 	if err != nil {
 		return fmt.Errorf("the hub: %w", err)
 	}
@@ -221,7 +255,7 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 	ask, _ := json.Marshal(map[string]string{"key": pub})
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	msg, err := nc.RequestWithContext(ctx, enrollSubject, ask)
+	msg, err := nc.RequestWithContext(ctx, route.Subject, ask)
 	if err != nil {
 		return fmt.Errorf("the hub's enrollment: %w", err)
 	}
@@ -241,16 +275,50 @@ func (rm *remote) enroll(ctx context.Context, ec *EnrollConf) error {
 	if ec.CA != "" {
 		ca = []byte(ec.CA)
 	}
-	conf, err := joinWith(rm.s.data, RemoteConf{Hub: ec.Hub, Zone: ec.Zone, Own: ec.Own, Pair: ec.Pair, ConnZone: ec.ConnZone, Control: ec.Control, HostSigner: ec.HostSigner}, creds, ca)
-	if err != nil {
+	if rm.reconnect != "" {
+		// Prove the broker accepts the new host before replacing a saved
+		// identity. The normal relay connection can retry in the background.
+		probe, err := transport.ConnectHub(ec.Hub, append(opts, nats.UserJWTAndSeed(got.JWT, string(seed)), nats.NoReconnect())...)
+		if err != nil {
+			return errors.New("the hub refused the new host")
+		}
+		probe.Close()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	// Ensure the profile can persist access changes before committing the
+	// new credentials. After that point the changed GrantID also protects
+	// a crash between publication of remote.json and the next state save.
+	if rm.reconnect != "" {
+		if err := rm.saveLocked(); err != nil {
+			return err
+		}
+	}
+	conf, err := joinWith(rm.s.data, ec.remoteConf(), creds, ca)
+	if err != nil {
+		return err
+	}
+	if rm.reconnect != "" {
+		// The old relay never ran in this process, so there are no live
+		// remote requests or OAuth sessions. Direct devices keep their views.
+		for id, d := range rm.devices {
+			if !d.Direct {
+				rm.cleanup = append(rm.cleanup, id)
+				delete(rm.devices, id)
+			}
+		}
+		clear(rm.assistants)
+		clear(rm.clients)
+		clear(rm.names)
+		rm.conn, rm.connPin, rm.code, rm.reconnect = "", nil, pairCode{}, ""
+	}
 	rm.confMu.Lock()
 	rm.conf, rm.joined = conf, true
 	rm.confMu.Unlock()
 	rm.changedLocked()
-	rm.mu.Unlock()
 	return nil
 }
 
@@ -277,10 +345,17 @@ func hostClaims(key, host string) *jwt.UserClaims {
 
 func hostPermissions(host string) jwt.Permissions {
 	dataOpen, dataUp, dataDown := transport.DataSubjects(host)
+	p := channelPermissions(host)
+	p.Sub.Allow.Add(dataOpen, dataUp)
+	p.Pub.Allow.Add(dataDown)
+	return p
+}
+
+func channelPermissions(host string) jwt.Permissions {
 	open, up, down := transport.ControlSubjects(host)
 	var p jwt.Permissions
-	p.Sub.Allow.Add(dataOpen, dataUp, open, up)
-	p.Pub.Allow.Add(dataDown, down)
+	p.Sub.Allow.Add(open, up)
+	p.Pub.Allow.Add(down)
 	p.Resp = &jwt.ResponsePermission{MaxMsgs: 1} // its answer to each open
 	return p
 }
@@ -288,9 +363,20 @@ func hostPermissions(host string) jwt.Permissions {
 // HostSignerScope is the account's policy for a dedicated enrollment key.
 // The service chooses the name. The template itself cannot guarantee uniqueness.
 func HostSignerScope(key string) *jwt.UserScope {
+	return signerScope(key, "webapps-host", hostPermissions("{{name()}}"))
+}
+
+const channelRole = "webapps-channel"
+
+// ChannelSignerScope limits a wrapped host to its single stream family.
+func ChannelSignerScope(key string) *jwt.UserScope {
+	return signerScope(key, channelRole, channelPermissions("{{name()}}"))
+}
+
+func signerScope(key, role string, permissions jwt.Permissions) *jwt.UserScope {
 	s := jwt.NewUserScope()
-	s.Key, s.Role = key, "webapps-host"
-	s.Template.Permissions = hostPermissions("{{name()}}")
+	s.Key, s.Role = key, role
+	s.Template.Permissions = permissions
 	s.Template.AllowedConnectionTypes.Add(jwt.ConnectionTypeStandard)
 	return s
 }
@@ -300,6 +386,7 @@ type EnrollmentSigner struct {
 	key     nkeys.KeyPair
 	account string
 	scoped  bool
+	wrapped bool
 	expires int64
 }
 
@@ -339,6 +426,7 @@ func NewEnrollmentSigner(key nkeys.KeyPair, account, operatorFile, accountFile s
 		return nil, errors.New("the enrollment account needs a valid scoped host signer")
 	}
 	s.scoped = true
+	s.wrapped = scope.Role == channelRole
 	s.expires = ac.Expires
 	if op.Expires != 0 && (s.expires == 0 || op.Expires < s.expires) {
 		s.expires = op.Expires
@@ -348,6 +436,9 @@ func NewEnrollmentSigner(key nkeys.KeyPair, account, operatorFile, accountFile s
 
 func matchesHostScope(scope *jwt.UserScope, pub string) bool {
 	want := HostSignerScope(pub)
+	if scope.Role == channelRole {
+		want = ChannelSignerScope(pub)
+	}
 	for _, s := range []*jwt.UserScope{scope, want} {
 		slices.Sort(s.Template.Sub.Allow)
 		slices.Sort(s.Template.Pub.Allow)
@@ -363,16 +454,39 @@ func ServeEnroll(ctx context.Context, nc *nats.Conn, signer nkeys.KeyPair, accou
 	return (&EnrollmentSigner{key: signer, account: account}).Serve(ctx, nc)
 }
 
+// Require the dedicated service user for a channel signer. Keep legacy
+// deployments that authenticate without a user JWT on their existing queue.
+func (s *EnrollmentSigner) matchesService(nc *nats.Conn) bool {
+	if nc.Opts.UserJWT == nil {
+		return !s.wrapped
+	}
+	tok, err := nc.Opts.UserJWT()
+	if err != nil {
+		return false
+	}
+	uc := enrollmentClaims(tok, hubconfig.EnrollmentFor(true).Service)
+	if uc == nil {
+		return !s.wrapped
+	}
+	return s.wrapped && cmp.Or(uc.IssuerAccount, uc.Issuer) == s.account
+}
+
 // Serve signs a host's public user key only. Its name is generated here, never
 // taken from a request or a user tag.
 func (s *EnrollmentSigner) Serve(ctx context.Context, nc *nats.Conn) error {
+	// The verified account template chooses the queue. A mismatched service
+	// credential must fail at startup, before NATS can silently deny a SUB.
+	if !s.matchesService(nc) {
+		return errors.New("enrollment service credentials do not match the signer policy")
+	}
+	route := hubconfig.EnrollmentFor(s.wrapped)
 	// Unsubscribe alone does not wait for a callback. The caller can erase
 	// the signing key as soon as Serve returns.
 	var signing sync.Mutex
-	sub, err := nc.QueueSubscribe(enrollSubject, "enroll", func(m *nats.Msg) {
+	sub, err := nc.QueueSubscribe(route.Subject, route.Queue, func(m *nats.Msg) {
 		signing.Lock()
 		defer signing.Unlock()
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || s.wrapped && !strings.HasPrefix(m.Reply, route.Inbox()+".") {
 			return
 		}
 		var ask struct {

@@ -21,14 +21,6 @@ const (
 // The owner's Assistant and editor ask through their own turn. An answer
 // supplies text only. It cannot grant permission to run a tool.
 func (ts *turns) addQuestionTool(srv toolServer, t *turn) {
-	ts.questionTool(srv, t, t.spec.Runtime)
-}
-
-func (ts *turns) addHelperQuestionTool(srv toolServer, t *turn) {
-	ts.questionTool(srv, t, t.spec.Helper)
-}
-
-func (ts *turns) questionTool(srv toolServer, t *turn, runtime string) {
 	if t.spec.App != "shell" {
 		return
 	}
@@ -49,7 +41,7 @@ func (ts *turns) questionTool(srv toolServer, t *turn, runtime string) {
 			if !validQuestion(shown) {
 				return errorResult("The choices must be distinct after redaction.")
 			}
-			return ts.pageCall(ctx, t, askUserTool, shown, "", runtime)
+			return ts.function(ctx, t, askUserTool, shown, "")
 		}))
 }
 

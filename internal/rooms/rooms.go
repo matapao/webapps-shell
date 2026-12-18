@@ -170,7 +170,12 @@ func (m *Manager) Forget(app string) {
 func (m *Manager) disconnectLocked(group *appRooms) {
 	var sockets []*websocket.Conn
 	for c := range m.clients {
-		if (group == nil || c.group == group) && c.ws != nil {
+		if group != nil && c.group != group {
+			continue
+		}
+		if c.stream != nil {
+			c.end(websocket.StatusGoingAway, "")
+		} else if c.ws != nil {
 			sockets = append(sockets, c.ws)
 		}
 	}
@@ -180,34 +185,44 @@ func (m *Manager) disconnectLocked(group *appRooms) {
 	}
 }
 
-// ServeCurrent rechecks the installation at admission. A verified page
-// supplies its origin. An empty origin allows only capability-based joins
-// and member messages in the joined room.
-func (m *Manager) ServeCurrent(w http.ResponseWriter, r *http.Request, app, origin string, current func() bool) {
+func (m *Manager) admit(w http.ResponseWriter, app, origin string, current func() bool, stream *stream) *client {
 	m.mu.Lock()
 	a := m.app(app)
 	if m.closed || current != nil && !current() || len(m.clients) >= totalClients || a.clients >= appClients {
 		m.mu.Unlock()
 		http.Error(w, "room sockets unavailable", http.StatusServiceUnavailable)
-		return
+		return nil
 	}
 	c := &client{m: m, app: app, group: a, origin: origin, out: make(port.Queue[frame], queued), done: make(chan struct{}),
-		source: "/apps/" + app + "/rooms"}
+		source: "/apps/" + app + "/rooms", stream: stream}
 	m.clients[c] = struct{}{}
 	a.clients++
 	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		delete(m.clients, c)
-		a.clients--
-		m.mu.Unlock()
-	}()
+	return c
+}
+
+func (c *client) unregister() {
+	c.m.mu.Lock()
+	delete(c.m.clients, c)
+	c.group.clients--
+	c.m.mu.Unlock()
+}
+
+// ServeCurrent rechecks the installation at admission. A verified page
+// supplies its origin. An empty origin allows only capability-based joins
+// and member messages in the joined room.
+func (m *Manager) ServeCurrent(w http.ResponseWriter, r *http.Request, app, origin string, current func() bool) {
+	c := m.admit(w, app, origin, current, nil)
+	if c == nil {
+		return
+	}
+	defer c.unregister()
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{Protocol}})
 	if err != nil {
 		return
 	}
 	m.mu.Lock()
-	if m.closed || m.apps[app] != a {
+	if m.closed || m.apps[app] != c.group {
 		m.mu.Unlock()
 		_ = ws.CloseNow()
 		return

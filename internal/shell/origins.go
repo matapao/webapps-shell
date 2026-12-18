@@ -209,6 +209,11 @@ func forApp(value string, h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// The installed app's static SDK modules are separate from the wire socket.
+func installedModule(p string) bool {
+	return p == actionsModule || p == resourcesModule || p == wiresModule
+}
+
 // hosts serves each origin its own: the shell's everything but the apps'
 // pages; an app's its own page, the API under /shell/ (but the shell's page
 // there, which its route refuses), /boxes and its rooms, never another app's page, the
@@ -233,7 +238,7 @@ func (s *shell) hosts(next http.Handler) http.Handler {
 		case app == "" && under("/apps"):
 			http.NotFound(w, r)
 		case app != "" && !under("/apps/"+app) && !under("/shell") && !under("/boxes") &&
-			p != roomsPath && p != roomsModule && p != roomsLegacy && p != wiresPath && p != wiresModule && p != resourcesModule && p != actionsModule:
+			p != roomsPath && p != roomsModule && p != roomsLegacy && p != wiresPath && !installedModule(p):
 			http.NotFound(w, r)
 		default:
 			// A worker has the policy of its own response. Cover shell

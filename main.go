@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -199,13 +200,15 @@ func gateway(args []string) error {
 	fs.StringVar(&conf.Pair, "pair", "", "a name this gateway serves the pairing page on, with -cert")
 	fs.StringVar(&conf.Zone, "zone", "", "the domain random names are under, whose TLS ends here")
 	fs.StringVar(&conf.ConnZone, "connector-zone", "", "the domain AI chats' connectors are named under, whose TLS ends here with -cert: a public certificate, as chats in browsers reach them from their providers' servers (with a sealed -zone, its parent)")
-	fs.BoolVar(&conf.Control, "control", false, "the control edge: AI chats' connectors alone (-connector-zone, -cert), each sent on over the hub's control channel in TLS pinned to its name; no device's name")
+	fs.BoolVar(&conf.Control, "control", false, "serve the pinned control endpoint for MCP and, with gateway credentials, encrypted device traffic")
+	clientCert := fs.String("client-cert", "", "gateway identity certificate for the shell (PEM, with -control)")
+	clientKey := fs.String("client-key", "", "gateway identity key for the shell (PEM)")
 	cert := fs.String("cert", "", "the zone's certificate (PEM), for *.ZONE: read again as it is renewed")
 	key := fs.String("key", "", "its private key (PEM)")
 	_ = fs.Parse(reorder(args))
 	conf.Zone, conf.ConnZone = strings.ToLower(conf.Zone), strings.ToLower(conf.ConnZone)
 	usage := fmt.Errorf("usage: webapps-shell gateway -hub URL -creds FILE [-route NAME=HOST] [-edge NAME=HOST] [-pair NAME] [-zone DOMAIN] [-connector-zone DOMAIN] [-cert FILE -key FILE] [-ca FILE] [-listen :443]\n" +
-		"       webapps-shell gateway -control -hub URL -creds FILE -connector-zone DOMAIN -cert FILE -key FILE [-ca FILE] [-listen :443]")
+		"       webapps-shell gateway -control -hub URL -creds FILE -connector-zone DOMAIN -cert FILE -key FILE [-client-cert FILE -client-key FILE] [-ca FILE] [-listen :443]")
 	terminatesTLS := conf.Zone != "" || len(conf.Edge) > 0 || conf.Pair != "" || conf.ConnZone != ""
 	if fs.NArg() != 0 || *hub == "" || *creds == "" || terminatesTLS != (*cert != "") || terminatesTLS != (*key != "") {
 		return usage
@@ -217,6 +220,16 @@ func gateway(args []string) error {
 		}
 	} else if len(conf.Routes) == 0 && len(conf.Edge) == 0 && conf.Zone == "" && conf.Pair == "" {
 		return usage
+	}
+	if *clientCert != "" || *clientKey != "" {
+		if !conf.Control || *clientCert == "" || *clientKey == "" {
+			return usage
+		}
+		client, err := tls.LoadX509KeyPair(*clientCert, *clientKey)
+		if err != nil {
+			return fmt.Errorf("gateway identity: %w", err)
+		}
+		conf.ClientCertificate = &client
 	}
 	conf.Pair = strings.ToLower(conf.Pair)
 	if *cert != "" {
@@ -254,7 +267,7 @@ func gateway(args []string) error {
 func enrollService(args []string) error {
 	fs := flag.NewFlagSet("enroll-service", flag.ExitOnError)
 	hub := fs.String("hub", "", "the NATS hub's URL")
-	creds := fs.String("creds", "", "the service's own NATS credentials: it hears on webapps.enroll")
+	creds := fs.String("creds", "", "the enrollment service's NATS credentials for the configured signer policy")
 	signer := fs.String("signer", "", "the file with the account's key, or one of its signing keys, that signs each host's credentials")
 	account := fs.String("account", "", "the account's public key, when -signer is a signing key")
 	operatorJWT := fs.String("operator-jwt", "", "trusted operator JWT for scoped enrollment")
@@ -307,14 +320,18 @@ func remoteJoin(args []string) error {
 	fs.BoolVar(&conf.Own, "own", false, "sealed names under the zone: their TLS ends here, with a root of this shell's own")
 	fs.StringVar(&conf.Pair, "pair", "", "the gateway's pairing page, which a pairing code opens first (with -own)")
 	fs.StringVar(&conf.ConnZone, "connector-zone", "", "the domain the AI chats' connector is named under, whose TLS the gateway ends with a public certificate (default: the zone, or with -own its parent)")
-	fs.BoolVar(&conf.Control, "control", false, "the AI chats' connector on the hub's control channel alone, from the control edge serving -connector-zone, in TLS pinned to its name")
+	fs.BoolVar(&conf.Control, "control", false, "use the pinned control listener for MCP and, with -wrap, encrypted device traffic")
+	fs.StringVar(&conf.Wrap, "wrap", "", "page host domain for encrypted device traffic on the control endpoint")
+	fs.StringVar(&conf.GatewayPin, "gateway-pin", "", "SHA-256 of the gateway identity's public key (SPKI, lowercase hex)")
+	fs.StringVar(&conf.HostSigner, "host-signer", "", "public account key that signed the scoped host credentials")
 	_ = fs.Parse(reorder(args))
 	if conf.Control && conf.ConnZone == "" {
 		return errors.New("-control needs -connector-zone: the control edge's domain")
 	}
 	conf.Home, conf.Zone, conf.ConnZone = strings.ToLower(conf.Home), strings.ToLower(conf.Zone), strings.ToLower(conf.ConnZone)
-	if fs.NArg() != 0 || conf.Hub == "" || *creds == "" || len(conf.Public) == 0 && conf.Home == "" && conf.Zone == "" {
-		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE [-zone DOMAIN] [-public NAME=APP] [-home NAME] [-ca FILE] [-data D]")
+	if fs.NArg() != 0 || conf.Hub == "" || *creds == "" || len(conf.Public) == 0 && conf.Home == "" && conf.Zone == "" && conf.Wrap == "" {
+		return fmt.Errorf("usage: webapps-shell remote join -hub URL -creds FILE [-zone DOMAIN] [-public NAME=APP] [-home NAME] [-ca FILE] [-data D]\n" +
+			"       webapps-shell remote join -hub URL -creds FILE -control -connector-zone DOMAIN -wrap PAGES -gateway-pin HEX -host-signer KEY [-ca FILE] [-data D]")
 	}
 	got, err := shell.RemoteJoin(*data, conf, *creds, *ca)
 	if err != nil {

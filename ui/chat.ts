@@ -48,8 +48,6 @@ interface Running {
   startedAt?: string;
   lastReply?: number;
   callReceipts?: boolean;
-  helper?: string;
-  advising?: boolean;
   activeAgents?: number;
 }
 
@@ -72,7 +70,6 @@ interface Ask {
 
 interface ConvState {
   runtime: string;
-  both?: boolean;
   sessions: Record<string, string>;
   messages: Message[];
   running: Running | null;
@@ -215,7 +212,6 @@ export class Conversation {
   private readonly retryButton: HTMLButtonElement;
   private readonly requestButton: HTMLButtonElement;
   private readonly latest: HTMLButtonElement;
-  private readonly both: HTMLButtonElement;
   private readonly clock = h("span", { class: "turn-clock", "aria-hidden": "true" });
   private readonly storageWarning = h("p", { class: "runtime-note warn", role: "alert", text: w("historyFull"), hidden: true });
   private timer = 0;
@@ -244,14 +240,6 @@ export class Conversation {
     els.note.id ||= "runtime-note-" + o.key;
     els.messages.setAttribute("aria-label", w("conversation"));
     els.messages.id ||= "messages-" + o.key;
-    this.both = h("button", { class: "team-switch", type: "button", title: w("workTogether"),
-      "aria-label": w("workTogether"), text: w("bothAgents"), hidden: true, onclick: () => {
-        if (this.busy) return;
-        this.state.both = !this.state.both;
-        this.save();
-        this.renderPicker();
-      } });
-    els.picker.after(this.both);
     els.send.append(icon(icons.send));
     els.stop.append(icon(icons.stop));
     this.retryButton = h("button", { type: "button", class: "button", text: w("retry"), hidden: true, onclick: () => void this.retry() });
@@ -356,7 +344,8 @@ export class Conversation {
       const messages: unknown = s.messages ?? JSON.parse(sessionStorage.getItem(key + "/messages") || "[]");
       if (Array.isArray(messages)) {
         this.savedMessages = s.messages ? -1 : messages.length;
-        return { runtime: "", sessions: {}, running: null, asks: [], ...s, messages } as ConvState;
+        return { runtime: text(s.runtime), sessions: s.sessions ?? {}, running: s.running ?? null,
+          asks: s.asks ?? [], messages } as ConvState;
       }
     } catch {
       // start afresh
@@ -390,8 +379,11 @@ export class Conversation {
   }
 
   runtimesChanged(): void {
-    if (!this.state.runtime || !runtimes.some((r) => r.runtime === this.state.runtime)) {
-      this.state.runtime = (runtimes.find(ready) || runtimes[0])?.runtime || "";
+    if (runtimes.length && !this.state.running && !runtimes.some((r) => r.runtime === this.state.runtime)) {
+      // Only the selection is shared across new chats. Each conversation keeps its own sessions.
+      let preferred: string | null = null;
+      try { preferred = localStorage.getItem(profileKey("runtime")); } catch { /* Storage is optional. */ }
+      this.state.runtime = (runtimes.find((r) => r.runtime === preferred && ready(r)) ?? runtimes.find(ready) ?? runtimes[0])!.runtime;
       this.save();
     }
     this.renderPicker();
@@ -400,9 +392,6 @@ export class Conversation {
   private renderPicker(): void {
     const { picker, note } = this.els;
     const focused = picker.contains(document.activeElement);
-    this.both.hidden = !this.state.both && !this.partner();
-    this.both.setAttribute("aria-pressed", String(!!this.state.both));
-    picker.setAttribute("aria-label", w(this.state.both ? "coordinator" : "agent"));
     picker.replaceChildren();
     for (const r of runtimes) {
       const id = `rt-${this.o.key}-${r.runtime}`;
@@ -414,7 +403,9 @@ export class Conversation {
         checked: r.runtime === this.state.runtime,
         disabled: this.busy,
         onchange: () => {
+          if (this.busy) return;
           this.state.runtime = r.runtime;
+          try { localStorage.setItem(profileKey("runtime"), r.runtime); } catch { /* Keep the selection in this chat. */ }
           this.save();
           this.renderPicker();
         },
@@ -446,9 +437,6 @@ export class Conversation {
     } else if (cur && !cur.signedIn) {
       note.append(...withCode(w("notSignedIn", cur.name), cur.login));
       note.classList.add("warn");
-    } else if (this.state.both) {
-      note.append(this.partner() ? w("teamNote", nameOf(this.state.runtime)) : w("teamUnavailable"));
-      if (!this.partner()) note.classList.add("warn");
     }
     note.hidden = !note.firstChild;
     if (note.hidden) picker.removeAttribute("aria-describedby");
@@ -518,8 +506,6 @@ export class Conversation {
         who || m.at ? h("div", { class: "msg-meta" },
           m.role === "agent" && icon(icons.assistant),
           who ? h("span", { text: who }) : null,
-          m.progress?.helper === true && h("small", { text: w("helper") }),
-          m.progress?.coordinator === true && h("small", { text: w("coordinator") }),
           m.at ? timeEl(m.at) : null,
           m.progress && eventDetails(m.progress), m.role === "agent" && copyMessage(m.text)) : null,
         h("div", { class: "msg-text" }, m.role === "agent" ? replyText(m.text) : m.text),
@@ -711,10 +697,8 @@ export class Conversation {
     if (waiting && !priority) {
       msg = asks.length === 1 ? w(asks[0]?.question ? "answerNeeded" : "approvalNeeded") : w("waiting", String(asks.length));
     }
-    if (msg && running && !priority && !running.stopping && !this.disconnected) {
-      const runtime = running.advising ? running.helper : running.runtime;
-      if (running.helper) msg = nameOf(runtime) + " · " + msg;
-      if (running.activeAgents) msg += " · " + childCount(running.activeAgents);
+    if (msg && running?.activeAgents && !priority && !running.stopping && !this.disconnected) {
+      msg += " · " + childCount(running.activeAgents);
     }
     if (!waiting && document.activeElement === this.requestButton) this.els.input.focus();
     this.requestButton.hidden = !waiting;
@@ -740,14 +724,8 @@ export class Conversation {
     }
   }
 
-  private partner(): string {
-    if (this.o.body?.app) return "";
-    return runtimes.find((r) => r.runtime !== this.state.runtime && ready(r))?.runtime || "";
-  }
-
   private canSend(): boolean {
     return !this.busy && !this.o.isStopped() && !this.o.blocked?.() && !runtimesError &&
-      (!this.state.both || !!this.partner()) &&
       ready(runtimes.find((r) => r.runtime === this.state.runtime)) && !!this.els.input.value.trim();
   }
 
@@ -763,8 +741,7 @@ export class Conversation {
     stop.disabled = Boolean(this.state.running?.stopping);
     send.disabled = !this.canSend();
     input.disabled = Boolean(this.o.blocked?.());
-    input.placeholder = !ready(cur) ? w("pickReady") : this.state.both ? w("teamSend") : w("askAgent", nameOf(this.state.runtime));
-    this.both.disabled = this.busy;
+    input.placeholder = ready(cur) ? w("askAgent", nameOf(this.state.runtime)) : w("pickReady");
     newButton.disabled = this.busy;
     for (const radio of picker.querySelectorAll("input")) radio.disabled = this.busy;
   }
@@ -791,15 +768,13 @@ export class Conversation {
     this.autosize();
     this.add("user", prompt, { runtime });
     // A scoped conversation ends with its page port. Home and Creator may reconnect.
-    const helper = this.state.both ? this.partner() : "";
     const body: Record<string, unknown> = { app: "shell", ...this.o.body, runtime, prompt, keep: !this.o.body.app };
     if (this.o.body.app) body.prompt = this.appPrompt(runtime, prompt);
     else body.reviewNetwork = true;
-    if (helper) body.helper = helper;
     const session = this.state.sessions[runtime];
     if (session && !this.o.body.app) body.session = session;
     if (this.o.functions?.length) body.functions = this.o.functions.map(({ name, description, input }) => ({ name, description, input }));
-    this.state.running = { turn: "", lastId: "", runtime, helper, advising: !!helper };
+    this.state.running = { turn: "", lastId: "", runtime };
     this.save();
     await this.follow((onEvent, signal) => stream("/shell/turns", { body, onEvent, signal }));
   }
@@ -835,8 +810,6 @@ export class Conversation {
           running.turn = text(d.turn) || running.turn;
           running.startedAt = text(d.startedAt);
           running.callReceipts = d.callReceipts === true;
-          running.helper = text(d.helper);
-          running.advising = !!running.helper;
           if (running.stopping) void this.sendStop(running);
           else this.status(w("working"));
           break;
@@ -847,15 +820,12 @@ export class Conversation {
         }
         case "progress": {
           const at = text(d.at) || new Date().toISOString();
-          const advising = !!running.helper && d.helper === true && d.runtime === running.helper;
-          const runtime = advising ? running.helper! : running.runtime;
-          running.advising = advising && !(d.event === "helper" && d.state !== "started");
-          if (d.event === "display_limit" || d.event === "helper") running.activeAgents = 0;
+          const { runtime } = running;
+          if (d.event === "display_limit") running.activeAgents = 0;
           else if (typeof d.activeAgents === "number") running.activeAgents = d.activeAgents;
           if (d.kind === "message" && text(d.text)) {
-            if (!advising && (!isRecord(d.details) || !d.details.parent_id)) running.lastReply = this.state.messages.length;
+            if (!isRecord(d.details) || !d.details.parent_id) running.lastReply = this.state.messages.length;
             const { text: body, ...progress } = d;
-            if (running.helper && !advising) progress.coordinator = true;
             this.add("agent", text(body), { runtime, at, progress });
           } else {
             this.add("note", "", { runtime, at, progress: d });
@@ -882,8 +852,7 @@ export class Conversation {
               const shared = d.name === "ask_user";
               const network = d.name === "review_network";
               const tool = shared || network ? text(d.name) : text(args.tool_name) || "?";
-              const runtime = shared && running.helper && d.runtime === running.helper ? running.helper : running.runtime;
-              const ask: Ask = { id, tool, input: shared || network ? args : args.input, runtime, network };
+              const ask: Ask = { id, tool, input: shared || network ? args : args.input, runtime: running.runtime, network };
               if (shared) ask.question = "shared";
               else if (tool === "AskUserQuestion") ask.question = "native";
               this.state.asks.push(ask);
@@ -972,7 +941,7 @@ export class Conversation {
   private finish(d: TurnEnd): void {
     this.endProposals();
     const runtime = this.state.running?.runtime || this.state.runtime;
-    const { lastReply, helper } = this.state.running ?? {};
+    const lastReply = this.state.running?.lastReply;
     if (this.o.body?.app && d.ok && !d.cancelled && d.text) {
       const request = this.state.messages.findLast((m) => m.role === "user" && m.runtime === runtime)?.text;
       if (request) {
@@ -991,7 +960,7 @@ export class Conversation {
       else this.add("note", a.tool + " · " + w("requestEnded"), { runtime: a.runtime });
     }
     if (d.text && !this.repeatedFinal(lastReply, d.text)) {
-      this.add("agent", d.text, { runtime, ...(helper && { progress: { event: "done", coordinator: true } }) });
+      this.add("agent", d.text, { runtime });
     }
     if (d.cancelled) this.add("note", w("stopped"), { runtime });
     else if (!d.ok) this.add("error", d.error || w("didntFinish"), { runtime });

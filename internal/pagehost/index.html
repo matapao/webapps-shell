@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>WebApps</title>
+<style>
+  :root{font:17px/1.5 system-ui,sans-serif;color-scheme:light dark}
+  body{display:grid;place-items:center;min-height:90svh;margin:0 auto;padding:1rem}
+  main{width:min(100%,24rem)}h1{letter-spacing:-.04em;margin:0}
+  input,button{box-sizing:border-box;border-radius:.7rem;font:inherit;width:100%;padding:.75rem 1rem}
+  input{border:1px solid #828891;margin:.4rem 0 1rem}button{background:#3851c6;color:white;border:none;font-weight:600}
+  :focus-visible{outline:3px solid currentColor;outline-offset:4px}
+</style>
+<main>
+  <h1>WebApps</h1>
+  <p id="status" role="status">Connecting…</p>
+  <form hidden><label><span></span><input id="name" autocomplete="off" required maxlength="40"></label>
+  <button id="connect" type="submit"></button></form>
+</main>
+<script>
+(async () => {
+  const fragment = location.hash.slice(1)
+  history.replaceState(null, "", "/")
+  const lang = navigator.language.split("-")[0]
+  const text = (en, nb, nn) => lang === "nn" ? nn : ["nb","no"].includes(lang) ? nb : en
+  document.documentElement.lang = text("en","nb","nn")
+  const status = document.querySelector("#status")
+  const form = document.querySelector("form")
+  const name = document.querySelector("#name")
+  const app = location.hostname.startsWith("a")
+  const retry = text("Open a fresh pairing link from WebApps on the computer.", "Åpne en ny koblingslenke fra WebApps på datamaskinen.", "Opne ei ny koplingslenkje frå WebApps på datamaskina.")
+  const unavailable = text("Open the link in a browser with site storage enabled.", "Åpne lenken i en nettleser som tillater lagring.", "Opne lenkja i ein nettlesar som tillèt lagring.")
+  const fail = () => {
+    if (app) {
+      form.hidden = true
+      status.textContent = text("Open this app again from WebApps.", "Åpne appen igjen fra WebApps.", "Opne appen på nytt frå WebApps.")
+      return
+    }
+    status.textContent = retry
+    form.hidden = false
+    name.value = ""
+    name.maxLength = 1024
+    form.querySelector("span").textContent = text("Paste pairing link", "Lim inn koblingslenke", "Lim inn koplingslenkje")
+    form.querySelector("button").textContent = text("Continue", "Fortsett", "Hald fram")
+    form.onsubmit = event => {
+      event.preventDefault()
+      try {
+        const url = new URL(name.value)
+        check(url.origin === location.origin && url.pathname === "/" && url.hash && !url.search)
+        history.replaceState(null, "", "/" + url.hash)
+        location.reload()
+      } catch { fail() }
+    }
+  }
+  const check = ok => { if (!ok) throw new Error() }
+  function ask(worker, data) {
+    return new Promise((resolve, reject) => {
+      const {port1, port2} = new MessageChannel()
+      const timer = setTimeout(() => {port1.close(); reject()}, 30000)
+      port1.onmessage = e => {
+        clearTimeout(timer)
+        port1.close()
+        if (e.data === true || (data.room || data.version) && typeof e.data === "string") resolve(e.data)
+        else reject()
+      }
+      worker.postMessage(data, [port2])
+    })
+  }
+  function parentReady(origin) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(reject, 15000)
+      const receive = event => {
+        if (event.source !== parent || event.origin !== origin || event.data !== "webapps:frame") return
+        clearTimeout(timer)
+        removeEventListener("message", receive)
+        resolve()
+      }
+      addEventListener("message", receive)
+      parent.postMessage("webapps:ready", origin)
+    })
+  }
+  const sw = navigator.serviceWorker
+  if (!sw || !crypto.subtle || !self.indexedDB) { status.textContent = unavailable; return }
+  async function activate(hash) {
+    check(/^[\w-]{43}$/.test(hash))
+    const worker = location.origin + "/sw-" + hash + ".js"
+    const current = () => sw.controller?.scriptURL === worker
+    if (current()) return
+    const res = await fetch(worker, {credentials:"omit", cache:"no-store", redirect:"error", referrerPolicy:"no-referrer"})
+    check(res.ok)
+    const bytes = await res.arrayBuffer()
+    check(bytes.byteLength < 128 * 1024)
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))
+    check(btoa(String.fromCharCode(...digest)).replaceAll("+","-").replaceAll("/","_").replace(/=+$/,"") === hash)
+    const registration = await sw.register(worker, {updateViaCache:"none"})
+    // ready can still resolve to the previous version during an upgrade.
+    // A second tab can also finish activation before this one is claimed.
+    if (!current() && registration.active?.scriptURL === worker) await ask(registration.active, {claim:true})
+    if (!current()) await new Promise((resolve, reject) => {
+      const finish = () => {
+        clearTimeout(timer)
+        sw.removeEventListener("controllerchange", finish)
+        if (current()) resolve()
+        else reject()
+      }
+      const timer = setTimeout(finish, 15000)
+      sw.addEventListener("controllerchange", finish)
+      if (current()) finish()
+    })
+  }
+  try {
+    check(app ? parent !== self : top === self)
+    // Open a room only inside an app that Home has already launched.
+    // The ticket and encryption key stay in URL fragments on this device.
+    const f = new URLSearchParams(fragment)
+    if (app && f.has("room")) {
+      check(sw.controller && f.size === 2)
+      const page = new URL(f.get("room"))
+      const addr = await ask(sw.controller, {room:true, home:f.get("home")})
+      const launch = new URL(addr, location.origin)
+      check(launch.origin === location.origin && /^\/apps\/[a-z0-9-]+\/$/.test(launch.pathname) &&
+        /^#token=[a-f0-9]{64}$/.test(launch.hash) && page.origin === location.origin &&
+        !page.username && !page.password && page.pathname.startsWith(launch.pathname))
+      // App-defined invitations retain their exact fragment. The normal
+      // rooms client also expects its own page token on a fresh launch.
+      const fields = new URLSearchParams(page.hash.slice(1))
+      check(!fields.has("token") && !fields.has("launch"))
+      if (fields.has("webapps.room")) page.hash = launch.hash + "&" + page.hash.slice(1)
+      return location.replace(page.href)
+    }
+    const resume = !app && /^(?:app|split|view|webapps\.open)=/.test(fragment)
+    const link = resume ? {} : Object.fromEntries(f)
+    if (fragment && !resume) {
+      check(f.size === (app ? 6 : 4) && link.n && /^[\w-]{43}$/.test(link.h) && link.k)
+      if (app) {
+        const home = new URL(link.o)
+        check(link.p && home.origin === link.o && home.protocol === "https:" &&
+          /^h[a-z2-7]{26}$/.test(home.hostname.split(".")[0]) && home.host.slice(27) === location.host.slice(27))
+        await parentReady(home.origin)
+      } else check(link.c)
+    } else check(!app && sw.controller)
+    // A link cannot choose a different release for an already paired Home.
+    // The shell can authorize a rollback through the same pinned channel.
+    let target = link.h
+    if (!app && sw.controller) {
+      const version = await ask(sw.controller, {version:true})
+      if (version !== true) {
+        check(!target || target === version)
+        target = version
+      }
+    }
+    if (target) await activate(target)
+    const start = async label => {
+      form.hidden = true
+      status.textContent = text("Connecting…", "Kobler til…", "Koplar til…")
+      await ask(sw.controller, {link, label})
+      if (!app) return location.replace("/.webapps/home" + (resume ? "#" + fragment : ""))
+      const origin = link.o
+      sw.addEventListener("message", event => {
+        if (event.source === sw.controller && event.data === "webapps:renew") parent.postMessage(event.data, origin)
+      })
+      parent.postMessage("webapps:opened", origin)
+    }
+    if (!app && link.c) {
+      status.textContent = text("Choose a name to recognise this device on the computer.", "Velg et navn for å kjenne igjen enheten på datamaskinen.", "Vel eit namn for å kjenne att eininga på datamaskina.")
+      form.querySelector("span").textContent = text("Device name","Enhetsnavn","Namn på eininga")
+      form.querySelector("button").textContent = text("Connect","Koble til","Kople til")
+      form.hidden = false
+      form.onsubmit = event => { event.preventDefault(); void start(name.value.trim()).catch(fail) }
+    } else await start("")
+  } catch { fail() }
+})()
+</script>
+</html>

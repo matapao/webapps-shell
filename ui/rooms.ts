@@ -296,13 +296,179 @@ async function readStates(seal: Seal, members: Member[]): Promise<void> {
 let seq = 0;
 const nextID = (): string => `${Date.now().toString(36)}-${(++seq).toString(36)}`;
 
+// A WebSocket bypasses the browser's encrypted channel. A page served by
+// the worker uses fetch in both directions and cannot fall back on reconnect.
+function controlled(): boolean {
+  if (typeof navigator === "undefined" || typeof location === "undefined") return false;
+  const worker = navigator.serviceWorker?.controller?.scriptURL;
+  return !!worker && worker.startsWith(location.origin + "/") && /^\/sw-[\w-]{43}\.js$/.test(worker.slice(location.origin.length));
+}
+const wrapped = controlled() || (typeof location !== "undefined" && /^a[a-z2-7]{26}\./.test(location.hostname));
+
+// Share through Home so a device can prove access even before opening
+// the app for the first time. Only the root path reaches the page host.
+async function homeLink(page: URL, fields: string): Promise<string> {
+  const root = /^\/apps\/[a-z0-9-]+\//.exec(location.pathname)?.[0];
+  if (!controlled() || page.origin !== location.origin || page.username || page.password ||
+      !root || !page.pathname.startsWith(root)) throw new RoomsError("invalid", "Open this link from the same app.");
+  const address = await fetch("/.webapps/home", { credentials: "omit", redirect: "error", cache: "no-store", mode: "same-origin" });
+  const home = new URL(await address.text());
+  if (!address.ok || home.protocol !== "https:" || !/^h[a-z2-7]{26}\./.test(home.hostname) ||
+      home.host.slice(27) !== location.host.slice(27)) throw new RoomsError("unavailable", "Open WebApps again.");
+  page.hash = "";
+  return home.origin + "/#webapps.open=" + encodeURIComponent(page.href) + "&" + fields;
+}
+
+/** Route an app's own invitation through the receiving device's Home.
+ * Local and public players keep their original URL and join protocol. */
+export async function pageLink(href: string): Promise<string> {
+  if (!wrapped) return href;
+  const page = new URL(href, location.href);
+  const fragment = page.hash.slice(1);
+  const params = new URLSearchParams(fragment);
+  if (!fragment || params.has("token") || params.has("launch")) throw new RoomsError("invalid", "Expected an app invitation.");
+  return homeLink(page, "webapps.fragment=" + encodeURIComponent(fragment));
+}
+
+const FRAME_LIMIT = 5 << 20;
+
+// The streaming GET starts with a random capability. Every POST carries it
+// and the next batch number. Both directions frame messages with a kind
+// byte and a four-byte big-endian size, independent of network chunking.
+class RoomStream {
+  readyState: number = WebSocket.CONNECTING;
+  bufferedAmount = 0;
+  onopen?: () => void;
+  onclose?: (e: CloseEvent) => void;
+  onmessage?: (e: MessageEvent) => void;
+  #abort = new AbortController();
+  #key = new Uint8Array(16);
+  #next = 0;
+  #writes: Uint8Array[] = [];
+  #sending = false;
+
+  constructor(url: string) {
+    if (url !== "wss://" + location.host + PATH)
+      throw new RoomsError("unsupported", "Only this app's rooms are available.");
+    void this.#read().catch(() => this.close(1006));
+  }
+
+  #request(init: RequestInit): Promise<Response> {
+    if (!controlled()) throw new RoomsError("disconnected", "The secure connection ended.");
+    return fetch(PATH, { ...init, signal: this.#abort.signal, mode: "same-origin", credentials: "omit",
+      redirect: "error", cache: "no-store" });
+  }
+
+  async #read(): Promise<void> {
+    const res = await this.#request({ headers: { Accept: "application/octet-stream" } });
+    if (res.status !== 200 || !res.body || res.headers.get("Content-Type") !== "application/octet-stream")
+      return this.close(1006);
+    const reader = res.body.getReader();
+    let chunk: Uint8Array = new Uint8Array();
+    const take = async (n: number): Promise<Uint8Array<ArrayBuffer>> => {
+      const out = new Uint8Array(n);
+      for (let i = 0; i < n;) {
+        if (!chunk.length) {
+          const part = await reader.read();
+          if (part.done) throw new Error("stream ended");
+          chunk = part.value;
+        }
+        const count = Math.min(n - i, chunk.length);
+        out.set(chunk.subarray(0, count), i);
+        chunk = chunk.subarray(count);
+        i += count;
+      }
+      return out;
+    };
+    try {
+      while (!this.#abort.signal.aborted) {
+        const head = await take(5);
+        const kind = head[0], length = new DataView(head.buffer).getUint32(1);
+        if (length > FRAME_LIMIT) return this.close(1009);
+        const body = await take(length);
+        if (this.#abort.signal.aborted) return;
+        if (this.readyState === WebSocket.CONNECTING) {
+          if (kind !== 0 || length !== this.#key.length) return this.close(1002);
+          this.#key = body;
+          this.readyState = WebSocket.OPEN;
+          this.onopen?.();
+        } else if (kind === 1 || kind === 2) {
+          this.onmessage?.(new MessageEvent("message", { data: kind === 1 ? decode(body) : body.buffer }));
+        } else if (kind === 3 && length >= 2) {
+          return this.close(new DataView(body.buffer).getUint16(0), decode(body.subarray(2)));
+        } else if (kind === 4 && !length) {
+          this.#queue(kind, body);
+        } else {
+          return this.close(1002);
+        }
+      }
+    } finally {
+      await reader.cancel();
+    }
+  }
+
+  send(data: string | Uint8Array): void {
+    if (typeof data === "string") this.#queue(1, encode(data));
+    else this.#queue(2, data);
+  }
+
+  #queue(kind: number, body: Uint8Array): void {
+    const size = body.length + 5;
+    if (body.length > FRAME_LIMIT || this.#writes.length >= MAX_WRITES || this.bufferedAmount + size > MAX_QUEUED)
+      throw new RoomsError("unavailable", "Too many room messages are waiting.");
+    const frame = new Uint8Array(size);
+    frame[0] = kind;
+    new DataView(frame.buffer).setUint32(1, body.length);
+    frame.set(body, 5);
+    this.#writes.push(frame);
+    this.bufferedAmount += size;
+    if (!this.#sending) {
+      this.#sending = true;
+      void Promise.resolve().then(() => this.#send()).catch(() => this.close(1006));
+    }
+  }
+
+  async #send(): Promise<void> {
+    while (this.#writes.length) {
+      let size = 0, count = 0;
+      for (const frame of this.#writes) {
+        if (count === 128 || size + frame.length > 8 << 20) break;
+        size += frame.length;
+        count++;
+      }
+      const body = new Uint8Array(20 + size);
+      body.set(this.#key);
+      new DataView(body.buffer).setUint32(16, this.#next++);
+      let pos = 20;
+      for (const frame of this.#writes.splice(0, count)) {
+        body.set(frame, pos);
+        pos += frame.length;
+      }
+      const r = await this.#request({ method: "POST", headers: { "Content-Type": "application/octet-stream" }, body });
+      if (r.status !== 204) return this.close(1006);
+      if (this.#abort.signal.aborted) return;
+      this.bufferedAmount -= size;
+    }
+    this.#sending = false;
+  }
+
+  close(code: number, reason = ""): void {
+    if (this.#abort.signal.aborted) return;
+    this.readyState = WebSocket.CLOSED;
+    this.#abort.abort();
+    this.#writes.length = 0;
+    this.bufferedAmount = 0;
+    this.onclose?.(new CloseEvent("close", { code, reason }));
+  }
+}
+
 /** The rooms of this page's app, on one socket. */
 export class Rooms {
   #url: string;
   #WS: WebSocketClass;
   // A public home has its own server namespace, separate from every app it frames.
   #source = "/apps/" + (location.pathname === "/" ? "home:" + location.host : location.pathname.split("/")[2]) + "/rooms";
-  #ws: WebSocket | null = null;
+  #ws: WebSocket | RoomStream | null = null;
   #pending = new Map<string, Pending>();
   #handlers = new Map<keyof Events, Set<(e: never) => void>>();
   #rejoin: JoinOptions | null = null;
@@ -355,9 +521,9 @@ export class Rooms {
   start(): Promise<void> {
     if (this.#ended || this.#ws) return Promise.reject(new RoomsError("unavailable", "this socket can't be started"));
     return new Promise((resolve, reject) => {
-      const ws = new this.#WS(this.#url, PROTOCOL);
+      const ws = wrapped ? new RoomStream(this.#url) : new this.#WS(this.#url, PROTOCOL);
       this.#ws = ws;
-      ws.binaryType = "arraybuffer";
+      if (!(ws instanceof RoomStream)) ws.binaryType = "arraybuffer";
       let opened = false;
       ws.onopen = () => {
         if (this.#ended) return;
@@ -398,7 +564,7 @@ export class Rooms {
     return true;
   }
 
-  async #flush(ws: WebSocket, seal: Seal): Promise<void> {
+  async #flush(ws: WebSocket | RoomStream, seal: Seal): Promise<void> {
     while (this.#out.length) {
       const write = this.#out[0]!;
       try {
@@ -696,7 +862,7 @@ export class Rooms {
     base.hash =
       `webapps.room=${encodeURIComponent(l.room)}&webapps.ticket=${encodeURIComponent(l.ticket)}` +
       (seal ? `&webapps.key=${seal.text}` : "");
-    return { ...l, url: base.href };
+    return { ...l, url: wrapped ? await homeLink(base, base.hash.slice(1)) : base.href };
   }
 
   /** A QR code of a link of this app's own, as a PNG data URL. */
@@ -705,7 +871,7 @@ export class Rooms {
     const url = new URL(text, location.href);
     const keyed = [url.hash, url.search].some(part => {
       const fields = new URLSearchParams(part.slice(1));
-      return fields.has("webapps.key") || fields.has("join.key") || /^[A-Za-z0-9_-]{43}$/.test(fields.get("key") ?? "");
+      return fields.has("webapps.fragment") || fields.has("webapps.key") || fields.has("join.key") || /^[A-Za-z0-9_-]{43}$/.test(fields.get("key") ?? "");
     });
     const includesKey = (key: string): boolean => key !== "" && text.indexOf(key) !== -1;
     if (keyed || includesKey(this.key) || Array.from(this.#opened.values()).some(s => includesKey(s.text)))

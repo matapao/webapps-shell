@@ -2,7 +2,6 @@ package shell
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,39 +12,8 @@ import (
 	"github.com/matapao/webapps-shell/internal/graph"
 )
 
-// resetApp is the explicit removal path. Replacements use the journal
-// instead, so they never remove files ahead of validation.
 func (s *shell) resetApp(id string) error {
-	if !appID.MatchString(id) {
-		return fmt.Errorf("no app %q", id)
-	}
-	s.turns.mu.Lock()
-	defer s.turns.mu.Unlock()
-	if s.turns.inUseLocked(id) {
-		return errBusy
-	}
-	if err := s.retire(id, s.appNodes(id)); err != nil {
-		return err
-	}
-	if err := s.g.Replace("app:"+id, nil, nil); err != nil {
-		return err
-	}
-	st := s.state(id)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	s.clearInstallation(id, st)
-	for _, p := range []string{
-		appDir(s.data, id),
-		filepath.Join(s.data, "state", id+".json"),
-		filepath.Join(s.data, "folders", id),
-		revDir(s.data, id),
-		sealFile(s.data, id),
-	} {
-		if err := os.RemoveAll(p); err != nil {
-			return err
-		}
-	}
-	return setMeta(s.data, id, func(m *appMeta) { *m = appMeta{Installation: randID()} })
+	return s.deleteApp(id, metaOf(s.data, id).Installation, s.appAccess(id).build)
 }
 
 // exists says whether the data folder holds p.
@@ -57,14 +25,21 @@ func (e *shellEnv) exists(p ...string) bool {
 // An app put in place of one from elsewhere starts over: nothing of the one
 // it replaces is its, and what that one left waiting is refused and the
 // person's alone.
-func TestReplacedFromElsewhere(t *testing.T) {
+func TestReplacedFromElsewhere(t *testing.T) { checkFreshInstallation(t, false) }
+func TestDeleteAndReinstall(t *testing.T)    { checkFreshInstallation(t, true) }
+
+func checkFreshInstallation(t *testing.T, deleteFirst bool) {
+	t.Helper()
 	e := newShell(t)
 	installAnother(t, e, `{"id":"other","name":"Other"}`)
+	old := e.as("demo", nil)
+	other := e.as("other", nil)
+	e.save("other", `{"kept":true}`)
 	e.save("demo", `{"secret":"of the old demo"}`)
 	if res, _ := e.do("POST", "/shell/folders/demo/goal-1?op=write&path=a.txt", "old", nil); res.StatusCode != 204 {
 		t.Fatalf("folder: %d", res.StatusCode)
 	}
-	if res, b := e.do("POST", "/shell/connections", `{"app":"demo","id":"x","kind":"http","base_url":"https://x.example"}`, e.as("demo", nil)); res.StatusCode != 200 {
+	if res, b := e.do("POST", "/shell/connections", `{"app":"demo","id":"x","kind":"http","base_url":"https://x.example","headers":{"X-Test":"old-demo-value"}}`, e.as("demo", nil)); res.StatusCode != 200 {
 		t.Fatalf("its connection: %d %s", res.StatusCode, b)
 	}
 	if res, b := e.do("POST", "/shell/connections", `{"app":"other","id":"y","kind":"http","base_url":"https://y.example"}`, e.as("other", nil)); res.StatusCode != 200 {
@@ -92,16 +67,38 @@ func TestReplacedFromElsewhere(t *testing.T) {
 		}
 	}
 
+	if deleteFirst {
+		if res, _ := e.do("PUT", "/shell/apps/demo/lock", `{"locked":true}`, nil); res.StatusCode != 200 {
+			t.Fatal("could not lock the app")
+		}
+		body, headers := e.deleteRequest("demo")
+		if res, b := e.do("DELETE", "/shell/apps/demo", body, headers); res.StatusCode != 204 {
+			t.Fatalf("delete: %d %s", res.StatusCode, b)
+		}
+		if e.exists("apps", "demo") || e.exists("revisions", "demo") || e.s.activeApp("demo") {
+			t.Fatal("deleted app or history survived")
+		}
+	}
+
 	// The same id, from a file.
 	pkg := string(zipOf(t, map[string]string{"demo/app.json": `{"id":"demo","name":"Not demo","version":"9.0.0"}`, "demo/index.html": "<p>new</p>"}))
 	st, got := e.offer(t, pkg, map[string]string{"Content-Type": "application/octet-stream"})
-	if st != 200 || got.Offer == nil || got.Offer.Installed == nil || got.Offer.Installed.Same {
+	if st != 200 || got.Offer == nil || deleteFirst != (got.Offer.Installed == nil) || got.Offer.Installed != nil && got.Offer.Installed.Same {
 		t.Fatalf("the file: %d %+v", st, got)
 	}
 	if res, b := e.do("POST", "/shell/offers/"+got.Offer.ID, `{"keep":false,"confirmReplace":true}`, asJSON); res.StatusCode != 200 {
 		t.Fatalf("replace: %d %s", res.StatusCode, b)
 	}
 
+	if e.s.appOrigin("demo") == "http://"+old["Host"] || old["Authorization"] == "Bearer "+e.s.appToken("demo") {
+		t.Error("the new app inherited its predecessor's origin or token")
+	}
+	if res, _ := e.do("GET", "/shell/apps/demo/state", "", old); res.StatusCode < 400 {
+		t.Error("the previous app can still read state")
+	}
+	if res, b := e.do("GET", "/shell/apps/other/state", "", other); res.StatusCode != 200 || !strings.Contains(b, "kept") {
+		t.Error("the other app lost access to its data")
+	}
 	if _, b := e.do("GET", "/shell/apps/demo/state", "", nil); strings.Contains(b, "old demo") {
 		t.Errorf("its data: %s", b)
 	}
@@ -116,6 +113,9 @@ func TestReplacedFromElsewhere(t *testing.T) {
 	e.s.registry.mu.Unlock()
 	if own != nil || theirs == nil || len(theirs.Apps) != 0 {
 		t.Errorf("connections: its own %v, another's apps %v", own, theirs)
+	}
+	if data, err := os.ReadFile(e.s.registry.file); err != nil || strings.Contains(string(data), "old-demo-value") {
+		t.Fatal("cannot verify removal of the stored credential")
 	}
 	if e.s.g.Client("demo.x") != nil || e.s.g.Client("demo.manifest.api") != nil || e.s.g.Node("demo_send") != nil {
 		t.Error("its clients and tools are in the graph")

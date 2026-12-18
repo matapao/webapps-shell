@@ -253,6 +253,9 @@ func (s *shell) note(a activity) {
 		s.activities = s.activities[len(s.activities)-200:]
 	}
 	s.amu.Unlock()
+	if a.Kind == "app" && s.remote != nil {
+		s.remote.appsChanged()
+	}
 }
 
 // heard is what the gates tell: each decision, as activity.
@@ -490,9 +493,18 @@ func scanShipped(data, shipped string, srv *gates.Server, base []byte) ([]AppInf
 		if app.ID != e.Name() {
 			return done, errors.New("a bundled app's directory does not match its id")
 		}
+		m := metaOf(data, app.ID)
+		if m.vacant() {
+			deleted, err := existsForSwap(journal(data, app.ID) + ".deleted")
+			if err != nil {
+				return done, err
+			}
+			if deleted || m.Installation != "" {
+				continue // Only an explicit install can bring back a deleted app.
+			}
+		}
 		plan := installation{kind: "shipped", id: app.ID, check: func(a AppInfo) error { return validateOffline(data, a, base) }}
 		if have, err := readApp(appDir(data, app.ID)); err == nil {
-			m := metaOf(data, app.ID)
 			// One kept before WebApps recorded where apps come from starts over (install.go).
 			kept := m == (appMeta{})
 			if !newer(app.Version, have.Version) || !kept && (m.Kind != "shipped" || m.Source != nil || m.Locked && !m.Maker) {
@@ -663,6 +675,7 @@ func (s *shell) Routes(mux *http.ServeMux) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET "+roomsPath, s.roomsSocket)
+	mux.HandleFunc("POST "+roomsPath, s.roomsSocket)
 	mux.HandleFunc("GET "+wiresPath, s.wireSocket)
 	mux.HandleFunc("GET "+wiresModule, pageModule("wires.js"))
 	mux.HandleFunc("GET "+resourcesModule, pageModule("resources.js"))

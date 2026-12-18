@@ -11,7 +11,7 @@ EnvironmentFile=/etc/webapps/control-gateway/settings
 ExecStart=/usr/local/bin/webapps-shell gateway -control -listen :443 \
     -hub ${HUB} -ca /etc/webapps/control-gateway/hub-ca.pem \
     -creds /etc/webapps/control-gateway/control-gateway.creds -connector-zone ${ZONE} \
-    -cert /etc/webapps/control-gateway/edge-bundle.pem -key /etc/webapps/control-gateway/edge-bundle.pem
+    -cert /etc/webapps/control-gateway/edge-bundle.pem -key /etc/webapps/control-gateway/edge-bundle.pem $CLIENT_IDENTITY
 Restart=always
 RestartSec=2
 LimitNOFILE=65536

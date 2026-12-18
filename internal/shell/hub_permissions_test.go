@@ -50,11 +50,18 @@ type operatorHub struct {
 	url, caFile string
 	account     nkeys.KeyPair
 	users       map[string]nats.Option
+	channel     *EnrollmentSigner
+	public      map[string]string
 }
 
 // Each test owns the hub's CA, operator, system and application accounts.
 // Only users signed for this hub can connect, even on the loopback interface.
 func newOperatorHub(t *testing.T) *operatorHub {
+	t.Helper()
+	return testOperatorHub(t, false)
+}
+
+func testOperatorHub(t *testing.T, withChannel bool) *operatorHub {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	checkHubOperation(t, err)
@@ -74,13 +81,28 @@ func newOperatorHub(t *testing.T) *operatorHub {
 	account, accountID := hubKey(t, nkeys.CreateAccount)
 	claims := jwt.NewOperatorClaims(opID)
 	claims.SystemAccount = sysID
-	_, err = claims.Encode(op)
+	opJWT, err := claims.Encode(op)
 	checkHubOperation(t, err)
+	h := &operatorHub{caFile: caFile, account: account, users: make(map[string]nats.Option), public: make(map[string]string)}
+	roles := []string{"gateway", "control-gateway", "enroll-public", "enroll-service", "tap"}
+	ac := jwt.NewAccountClaims(accountID)
+	var signer nkeys.KeyPair
+	if withChannel {
+		roles = append(roles, "channel-enroll-public", "channel-enroll-service")
+		var pub string
+		signer, pub = hubKey(t, nkeys.CreateAccount)
+		ac.SigningKeys.AddScopedSigner(ChannelSignerScope(pub))
+	}
 	resolver := &server.MemAccResolver{}
-	for _, id := range []string{sysID, accountID} {
-		token, err := jwt.NewAccountClaims(id).Encode(op)
+	systemJWT, err := jwt.NewAccountClaims(sysID).Encode(op)
+	checkHubOperation(t, err)
+	accountJWT, err := ac.Encode(op)
+	checkHubOperation(t, err)
+	checkHubOperation(t, resolver.Store(sysID, systemJWT))
+	checkHubOperation(t, resolver.Store(accountID, accountJWT))
+	if withChannel {
+		h.channel, err = NewEnrollmentSigner(signer, accountID, testJWTFile(t, opJWT), testJWTFile(t, accountJWT))
 		checkHubOperation(t, err)
-		checkHubOperation(t, resolver.Store(id, token))
 	}
 	ns, err := server.NewServer(&server.Options{
 		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, TLS: true,
@@ -93,11 +115,8 @@ func newOperatorHub(t *testing.T) *operatorHub {
 	if !ns.ReadyForConnections(5 * time.Second) {
 		t.Fatal("operator hub did not start")
 	}
-	h := &operatorHub{
-		url:    strings.Replace(ns.ClientURL(), "nats://", "tls://", 1),
-		caFile: caFile, account: account, users: make(map[string]nats.Option),
-	}
-	for _, role := range []string{"gateway", "control-gateway", "enroll-public", "enroll-service", "tap"} {
+	h.url = strings.Replace(ns.ClientURL(), "nats://", "tls://", 1)
+	for _, role := range roles {
 		key, id := hubKey(t, nkeys.CreateUser)
 		user := jwt.NewUserClaims(id)
 		user.Name = role
@@ -111,6 +130,13 @@ func newOperatorHub(t *testing.T) *operatorHub {
 		token, err := user.Encode(account)
 		checkHubOperation(t, err)
 		h.users[role] = nats.UserJWT(func() (string, error) { return token, nil }, key.Sign)
+		if withChannel && strings.HasSuffix(role, "-public") {
+			seed, err := key.Seed()
+			checkHubOperation(t, err)
+			creds, err := jwt.FormatUserConfig(token, seed)
+			checkHubOperation(t, err)
+			h.public[role] = string(creds)
+		}
 	}
 	return h
 }
@@ -141,6 +167,32 @@ func (h *operatorHub) connect(t *testing.T, role string) *nats.Conn {
 	checkHubOperation(t, err)
 	t.Cleanup(nc.Close)
 	return nc
+}
+
+func TestChannelEnrollmentPermissions(t *testing.T) {
+	h := testOperatorHub(t, true)
+	const subject = "webapps.enroll.channel"
+	for _, probe := range []struct{ role, target string }{
+		{"channel-enroll-public", "webapps.enroll"},
+		{"channel-enroll-public", "_INBOX.enroll-public.test"},
+		{"channel-enroll-public", "control.other.open"},
+		{"channel-enroll-service", "webapps.enroll"},
+		{"channel-enroll-service", subject}, // only the assigned queue may receive
+		{"enroll-public", subject},
+		{"enroll-public", "_INBOX.channel-enroll-public.test"},
+		{"enroll-service", subject},
+	} {
+		pub, sub := h.connect(t, probe.role), h.connect(t, probe.role)
+		checkHubOperation(t, pub.Publish(probe.target, nil))
+		checkPermission(t, pub, "publish", probe.target, false)
+		_, err := sub.SubscribeSync(probe.target)
+		checkHubOperation(t, err)
+		checkPermission(t, sub, "subscribe", probe.target, false)
+	}
+	wrong := h.connect(t, "channel-enroll-service")
+	_, err := wrong.QueueSubscribeSync(subject, "enroll")
+	checkHubOperation(t, err)
+	checkPermission(t, wrong, "subscribe", subject, false)
 }
 
 func TestHubPermissions(t *testing.T) {

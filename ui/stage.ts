@@ -2,10 +2,11 @@
 // side with thin lines between, which drag. Browser tabs keep their own
 // navigation. Installed windows share navigation across all panes.
 
+import { requireHomeWorker } from "./api.js";
 import { byId as $, h, icon, reloadFrame } from "./dom.js";
 import { starterPreview } from "./creator.js";
 import { icons } from "./icons.js";
-import { CREATOR, MIN_SHARE, arrange, isWebView, makeOf, viewOf, type Line, type View } from "./layout.js";
+import { CREATOR, MIN_SHARE, arrange, isWebView, makeOf, roomPage, viewOf, type Line, type View } from "./layout.js";
 import type { App } from "./home.js";
 import { w } from "./words.js";
 
@@ -18,6 +19,8 @@ interface StageOptions {
   resized: (v: Panes) => void;
   /** An app's maker, kept while the page is. */
   maker: (app: string) => HTMLElement;
+  /** Paired devices reopen an app through their home for a fresh pass. */
+  paired?: boolean;
   /** Only the owner's shell supplies its new-app pane. */
   creator?: () => HTMLElement;
   webView?: (key: string) => HTMLElement;
@@ -55,7 +58,7 @@ export const standalone = matchMedia("(display-mode: standalone)").matches ||
 
 /** Back steps through the browser's joint history, including cross-origin frames.
  *  All apps always goes directly to the overview. No child message grants navigation. */
-function navigation(stage: HTMLElement, home: () => void, creator: HTMLButtonElement | null) {
+function navigation(stage: HTMLElement, home: () => void, appAction: HTMLButtonElement | null) {
   // A standalone deep link may have no earlier entry. Add the overview once.
   if (standalone && viewOf(location.hash).kind === "panes" && !history.state?.fromHome) {
     const target = location.href;
@@ -73,7 +76,7 @@ function navigation(stage: HTMLElement, home: () => void, creator: HTMLButtonEle
       onclick: () => { menu.close(); history.back(); } }),
     h("button", { type: "button", class: "stage-home",
       onclick: () => { menu.close(); home(); } }, icon(icons.grid), w("stageHome")),
-    title, creator, close);
+    title, appAction, close);
   menu.onclick = (e) => { if (e.target === menu) menu.close(); };
   stage.append(edge, menu);
 
@@ -116,12 +119,89 @@ function navigation(stage: HTMLElement, home: () => void, creator: HTMLButtonEle
   return { menu, edge, title };
 }
 
+// The fixed launch page stays alongside the pane. It can ask Home for a
+// new pass if the browser evicts the worker. It cannot choose a target.
+const launches = new WeakMap<HTMLIFrameElement, (message: unknown) => void>();
+
+function launchPage(status: HTMLElement, app: HTMLIFrameElement, origin: string, failed: () => void, room?: URL): void {
+  if (room && room.origin !== origin) return failed();
+  const source = app.src;
+  const helper = h("iframe", { hidden: true, "aria-hidden": "true", tabindex: -1, dataset: { page: origin }, src: source });
+  let opening = true;
+  const timer = window.setTimeout(() => {
+    if (opening && helper.isConnected) {
+      helper.remove();
+      failed();
+    }
+  }, 30000);
+  launches.set(helper, message => {
+    try { requireHomeWorker(); } catch { helper.remove(); failed(); return; }
+    if (message === "webapps:ready") helper.contentWindow?.postMessage("webapps:frame", origin);
+    if (message === "webapps:opened" && opening) {
+      clearTimeout(timer);
+      opening = false;
+      app.src = room ? origin + "/#" + new URLSearchParams({ room: room.href, home: location.origin }) : origin + "/.webapps/launch";
+      status.replaceWith(app);
+    }
+    if (message === "webapps:renew" && !opening && app.isConnected) {
+      helper.contentWindow?.location.replace(source);
+    }
+  });
+  status.after(helper);
+}
+
+/** A frame hides TLS and network errors from Home. Follow the same route
+ *  without an app credential before navigating. An opaque response means
+ *  the other address answered. The real launch still checks every grant. */
+async function openOnDevice(slot: HTMLElement, frame: HTMLIFrameElement, room?: URL): Promise<void> {
+  const status = h("div", { class: "app-opening", role: "status" }, w("openingApp", frame.title));
+  slot.replaceChildren(status);
+  let message = w("appUnreachable");
+  const failed = (): void => status.replaceChildren(h("strong", { text: frame.title }), h("span", { text: message }),
+    h("button", { type: "button", class: "button", text: w("retry"), onclick: () => void openOnDevice(slot, frame, room) }));
+  try {
+    requireHomeWorker();
+    const response = await fetch(frame.src, {
+      method: "HEAD", mode: "no-cors", credentials: "same-origin", cache: "no-store",
+      referrerPolicy: "no-referrer", signal: AbortSignal.timeout?.(15000),
+    });
+    if (response.type === "opaque" || response.status === 204) {
+      const target = response.headers.get("X-WebApps-Page");
+      if (!status.isConnected) return;
+      requireHomeWorker();
+      if (target) launchPage(status, frame, target, failed, room);
+      else if (room) failed();
+      else status.replaceWith(frame);
+      return;
+    }
+    if (response.status === 403 || response.status === 404) message = w("viewGone");
+  } catch {
+    // The browser cannot disclose whether DNS, TLS or the connection failed.
+  }
+  failed();
+}
+
 export function setupStage(o: StageOptions): Stage {
   const stage = $("stage");
-  const creator = o.creator && o.openCreator
-    ? h("button", { type: "button", class: "stage-creator", hidden: true }, icon(icons.creator), w("openCreator"))
-    : null;
-  let nav = standalone ? navigation(stage, o.home, creator) : null;
+  let invitation = o.paired ? roomPage(location.hash) : undefined;
+  if (invitation) history.replaceState(history.state, "", "/#app=" + invitation.app);
+  // Only acknowledge the expected origin in the frame opened for this app.
+  // No credentials or commands cross the window boundary.
+  if (o.paired) window.addEventListener("message", event => {
+    if (!event.source || typeof event.data !== "string" || !event.data.startsWith("webapps:")) return;
+    for (const frame of stage.querySelectorAll<HTMLIFrameElement>("iframe[data-page]")) {
+      if (frame.contentWindow === event.source && frame.dataset.page === event.origin) {
+        launches.get(frame)?.(event.data);
+        return;
+      }
+    }
+  });
+  const appAction = o.paired && standalone
+    ? h("button", { type: "button", class: "stage-retry", hidden: true }, w("retry"))
+    : o.creator && o.openCreator
+      ? h("button", { type: "button", class: "stage-creator", hidden: true }, icon(icons.creator), w("openCreator"))
+      : null;
+  let nav = standalone ? navigation(stage, o.home, appAction) : null;
   const slots = new Map<string, HTMLElement>();
   let lineEls: HTMLElement[] = [];
   let lines: Line[] = [];
@@ -132,11 +212,12 @@ export function setupStage(o: StageOptions): Stage {
     const key = view?.panes.length === 1 ? view.panes[0] : undefined;
     return key && key !== CREATOR && !makeOf(key) && o.app(key) ? key : undefined;
   }
-  if (creator) creator.onclick = () => {
+  if (appAction) appAction.onclick = () => {
     const app = singleApp();
     if (!app || !nav || (!nav.edge.hidden && !nav.menu.open)) return;
     nav.menu.close();
-    o.openCreator?.(app);
+    if (o.paired) shown.reload(app);
+    else o.openCreator?.(app);
   };
 
   // The divider belongs to the shell. Turning a slot preserves its frame, origin and live session.
@@ -224,14 +305,20 @@ export function setupStage(o: StageOptions): Stage {
     } else if (app?.starter && edit) {
       slot = h("div", { class: "slot starter" }, starterPreview(app.name, () => edit(key)));
     } else {
-      slot = h("div", { class: "slot" }, h("iframe", {
+      const frame = h("iframe", {
         class: "app-frame", dataset: { app: key },
         src: app?.url ?? "about:blank",
         title: app?.name || key,
         // An app may fill the screen, take a gamepad, play sound, copy to the clipboard and share, as it can in a tab
         // of its own.
         allow: "fullscreen; gamepad; autoplay; screen-wake-lock; clipboard-write; web-share",
-      }));
+      });
+      slot = h("div", { class: "slot" });
+      if (o.paired && app) {
+        const room = invitation?.app === key ? invitation.page : undefined;
+        invitation = undefined;
+        void openOnDevice(slot, frame, room);
+      } else slot.append(frame);
     }
     slots.set(key, slot);
     stage.append(slot);
@@ -366,7 +453,7 @@ export function setupStage(o: StageOptions): Stage {
       nav?.menu.close();
       nav?.menu.remove();
       nav?.edge.remove();
-      nav = active ? navigation(stage, o.home, creator) : null;
+      nav = active ? navigation(stage, o.home, appAction) : null;
     },
     show(v) {
       cancelDrag?.();
@@ -378,7 +465,7 @@ export function setupStage(o: StageOptions): Stage {
         for (const slot of slots.values()) slot.classList.remove("turned");
       }
       view = v;
-      if (creator) creator.hidden = !singleApp();
+      if (appAction) appAction.hidden = !singleApp();
       if (nav) nav.title.textContent = v.panes.map((key) => paneLabel(key, o.app)).join(" · ");
       stage.hidden = false;
       for (const [key, slot] of slots) {
@@ -412,10 +499,17 @@ export function setupStage(o: StageOptions): Stage {
       }
     },
     reload(app) {
-      const frame = slots.get(app)?.querySelector<HTMLIFrameElement>("iframe.app-frame");
-      if (!frame) return;
+      const slot = slots.get(app);
       const url = o.app(app)?.url;
-      if (url) reloadFrame(frame, url);
+      if (!slot || !url) return;
+      const frame = slot.querySelector<HTMLIFrameElement>("iframe.app-frame");
+      if (!frame) {
+        slot.querySelector<HTMLButtonElement>(".app-opening button")?.click();
+        return;
+      }
+      if (o.paired) frame.remove();
+      reloadFrame(frame, url);
+      if (o.paired) void openOnDevice(slot, frame);
     },
   };
   // Turned, or the window made narrower: the same apps, placed again.

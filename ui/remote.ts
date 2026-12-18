@@ -55,10 +55,13 @@ interface Remote {
   joined: boolean;
   /** Not joined, and turning the switch on joins the hub by itself. */
   canJoin?: boolean;
+  /** A replacement requires a new confirmation for this exact update. */
+  reconnect?: string;
   /** The relay on. */
   on?: boolean;
   /** Only paired devices use this relay setting. */
   sealedRelay?: boolean;
+  wrappedRelay?: boolean;
   /** Devices reach this computer directly. Absent: the shell has no devices at all. */
   direct?: boolean;
   /** False for legacy HTTP profiles until direct access is switched back on. */
@@ -123,14 +126,18 @@ async function addAssistant(label: string, byAddress = false): Promise<void> {
   }
 }
 
-function copyAddress(url: string): HTMLButtonElement {
-  const button = h("button", { type: "button", class: "button primary", text: w("aiCopy"),
+function copyAddress(url: string, pairing = false): HTMLButtonElement {
+  const button = h("button", { type: "button", class: pairing ? "button" : "button primary", text: w(pairing ? "copyPair" : "aiCopy"),
     onclick: async () => {
       try {
         await navigator.clipboard.writeText(url);
         button.textContent = w("aiCopied");
       } catch {
-        button.textContent = w("aiCopyByHand");
+        if (pairing) {
+          const field = h("input", { type: "text", value: url, readonly: true, "aria-label": w("copyPair") });
+          button.replaceWith(field);
+          field.select();
+        } else button.textContent = w("aiCopyByHand");
       }
     } });
   return button;
@@ -287,7 +294,7 @@ function renderAssistants(r: Remote): void {
         ? null
         : h("div", { class: "remote-device-actions ai-add" }, label,
             h("button", { type: "button", class: "button primary", text: w("aiConnect"), onclick: add })),
-      made || left
+      made || left || r.wrappedRelay
         ? null
         : h("details", { class: "ai-by-address", open: expanded }, h("summary", { class: "muted small", text: w("aiByAddress") }),
             h("button", { type: "button", class: "button", text: w("aiAdd"), onclick: () => void addAssistant(label.value, true) })),
@@ -430,7 +437,8 @@ function pairing(c: Code, way: Way): HTMLElement {
       certificate && h("button", { type: "button", class: "button", text: w("directDownload"),
         onclick: () => download(certificate, "WebApps.cer") }),
       c.links.filter((l) => l.way === way).map((l) =>
-        h("figure", { class: "remote-qr" }, h("img", { src: l.qr, alt: l.link, width: 200, height: 200 })))));
+        h("figure", { class: "remote-qr" }, h("img", { src: l.qr, alt: w("pairQR"), width: 200, height: 200 }),
+          !direct && last.wrappedRelay ? copyAddress(l.link, true) : null))));
 }
 
 function showStep(next: Step | null, changed = false): void {
@@ -455,8 +463,8 @@ function showStep(next: Step | null, changed = false): void {
       h("p", { id: "device-scope", text: scopeSummary(c.scope, ways, c) }),
       h("p", { class: "muted small", text: w(c.scope.guestView ? "guestHelp" : "scopeEditHelp") }),
       ...ways.map((way) => pairing(c, way)),
-      h("code", { class: "remote-letters", text: c.code }),
-      h("p", { class: "muted small" }, w("remoteScan"), " ", timeEl(c.until), "."),
+      ...(!last.wrappedRelay || ways.includes("direct") ? [h("code", { class: "remote-letters", text: c.code })] : []),
+      h("p", { class: "muted small" }, w(last.wrappedRelay && ways.includes("relay") ? "scanLink" : "remoteScan"), " ", timeEl(c.until), "."),
       h("div", { class: "dialog-actions" }, h("button", { type: "button", class: "button primary", text: w("done"), onclick: () => showStep(null) })),
     ];
   } else {
@@ -649,11 +657,16 @@ function switchDirect(on: boolean): void {
 // Joining can publish several updates before the switch request completes.
 async function switchHub(on: boolean): Promise<void> {
   if (switchingHub !== undefined || !(last.joined || last.canJoin)) return;
+  const reconnect = on ? last.reconnect : undefined;
+  if (reconnect && !confirm(w("remoteReconnectAsk"))) {
+    render(last);
+    return;
+  }
   switchingHub = on;
   showError();
   render(last);
   try {
-    await api("/shell/remote", { method: "PUT", body: { on } });
+    await api("/shell/remote", { method: "PUT", body: { on, reconnect } });
   } catch {
     showError(w("remoteHubFailed"));
   } finally {
@@ -681,13 +694,14 @@ function renderMenu(r: Remote): void {
   }
   const devices = r.devices ?? [];
   const relay = switchingHub !== undefined ? w(switchingHub ? "remoteJoining" : "remoteDisconnecting")
+    : r.reconnect ? w("remoteReconnect")
     : !r.on ? w("remoteSwitchedOff") : r.connected ? w("remoteStatusOn") : w("remoteStatusOffline");
   const asking = devices.filter((d) => !d.approved);
   const live = devices.filter((d) => d.approved && d.connected);
   const error = errors.stream || errors.change;
   const parts: (HTMLElement | null)[] = [
     menuSwitch("direct", w("directSwitch"), directStatus(r), r.direct === true, switchDirect),
-    r.joined
+    r.joined || r.reconnect
       ? menuSwitch("on", w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch"), relay.split(": ").pop() ?? "",
           switchingHub ?? r.on === true, switchHub, switchingHub !== undefined)
       : null,
@@ -728,7 +742,7 @@ function placeMenu(): void {
 /** The top bar's sign of it, as a computer's Wi-Fi: on and connected, connecting, or off; and devices asking to connect. */
 function renderStatus(r: Remote): void {
   const pill = $("to-remote");
-  pill.hidden = !(r.joined || r.direct);
+  pill.hidden = !(r.joined || r.direct || r.reconnect);
   if (pill.hidden) return;
   const state = stateOf(r);
   const label = stateWords(r);
@@ -776,9 +790,10 @@ function render(r: Remote): void {
   $("remote-on", HTMLInputElement).checked = switchingHub ?? r.on === true;
   $("remote-on-label").textContent = w(r.sealedRelay ? "remoteSwitchSealed" : "remoteSwitch");
   $("remote-status").textContent = switchingHub !== undefined ? w(switchingHub ? "remoteJoining" : "remoteDisconnecting")
+    : r.reconnect ? w("remoteReconnect")
     : !r.joined ? w(r.canJoin ? "remoteCanJoin" : "remoteNotJoined")
     : !r.on ? w("remoteSwitchedOff") : !r.connected ? w("remoteOffline")
-    : w(r.sealedRelay ? "remoteConnectedSealed" : "remoteConnected");
+    : w(r.wrappedRelay ? "remoteConnectedWrapped" : r.sealedRelay ? "remoteConnectedSealed" : "remoteConnected");
   const devices = r.devices ?? [];
   $("remote-devices-card").hidden = !present(r);
   $("remote-add", HTMLButtonElement).disabled = !anyWay(r);

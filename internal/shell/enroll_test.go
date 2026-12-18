@@ -3,9 +3,14 @@ package shell
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +21,236 @@ import (
 
 	"github.com/matapao/indre/transport"
 )
+
+const enrollSubject = "webapps.enroll"
+
+func (h *operatorHub) enrollment(t *testing.T, client *tls.Certificate) *EnrollConf {
+	t.Helper()
+	ca, err := os.ReadFile(h.caFile)
+	checkHubOperation(t, err)
+	ec := &EnrollConf{Hub: h.url, CA: string(ca), Zone: "d.product.example", Control: true, Creds: h.public["enroll-public"]}
+	if client != nil {
+		cfg := channelConfig(client)
+		ec.Zone, ec.ConnZone, ec.Wrap, ec.GatewayPin = "", cfg.ConnZone, cfg.Wrap, cfg.GatewayPin
+		ec.HostSigner, err = h.channel.key.PublicKey()
+		checkHubOperation(t, err)
+		ec.Creds = h.public["channel-enroll-public"]
+	}
+	checkHubOperation(t, ec.check())
+	return ec
+}
+
+func (h *operatorHub) startEnrollment(t *testing.T, wrapped bool) {
+	t.Helper()
+	service, signer := "enroll-service", &EnrollmentSigner{key: h.account}
+	if wrapped {
+		service, signer = "channel-enroll-service", h.channel
+	}
+	nc := h.connect(t, service)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- signer.Serve(ctx, nc) }()
+	t.Cleanup(func() { cancel(); checkHubOperation(t, <-done) })
+}
+
+func enrollShell(t *testing.T, rm *remote, ec *EnrollConf) RemoteConf {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for { // Until the subscription reaches the broker there are no responders.
+		err := rm.enroll(ctx, ec)
+		if !errors.Is(err, nats.ErrNoResponders) {
+			checkHubOperation(t, err)
+			return rm.conf
+		}
+	}
+}
+
+func TestEnrollmentCoexistence(t *testing.T) {
+	h := testOperatorHub(t, true)
+	legacy := h.enrollment(t, nil)
+	channel := h.enrollment(t, channelCertificate(t, x509.ExtKeyUsageClientAuth))
+	wide, narrow := HostSignerScope(channel.HostSigner), ChannelSignerScope(channel.HostSigner)
+	wide.Role, narrow.Role = narrow.Role, wide.Role
+	if matchesHostScope(wide, channel.HostSigner) || matchesHostScope(narrow, channel.HostSigner) {
+		t.Fatal("a role label overrode the account template")
+	}
+	// An already-canceled context makes an erroneous subscription return
+	// immediately. Credential mismatch must be refused before subscribing.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	wrong := *h.channel
+	_, wrong.account = hubKey(t, nkeys.CreateAccount)
+	if h.channel.Serve(ctx, h.connect(t, "enroll-service")) == nil ||
+		h.channel.Serve(ctx, h.connect(t, "tap")) == nil ||
+		wrong.Serve(ctx, h.connect(t, "channel-enroll-service")) == nil ||
+		ServeEnroll(ctx, h.connect(t, "channel-enroll-service"), h.account, "") == nil {
+		t.Fatal("accepted service credentials for the wrong signing policy")
+	}
+	h.startEnrollment(t, false)
+	h.startEnrollment(t, true)
+	for _, ec := range []*EnrollConf{legacy, channel} {
+		other := legacy
+		if ec == legacy {
+			other = channel
+		}
+		mixed := *ec
+		mixed.Creds = other.Creds
+		b, err := json.Marshal(mixed)
+		checkHubOperation(t, err)
+		if _, err := InstallerEnrollment(b); err == nil {
+			t.Fatal("installer combined the wrong public credential and enrollment route")
+		}
+		rm := newShell(t).s.remote
+		if err := rm.enroll(t.Context(), &mixed); err == nil || rm.joined {
+			t.Fatal("swapped public credential accepted at runtime")
+		}
+		conf := enrollShell(t, rm, ec)
+		b, err = os.ReadFile(conf.hubFile(rm.dir, "host.creds"))
+		checkHubOperation(t, err)
+		tok, err := jwt.ParseDecoratedJWT(b)
+		checkHubOperation(t, err)
+		uc, err := jwt.DecodeUserClaims(tok)
+		checkHubOperation(t, err)
+		if ec == channel {
+			if !scopedHost(uc, conf.Host, channel.HostSigner) {
+				t.Fatal("channel installer did not receive the scoped host")
+			}
+		} else if uc.HasEmptyPermissions() || !uc.Sub.Allow.Contains("tunnel."+conf.Host+".open") {
+			t.Fatal("legacy installer lost its data route")
+		}
+	}
+}
+
+func TestReplacementEligibility(t *testing.T) {
+	ec := &EnrollConf{Hub: "tls://127.0.0.1:2", Control: true, ConnZone: controlZone,
+		Wrap: "p.product.example", GatewayPin: "new-pin", HostSigner: "new-signer"}
+	previous := ec.remoteConf()
+	previous.HostSigner = "old-signer"
+	if !ec.replaces(previous) || !ec.replaces(RemoteConf{Hub: ec.Hub}) ||
+		!ec.replaces(RemoteConf{Hub: "tls://127.0.0.1:1", Control: true, ConnZone: ec.ConnZone}) {
+		t.Fatal("updated enrollment did not offer reconnection")
+	}
+	for _, c := range []RemoteConf{
+		ec.remoteConf(),
+		{Hub: "tls://127.0.0.1:1", Control: true, ConnZone: "other.example"},
+		{Hub: ec.Hub, Home: homeName},
+		{Hub: ec.Hub, Public: map[string]string{pubName: "demo"}},
+	} {
+		if ec.replaces(c) {
+			t.Fatal("interrupted an unchanged, custom or public profile")
+		}
+	}
+	ec.Wrap = ""
+	if ec.replaces(previous) {
+		t.Fatal("offered a downgrade")
+	}
+}
+
+func TestConfirmHubReplacement(t *testing.T) {
+	h := testOperatorHub(t, true)
+	h.startEnrollment(t, true)
+	ec := h.enrollment(t, channelCertificate(t, x509.ExtKeyUsageClientAuth))
+	enrollShell(t, newShell(t).s.remote, ec) // wait for the service subscription
+	e := newShell(t)
+	_, file := manualHost(t, false)
+	old, err := RemoteJoin(e.data, RemoteConf{Hub: "tls://127.0.0.1:1", Control: true, ConnZone: ec.ConnZone, Zone: zone}, file, "")
+	checkHubOperation(t, err)
+	rm, err := openRemote(e.s)
+	checkHubOperation(t, err)
+	e.s.remote = rm
+	localDirect(t, rm)
+	rm.direct = true
+	rm.nameLocked(deviceHome)
+	checkHubOperation(t, rm.ensureConnectorLocked())
+	rm.clients["chat"] = &oauthClient{ID: "chat", Redirects: []string{"https://client.example/callback"}}
+	rm.assistants["linked"] = &Assistant{ID: "linked", Approved: true, ClientID: "chat"}
+	for _, id := range []string{"", "direct", "phone"} {
+		if id != "" {
+			rm.devices[id] = &Device{ID: id, Added: time.Now(), All: true, Direct: id == "direct", Approved: true}
+		}
+		checkHubOperation(t, e.s.keepView(&savedView{ID: id + "view", Device: id, Name: "Layout", View: "app=demo"}))
+	}
+	checkHubOperation(t, rm.saveLocked())
+
+	b, err := json.Marshal(ec)
+	checkHubOperation(t, err)
+	checkHubOperation(t, e.s.loadEnrollment("", b))
+	ctx, stop := context.WithCancel(t.Context())
+	t.Cleanup(func() { stop(); <-rm.done })
+	checkHubOperation(t, rm.start(ctx, e.h))
+	port := rm.frontFor(deviceHome)
+	state, _ := e.s.remoteView()
+	id, _ := state["reconnect"].(string)
+	if id == "" || state["canJoin"] != true || state["on"] != false || rm.nc != nil || port == 0 {
+		t.Fatal("the old relay should stay dormant until reconnection")
+	}
+	const route = "/shell/remote"
+	body := `{"on":true,"reconnect":"` + id + `"}`
+	if res, _ := e.do("PUT", route, body, e.as("demo", nil)); res.StatusCode != 404 {
+		t.Fatalf("app could confirm replacement: %d", res.StatusCode)
+	}
+	for _, stale := range []string{`{"on":true}`, `{"on":true,"reconnect":"old"}`} {
+		if res, _ := e.do("PUT", route, stale, nil); res.StatusCode != 409 {
+			t.Fatal("old switch request could replace the hub")
+		}
+	}
+	for _, name := range []string{"state.json", "alternate-host.creds"} {
+		blocked := filepath.Join(rm.dir, name)
+		if name == "state.json" {
+			checkHubOperation(t, os.Rename(blocked, blocked+".saved"))
+		}
+		checkHubOperation(t, os.Mkdir(blocked, 0o700))
+		if res, _ := e.do("PUT", route, body, nil); res.StatusCode != 502 {
+			t.Fatal("accepted an incomplete enrollment")
+		}
+		checkHubOperation(t, os.Remove(blocked))
+		if name == "state.json" {
+			checkHubOperation(t, os.Rename(blocked+".saved", blocked))
+		}
+	}
+	saved, err := openRemote(e.s)
+	checkHubOperation(t, err)
+	if saved.conf.Host != old.Host || len(saved.devices) != 2 || len(saved.assistants) != 1 || len(saved.clients) != 1 {
+		t.Fatal("failure lost the original credentials or grants")
+	}
+
+	var requests sync.WaitGroup
+	codes := make([]int, 2)
+	for i := range codes {
+		requests.Go(func() {
+			res, _ := e.do("PUT", route, body, nil)
+			codes[i] = res.StatusCode
+		})
+	}
+	requests.Wait()
+	slices.Sort(codes)
+	if !slices.Equal(codes, []int{204, 409}) {
+		t.Fatalf("one confirmation must replace the hub once: %v", codes)
+	}
+	state, _ = e.s.remoteView()
+	if state["connected"] != true || state["wrappedRelay"] != true || state["reconnect"] != nil ||
+		state["direct"] != true || rm.frontFor(deviceHome) != port {
+		t.Fatal("did not activate the replacement")
+	}
+	saved, err = openRemote(e.s)
+	checkHubOperation(t, err)
+	for _, r := range []*remote{rm, saved} {
+		r.mu.Lock()
+		ok := r.conf.Host != old.Host && r.conf.HostSigner == ec.HostSigner && !ec.replaces(r.conf) &&
+			len(r.names)+len(r.clients)+len(r.assistants) == 0 && len(r.devices) == 1 &&
+			r.devices["direct"] != nil && r.devices["direct"].Approved
+		r.mu.Unlock()
+		if !ok {
+			t.Fatal("replacement kept old hub access or lost a direct pairing")
+		}
+	}
+	views, err := e.s.viewsLocked()
+	checkHubOperation(t, err)
+	if len(views) != 2 || views[0].Device != "" || views[1].Device != "direct" {
+		t.Fatal("replacement must remove only the old hub device's layouts")
+	}
+}
 
 // A shell never at a hub joins one as its hub switch is turned on: a name of
 // its own, which may take the streams to it alone, its key's seed kept here.

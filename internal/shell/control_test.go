@@ -254,7 +254,10 @@ func TestControlOAuthLifecycle(t *testing.T) {
 		if req.URL.String() != docURL {
 			return nil, errors.New("unknown client")
 		}
-		const body = `{"client_id":"` + docURL + `","client_name":"A chat","redirect_uris":["` + chatCallback + `"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"]}`
+		// The client prefers signed assertions but supports public code + PKCE too.
+		const body = `{"client_id":"` + docURL + `","client_name":"A chat","redirect_uris":["` + chatCallback + `"],
+			"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none","private_key_jwt"],
+			"grant_types":["authorization_code","refresh_token"]}`
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	rm.mu.Unlock()
@@ -268,6 +271,9 @@ func TestControlOAuthLifecycle(t *testing.T) {
 		cs, handler := r.controlChat(t, got.URL, got.Code, document)
 		if _, err := cs.ListTools(t.Context(), nil); err != nil {
 			t.Fatal(err)
+		}
+		if text, bad := call(t, cs, "list_apps", nil); bad || strings.Contains(text, "demo:") {
+			t.Fatal("expected a signed-in chat with no apps granted")
 		}
 		src, err := handler.TokenSource(t.Context())
 		if err != nil {

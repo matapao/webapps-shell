@@ -8,8 +8,8 @@
 import { w, lang } from "./words.js";
 import { openLocalBrowser, setupBrowsers } from "./browser.js";
 import { setupRemote, showDeviceCode, showGuestCode } from "./remote.js";
-import { api, errorMessage, errorStatus, isRecord, listIn, text, takeToken, useProfile, useToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
-import { byId as $, h, icon, withCode } from "./dom.js";
+import { api, requireHomeWorker, wrappedHome, errorMessage, errorStatus, isRecord, listIn, text, takeToken, useProfile, useToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
+import { appLabel, byId as $, h, icon, withCode } from "./dom.js";
 import { icons } from "./icons.js";
 import { forgetConversation, setupChat } from "./chat.js";
 import { setupActivity } from "./activity.js";
@@ -76,6 +76,14 @@ function showNoToken(): void {
   closeHomeMenus();
   $("home").hidden = true;
   $("settings").hidden = true;
+  if (wrappedHome()) {
+    $("no-token-title").textContent = w("remoteTitle");
+    $("no-token-why").textContent = w("reconnectDevice");
+    $("no-token-how").replaceChildren(h("button", { type: "button", class: "button primary",
+      text: w("retry"), onclick: () => location.replace("/") }));
+    $("no-token").hidden = false;
+    return;
+  }
   $("no-token-title").textContent = w("noTokenTitle");
   $("no-token-why").replaceChildren(...withCode(w("noTokenWhy"), "webapps-shell"));
   $("no-token-how").replaceChildren(...withCode(w("noTokenHow"), "webapps-shell open -browser"));
@@ -441,7 +449,7 @@ function renderModeBar(): void {
   }
   const done = h("button", { type: "button", class: "button", text: mode === "edit" ? w("done") : w("cancel"), onclick: () => setMode("none") });
   if (mode === "edit") {
-    bar.replaceChildren(h("p", { text: w("editHint") }), h("span", { class: "mode-actions" }, done));
+    bar.replaceChildren(h("p", { text: w(canEdit() ? "manageHint" : "editHint") }), h("span", { class: "mode-actions" }, done));
     return;
   }
   const options = LAYOUTS.filter((l) => picked.length > 2 || l === "cols" || l === "rows");
@@ -516,7 +524,11 @@ function renderApps(): void {
         pick(app.id);
       });
     }
-    grid.append(h("li", {}, link));
+    const remove = mode === "edit" && canEdit() && h("button", {
+      id: "delete-tile-" + app.id, class: "delete-app", type: "button", title: w("deleteApp"),
+      "aria-label": w("deleteNamedApp", appLabel(app)), onclick: () => confirmDeleteApp(app),
+    }, icon(icons.trash));
+    grid.append(h("li", {}, link, remove));
   }
   if (canEdit() && mode !== "edit") {
     const choosing = mode === "split";
@@ -572,6 +584,58 @@ function renderApps(): void {
   renderModeBar();
   if (focused?.id) document.getElementById(focused.id)?.focus({ preventScroll: true });
   else if (focused?.dataset.app) grid.querySelector<HTMLElement>('[data-app="' + CSS.escape(focused.dataset.app) + '"]')?.focus({ preventScroll: true });
+}
+
+/** Confirm the exact installation and build shown, even if Home refreshes while the dialog is open. */
+function confirmDeleteApp(app: App): void {
+  if (!canEdit() || stopped || mode !== "edit") return;
+  const cancel = h("button", { type: "button", class: "button", text: w("cancel"), autofocus: true });
+  const remove = h("button", { type: "submit", class: "button delete-confirm", text: w("deleteApp") });
+  const error = h("p", { role: "alert" });
+  const form = h("form", {},
+    h("h2", { id: "delete-title", text: w("deleteTitle", app.name || app.id) }),
+    h("code", { id: "delete-id", dir: "ltr", text: app.id }),
+    h("p", { id: "delete-details", text: w("deleteDetails") }), error,
+    h("div", { class: "dialog-actions" }, cancel, remove),
+  );
+  const dialog = h("dialog", {
+    id: "delete-app-dialog", class: "make-dialog", "aria-labelledby": "delete-title", "aria-describedby": "delete-id delete-details",
+  }, form);
+  const close = (): void => {
+    dialog.close();
+    dialog.remove();
+    if (view.kind === "home") (document.getElementById("delete-tile-" + app.id) ?? $("to-edit")).focus();
+  };
+  cancel.onclick = close;
+  dialog.oncancel = e => {
+    e.preventDefault();
+    if (!cancel.disabled) close();
+  };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (!dialog.open || remove.disabled || stopped || !canEdit()) return;
+    cancel.disabled = remove.disabled = true;
+    try {
+      const result = await api("/shell/apps/" + encodeURIComponent(app.id), {
+        method: "DELETE", installation: app.installation ?? "", body: { build: app.build, confirm: true },
+      });
+      if (isRecord(result) && result.cleanupPending) error.textContent = w("deletePending");
+    } catch (err) {
+      error.textContent = errorStatus(err) === 409 ? w("deleteChanged") : w("deleteFailed");
+    }
+    if (error.textContent) {
+      remove.hidden = true;
+      cancel.textContent = w("close");
+      cancel.disabled = false;
+      cancel.focus();
+      void loadApps();
+      return;
+    }
+    await loadApps();
+    close();
+  };
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 // ------------------------------------------------------------------ add ---
@@ -784,6 +848,9 @@ async function loadApps(): Promise<void> {
 
 async function start(): Promise<void> {
   document.documentElement.lang = lang;
+  if (location.pathname === "/.webapps/home" && wrappedHome()) {
+    history.replaceState(history.state, "", "/" + location.hash);
+  }
   onUnauthorised(() => {
     useToken("");
     if (!seat?.guestView) showNoToken();
@@ -894,7 +961,7 @@ async function start(): Promise<void> {
     void saveName();
   });
 
-  stage = setupStage({ app: appOf, resized, home: () => go({ kind: "home" }), maker: makerFor,
+  stage = setupStage({ app: appOf, resized, home: () => go({ kind: "home" }), maker: makerFor, paired: !!seat,
     ...(canEdit() && {
       creator: creatorFor, webView: openDocument,
       openCreator: (app) => go({ kind: "panes", layout: "cols", panes: [app, CREATOR], sizes: [50, 50] }),
@@ -980,7 +1047,9 @@ async function start(): Promise<void> {
 /** Identify the home first. An unavailable home must never resume a previous profile's session. */
 async function deviceSeat(): Promise<typeof seat | undefined> {
   try {
+    requireHomeWorker();
     const res = await fetch("/shell/seat", { credentials: "same-origin", cache: "no-store", redirect: "error" });
+    if (wrappedHome() && res.status !== 200) return undefined;
     if (res.status === 404) return null; // Public home or an older shell.
     if (res.status === 204) {
       const id = res.headers.get("X-WebApps-Profile");
@@ -1251,6 +1320,7 @@ function publicTools(nav: HTMLElement): void {
 async function startPublic(): Promise<boolean> {
   let got: unknown;
   try {
+    requireHomeWorker();
     const res = await fetch("/shell/public", { credentials: "omit" });
     if (!res.ok) return false;
     got = await res.json();

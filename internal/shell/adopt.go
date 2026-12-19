@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // packageData is the data folder of the packaged WebApps, in the home folder.
@@ -71,9 +72,28 @@ func moveData(ctx context.Context, addr, old, data string) error {
 	if err := os.Remove(data); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := os.Rename(old, data); err != nil {
+	if err := whenFree(ctx, func() error { return os.Rename(old, data) }); err != nil {
 		return fmt.Errorf("your apps and data are still in %s, as they could not be moved to %s: %w", old, data, err)
 	}
 	slog.Info("The apps and data moved", "from", old, "to", data)
 	return nil
+}
+
+// whenFree tries move until it works, for a short while. Windows moves no
+// folder with an open file in it, and a shell that let its profile go has its
+// log open until it has ended, as a closed browser has some of its files.
+func whenFree(ctx context.Context, move func() error) error {
+	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for {
+		err := move()
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-wait.Done():
+			return err
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

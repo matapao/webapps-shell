@@ -207,6 +207,35 @@ Step 'A, the old program afterwards' {
     $service = Shells | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
     Note "A, the installer's next version goes on with the moved data" ($service.CommandLine -like '*.webapps-shell*' -and -not (Test-Path "$local\token")) "$($service.CommandLine)"
 }
+# The move again from the start, five times. The first time a file in the folder stays open for a while, as the
+# old program's log does until it has ended.
+Step 'A, the move again' {
+    $done = 0; $waited = $false; $said = @()
+    foreach ($n in 1..5) {
+        Stop-Shell 4721
+        Stop-Browsers
+        if (@(Get-ChildItem $local -Force -ErrorAction SilentlyContinue).Count) { throw "time ${n}: $local is not empty" }
+        if (-not (Wait-For 20 { try { if (Test-Path $local) { Remove-Item $local }; [IO.Directory]::Move($own, $local); $true } catch { $false } })) { throw "time ${n}: not moved back" }
+        [void](Run $installed 'open -addr 127.0.0.1:4721')
+        if (-not (Wait-For 30 { (Listening 4721) -and (Windows-Of 4721) -and (Get-ChildItem $local -Directory -Filter 'window-*' | Where-Object { Test-Path "$($_.FullName)\lockfile" }) })) { throw "time ${n}: the installer's WebApps did not open" }
+        [void](Close-Window 4721)
+        [void](Wait-For 20 { -not (Get-ChildItem $local -Directory -Filter 'window-*' | Where-Object { Test-Path "$($_.FullName)\lockfile" }) })
+        $held = if ($n -eq 1) { [IO.File]::Open("$local\held", 'Create', 'ReadWrite', 'None') }
+        Open-Store
+        if ($held) {
+            $gone = Wait-For 20 { -not (Listening 4721) }
+            Start-Sleep 3
+            $waited = $gone -and (Test-Path "$local\token") -and -not (Test-Path "$own\token") -and -not (Message)
+            $held.Close()
+        }
+        if (Wait-For 40 { (Message) -or ((Test-Path "$own\token") -and (Listening 4721)) }) {
+            $box = Message
+            if ($box) { $said += $n; Stop-Process -Id $box.Id -Force } elseif (-not (Test-Path "$local\token")) { $done++ }
+        }
+    }
+    Note 'A, the move waits for a file that is still open' $waited ''
+    Note 'A, the move works every time' ($done -eq 5) "$done of 5, a message at: $($said -join ', ')"
+}
 Stop-Shell 4721
 Stop-Browsers
 

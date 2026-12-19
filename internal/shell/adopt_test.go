@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -81,6 +82,24 @@ func TestMoveData(t *testing.T) {
 		}
 		stays(t, old)
 	})
+}
+
+// A file still open in the folder delays the move, and doesn't end it.
+func TestMoveWaitsForOpenFiles(t *testing.T) {
+	tries := 0
+	if err := whenFree(t.Context(), func() error {
+		if tries++; tries < 3 {
+			return os.ErrPermission
+		}
+		return nil
+	}); err != nil || tries != 3 {
+		t.Fatalf("after %d tries: %v", tries, err)
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := whenFree(ended, func() error { return os.ErrPermission }); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("it doesn't say why: %v", err)
+	}
 }
 
 // A running shell steps down for the move, but not while a turn works.

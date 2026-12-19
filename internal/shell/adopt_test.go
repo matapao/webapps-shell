@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,12 +21,13 @@ func TestMoveData(t *testing.T) {
 		root := t.TempDir()
 		old, data := filepath.Join(root, "old"), filepath.Join(root, "new")
 		backupWrite(t, filepath.Join(old, "apps", "demo", "index.html"), "mine")
-		backupWrite(t, filepath.Join(old, "token"), "0123456789abcdef0123456789abcdef")
+		backupWrite(t, filepath.Join(old, "token"), strings.Repeat("0", 32))
 		return old, data
 	}
 	stays := func(t *testing.T, old string) {
 		t.Helper()
-		if b, err := os.ReadFile(filepath.Join(old, "apps", "demo", "index.html")); err != nil || string(b) != "mine" {
+		b, err := os.ReadFile(filepath.Join(old, "apps", "demo", "index.html")) //nolint:gosec // G304: a file this test made in its own temporary folder
+		if err != nil || string(b) != "mine" {
 			t.Fatalf("the old data changed: %q, %v", b, err)
 		}
 	}
@@ -105,7 +107,7 @@ func TestMoveWaitsForOpenFiles(t *testing.T) {
 // A running shell steps down for the move, but not while a turn works.
 func TestMoveDataAsksTheRunningShell(t *testing.T) {
 	e := newShell(t)
-	e.s.token = "0123456789abcdef0123456789abcdef"
+	e.s.token = strings.Repeat("0", 32)
 	backupWrite(t, filepath.Join(e.data, "token"), e.s.token)
 	held, err := lockProfile(e.data)
 	if err != nil {
@@ -138,7 +140,7 @@ func TestMoveDataAsksTheRunningShell(t *testing.T) {
 // can update it, and never under a window, a tab, a request, a turn or a call.
 func TestRestsOnceUnused(t *testing.T) {
 	start := time.Now()
-	later := func(d time.Duration) time.Time { return start.Add(d) }
+	later := start.Add
 	t.Run("the dedicated window", func(t *testing.T) {
 		u := usage{window: start}
 		if u.unused(later(time.Minute), false) || u.unused(later(time.Hour), true) || u.unused(later(time.Hour+time.Minute), false) {

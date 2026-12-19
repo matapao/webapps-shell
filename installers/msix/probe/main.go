@@ -18,8 +18,8 @@ import (
 )
 
 func identity() string {
-	buf := make([]uint16, 512)
-	n := uint32(len(buf))
+	n := uint32(512)
+	buf := make([]uint16, n)
 	proc := syscall.NewLazyDLL("kernel32.dll").NewProc("GetCurrentPackageFullName")
 	status, _, _ := proc.Call(uintptr(unsafe.Pointer(&n)), uintptr(unsafe.Pointer(&buf[0]))) //nolint:gosec // G103: a bounded buffer for a name.
 	if status != 0 {
@@ -42,7 +42,7 @@ func mcp(config string) (readable bool, status string) {
 		return false, err.Error()
 	}
 	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}`
-	req, err := http.NewRequest(http.MethodPost, c.MCPServers["webapps"].URL, strings.NewReader(body)) //nolint:noctx,gosec // the shell's own loopback address
+	req, err := http.NewRequest(http.MethodPost, c.MCPServers["webapps"].URL, strings.NewReader(body)) //nolint:noctx // the shell's own loopback address
 	if err != nil {
 		return true, err.Error()
 	}

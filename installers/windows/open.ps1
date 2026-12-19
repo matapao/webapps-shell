@@ -39,7 +39,7 @@ try {
     }
     $seen = [Terminals]::Take()
     if ($seen) { throw "a terminal: $($seen -join '; ')" }
-    'No terminal'
+    "No terminal. The computer's own: $([Terminals]::Others() -join '; ')"
 } finally {
     Mine | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Wait-For 'the end' { -not (Mine) }

@@ -39,6 +39,8 @@ function Wait-For($seconds, $script) {
 function No-Terminal($label) {
     $seen = [Terminals]::Take()
     Note "$label, no terminal" (-not $seen) ($seen -join '; ')
+    $others = [Terminals]::Others()
+    if ($others) { Note "$label, terminals of the computer's own" $null ($others -join '; ') }
 }
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -448,3 +450,5 @@ if ($env:GITHUB_STEP_SUMMARY) {
     $rows = @('| Result | Check | Detail |', '| --- | --- | --- |') + ($results | ForEach-Object { "| $($_.result) | $($_.check) | $($_.detail -replace '\|', '/') |" })
     ($rows -join "`n") + "`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
 }
+$failed = @($results | Where-Object result -EQ 'FAIL')
+if ($failed) { throw "failed: $($failed.check -join '; ')" }

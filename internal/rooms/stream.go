@@ -55,6 +55,7 @@ func (m *Manager) ServeStream(w http.ResponseWriter, r *http.Request, app, origi
 		defer c.left()
 		defer c.end(CloseNormal, "")
 		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "no-store")
 		c.pipe(w, r)
 	default:
@@ -146,10 +147,13 @@ func sendFrame(w http.ResponseWriter, typ byte, b []byte) error {
 		return io.ErrShortBuffer
 	}
 	binary.BigEndian.PutUint32(h[1:], uint32(len(b))) //nolint:gosec // G115: bounded by maxFrame above
+	// Binary frames a script reads, sent as octet-stream with nosniff: never a page.
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 	if _, err := w.Write(h[:]); err != nil {
 		return err
 	}
 	if len(b) > 0 {
+		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 		if _, err := w.Write(b); err != nil {
 			return err
 		}

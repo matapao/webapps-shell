@@ -126,6 +126,7 @@ func (s *Server) Serve(w http.ResponseWriter, r *http.Request, key *ecdsa.Privat
 			return
 		}
 		// The only clear response is a fresh public point and signature.
+		// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
 		if _, err := w.Write(answer); err != nil { //nolint:gosec // G705: fixed binary handshake, nosniff, no reflected input
 			s.take(id, bound)
 		}

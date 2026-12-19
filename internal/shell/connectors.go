@@ -96,7 +96,7 @@ type codexServer struct {
 }
 
 // findInAgents is what the person's Claude Code and Codex reach: an agent
-// that isn't there, or can't say, adds nothing.
+// that isn't there, is off, or can't say, adds nothing.
 func (s *shell) findInAgents(ctx context.Context) []agentServer {
 	var out []agentServer
 	add := func(f agentServer) {
@@ -119,7 +119,8 @@ func (s *shell) findInAgents(ctx context.Context) []agentServer {
 			add(f)
 		}
 	}
-	if b, err := os.ReadFile(s.agents.claudeFile()); err == nil {
+	on := readParts(s.data).Agents
+	if b, err := os.ReadFile(s.agents.claudeFile()); err == nil && slices.Contains(on, "claude-code") {
 		var cfg struct {
 			MCPServers map[string]claudeServer `json:"mcpServers"`
 			Projects   map[string]struct {
@@ -133,9 +134,9 @@ func (s *shell) findInAgents(ctx context.Context) []agentServer {
 			}
 		}
 	}
-	if b, err := s.agents.codexList(ctx); err == nil {
+	if slices.Contains(on, "codex") {
 		var list []codexServer
-		if json.Unmarshal(b, &list) == nil {
+		if b, err := s.agents.codexList(ctx); err == nil && json.Unmarshal(b, &list) == nil {
 			for _, c := range list {
 				t := c.Transport
 				f := agentServer{From: "codex", Name: c.Name, URL: t.URL, headers: map[string]string{}}

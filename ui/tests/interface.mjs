@@ -65,7 +65,7 @@ test("device access, approvals, connectors, offers and installation changes in t
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
-  const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa", "en&seat-pwa", "en&desktop", "en&work", "en&pair", "en&guest"];
+  const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa", "en&seat-pwa", "en&desktop", "en&work", "en&pair", "en&guest", "en&fresh", "nb&fresh"];
   if (process.env.CI) cases.push("en&display", "en&steer", "en&mobile");
   for (const lang of cases) {
     await t.test(lang, async () => {

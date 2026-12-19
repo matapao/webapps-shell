@@ -281,7 +281,7 @@ export function setupStage(o) {
     function slotFor(key) {
         let slot = slots.get(key);
         const app = o.app(key);
-        const edit = o.editStarter;
+        const edit = o.creatorOn?.() ? o.editStarter : undefined;
         const starter = !!(app?.starter && edit);
         if (slot && slot.classList.contains("starter") === starter)
             return slot;
@@ -486,7 +486,7 @@ export function setupStage(o) {
             }
             view = v;
             if (appAction)
-                appAction.hidden = !singleApp();
+                appAction.hidden = !singleApp() || (!o.paired && !o.creatorOn?.());
             if (nav)
                 nav.title.textContent = v.panes.map((key) => paneLabel(key, o.app)).join(" · ");
             stage.hidden = false;

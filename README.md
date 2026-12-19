@@ -30,7 +30,7 @@ folder. Browser storage stays with the profile that created it.
 
 ## Use the home screen
 
-- **Add an app** opens the catalogue. You can also paste an install link or drop a `.webapp` file.
+- **Add an app** lists the apps webapps.sh offers. You can also paste an install link or drop a `.webapp` file.
   Check the source and network access before installing. Choose **Keep both** to preserve an existing
   app when the new one comes from another source. Replacing it clears its data, history and grants.
 - **Side by side** opens two to four apps. **Save together** keeps the layout as one tile.
@@ -42,6 +42,10 @@ folder. Browser storage stays with the profile that created it.
 - **New WebView** opens a temporary document without scripts, network access or tools.
   **Save view** keeps it on this computer. **Convert to app** creates an editable copy.
 - **Activity** shows work in progress, questions and requests for approval.
+
+A new WebApps starts with your apps and **Add an app** only. Turn on Creator, Claude Code or Codex under
+**Settings → Creator and AI**. WebApps installs neither agent. **Assistant** needs one of them installed,
+signed in and turned on. **New WebView** comes with Creator. Requests that wait for approval always show.
 
 ## Decide what an app may reach
 
@@ -146,5 +150,7 @@ the printed directory, before distributing new shells. Keep the new worker file 
 
 Only the public enrollment configuration belongs in an installer. Keep private downloads out of the
 public list and download directory. Verify file hashes and publish `remote/installers.json` last.
+To offer apps to add, put each package in the download directory as `<id>.webapp`, then list it with its
+SHA-256 in `remote/webapps.json`. Its `package` is `/<id>.webapp`.
 
 [Report a vulnerability privately](https://github.com/matapao/webapps-shell/security/advisories/new) · [MIT license](LICENSE)

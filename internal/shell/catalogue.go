@@ -37,8 +37,8 @@ import (
 	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
-// DefaultCatalogue is the catalogue the shell shows first: none, until one is given (serve -catalogue).
-const DefaultCatalogue = ""
+// DefaultCatalogue is the catalogue Add an app shows first, unless another or none is given (serve -catalogue).
+const DefaultCatalogue = "https://webapps.sh" + wellKnown
 
 const (
 	maxAppEntries = 10000

@@ -108,6 +108,7 @@ func windowEnv(env []string) []string {
 
 func windowCommand(ctx context.Context, browser windowBrowser, dir, page string, env []string) *exec.Cmd {
 	//nolint:gosec // G204: the executable is from the fixed system paths above, with separate arguments.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(context.WithoutCancel(ctx), browser.path, "--no-first-run", "--no-default-browser-check", "--user-data-dir="+dir, "--app="+page)
 	cmd.Dir, cmd.Env = filepath.Dir(browser.path), windowEnv(env)
 	if runtime.GOOS != "windows" {

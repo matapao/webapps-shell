@@ -66,7 +66,7 @@ func TestStreamScope(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	kind, key := readRecord(t, resp.Body)
-	if resp.StatusCode != 200 || kind != streamOpen || len(key) != 16 {
+	if resp.StatusCode != 200 || kind != streamOpen || len(key) != 16 || resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatal("no stream")
 	}
 	post := func(key []byte, n uint32, body []byte, app, page, binding string, current bool, want int) {

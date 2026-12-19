@@ -59,6 +59,7 @@ func main() {
 		agentruntimes.Report(url)
 		return
 	case "open":
+		shell.LeaveConsole()
 		fs := flag.NewFlagSet("open", flag.ExitOnError)
 		addr := fs.String("addr", "127.0.0.1:8099", "the shell's address")
 		data := fs.String("data", shell.DefaultData(), "the shell's data folder")

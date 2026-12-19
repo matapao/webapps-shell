@@ -42,6 +42,7 @@ func UseLoginPath(ctx context.Context) error {
 	// Only the owner's absolute login shell and a fixed PATH-reading script.
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
 	cmd := exec.CommandContext(ctx, sh, "-ilc", script) //nolint:gosec // the person's own shell, from their own SHELL
+	NoConsole(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "PATH=") }), "PATH="+systemPath)
 	var out strings.Builder

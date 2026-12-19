@@ -93,9 +93,9 @@ open(out, "w", encoding="utf-8").write(text)
 EOF
 }
 
-# gobuild GOOS GOARCH OUT
+# gobuild GOOS GOARCH OUT [LDFLAG]
 gobuild() {
-	(cd "$SRC" && CGO_ENABLED=0 GOOS="$1" GOARCH="$2" go build ${OVERLAY[@]+"${OVERLAY[@]}"} -trimpath -ldflags "-s -w" -o "$3" .)
+	(cd "$SRC" && CGO_ENABLED=0 GOOS="$1" GOARCH="$2" go build ${OVERLAY[@]+"${OVERLAY[@]}"} -trimpath -ldflags "-s -w ${4:-}" -o "$3" .)
 }
 
 # ship DIR: the app, in DIR/apps/<its id>, where the program installs it from when it opens.
@@ -270,9 +270,11 @@ build_windows() {
 	cp "$HERE/windows/webapps-shell.iss" "$stage/"
 	for arch in x64 arm64; do
 		goarch=$([ "$arch" = x64 ] && echo amd64 || echo arm64)
-		say "Windows $arch: webapps-shell.exe and the setup of $NAME"
+		say "Windows $arch: WebApps.exe, webapps-shell.exe and the setup of $NAME"
 		mkdir -p "$stage/$arch"
 		gobuild windows "$goarch" "$stage/$arch/webapps-shell.exe"
+		# The same program without a console window, for the Start menu, links and files.
+		gobuild windows "$goarch" "$stage/$arch/WebApps.exe" -H=windowsgui
 		cp "$stage/icon.ico" "$stage/$arch/"
 		ship "$stage/$arch"
 		docker run --rm --platform linux/amd64 -v "$stage:/work" -w /work "$INNO_IMAGE" \

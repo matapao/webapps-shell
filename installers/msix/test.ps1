@@ -71,8 +71,10 @@ function Run($file, $arguments, $seconds = 60) {
     return [pscustomobject]@{ code = $p.ExitCode; text = $text }
 }
 function Named($name) { @(Get-CimInstance Win32_Process -Filter "Name='$name'") }
+# WebApps.exe from the package's icon, webapps-shell.exe from the installer or the command line.
+function Shells { @(Named 'WebApps.exe') + @(Named 'webapps-shell.exe') }
 function Stop-Shell($port) {
-    foreach ($p in (Named 'webapps-shell.exe')) {
+    foreach ($p in (Shells)) {
         if ($p.CommandLine -like "*127.0.0.1:$port*") { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
     }
 }
@@ -84,7 +86,7 @@ function Check-Shell($label, $port, $real, $asked) {
     $base = "http://127.0.0.1:$port"
     $token = ([IO.File]::ReadAllText("$real\token")).Trim()
     $h = @{ Authorization = "Bearer $token" }
-    $shellProc = Named 'webapps-shell.exe' | Where-Object { $_.CommandLine -like '*serve*' -and $_.CommandLine -like "*127.0.0.1:$port*" } | Select-Object -First 1
+    $shellProc = Shells | Where-Object { $_.CommandLine -like '*serve*' -and $_.CommandLine -like "*127.0.0.1:$port*" } | Select-Object -First 1
     Note "$label, the background service" ([bool]$shellProc) "package: $([Pkg]::Of($shellProc.ProcessId))"
 
     Step "$label, browser window" {
@@ -152,7 +154,7 @@ Step 'install' {
 # The program is the same one, outside the package, where the installer puts it.
 $installed = "$env:LOCALAPPDATA\Programs\WebApps\webapps-shell.exe"
 function Open-Store { Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!WebApps" }
-function Message { Get-Process webapps-shell -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'WebApps' } | Select-Object -First 1 }
+function Message { Get-Process WebApps, webapps-shell -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'WebApps' } | Select-Object -First 1 }
 function Windows-Of($port) { @(Named 'msedge.exe' | Where-Object { $_.CommandLine -like '*--app=*' -and $_.CommandLine -like "*127.0.0.1:$port*" }) }
 # As a person closes it, with its close button.
 function Close-Window($port) {
@@ -171,11 +173,17 @@ Step 'A, the move' {
     $profileDir = Wait-For 20 { Get-ChildItem $local -Directory -Filter 'window-*' | Where-Object { Test-Path "$($_.FullName)\lockfile" } | Select-Object -First 1 }
     Note 'A, the browser marks its open window' ([bool]$profileDir) "$($profileDir.Name)"
 
+    $terminals = @(Get-Process WindowsTerminal, OpenConsole -ErrorAction SilentlyContinue).Count
     Open-Store
     $box = Wait-For 30 { Message }
     Start-Sleep 1; Shot 'A-message'
     Note 'A, under the open window it says why, and moves nothing' ([bool]$box -and (Test-Path "$local\token") -and -not (Test-Path "$own\token") -and (Listening 4721)) "message: $([bool]$box)"
-    if ($box) { Stop-Process -Id $box.Id -Force }
+    if ($box) {
+        $console = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($box.Id)").Name -join ', '
+        $more = @(Get-Process WindowsTerminal, OpenConsole -ErrorAction SilentlyContinue).Count - $terminals
+        Note 'A, no console window behind it' (-not $console -and $more -le 0) "$($box.Path | Split-Path -Leaf), started: '$console', more terminals: $more"
+        Stop-Process -Id $box.Id -Force
+    }
 
     $closed = Close-Window 4721
     Note 'A, closing the window removes its mark' ($closed -and [bool](Wait-For 20 { -not (Test-Path "$($profileDir.FullName)\lockfile") })) "window closed: $closed"
@@ -187,7 +195,7 @@ Step 'A, the move' {
     $same = $moved -and $oldToken -eq [IO.File]::ReadAllText("$own\token")
     $left = @(Get-ChildItem $local -Force -ErrorAction SilentlyContinue).Count
     $apps = if ($same) { (Invoke-WebRequest 'http://127.0.0.1:4721/shell/apps' -Headers $h -UseBasicParsing -TimeoutSec 20).Content } else { '' }
-    $service = Named 'webapps-shell.exe' | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
+    $service = Shells | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
     Note 'A, once closed, the apps and data move' ($same -and $apps -like "*$keptId*") "left behind: $left files, in the package's folder: $(Test-Path $cache), service: '$([Pkg]::Of($service.ProcessId))', message: $([bool]$box)"
     Note 'A, its browser profile moved too' (Test-Path "$own\$($profileDir.Name)\Local State") "$own\$($profileDir.Name)"
 }
@@ -196,7 +204,7 @@ Stop-Browsers
 Step 'A, the old program afterwards' {
     $r = Run $installed 'open -addr 127.0.0.1:4721'
     [void](Wait-For 30 { Listening 4721 })
-    $service = Named 'webapps-shell.exe' | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
+    $service = Shells | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
     Note "A, the installer's next version goes on with the moved data" ($service.CommandLine -like '*.webapps-shell*' -and -not (Test-Path "$local\token")) "$($service.CommandLine)"
 }
 Stop-Shell 4721
@@ -243,7 +251,7 @@ Step 'update' {
     $at = Get-Date
     Start-Sleep 60
     $early = -not (Listening 4721)
-    $ended = Wait-For 480 { -not (Listening 4721) -and -not (Named 'webapps-shell.exe') }
+    $ended = Wait-For 480 { -not (Listening 4721) -and -not (Shells) }
     $took = [int]((Get-Date) - $at).TotalSeconds
     Note 'WebApps closes by itself once the window has been closed' ($closed -and $ended -and -not $early) "window closed: $closed, ended: $([bool]$ended) after $took seconds"
     Open-Store
@@ -251,7 +259,7 @@ Step 'update' {
     $now = Wait-For 10 { $v = (Get-AppxPackage -Name WebAppsTest).Version; if ($v -eq '0.0.2.0') { $v } }
     Note 'the next opening has the update' ([bool]$now) "version $((Get-AppxPackage -Name WebAppsTest).Version)"
     $up = Wait-For 40 { Listening 4721 }
-    $proc = Named 'webapps-shell.exe' | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
+    $proc = Shells | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
     $apps = ''
     if ($up) { $apps = (Invoke-WebRequest 'http://127.0.0.1:4721/shell/apps' -Headers @{ Authorization = "Bearer $($before.Trim())" } -UseBasicParsing -TimeoutSec 20).Content }
     Note 'the update keeps the data and the apps' ($up -and $before -eq [IO.File]::ReadAllText("$own\token") -and $apps -like "*$appId*" -and $apps -like "*$keptId*") "service: $([Pkg]::Of($proc.ProcessId))"

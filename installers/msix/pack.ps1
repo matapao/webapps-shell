@@ -27,6 +27,13 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid())
 New-Item -ItemType Directory -Path "$stage\Assets" | Out-Null
 try {
     Copy-Item $Program "$stage\webapps-shell.exe"
+    # The same program marked as a windowed one, for the Start menu, links and files: Windows opens a console
+    # window for a command-line one. The mark is the Subsystem of the PE header: 3 is a console, 2 a window.
+    $bytes = [IO.File]::ReadAllBytes("$stage\webapps-shell.exe")
+    $subsystem = [BitConverter]::ToInt32($bytes, 0x3C) + 0x5C
+    if ([BitConverter]::ToUInt16($bytes, $subsystem) -ne 3) { throw "$Program is not a command-line program" }
+    $bytes[$subsystem] = 2
+    [IO.File]::WriteAllBytes("$stage\WebApps.exe", $bytes)
     Add-Type -AssemblyName System.Drawing
     $icon = [Drawing.Image]::FromFile((Resolve-Path "$PSScriptRoot\..\icon\icon-256.png"))
     foreach ($logo in @{ StoreLogo = 50; Square150x150Logo = 150; Square44x44Logo = 44 }.GetEnumerator()) {

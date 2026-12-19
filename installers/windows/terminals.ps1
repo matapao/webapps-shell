@@ -1,8 +1,8 @@
 # Watches this desktop for terminal windows, also minimised ones. Dot-source it, and call Start-Watch: it opens
 # terminals to test the watch, and fails if the watch misses one that stays a second. One that ends at once can be
-# gone before Windows has drawn it: it says how many of those it saw. Terminals open before that don't count, nor
-do those the computer itself opens: whose program was started by Windows' own, with nothing of WebApps or the test between.
-Add-Type @'
+# gone before Windows has drawn it: it says how many of those it saw. Terminals open before that don't count,
+# nor do those the computer itself opens: started by Windows' own programs, with nothing of WebApps or the test between.
+Add-Type -IgnoreWarnings @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text; using System.Threading;
 public static class Terminals {
   delegate bool Each(IntPtr w, IntPtr p);

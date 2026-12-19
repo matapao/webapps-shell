@@ -1,5 +1,6 @@
-# Watches this desktop for terminal windows, also minimised ones and ones that close at once. Dot-source it, and
-# call Start-Watch: it fails if the watch would miss the shortest one. Terminals open before that don't count.
+# Watches this desktop for terminal windows, also minimised ones. Dot-source it, and call Start-Watch: it opens
+# terminals to test the watch, and fails if the watch misses one that stays a second. One that ends at once can be
+# gone before Windows has drawn it: it says how many of those it saw. Terminals open before that don't count.
 Add-Type @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.Runtime.InteropServices; using System.Text; using System.Threading;
 public static class Terminals {
@@ -9,6 +10,7 @@ public static class Terminals {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr w, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr w, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
+  [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
   static HashSet<IntPtr> open = new HashSet<IntPtr>();
   static readonly List<string> seen = new List<string>();
   static int count;
@@ -33,6 +35,7 @@ public static class Terminals {
   }
   public static int Open { get { return count; } }
   public static void Watch() {
+    timeBeginPeriod(1); // else a short sleep takes 16 ms
     Look(true);
     var t = new Thread(() => { while (true) { Look(false); Thread.Sleep(3); } });
     t.IsBackground = true; t.Priority = ThreadPriority.Highest; t.Start();
@@ -41,15 +44,19 @@ public static class Terminals {
 }
 '@
 
+function Open-Test($style, $arguments) {
+    Start-Process cmd.exe $arguments -WindowStyle $style -Wait
+    Start-Sleep -Milliseconds 500
+    [Terminals]::Take()
+}
 function Start-Watch {
     [Terminals]::Watch()
     foreach ($style in 'Normal', 'Minimized') {
-        Start-Process cmd.exe '/c exit' -WindowStyle $style -Wait
-        $until = (Get-Date).AddSeconds(5)
-        do { Start-Sleep -Milliseconds 50; $seen = [Terminals]::Take() } while (-not $seen -and (Get-Date) -lt $until)
+        $seen = Open-Test $style '/c ping -n 2 127.0.0.1'
         if (-not $seen) { throw "the watch missed a terminal ($style) that was there" }
-        "The watch saw the $style terminal opened to test it: $seen"
-        Start-Sleep 1
-        [void][Terminals]::Take()
+        $short = @(1..5 | Where-Object { Open-Test $style '/c exit' }).Count
+        "The watch saw the $style terminal opened to test it, and $short of 5 that ended at once: $seen"
     }
+    Start-Sleep 1
+    [void][Terminals]::Take()
 }

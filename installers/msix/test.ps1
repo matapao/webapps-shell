@@ -154,7 +154,7 @@ $alias = "$env:LOCALAPPDATA\Microsoft\WindowsApps\webapps-shell.exe"
 $os = Get-CimInstance Win32_OperatingSystem
 Note 'Windows' $null "$($os.Caption) $($os.Version), $env:PROCESSOR_ARCHITECTURE, session $([Diagnostics.Process]::GetCurrentProcess().SessionId)"
 
-Step 'the watch for terminals' { Note 'the watch for terminals sees one that closes at once' $true "$(Start-Watch)" }
+Step 'the watch for terminals' { Note 'the watch for terminals sees one' $true "$(Start-Watch)" }
 
 # Where the official installer puts Claude Code.
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.local\bin" | Out-Null

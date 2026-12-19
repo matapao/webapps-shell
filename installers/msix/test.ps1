@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Second,
     [Parameter(Mandatory)][string]$Probe,
     [Parameter(Mandatory)][string]$Program,
+    [Parameter(Mandatory)][string]$Old,
     [Parameter(Mandatory)][string]$Out
 )
 $ErrorActionPreference = 'Stop'
@@ -101,6 +102,9 @@ function Check-Shell($label, $port, $real, $asked) {
         Shot ($label -replace '\W+', '-')
     }
     Step "$label, making an app" {
+        # The switches in Settings: a new WebApps has none of them on, and one from before them keeps them all.
+        $parts = (Invoke-RestMethod "$base/shell/apps" -Headers $h -TimeoutSec 30).parts
+        Note "$label, Creator and the agents as they were" ($parts.creator -and $parts.agents -contains 'claude-code') ($parts | ConvertTo-Json -Compress)
         $app = Invoke-RestMethod "$base/shell/apps/new" -Method Post -Headers $h -ContentType 'application/json' -Body '{"name":"Probe app"}' -TimeoutSec 30
         $script:appId = $app.id
         Note "$label, making an app" ([bool]$app.id) "id $($app.id)"
@@ -150,8 +154,7 @@ Step 'install' {
     Note 'install' ([bool]$pkg) "$($pkg.PackageFullName), status $($pkg.Status)"
 }
 
-# A: someone who has WebApps from its own installer, with an app and an open window, gets the packaged one.
-# The program is the same one, outside the package, where the installer puts it.
+# A: someone who has WebApps 0.1.9 from its own installer, with an app and an open window, gets the packaged one.
 $installed = "$env:LOCALAPPDATA\Programs\WebApps\webapps-shell.exe"
 function Open-Store { Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!WebApps" }
 function Message { Get-Process WebApps, webapps-shell -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'WebApps' } | Select-Object -First 1 }
@@ -163,7 +166,7 @@ function Close-Window($port) {
 }
 Step 'A, the move' {
     New-Item -ItemType Directory -Force -Path (Split-Path $installed) | Out-Null
-    Copy-Item $Program $installed
+    Copy-Item $Old $installed
     $r = Run $installed 'open -addr 127.0.0.1:4721'
     if (-not (Wait-For 30 { (Listening 4721) -and (Test-Path "$local\token") })) { throw "the installer's WebApps did not start: $($r.text)" }
     $script:oldToken = [IO.File]::ReadAllText("$local\token")
@@ -202,6 +205,7 @@ Step 'A, the move' {
 Stop-Shell 4721
 Stop-Browsers
 Step 'A, the old program afterwards' {
+    Copy-Item $Program $installed -Force
     $r = Run $installed 'open -addr 127.0.0.1:4721'
     [void](Wait-For 30 { Listening 4721 })
     $service = Shells | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
@@ -214,6 +218,7 @@ Step 'A, the move again' {
     foreach ($n in 1..5) {
         Stop-Shell 4721
         Stop-Browsers
+        Copy-Item $Old $installed -Force
         if (@(Get-ChildItem $local -Force -ErrorAction SilentlyContinue).Count) { throw "time ${n}: $local is not empty" }
         if (-not (Wait-For 20 { try { if (Test-Path $local) { Remove-Item $local }; [IO.Directory]::Move($own, $local); $true } catch { $false } })) { throw "time ${n}: not moved back" }
         [void](Run $installed 'open -addr 127.0.0.1:4721')
@@ -235,6 +240,26 @@ Step 'A, the move again' {
     }
     Note 'A, the move waits for a file that is still open' $waited ''
     Note 'A, the move works every time' ($done -eq 5) "$done of 5, a message at: $($said -join ', ')"
+}
+Stop-Shell 4721
+Stop-Browsers
+
+# As a new person opens it: nothing here before. Then the data of A is put back.
+Step 'new, no data before' {
+    if (Test-Path $local) { throw "$local is still there" }
+    $aside = "$env:USERPROFILE\msix-probe-aside"
+    if (-not (Wait-For 20 { try { [IO.Directory]::Move($own, $aside); $true } catch { $false } })) { throw 'the data is in use' }
+    Open-Store
+    if (-not (Wait-For 40 { (Listening 4721) -and (Test-Path "$own\token") -and (Windows-Of 4721) })) { throw 'not open' }
+    $h = @{ Authorization = "Bearer $(([IO.File]::ReadAllText("$own\token")).Trim())" }
+    $first = Invoke-RestMethod 'http://127.0.0.1:4721/shell/apps' -Headers $h -TimeoutSec 30
+    Start-Sleep 8; Shot 'new'
+    Note 'new, it starts with apps alone' (-not $first.parts.creator -and -not @($first.parts.agents).Count -and $first.parts) ($first.parts | ConvertTo-Json -Compress)
+    $on = Invoke-RestMethod 'http://127.0.0.1:4721/shell/parts' -Method Put -Headers $h -ContentType 'application/json' -Body '{"creator":true,"agents":{"claude-code":true}}' -TimeoutSec 30
+    Note 'new, Settings turns on Creator and Claude Code' ($on.creator -and $on.agents -contains 'claude-code') ($on | ConvertTo-Json -Compress)
+    Stop-Shell 4721
+    Stop-Browsers
+    if (-not (Wait-For 20 { try { if (Test-Path $own) { [IO.Directory]::Delete($own, $true) }; [IO.Directory]::Move($aside, $own); $true } catch { $false } })) { throw 'the data of A is not back' }
 }
 Stop-Shell 4721
 Stop-Browsers

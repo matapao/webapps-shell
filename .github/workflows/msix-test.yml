@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -41,12 +42,19 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           go build -trimpath -o build\claude.exe .\installers\msix\probe
           if ($LASTEXITCODE) { exit 1 }
+          # WebApps 0.1.9, the last version before the package.
+          git worktree add --detach "$env:RUNNER_TEMP\old" 24df633
+          if ($LASTEXITCODE) { exit 1 }
+          Push-Location "$env:RUNNER_TEMP\old"
+          go build -trimpath -ldflags '-s -w' -o "$env:GITHUB_WORKSPACE\build\old.exe" .
+          if ($LASTEXITCODE) { exit 1 }
+          Pop-Location
           foreach ($n in 1, 2) {
             .\installers\msix\pack.ps1 -Program build\webapps-shell.exe -Output "build\webapps-$n.msix" -Arch $env:ARCH -Version "0.0.$n.0" -Arguments '-addr 127.0.0.1:4721' -Sign
           }
       - name: Install, open, use, update and remove it
         timeout-minutes: 25
-        run: .\installers\msix\test.ps1 -First (Resolve-Path build\webapps-1.msix) -Second (Resolve-Path build\webapps-2.msix) -Probe build\claude.exe -Program build\webapps-shell.exe -Out results
+        run: .\installers\msix\test.ps1 -First (Resolve-Path build\webapps-1.msix) -Second (Resolve-Path build\webapps-2.msix) -Probe build\claude.exe -Program build\webapps-shell.exe -Old build\old.exe -Out results
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

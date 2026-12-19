@@ -108,7 +108,7 @@ func TestActionTools(t *testing.T) {
 			t.Errorf("missing %s", want)
 		}
 	}
-	for _, extra := range []Headless{{AppFiles: true}, {Own: true}, {Helper: true}, {Model: "m"}, {Session: "old"}, {PermissionTool: "permission"}} {
+	for _, extra := range []Headless{{AppFiles: true}, {Own: true}, {Model: "m"}, {Session: "old"}, {PermissionTool: "permission"}} {
 		extra.DataOnly = true
 		if _, err := extra.args(dir); err == nil {
 			t.Error("accepted additional action authority")

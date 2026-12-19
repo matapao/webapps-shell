@@ -569,7 +569,7 @@ next:
 			id = fmt.Sprintf("%s-%d", base, i)
 		}
 		m := all[id]
-		if id == "shell" || m != (appMeta{Installation: m.Installation}) {
+		if id == "shell" || !m.vacant() {
 			continue
 		}
 		for _, file := range append(transactionPaths(data, id), sealFile(data, id), journal(data, id)) {
@@ -693,6 +693,9 @@ type appMeta struct {
 }
 
 var metaMu sync.Mutex
+
+// Deletion reserves a fresh identity for the next installation of the same id.
+func (m appMeta) vacant() bool { return m == (appMeta{Installation: m.Installation}) }
 
 func metaFile(data string) string { return filepath.Join(data, "apps.json") }
 

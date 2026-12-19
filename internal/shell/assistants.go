@@ -378,16 +378,22 @@ func (rm *remote) assistantServer(id string) *mcp.Server {
 			case "app_api", "list_apps":
 			default:
 				app := str(args, "app")
+				const denied = "This chat cannot manage that app."
 				if app != "" {
-					if _, ok := rm.s.installed(app); !ok {
-						return errorResult("No such app.")
+					// Check before looking up the app or allocating a lock for
+					// an arbitrary ID. A replacement can revoke access while we wait.
+					if !rm.canManage(id, app, false) {
+						return errorResult(denied)
 					}
 					access := rm.s.appAccess(app)
 					access.RLock()
 					defer access.RUnlock()
+					if _, ok := rm.s.installed(app); !ok {
+						return errorResult(denied)
+					}
 				}
 				if !rm.canManage(id, app, t.tool.Name == "deploy_app") {
-					return errorResult("The person hasn't allowed this chat to manage that app.")
+					return errorResult(denied)
 				}
 			}
 			return t.run(args)
@@ -426,8 +432,8 @@ func (s *shell) assistantTools(id string) []appTool {
 				"the person's agent, its folders, its connections to services and its calls waiting for the person.",
 			InputSchema: objectSchema(map[string]any{})},
 			run: func(map[string]any) *mcp.CallToolResult { return textResult(appAPI) }},
-		{tool: &mcp.Tool{Name: "list_apps", Title: "The person's apps", Annotations: ro,
-			Description: "The web apps installed in WebApps: each one's id, name, version and description, and whether it is locked.",
+		{tool: &mcp.Tool{Name: "list_apps", Title: "Apps this chat may manage", Annotations: ro,
+			Description: "List only the apps authorized for this chat, with each app's ID, name, version, description and lock status.",
 			InputSchema: objectSchema(map[string]any{})},
 			run: func(map[string]any) *mcp.CallToolResult {
 				revMu.RLock()
@@ -451,7 +457,8 @@ func (s *shell) assistantTools(id string) []appTool {
 					b.WriteString("\n")
 				}
 				if b.Len() == 0 {
-					return textResult("No apps are available to manage.")
+					return textResult("No apps are available to this chat. In WebApps, open Settings → Other devices → AI chats. " +
+						"Select an app under this chat, then retry list_apps. Creating new apps requires separate permission.")
 				}
 				return textResult(b.String())
 			}},

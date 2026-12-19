@@ -91,6 +91,7 @@ func (s *shell) editUnlockedApp(w http.ResponseWriter, r *http.Request, change f
 }
 
 func (s *shell) makingRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("DELETE /shell/apps/{id}", s.personal(s.deleteInstalled))
 	mux.HandleFunc("POST /shell/apps/new", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Name string `json:"name"`

@@ -48,6 +48,9 @@ test("device access, approvals, connectors, offers and installation changes in t
   const server = createServer((req, res) => {
     // The fixture cancels this image after writing the result for --dump-dom.
     if (req.url === "/work-pending") return;
+    // A paired phone's first launch leaves the frame blank. Retry asks its home again.
+    if (req.url === "/.webapps/open/b") return res.writeHead(204).end();
+    if (req.url.startsWith("/.webapps/open/b?")) return res.writeHead(303, { Location: "/frame?second" }).end();
     const [type, body] = files.get(req.url.split("?")[0]) ?? [];
     if (!type) return res.writeHead(404).end();
     // The controller URL belongs to another origin. Check the requested frame without loading it.
@@ -62,14 +65,14 @@ test("device access, approvals, connectors, offers and installation changes in t
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
-  const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa", "en&desktop", "en&work", "en&pair", "en&guest"];
+  const cases = ["en", "nb", "nn", "en&seat", "en&legacy", "en&offline", "en&pwa", "en&seat-pwa", "en&desktop", "en&work", "en&pair", "en&guest"];
   if (process.env.CI) cases.push("en&display", "en&steer", "en&mobile");
   for (const lang of cases) {
     await t.test(lang, async () => {
       const script = lang === "en&guest" ? "guest-view.js" : "fixture.js";
       files.set("/", ["text/html", html.replace("/shell/js/shell.js", "/" + script)]);
       // Headless Chrome has no cutout. Give the installed phone profile a 48px status area.
-      const pwa = lang === "en&pwa";
+      const pwa = lang === "en&pwa" || lang === "en&seat-pwa";
       files.set("/shell/shell.css", ["text/css", pwa ? css.replaceAll("env(safe-area-inset-top)", "48px") : css]);
       const profile = await mkdtemp(join(tmpdir(), "webapps-page-"));
       try {

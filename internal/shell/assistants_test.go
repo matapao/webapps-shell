@@ -97,6 +97,9 @@ func TestAssistant(t *testing.T) {
 	names := map[string]bool{}
 	for _, tl := range tools.Tools {
 		names[tl.Name] = true
+		if tl.Name == "list_apps" && !strings.Contains(tl.Title, "this chat") {
+			t.Errorf("app list title omits its scope: %q", tl.Title)
+		}
 		if b, err := json.Marshal(tl.InputSchema); err != nil || strings.Contains(string(b), `"required":null`) {
 			t.Errorf("invalid required field for %s", tl.Name)
 		}
@@ -353,21 +356,38 @@ func TestAssistantPermissions(t *testing.T) {
 		t.Fatalf("before it is approved: %d", res.StatusCode)
 	}
 	code := r.s.remote.assistantCode(id)
-	if res, b := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"version":1,"code":"`+code+`","manage":["demo"]}`, nil); res.StatusCode != 204 {
+	if res, b := r.do("POST", "/shell/remote/assistants/"+id+"/approve", `{"version":1,"code":"`+code+`"}`, nil); res.StatusCode != 204 {
 		t.Fatalf("approve: %d %s", res.StatusCode, b)
 	}
 	cs := r.chat(address)
-	if text, _ := call(t, cs, "list_apps", nil); !strings.Contains(text, "demo:") || strings.Contains(text, "other:") {
-		t.Fatalf("as approved: %s", text)
+	if text, bad := call(t, cs, "list_apps", nil); bad || !strings.Contains(text, "Settings → Other devices → AI chats") ||
+		!strings.Contains(text, "separate permission") || strings.Contains(text, "demo") || strings.Contains(text, "other") {
+		t.Fatalf("empty list: %v %s", bad, text)
 	}
-	if res, b := r.do("POST", path, `{"manage":["other","nope","other"],"create":true,"version":1}`, nil); res.StatusCode != 200 ||
-		!strings.Contains(b, `"manage":["other"]`) || !strings.Contains(b, `"version":2`) {
+	for _, tool := range []string{"read_app", "app_history", "deploy_app"} {
+		hidden, denied := call(t, cs, tool, map[string]any{"app": "demo"})
+		unknown, missing := call(t, cs, tool, map[string]any{"app": "absent"})
+		if !denied || !missing || hidden != unknown {
+			t.Errorf("%s disclosed whether an app was installed", tool)
+		}
+	}
+	if res, b := r.do("POST", path, `{"manage":["demo"],"version":1}`, nil); res.StatusCode != 200 {
+		t.Fatalf("grant: %d %s", res.StatusCode, b)
+	}
+	if text, bad := call(t, cs, "list_apps", nil); bad || !strings.Contains(text, "demo:") || strings.Contains(text, "other:") {
+		t.Fatalf("after granting access: %s", text)
+	}
+	if _, bad := call(t, cs, "read_app", map[string]any{"app": "demo"}); bad {
+		t.Fatal("chat could not read the newly granted app")
+	}
+	if res, b := r.do("POST", path, `{"manage":["other","nope","other"],"create":true,"version":2}`, nil); res.StatusCode != 200 ||
+		!strings.Contains(b, `"manage":["other"]`) || !strings.Contains(b, `"version":3`) {
 		t.Fatalf("changed: %d %s", res.StatusCode, b)
 	}
 	if text, _ := call(t, cs, "list_apps", nil); strings.Contains(text, "demo:") || !strings.Contains(text, "other:") {
 		t.Fatalf("after the change: %s", text)
 	}
-	if res, _ := r.do("POST", path, `{"manage":["demo"],"version":1}`, nil); res.StatusCode != 409 {
+	if res, _ := r.do("POST", path, `{"manage":["demo"],"version":2}`, nil); res.StatusCode != 409 {
 		t.Fatalf("over permissions the page didn't see: %d", res.StatusCode)
 	}
 	if _, bad := call(t, cs, "read_app", map[string]any{"app": "demo"}); !bad {

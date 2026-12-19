@@ -289,6 +289,21 @@ func (rm *remote) clientOf(ctx context.Context, id string) (clientMeta, error) {
 	return clientMeta{}, errors.New("no such client")
 }
 
+// A client metadata document can advertise several authentication methods.
+// WebApps offers only "none" with PKCE. The older singular field is a
+// preference when the supported list is present (MCP SEP-3149).
+func supportsPublicAuth(method, supported json.RawMessage) bool {
+	var preference string
+	if method != nil && (json.Unmarshal(method, &preference) != nil || preference == "") {
+		return false
+	}
+	if supported == nil {
+		return method == nil || preference == "none"
+	}
+	var methods []string
+	return json.Unmarshal(supported, &methods) == nil && !slices.Contains(methods, "") && slices.Contains(methods, "none")
+}
+
 func (rm *remote) documentClient(ctx context.Context, id string) (clientMeta, error) {
 	rm.mu.Lock()
 	if e, ok := rm.oauth.documents[id]; ok && time.Now().Before(e.until) {
@@ -317,19 +332,20 @@ func (rm *remote) documentClient(ctx context.Context, id string) (clientMeta, er
 		ClientID     string          `json:"client_id"`
 		ClientName   string          `json:"client_name"`
 		RedirectURIs []string        `json:"redirect_uris"`
-		AuthMethod   string          `json:"token_endpoint_auth_method"`
+		AuthMethod   json.RawMessage `json:"token_endpoint_auth_method"`
+		AuthMethods  json.RawMessage `json:"token_endpoint_auth_methods_supported"`
 		Secret       json.RawMessage `json:"client_secret"`
 		SecretExpiry json.RawMessage `json:"client_secret_expires_at"`
 	}
-	if err := jsonutil.DecodeObject(b, &doc, "client_id", "redirect_uris", "client_secret", "client_secret_expires_at"); err != nil {
+	if err := jsonutil.DecodeObject(b, &doc, "client_id", "redirect_uris", "client_secret", "client_secret_expires_at",
+		"token_endpoint_auth_method", "token_endpoint_auth_methods_supported"); err != nil {
 		return clientMeta{}, fmt.Errorf("its metadata document: %w", err)
 	}
 	// The document is the client's own only if it names itself by the
 	// address it is at; a public client (none), as this server has no other.
 	name := cleanName(doc.ClientName)
 	if doc.ClientID != id || name == "" || doc.Secret != nil || doc.SecretExpiry != nil ||
-		len(doc.RedirectURIs) == 0 || len(doc.RedirectURIs) > 10 ||
-		(doc.AuthMethod != "" && doc.AuthMethod != "none") {
+		len(doc.RedirectURIs) == 0 || len(doc.RedirectURIs) > 10 || !supportsPublicAuth(doc.AuthMethod, doc.AuthMethods) {
 		return clientMeta{}, errors.New("its metadata document doesn't describe it as a client here can be")
 	}
 	for _, r := range doc.RedirectURIs {
@@ -543,9 +559,14 @@ func (rm *remote) authorizeRequest(w http.ResponseWriter, r *http.Request, name 
 		showSignIn(w, 400, "", map[string]any{"Problem": "This sign-in request is malformed. Connect again from the chat."})
 		return
 	}
-	client, err := rm.clientOf(r.Context(), q.Get("client_id"))
+	clientID := q.Get("client_id")
+	client, err := rm.clientOf(r.Context(), clientID)
 	if err != nil {
-		showSignIn(w, 400, "", map[string]any{"Problem": "This chat isn't registered here. Connect again from the chat, with a connection open in WebApps."})
+		problem := "This chat isn't registered here. Connect again from the chat, with a connection open in WebApps."
+		if documentID(clientID) {
+			problem = "WebApps couldn’t verify this chat’s sign-in details. Try connecting again from the chat."
+		}
+		showSignIn(w, 400, "", map[string]any{"Problem": problem})
 		return
 	}
 	redirect := q.Get("redirect_uri")
@@ -678,6 +699,12 @@ func (rm *remote) authorizeAnswer(w http.ResponseWriter, r *http.Request, name s
 
 // ---------------------------------------------------------------- tokens ---
 
+// Never silently treat credentials for an unsupported method as a public request.
+func hasClientCredentials(r *http.Request, form url.Values) bool {
+	return len(r.Header.Values("Authorization")) != 0 || form.Has("client_secret") ||
+		form.Has("client_assertion") || form.Has("client_assertion_type")
+}
+
 func (rm *remote) serveTokenEndpoint(w http.ResponseWriter, r *http.Request, name string) {
 	if !methodAllowed(w, r, http.MethodPost) {
 		return
@@ -687,7 +714,7 @@ func (rm *remote) serveTokenEndpoint(w http.ResponseWriter, r *http.Request, nam
 	case !ok:
 		oauthError(w, 400, "invalid_request", "a form, each parameter once")
 		return
-	case len(r.Header.Values("Authorization")) != 0 || form.Has("client_secret"):
+	case hasClientCredentials(r, form):
 		oauthError(w, 401, "invalid_client", "clients here are public: none is the method")
 		return
 	case form.Get("client_id") == "":
@@ -858,6 +885,10 @@ func (rm *remote) serveRevoke(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 400, "invalid_request", "a form with token")
 		return
 	}
+	if hasClientCredentials(r, form) {
+		oauthError(w, 401, "invalid_client", "clients here are public: none is the method")
+		return
+	}
 	h := hashOf(form.Get("token"))
 	client := form.Get("client_id")
 	w.Header().Set("Pragma", "no-cache")
@@ -1007,7 +1038,7 @@ func (s *shell) connectRoutes(mux *http.ServeMux, joined func(http.HandlerFunc) 
 	// and gets the permissions given here.
 	mux.HandleFunc("POST /shell/remote/assistants/connect", joined(func(w http.ResponseWriter, r *http.Request) {
 		rm := s.remote
-		if conf, _ := rm.confNow(); conf.Zone == "" {
+		if conf, _ := rm.confNow(); conf.Zone == "" && conf.Wrap == "" {
 			writeJSON(w, 409, map[string]any{"error": "no zone for random names: webapps-shell remote join -zone DOMAIN"})
 			return
 		}
@@ -1034,15 +1065,8 @@ func (s *shell) connectRoutes(mux *http.ServeMux, joined func(http.HandlerFunc) 
 			}
 			rm.mu.Lock()
 			defer rm.mu.Unlock()
-			if rm.conn == "" || !rm.connectorOursLocked(rm.conn) {
-				if rm.conn, err = rm.newConnectorLocked(); err != nil {
-					return 500, err
-				}
-				if err := rm.saveLocked(); err != nil {
-					rm.conn = ""
-					rm.connPin = nil
-					return 500, err
-				}
+			if err := rm.ensureConnectorLocked(); err != nil {
+				return 500, err
 			}
 			rm.oauth.connect = &connectWindow{code: sixDigits(), until: time.Now().Add(connectLife), label: oneLine(cleanName(body.Label), 40),
 				manage: managed, create: body.Create}

@@ -30,7 +30,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/matapao/webapps-shell/internal/textutil"
 )
@@ -60,8 +59,6 @@ type Headless struct {
 	Own bool
 	// AppFiles means the owner's editor is working in app-provided files.
 	AppFiles bool
-	// Helper accepts owner progress but uses the isolated, fresh-turn configuration.
-	Helper bool
 	// DataOnly is a fresh action conversation, a delegated question or a choice from a fixed list.
 	// Limit native tools for this invocation. The CLI still owns its OS permissions.
 	DataOnly bool
@@ -82,7 +79,7 @@ type Result struct {
 // program's arguments, the prompt on stdin, its events as JSON lines. files is
 // a folder of the run's own for what the runtime reads from a file.
 func (h Headless) args(files string) ([]string, error) {
-	if h.DataOnly && (h.Own || h.Helper || h.AppFiles || h.Session != "" || h.Model != "" || h.PermissionTool != "") {
+	if h.DataOnly && (h.Own || h.AppFiles || h.Session != "" || h.Model != "" || h.PermissionTool != "") {
 		return nil, fmt.Errorf("invalid action configuration")
 	}
 	for _, v := range []string{h.Model, h.Session} {
@@ -167,9 +164,6 @@ func (h Headless) input() string {
 }
 
 func (h Headless) run(ctx context.Context, maxEvent int) Result {
-	if h.Helper && (h.Own || h.Dir == "" || h.Session != "" || h.Model != "" || h.PermissionTool != "" || h.OnSession != nil || h.MCPURL == "") {
-		return Result{Err: "Invalid helper configuration"}
-	}
 	rt, ok := ForTurn(h.Runtime)
 	if !ok {
 		return Result{Err: "unknown agent runtime"}
@@ -181,20 +175,6 @@ func (h Headless) run(ctx context.Context, maxEvent int) Result {
 	env := os.Environ()
 	if !h.Own {
 		env = appEnvironment(env, h.Runtime)
-	}
-	if h.Helper {
-		// Check only this runtime, in the same scratch folder and with the
-		// same filtered environment. Discard both streams of the probe.
-		check, stop := context.WithTimeout(ctx, 20*time.Second)
-		cmd, err := Command(check, h.Dir, prog, rt.Auth...)
-		if err == nil {
-			cmd.Env = env
-			err = Ended(cmd, cmd.Run())
-		}
-		stop()
-		if err != nil {
-			return Result{Err: rt.Name + " is unavailable"}
-		}
 	}
 	files := ""
 	if h.Runtime != "codex" { // Claude Code reads its MCP config and instructions from files of the run
@@ -236,7 +216,7 @@ func (h Headless) events(ctx context.Context, cmd *exec.Cmd, name string, maxEve
 	var end Result
 	var last string
 	var progress *reporter
-	if (h.Own || h.Helper || h.DataOnly) && h.OnProgress != nil {
+	if (h.Own || h.DataOnly) && h.OnProgress != nil {
 		progress = &reporter{emit: h.OnProgress, tools: make(map[string]string), endpoint: h.MCPURL}
 		h.OnActivity = nil
 	}

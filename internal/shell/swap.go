@@ -113,6 +113,39 @@ func targets(data, id string) []string {
 	return []string{appDir(data, id), filepath.Join(data, "folders", id), filepath.Join(data, "state", id+".json")}
 }
 func journal(data, id string) string { return filepath.Join(data, "transactions", id+".json") }
+
+// The transaction renames entries inside the profile. A redirected parent
+// directory must not put someone else's files in the path of a deletion.
+func checkDeletePaths(data, id string) error {
+	for _, file := range append(transactionPaths(data, id), journal(data, id), sealFile(data, id)) {
+		info, err := os.Lstat(filepath.Dir(file))
+		if !errors.Is(err, fs.ErrNotExist) && (err != nil || !info.IsDir()) {
+			return fs.ErrPermission
+		}
+	}
+	return nil
+}
+
+var errDeleteCleanup = errors.New("deleted app awaits file cleanup")
+
+// A committed deletion can only move forward. Keep the journal until all
+// copies are gone, then retain only the fact that this id was previously used.
+func finishDeletion(data, id string) error {
+	if err := checkDeletePaths(data, id); err != nil {
+		return err
+	}
+	file := journal(data, id)
+	for _, p := range transactionPaths(data, id) {
+		if err := os.RemoveAll(p + ".previous"); err != nil {
+			return err
+		}
+	}
+	if err := os.RemoveAll(file + ".git-state"); err != nil {
+		return err
+	}
+	return os.Rename(file, file+".deleted")
+}
+
 func existsForSwap(p string) (bool, error) {
 	_, err := os.Lstat(p)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -172,6 +205,15 @@ func replaceAll(data, id string, src []string, finish func() error) error {
 	if err := finish(); err != nil {
 		return fail(err)
 	}
+	if len(src) == 4 && src[0] == "" {
+		if err := writeAtomic(file, []byte("deleted")); err != nil {
+			return fail(err)
+		}
+		if err := finishDeletion(data, id); err != nil {
+			return errors.Join(errDeleteCleanup, err)
+		}
+		return nil
+	}
 	if err := os.Remove(file); err != nil {
 		return fail(err)
 	}
@@ -186,10 +228,20 @@ func recoverUpdate(data, id string) error {
 	file := journal(data, id)
 	b, err := os.ReadFile(file) //nolint:gosec // fixed journal directory and validated app id
 	if errors.Is(err, fs.ErrNotExist) {
+		// Even losing apps.json between a deletion and a fresh install must
+		// never revive the original browser origin or its credentials.
+		if deleted, err := existsForSwap(file + ".deleted"); err != nil {
+			return err
+		} else if deleted && metaOf(data, id) == (appMeta{}) {
+			return setMeta(data, id, func(m *appMeta) { m.Installation = randID() })
+		}
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if string(b) == "deleted" {
+		return finishDeletion(data, id)
 	}
 	var cp checkpoint
 	legacy := len(b) > 0 && b[0] == '['

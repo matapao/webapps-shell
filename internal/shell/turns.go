@@ -11,7 +11,7 @@ package shell
 //     for while a person decides (on the app's own card, or in the shell's);
 //   - its functions: tools the app's page answers while the turn runs;
 //   - the other agents it may ask (an app's graph of nodes): each answers on
-//     its own runtime in the same folder, reading it and writing nothing.
+//     the same runtime as the turn.
 //
 // The turn's events stream to the page that started it; a kept turn goes on
 // when that page goes, and any page of the app attaches to it again.
@@ -43,7 +43,6 @@ type turnSpec struct {
 	Installation    *string  `json:"installation,omitempty"`
 	App             string   `json:"app"`
 	Runtime         string   `json:"runtime"` // claude-code | codex
-	Helper          string   `json:"helper,omitempty"`
 	ReviewNetwork   bool     `json:"reviewNetwork,omitempty"`
 	Prompt          string   `json:"prompt"`
 	Instructions    []string `json:"instructions,omitempty"`
@@ -341,11 +340,6 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	if _, ok := agentruntimes.ForTurn(spec.Runtime); !ok {
 		return nil, fmt.Errorf("runtime must be claude-code or codex, not %q", spec.Runtime)
 	}
-	if spec.Helper != "" {
-		if _, ok := agentruntimes.ForTurn(spec.Helper); !ok || spec.App != "shell" || spec.Helper == spec.Runtime {
-			return nil, errors.New("only the Assistant or editor can ask a different runtime for help")
-		}
-	}
 	if spec.ReviewNetwork && spec.App != "shell" {
 		return nil, errors.New("only the owner can review network changes")
 	}
@@ -498,9 +492,6 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 	if own || spec.ownerChat {
 		turnEvent["startedAt"] = t.Started.UTC().Format(time.RFC3339Nano)
 		turnEvent["callReceipts"] = true
-		if spec.Helper != "" {
-			turnEvent["helper"] = spec.Helper
-		}
 	}
 	var edits *turnEdits
 	revision := "" // a maker's turn that changed its app: the revision it made
@@ -611,13 +602,6 @@ func (ts *turns) run(ctx context.Context, t *turn) {
 			b.WriteString("\n" + f.Path)
 		}
 		prompt = b.String()
-	}
-	if own && spec.Helper != "" {
-		prompt = ts.consult(ctx, t, prompt)
-		if ctx.Err() != nil {
-			ended(false, "", "Stopped")
-			return
-		}
 	}
 	srv := ts.server(t, origin, exposed, "")
 	reviewCtx, stopReviews := context.WithCancel(ctx)
@@ -732,10 +716,6 @@ const appRule = "When asked to build or change an app, deliver it inside this lo
 
 // function asks the app's page to answer one of its functions.
 func (ts *turns) function(ctx context.Context, t *turn, name string, args map[string]any, ask string) *mcp.CallToolResult {
-	return ts.pageCall(ctx, t, name, args, ask, t.spec.Runtime)
-}
-
-func (ts *turns) pageCall(ctx context.Context, t *turn, name string, args map[string]any, ask, runtime string) *mcp.CallToolResult {
 	if t.spec.ownerChat && (ctx.Err() != nil || !reviewableAction(args)) {
 		return errorResult("The app action cannot be reviewed safely.")
 	}
@@ -766,8 +746,8 @@ func (ts *turns) pageCall(ctx context.Context, t *turn, name string, args map[st
 	question := t.spec.App == "shell" && name == askUserTool
 	network := t.spec.App == "shell" && name == reviewNetwork
 	data := map[string]any{"id": id, "name": name, "arguments": args}
-	if t.spec.App == "shell" && runtime != "" {
-		data["runtime"] = runtime
+	if t.spec.App == "shell" && t.spec.Runtime != "" {
+		data["runtime"] = t.spec.Runtime
 	}
 	if permission {
 		data["arguments"] = graph.Redact(args)
@@ -885,11 +865,7 @@ func (ts *turns) askNode(ctx context.Context, t *turn, origin *graph.Origin, n g
 		defer func() { _ = os.RemoveAll(tmp) }()
 		dir = tmp
 	}
-	runtime := t.spec.Runtime
-	if _, ok := agentruntimes.ForTurn(n.Run.Runtime); ok {
-		runtime = n.Run.Runtime
-	}
-	res := agentruntimes.Headless{Runtime: runtime, Dir: dir, Prompt: question, Instructions: n.Instructions, DataOnly: work,
+	res := agentruntimes.Headless{Runtime: t.spec.Runtime, Dir: dir, Prompt: question, Instructions: n.Instructions, DataOnly: work,
 		MCPURL: "http://" + ts.s.addr + "/mcp/turn/" + key, OnActivity: t.say}.Run(ctx)
 	t.emit("ask", map[string]any{"state": "done", "node": n.ID, "ask": id, "text": res.Text, "ok": res.OK, "error": res.Err})
 	if !res.OK {
@@ -976,11 +952,21 @@ func (ts *turns) Routes(mux *http.ServeMux) {
 			http.NotFound(w, r)
 			return
 		}
-		var spec turnSpec
-		if !readObject(w, r, 16<<20, &spec) {
+		// Reject old two-provider requests without changing the decoding of
+		// optional fields sent by existing apps.
+		var req struct {
+			turnSpec
+			Helper json.RawMessage `json:"helper"`
+		}
+		if !readObject(w, r, 16<<20, &req) {
 			return
 		}
+		spec := req.turnSpec
 		if !mine(w, r, spec.App) {
+			return
+		}
+		if req.Helper != nil {
+			writeJSON(w, 400, map[string]string{"error": "choose one runtime for this turn"})
 			return
 		}
 		if spec.Folder == workChat {

@@ -12,11 +12,110 @@ package shell
 
 import (
 	"errors"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/matapao/webapps-shell/internal/graph"
+	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
+
+// Delete is an owner operation. Permission to edit on another device never
+// includes deleting an installation. Read the whole confirmation before locking.
+func (s *shell) deleteInstalled(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if r.Context().Value(deviceKey{}) != nil || id == "shell" || !appID.MatchString(id) {
+		http.NotFound(w, r)
+		return
+	}
+	var body struct {
+		Build   string `json:"build"`
+		Confirm bool   `json:"confirm"`
+	}
+	versions := r.Header.Values("X-WebApps-Installation")
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	if len(versions) != 1 || err != nil || jsonutil.DecodeCommand(raw, &body) != nil || !body.Confirm || body.Build == "" {
+		http.Error(w, "confirm the app and version to delete", http.StatusBadRequest)
+		return
+	}
+	err = s.deleteApp(id, versions[0], body.Build)
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, errDeleteCleanup):
+		writeJSON(w, http.StatusAccepted, map[string]bool{"cleanupPending": true})
+	case errors.Is(err, errTurnReplaced), errors.Is(err, errBusy):
+		http.Error(w, "the app changed or is busy", http.StatusConflict)
+	default:
+		http.Error(w, "could not delete the app", http.StatusInternalServerError)
+	}
+}
+
+// Take the same locks as a replacement. A new app with this id must never
+// inherit the old browser origin, session, resources, permissions or history.
+func (s *shell) deleteApp(id, installation, build string) error {
+	if id == "shell" || !appID.MatchString(id) {
+		return errTurnReplaced
+	}
+	s.turns.mu.Lock()
+	defer s.turns.mu.Unlock()
+	if s.storage != nil {
+		s.storage.mu.Lock()
+		defer s.storage.mu.Unlock()
+	}
+	revMu.Lock()
+	defer revMu.Unlock()
+	if err := checkDeletePaths(s.data, id); err != nil {
+		return err
+	}
+	if err := recoverUpdate(s.data, id); err != nil {
+		return err
+	}
+	m := metaOf(s.data, id)
+	if _, ok := s.installed(id); !ok || m.Installation == "unavailable" || installation != m.Installation {
+		return errTurnReplaced
+	}
+	access := s.appAccess(id)
+	if access.build != build {
+		return errTurnReplaced
+	}
+	if s.turns.inUseLocked(id) || !access.TryLock() {
+		return errBusy
+	}
+	defer access.Unlock()
+	st := s.state(id)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	host := s.browserHost(id, m)
+	retire := s.retirement(id, host)
+	removed := false
+	err := replaceAll(s.data, id, []string{"", "", "", ""}, func() error {
+		if err := unseal(s.data, id); err != nil {
+			return err
+		}
+		if err := setMeta(s.data, id, func(m *appMeta) { *m = appMeta{Installation: randID()} }); err != nil {
+			return err
+		}
+		if err := retire(); err != nil {
+			return err
+		}
+		if err := s.g.Replace("app:"+id, nil, nil); err != nil {
+			return err
+		}
+		removed = true
+		return nil
+	})
+	if err != nil && !errors.Is(err, errDeleteCleanup) {
+		if removed {
+			return errors.Join(err, s.reloadApp(id))
+		}
+		return err
+	}
+	access.build = randID()
+	s.clearInstallation(id, host, st)
+	return err
+}
 
 // sameSource says whether what comes from src comes from where the
 // installed app came from (have): one catalogue's listing.
@@ -28,9 +127,18 @@ func sameSource(have, src *source) bool {
 // whose data and permissions would go with it unseen.
 var errElsewhere = errors.New("an app of that id is installed from elsewhere: replace it in WebApps (Add an app), which says what goes with it")
 
-// retire runs only after the new app has passed validation and its files,
-// revision and seal have been staged for commit. Revocation errors fail
-// closed and roll back the application transaction.
+// Capture the old tools before a replacement or deletion changes the graph.
+func (s *shell) retirement(id, host string) func() error {
+	nodes := s.appNodes(id)
+	return func() error {
+		if err := s.retire(id, nodes); err != nil {
+			return err
+		}
+		return s.wires.retire(host)
+	}
+}
+
+// Revocation errors fail closed and roll back the application transaction.
 func (s *shell) retire(id string, nodes map[string]bool) error {
 	if s.remote != nil {
 		if err := s.remote.forgetApp(id); err != nil {
@@ -55,7 +163,8 @@ func (s *shell) retire(id string, nodes map[string]bool) error {
 }
 
 // The caller holds the turn and document locks.
-func (s *shell) clearInstallation(id string, st *appState) {
+func (s *shell) clearInstallation(id, host string, st *appState) {
+	s.wires.Forget(host)
 	st.retired = true
 	s.resources.Retire(id, nil)
 	s.smu.Lock()

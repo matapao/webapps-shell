@@ -1,0 +1,4 @@
+*
+!pagehost
+!workers/
+!workers/sw-*.js

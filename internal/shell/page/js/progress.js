@@ -14,8 +14,6 @@ export function elapsed(ms) {
 export function progressLabel(p, agent) {
     if (p.event === "display_limit")
         return w("stepLimit");
-    if (p.event === "helper")
-        return agent + " · " + w("helper");
     if (p.kind === "network")
         return text(p.name);
     if (p.kind === "plan")
@@ -90,8 +88,6 @@ export function progressRow(p, agent, start) {
     if (values.length)
         summary.append(h("span", { text: values.join(" · ") }));
     row.append(details);
-    if (p.event === "helper" && failed)
-        row.append(h("p", { text: w("helperFailure") }));
     if (text(p.text))
         row.append(h("p", { text: text(p.text) }));
     for (const key of ["command", "query", "path", "note"]) {
@@ -124,8 +120,6 @@ export class Timeline {
     reset() { this.open.clear(); }
     append(list, before, p, agent) {
         const key = p.kind === "tool" ? text(p.id) : "";
-        if (p.event === "helper")
-            this.reset();
         if (key && (p.state === "completed" || p.state === "failed")) {
             const start = this.open.get(key);
             this.open.delete(key);

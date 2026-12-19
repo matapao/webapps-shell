@@ -18,7 +18,6 @@ export function elapsed(ms: number): string {
 
 export function progressLabel(p: Progress, agent: string): string {
   if (p.event === "display_limit") return w("stepLimit");
-  if (p.event === "helper") return agent + " · " + w("helper");
   if (p.kind === "network") return text(p.name);
   if (p.kind === "plan") return w("stepPlan");
   if (p.kind === "error") return w("stepFailed");
@@ -90,7 +89,6 @@ export function progressRow(p: Progress, agent: string, start?: Progress): HTMLE
   }
   if (values.length) summary.append(h("span", { text: values.join(" · ") }));
   row.append(details);
-  if (p.event === "helper" && failed) row.append(h("p", { text: w("helperFailure") }));
   if (text(p.text)) row.append(h("p", { text: text(p.text) }));
   for (const key of ["command", "query", "path", "note"]) {
     if (text(d[key])) row.append(h("pre", { text: text(d[key]) }));
@@ -124,7 +122,6 @@ export class Timeline {
 
   append(list: HTMLElement, before: Element | null, p: Progress, agent: string): void {
     const key = p.kind === "tool" ? text(p.id) : "";
-    if (p.event === "helper") this.reset();
     if (key && (p.state === "completed" || p.state === "failed")) {
       const start = this.open.get(key);
       this.open.delete(key);

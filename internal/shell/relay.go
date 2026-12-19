@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/matapao/indre/transport"
+	"github.com/matapao/webapps-shell/internal/pagehost"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 	"golang.org/x/crypto/acme/autocert"
@@ -73,6 +74,9 @@ func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error
 	if err := transport.CheckHub(conf.Hub); err != nil {
 		return conf, err
 	}
+	if err := conf.checkChannel(); err != nil {
+		return conf, err
+	}
 	conf.Zone = strings.ToLower(conf.Zone)
 	conf.Pinned = ca != nil
 	if ca != nil && !x509.NewCertPool().AppendCertsFromPEM(ca) {
@@ -111,8 +115,8 @@ func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error
 	if !transport.ValidHost(uc.Name) {
 		return conf, errors.New("credentials: the user is no host's name (8 to 32 of a-z and 0-9)")
 	}
-	if conf.HostSigner != "" && !scopedHost(uc, uc.Name, conf.HostSigner) {
-		return conf, errors.New("the hub returned unexpected host credentials")
+	if (conf.Wrap != "" || conf.HostSigner != "") && !scopedHost(uc, uc.Name, conf.HostSigner) {
+		return conf, errors.New("expected scoped host credentials from the pinned host signer")
 	}
 	conf.Host = uc.Name
 	dir := remoteDir(data)
@@ -135,6 +139,12 @@ func joinWith(data string, conf RemoteConf, creds, ca []byte) (RemoteConf, error
 		conf.Alternate = false
 	default:
 		return conf, err
+	}
+	conf.GrantID = old.GrantID
+	if old.Host != "" && (old.Wrap != "" || conf.Wrap != "") &&
+		(old.Wrap != conf.Wrap || old.Host != conf.Host || old.ConnZone != conf.ConnZone ||
+			old.HostSigner != conf.HostSigner || old.GatewayPin != conf.GatewayPin) {
+		conf.GrantID = randID()
 	}
 	for _, pair := range []RemoteConf{old, conf} {
 		for _, file := range []string{"host.creds", hubCA} {
@@ -189,6 +199,16 @@ func (rm *remote) checkHub() error {
 	if err := transport.CheckHub(rm.conf.Hub); err != nil {
 		return err
 	}
+	if err := rm.conf.checkChannel(); err != nil {
+		return err
+	}
+	// A previously saved configuration must meet the same requirement as a
+	// new join before it can change settings or connect to the hub.
+	if rm.conf.Wrap != "" {
+		if err := rm.conf.checkControlCredentials(rm.dir); err != nil {
+			return err
+		}
+	}
 	if rm.conf.Pinned {
 		return nil
 	}
@@ -211,6 +231,10 @@ func (rm *remote) checkHub() error {
 // a join to another zone or as another host is none.
 func (rm *remote) ours(n string) bool {
 	conf, _ := rm.confNow()
+	if conf.Wrap != "" {
+		label, ok := strings.CutSuffix(n, "."+conf.Wrap)
+		return ok && pagehost.ValidLabel(label)
+	}
 	parse := transport.HostOf
 	if conf.Own {
 		parse = transport.SealedHostOf
@@ -261,20 +285,29 @@ func (rm *remote) confNow() (RemoteConf, bool) {
 // nameLocked makes key's random name (an app's, or deviceHome's), if it has
 // none and there is a zone.
 func (rm *remote) nameLocked(key string) {
-	if rm.names[key] == "" && rm.conf.Zone != "" {
-		if rm.conf.Own {
-			rm.names[key] = transport.NewSealedName(rm.conf.Host, rm.conf.Zone)
-		} else {
-			rm.names[key] = transport.NewName(rm.conf.Host, rm.conf.Zone)
-		}
+	if rm.names[key] != "" {
+		return
+	}
+	switch {
+	case rm.conf.Wrap != "":
+		rm.names[key] = rm.newPageLocked(key)
+	case rm.conf.Zone == "":
+		return
+	case rm.conf.Own:
+		rm.names[key] = transport.NewSealedName(rm.conf.Host, rm.conf.Zone)
+	default:
+		rm.names[key] = transport.NewName(rm.conf.Host, rm.conf.Zone)
 	}
 }
 
 // keyFor looks up an assigned name. Only HTTP requests need app file checks.
 func (rm *remote) keyFor(name string) string {
-	name = strings.ToLower(name)
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
+	return rm.keyForLocked(strings.ToLower(name))
+}
+
+func (rm *remote) keyForLocked(name string) string {
 	for key, n := range rm.names {
 		if n == name {
 			return key
@@ -339,20 +372,100 @@ func (rm *remote) connect(ctx context.Context) error {
 		nc.Close()
 		return err
 	}
-	ln, err := transport.Listen(nc, conf.Host)
+	var data, control net.Listener
+	var tc *tls.Config
+	if conf.Wrap != "" {
+		rm.mu.Lock()
+		if err = rm.ensureConnectorLocked(); err == nil {
+			err = rm.ensureChannelKeyLocked()
+		}
+		rm.mu.Unlock()
+	} else if tc, err = rm.dataTLS(conf); err == nil {
+		data, err = transport.Listen(nc, conf.Host)
+	}
+	if err == nil && conf.Control {
+		control, err = rm.listenControl(conf, func(host string) (net.Listener, error) { return transport.ListenControl(nc, host) })
+	}
 	if err != nil {
+		if data != nil {
+			_ = data.Close()
+		}
 		nc.Close()
 		return err
 	}
-	var cl net.Listener
-	var ctl *http.Server
-	if conf.Control {
-		if cl, err = rm.listenControl(conf, func(host string) (net.Listener, error) { return transport.ListenControl(nc, host) }); err != nil {
-			_ = ln.Close()
-			nc.Close()
-			return err
+
+	relayCtx, stop := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	rm.mu.Lock()
+	rm.nc, rm.stop, rm.stopped = nc, stop, stopped
+	rm.publicRooms = make(map[net.Conn]bool)
+	rm.changedLocked()
+	rm.mu.Unlock()
+
+	var serving sync.WaitGroup
+	var servers []*http.Server
+	start := func(srv *http.Server, listeners ...net.Listener) {
+		servers = append(servers, srv)
+		for _, listener := range listeners {
+			serving.Go(func() {
+				if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+					slog.Warn("relay", "err", err)
+				}
+			})
 		}
 	}
+	if control != nil {
+		start(rm.controlServer(relayCtx), control)
+	}
+	if data != nil {
+		// Legacy data profiles also serve public and device names. The stream
+		// name distinguishes HTTP at the gateway from shell-terminated TLS.
+		plain, sealed := newConnQueue(data.Addr()), newConnQueue(data.Addr())
+		serving.Go(func() {
+			defer func() { _ = plain.Close(); _ = sealed.Close() }()
+			for {
+				c, err := data.Accept()
+				if err != nil {
+					return
+				}
+				q := sealed
+				if transport.NameOf(c) != "" {
+					q = plain
+				}
+				if !q.put(c) {
+					_ = c.Close()
+				}
+			}
+		})
+		hs := rm.deviceServer(relayCtx, rm.relayHandler(rm.next))
+		hs.Protocols = new(http.Protocols)
+		hs.Protocols.SetHTTP1(true)
+		hs.Protocols.SetHTTP2(true)
+		hs.Protocols.SetUnencryptedHTTP2(true)
+		start(hs, plain, tls.NewListener(sealed, tc))
+	}
+	go func() {
+		<-relayCtx.Done()
+		for _, srv := range servers {
+			_ = srv.Close()
+		}
+		if data != nil {
+			_ = data.Close()
+		}
+		serving.Wait()
+		rm.closeRelaySockets()
+		if nc.IsConnected() {
+			_ = nc.FlushTimeout(2 * time.Second)
+		}
+		nc.Close()
+		close(stopped)
+	}()
+	slog.Info("relay: at the hub", "control", control != nil)
+	return nil
+}
+
+// Only legacy profiles use public certificates or a local device root.
+func (rm *remote) dataTLS(conf RemoteConf) (*tls.Config, error) {
 	tc := rm.tls
 	if tc == nil {
 		// Let's Encrypt, whose check comes through the tunnel too, for the public
@@ -373,12 +486,7 @@ func (rm *remote) connect(ctx context.Context) error {
 	if conf.Own && conf.Zone != "" {
 		own, err := loadOwnRoot(filepath.Join(rm.dir, "root"), conf.Host, conf.Zone)
 		if err != nil {
-			if cl != nil {
-				_ = cl.Close()
-			}
-			_ = ln.Close()
-			nc.Close()
-			return fmt.Errorf("the shell's own root: %w", err)
+			return nil, fmt.Errorf("the shell's own root: %w", err)
 		}
 		rm.mu.Lock()
 		rm.own = own
@@ -400,79 +508,7 @@ func (rm *remote) connect(ctx context.Context) error {
 			return public(h)
 		}
 	}
-	// A connection idle for 2 minutes goes: a gateway that went away says nothing.
-	// What the gateway ended TLS for comes as it came, HTTP/1.1 or HTTP/2.
-	// Nothing of a connection is logged, its errors neither.
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	protocols.SetHTTP2(true)
-	protocols.SetUnencryptedHTTP2(true)
-	relayCtx, stop := context.WithCancel(ctx)
-	if cl != nil {
-		ctl = rm.controlServer(relayCtx)
-	}
-	hs := rm.deviceServer(relayCtx, rm.relayHandler(rm.next))
-	hs.Protocols = protocols
-	stopped := make(chan struct{})
-	rm.mu.Lock()
-	rm.nc, rm.stop, rm.stopped = nc, stop, stopped
-	rm.publicRooms = make(map[net.Conn]bool)
-	rm.changedLocked()
-	rm.mu.Unlock()
-	// Each stream to its server: what the gateway ended TLS for as it is, a
-	// public name's TLS to end here.
-	plain, sealed := newConnQueue(ln.Addr()), newConnQueue(ln.Addr())
-	var serving sync.WaitGroup
-	serving.Go(func() {
-		defer func() { _ = plain.Close(); _ = sealed.Close() }()
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			q := sealed
-			if transport.NameOf(c) != "" {
-				q = plain
-			}
-			if !q.put(c) {
-				_ = c.Close()
-			}
-		}
-	})
-	for _, l := range []net.Listener{plain, tls.NewListener(sealed, tc)} {
-		serving.Go(func() {
-			if err := hs.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-				slog.Warn("relay", "err", err)
-			}
-		})
-	}
-	if ctl != nil {
-		serving.Go(func() {
-			if err := ctl.Serve(cl); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-				slog.Warn("control channel", "err", err)
-			}
-		})
-	}
-	go func() {
-		<-relayCtx.Done()
-		_ = hs.Close()
-		if ctl != nil {
-			_ = ctl.Close()
-			_ = cl.Close()
-		}
-		_ = ln.Close()
-		_ = plain.Close()
-		_ = sealed.Close()
-		serving.Wait()
-		rm.closeRelaySockets()
-		if nc.IsConnected() {
-			_ = nc.FlushTimeout(2 * time.Second)
-		}
-		nc.Close()
-		close(stopped)
-	}()
-	slog.Info("relay: at the hub", "control", ctl != nil)
-	return nil
+	return tc, nil
 }
 
 // HTTP handed WebSockets off to rooms. Send their EOF and flush it before
@@ -544,6 +580,11 @@ func (rm *remote) disconnect() {
 // chats' connector, and the devices' home and apps by their random names.
 func (rm *remote) relayHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conf, _ := rm.confNow()
+		if conf.Wrap != "" {
+			http.NotFound(w, r)
+			return
+		}
 		// The name the device asked for: in its TLS here, for a public name; as
 		// the gateway passed it on, for a random one, whose TLS it ended.
 		name, sealed := "", r.TLS != nil
@@ -564,7 +605,6 @@ func (rm *remote) relayHandler(next http.Handler) http.Handler {
 			rm.public(w, r, next, name, app, home)
 			return
 		}
-		conf, _ := rm.confNow()
 		if rm.isConnector(name) {
 			if sealed || conf.Control {
 				http.NotFound(w, r) // on the control channel alone

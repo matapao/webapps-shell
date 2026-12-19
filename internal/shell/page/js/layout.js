@@ -21,6 +21,44 @@ export const MAX_PANES = 4;
 /** The least share of the stage a pane keeps, in percent. */
 export const MIN_SHARE = 10;
 const validID = (id) => id !== "shell" && /^[a-z0-9][a-z0-9-]{0,62}$/.test(id);
+/** A room invitation names a page in one installation. The app must also
+ * be available to the paired device. Check its exact origin at launch. */
+export function roomPage(hash) {
+    if (!hash.startsWith("#webapps.open=") || hash.length > 8192)
+        return;
+    const params = new URLSearchParams(hash.slice(1));
+    const raw = params.get("webapps.open");
+    if (!raw || params.getAll("webapps.open").length !== 1)
+        return;
+    let page;
+    try {
+        page = new URL(raw);
+    }
+    catch {
+        return;
+    }
+    const app = /^\/apps\/([^/]+)\//.exec(page.pathname)?.[1];
+    if (!app || !validID(app) || page.protocol !== "https:" || page.username || page.password || page.hash ||
+        !/^a[a-z2-7]{26}\./.test(page.hostname))
+        return;
+    params.delete("webapps.open");
+    const fragment = params.get("webapps.fragment");
+    if (fragment && params.size === 1) {
+        const fields = new URLSearchParams(fragment);
+        if (fields.has("token") || fields.has("launch") || fields.has("webapps.room"))
+            return;
+        page.hash = fragment;
+        return { app, page };
+    }
+    if (!params.get("webapps.room") || !params.get("webapps.ticket"))
+        return;
+    const allowed = ["webapps.room", "webapps.ticket", "webapps.key"];
+    for (const key of params.keys())
+        if (!allowed.includes(key) || params.getAll(key).length !== 1)
+            return;
+    page.hash = params.toString();
+    return { app, page };
+}
 /** The view an address's fragment names. */
 export function viewOf(hash) {
     const fragment = hash.replace(/^#/, "");

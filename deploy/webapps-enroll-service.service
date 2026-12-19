@@ -11,7 +11,7 @@ EnvironmentFile=/etc/webapps/enroll-service/settings
 ExecStart=/usr/local/bin/webapps-shell enroll-service \
     -hub tls://127.0.0.1:4222 -ca /etc/webapps/enroll-service/hub-ca.pem \
     -creds /etc/webapps/enroll-service/enroll-service.creds \
-    -signer /etc/webapps/enroll-service/signer.seed -account ${ACCOUNT}
+    -signer /etc/webapps/enroll-service/signer.seed -account ${ACCOUNT} $ENROLL_POLICY
 Restart=always
 RestartSec=2
 LimitNOFILE=65536

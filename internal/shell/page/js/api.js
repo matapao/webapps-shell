@@ -2,6 +2,18 @@
 // from a fetch (EventSource cannot POST or send headers).
 let prefix = "webapps-shell-";
 let held;
+export function wrappedHome() {
+    return typeof location !== "undefined" && /^h[a-z2-7]{26}\./.test(location.hostname);
+}
+/** A paired Home must not send a request to the static host if it loses its worker. */
+export function requireHomeWorker() {
+    if (!wrappedHome())
+        return;
+    const worker = navigator.serviceWorker?.controller?.scriptURL;
+    if (!worker?.startsWith(location.origin + "/") || !/^\/sw-[\w-]{43}\.js$/.test(worker.slice(location.origin.length))) {
+        throw new ApiError(0, "The secure connection ended.");
+    }
+}
 /** A different data folder can later use the same home address. Choose the
  * profile before reading this tab's credentials or resuming any conversation. */
 export function useProfile(id) {
@@ -31,6 +43,7 @@ export async function takeToken() {
 /** Exchange a one-time launch ticket without putting it in history or storage. */
 export async function redeemLaunch(launch) {
     try {
+        requireHomeWorker();
         const res = await fetch("/shell/launch", {
             method: "POST", redirect: "error", cache: "no-store", headers: { Authorization: "Bearer " + launch },
         });
@@ -51,6 +64,7 @@ export async function browserAccess(body) {
     const headers = { "Content-Type": "application/json", "X-WebApps-Browser": "1" };
     if (body.op === "approve" || body.op === "forget")
         headers.Authorization = "Bearer " + token();
+    requireHomeWorker();
     const res = await fetch("/shell/browser", {
         method: "POST", credentials: "omit", redirect: "error", cache: "no-store", headers, body: JSON.stringify(body),
     });
@@ -212,6 +226,7 @@ export async function apiResponse(path, { method = "GET", body, signal, installa
         headers["Content-Type"] = body instanceof Blob ? "application/octet-stream" : "application/json";
         init.body = body instanceof Blob ? body : JSON.stringify(body);
     }
+    requireHomeWorker();
     const res = await fetch(path, init);
     if (!res.ok)
         throw await failure(res);

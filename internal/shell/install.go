@@ -255,17 +255,11 @@ func (p installation) publish(data, tmp string, app AppInfo, m appMeta, mode ins
 	case installReset:
 		retire = p.retireLegacy
 		if p.live != nil {
-			nodes := p.live.appNodes(id)
 			oldHost = p.live.browserHost(id, m)
 			old = p.live.state(id)
 			old.mu.Lock()
 			defer old.mu.Unlock()
-			retire = func() error {
-				if err := p.live.retire(id, nodes); err != nil {
-					return err
-				}
-				return p.live.wires.retire(oldHost)
-			}
+			retire = p.live.retirement(id, oldHost)
 		}
 		// Move the old app, folders, state and entire repository aside together.
 		files = append(files, "", "", "")
@@ -283,7 +277,7 @@ func (p installation) publish(data, tmp string, app AppInfo, m appMeta, mode ins
 		if err != nil {
 			return err
 		}
-		if mode == installReset {
+		if mode == installReset || mode == installNew && m.Installation != "" {
 			// The identity moves with the repository. Losing apps.json must
 			// never restore the original browser origin.
 			if err := writeAtomic(installationFile(data, id), []byte(m.Installation)); err != nil {
@@ -300,8 +294,7 @@ func (p installation) publish(data, tmp string, app AppInfo, m appMeta, mode ins
 	}, retire)
 	p.live.published(id, rev, err)
 	if err == nil && old != nil {
-		p.live.wires.Forget(oldHost)
-		p.live.clearInstallation(id, old)
+		p.live.clearInstallation(id, oldHost, old)
 	}
 	return err
 }
@@ -345,7 +338,7 @@ func publishApp(data string, app AppInfo, live *shell, files []string, finish, r
 // Do not silently attach a new installation to an orphaned document,
 // directory or history, even if its app.json is gone.
 func unusedApp(data, id string, m appMeta) error {
-	if m != (appMeta{}) {
+	if !m.vacant() {
 		return errElsewhere
 	}
 	for _, p := range transactionPaths(data, id)[1:] {

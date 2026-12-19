@@ -89,6 +89,7 @@ type shell struct {
 	// a newer one (launch.go). stepDown is nil where nothing serves it.
 	exe, program string
 	stepDown     func()
+	usage        usage // whether anything still needs it (rest.go)
 
 	catalogue string      // the catalogue shown first (catalogue.go)
 	agents    agentSetups // where the person's agents keep their MCP servers (connectors.go)
@@ -151,17 +152,21 @@ func DefaultData() string {
 	if runtime.GOOS == "windows" {
 		where = os.UserCacheDir // %LocalAppData%
 	}
-	// A Windows app package keeps its AppData from the browser and the agents, and loses it when removed.
-	if packaged() {
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, ".webapps-shell")
-		}
-	}
 	dir, err := where()
 	if err != nil {
 		dir = os.TempDir()
 	}
-	return filepath.Join(dir, "webapps-shell")
+	dir = filepath.Join(dir, "webapps-shell")
+	if runtime.GOOS == "windows" {
+		// The installer's WebApps goes on with what the packaged one took over (adopt.go).
+		if home, err := os.UserHomeDir(); err == nil {
+			own := filepath.Join(home, packageData)
+			if packaged() || !exists(filepath.Join(dir, "apps")) && exists(filepath.Join(own, "apps")) {
+				return own
+			}
+		}
+	}
+	return dir
 }
 
 // openShell readies the data folder: its token, its registry and its apps'

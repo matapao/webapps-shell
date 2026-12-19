@@ -51,6 +51,9 @@ func Serve(ctx context.Context, o Options) error {
 	if listenErr != nil && !o.Stdio {
 		return listenErr
 	}
+	if err := adoptData(ctx, o.Addr, o.Data); err != nil {
+		return err
+	}
 	if ln != nil {
 		defer func() { _ = ln.Close() }()
 		if o.Addr == "127.0.0.1:0" {
@@ -109,6 +112,7 @@ func Serve(ctx context.Context, o Options) error {
 	}
 	s.exe, s.program = thisProgram()
 	s.stepDown = stop
+	s.usage.window = time.Now()
 	if o.Catalogue != "" {
 		s.catalogue = o.Catalogue
 	}
@@ -135,7 +139,7 @@ func Serve(ctx context.Context, o Options) error {
 	done := make(chan error, 2)
 	// Browser pairing belongs only to the local TCP listener. The public
 	// and device forwarders above share the ordinary routes, never this one.
-	hs := &http.Server{Handler: s.localBrowser(s.hosts(mux), sameBrowserUser), ReadHeaderTimeout: 30 * time.Second,
+	hs := &http.Server{Handler: s.usage.counted(s.localBrowser(s.hosts(mux), sameBrowserUser)), ReadHeaderTimeout: 30 * time.Second,
 		ConnContext: browserConn, BaseContext: func(net.Listener) context.Context { return ctx }}
 	if listenErr != nil {
 		slog.Warn("HTTP not started, stdio only", "err", listenErr)
@@ -145,6 +149,9 @@ func Serve(ctx context.Context, o Options) error {
 		slog.Info("approvals API", "url", "http://"+o.Addr+"/boxes", "askedInClient", o.AskIn)
 		slog.Info("data", "folder", o.Data)
 		slog.Info("Use webapps-shell open to open this profile")
+		if packaged() && !o.Stdio {
+			go s.restWhenUnused(ctx)
+		}
 	}
 
 	// Discoveries the graph file configures run in the background, so no
@@ -203,6 +210,9 @@ func OpenBrowser(ctx context.Context, addr, data, app, what string) error {
 func open(ctx context.Context, addr, data, app, what string, window bool) error {
 	if !localAddr(addr) {
 		return errors.New("WebApps opens at a loopback address only")
+	}
+	if err := adoptData(ctx, addr, data); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(data, 0700); err != nil {
 		return err

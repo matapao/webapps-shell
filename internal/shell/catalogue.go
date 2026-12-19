@@ -921,6 +921,9 @@ func (s *shell) applyInstall(folder, where string, plan installation) (AppInfo, 
 // against the same optional graph as Serve.
 func (o Options) InstallFrom(ctx context.Context, what, id string) (AppInfo, error) {
 	data := o.Data
+	if err := adoptData(ctx, "", data); err != nil {
+		return AppInfo{}, err
+	}
 	base, err := baseGraph(o.Graph)
 	if err != nil {
 		return AppInfo{}, err

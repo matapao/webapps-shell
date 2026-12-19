@@ -74,6 +74,7 @@ func main() {
 			open = shell.OpenBrowser
 		}
 		if err := open(context.Background(), *addr, *data, *app, fs.Arg(0)); err != nil {
+			shell.ShowError(err)
 			fatal(cmd+" failed", "err", err)
 		}
 		return

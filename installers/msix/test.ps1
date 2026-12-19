@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$First,
     [Parameter(Mandatory)][string]$Second,
     [Parameter(Mandatory)][string]$Probe,
+    [Parameter(Mandatory)][string]$Program,
     [Parameter(Mandatory)][string]$Out
 )
 $ErrorActionPreference = 'Stop'
@@ -147,14 +148,58 @@ Step 'install' {
     Note 'install' ([bool]$pkg) "$($pkg.PackageFullName), status $($pkg.Status)"
 }
 
-# A: the data where the installer's WebApps keeps it.
-Step 'A, data in AppData' {
-    $r = Run $alias "open -data `"$local`" -addr 127.0.0.1:4722"
-    Note 'A, data in AppData, opens' ($r.code -eq 0) "exit $($r.code) $($r.text)"
-    $real = if (Test-Path "$local\token") { $local } elseif (Test-Path "$cache\token") { $cache } else { throw "no data in $local or $cache" }
-    Check-Shell 'A, data in AppData' 4722 $real $local
+# A: someone who has WebApps from its own installer, with an app and an open window, gets the packaged one.
+# The program is the same one, outside the package, where the installer puts it.
+$installed = "$env:LOCALAPPDATA\Programs\WebApps\webapps-shell.exe"
+function Open-Store { Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!WebApps" }
+function Message { Get-Process webapps-shell -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'WebApps' } | Select-Object -First 1 }
+function Windows-Of($port) { @(Named 'msedge.exe' | Where-Object { $_.CommandLine -like '*--app=*' -and $_.CommandLine -like "*127.0.0.1:$port*" }) }
+# As a person closes it, with its close button.
+function Close-Window($port) {
+    foreach ($p in (Windows-Of $port)) { [void](Get-Process -Id $p.ProcessId).CloseMainWindow() }
+    [bool](Wait-For 20 { -not (Windows-Of $port) })
 }
-Stop-Shell 4722
+Step 'A, the move' {
+    New-Item -ItemType Directory -Force -Path (Split-Path $installed) | Out-Null
+    Copy-Item $Program $installed
+    $r = Run $installed 'open -addr 127.0.0.1:4721'
+    if (-not (Wait-For 30 { (Listening 4721) -and (Test-Path "$local\token") })) { throw "the installer's WebApps did not start: $($r.text)" }
+    $script:oldToken = [IO.File]::ReadAllText("$local\token")
+    $h = @{ Authorization = "Bearer $($oldToken.Trim())" }
+    $kept = Invoke-RestMethod 'http://127.0.0.1:4721/shell/apps/new' -Method Post -Headers $h -ContentType 'application/json' -Body '{"name":"Kept app"}' -TimeoutSec 30
+    $script:keptId = $kept.id
+    $profileDir = Wait-For 20 { Get-ChildItem $local -Directory -Filter 'window-*' | Where-Object { Test-Path "$($_.FullName)\lockfile" } | Select-Object -First 1 }
+    Note 'A, the browser marks its open window' ([bool]$profileDir) "$($profileDir.Name)"
+
+    Open-Store
+    $box = Wait-For 30 { Message }
+    Start-Sleep 1; Shot 'A-message'
+    Note 'A, under the open window it says why, and moves nothing' ([bool]$box -and (Test-Path "$local\token") -and -not (Test-Path "$own\token") -and (Listening 4721)) "message: $([bool]$box)"
+    if ($box) { Stop-Process -Id $box.Id -Force }
+
+    $closed = Close-Window 4721
+    Note 'A, closing the window removes its mark' ($closed -and [bool](Wait-For 20 { -not (Test-Path "$($profileDir.FullName)\lockfile") })) "window closed: $closed"
+    Open-Store
+    $moved = Wait-For 40 { (Test-Path "$own\token") -and (Listening 4721) }
+    Start-Sleep 3
+    $box = Message
+    if ($box) { Shot 'A-second-message'; Stop-Process -Id $box.Id -Force }
+    $same = $moved -and $oldToken -eq [IO.File]::ReadAllText("$own\token")
+    $left = @(Get-ChildItem $local -Force -ErrorAction SilentlyContinue).Count
+    $apps = if ($same) { (Invoke-WebRequest 'http://127.0.0.1:4721/shell/apps' -Headers $h -UseBasicParsing -TimeoutSec 20).Content } else { '' }
+    $service = Named 'webapps-shell.exe' | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
+    Note 'A, once closed, the apps and data move' ($same -and $apps -like "*$keptId*") "left behind: $left files, in the package's folder: $(Test-Path $cache), service: '$([Pkg]::Of($service.ProcessId))', message: $([bool]$box)"
+    Note 'A, its browser profile moved too' (Test-Path "$own\$($profileDir.Name)\Local State") "$own\$($profileDir.Name)"
+}
+Stop-Shell 4721
+Stop-Browsers
+Step 'A, the old program afterwards' {
+    $r = Run $installed 'open -addr 127.0.0.1:4721'
+    [void](Wait-For 30 { Listening 4721 })
+    $service = Named 'webapps-shell.exe' | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
+    Note "A, the installer's next version goes on with the moved data" ($service.CommandLine -like '*.webapps-shell*' -and -not (Test-Path "$local\token")) "$($service.CommandLine)"
+}
+Stop-Shell 4721
 Stop-Browsers
 
 # B: as a person opens it, from the Start menu, with the data outside AppData.
@@ -182,32 +227,34 @@ Step 'B, a .webapp file' {
     Note 'B, a .webapp file opens WebApps on the offer' ([bool]$page) "$($page.Name)"
 }
 
-# An update, while the background service runs, then as the Store forces it.
+# An update comes while the window is open, waits, and is there at the next opening after the window has been closed.
 Step 'update' {
     Stop-Browsers
+    Stop-Shell 4721 # it counts a tab of the link above as use
+    Open-Store
+    if (-not (Wait-For 40 { (Listening 4721) -and (Windows-Of 4721) })) { throw 'not open' }
     $before = [IO.File]::ReadAllText("$own\token")
-    $ways = @(
-        @{ name = 'plain'; options = @{} },
-        @{ name = 'told it may close WebApps'; options = @{ ForceApplicationShutdown = $true } },
-        @{ name = 'asked to wait'; options = @{ DeferRegistrationWhenPackagesAreInUse = $true } })
-    foreach ($way in $ways) {
-        $options = $way.options; $said = 'accepted'
-        try { Add-AppxPackage -Path $Second @options } catch { $said = ($_.Exception.Message -split "`n")[0] }
-        $now = (Get-AppxPackage -Name WebAppsTest).Version
-        $alive = Listening 4721
-        Stop-Shell 4721
-        Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!WebApps"
-        [void](Wait-For 40 { Listening 4721 })
-        $later = Wait-For 10 { $v = (Get-AppxPackage -Name WebAppsTest).Version; if ($v -eq '0.0.2.0') { $v } }
-        Note "update, $($way.name)" $null "Windows: $said Version at once: $now, WebApps kept running: $alive, version after closing and opening it: $((Get-AppxPackage -Name WebAppsTest).Version)"
-        if ($later) { break }
-    }
-    Note 'the update is there once WebApps has been closed and opened' ((Get-AppxPackage -Name WebAppsTest).Version -eq '0.0.2.0') ''
+    $said = 'accepted'
+    try { Add-AppxPackage -Path $Second -DeferRegistrationWhenPackagesAreInUse } catch { $said = ($_.Exception.Message -split "`n")[0] }
+    Note 'update, with the window open' ($said -eq 'accepted' -and (Listening 4721)) "Windows: $said, still runs: $(Listening 4721), version $((Get-AppxPackage -Name WebAppsTest).Version)"
+    Start-Sleep 60
+    Note 'WebApps stays while its window is open' (Listening 4721) ''
+    $closed = Close-Window 4721
+    $at = Get-Date
+    Start-Sleep 60
+    $early = -not (Listening 4721)
+    $ended = Wait-For 480 { -not (Listening 4721) -and -not (Named 'webapps-shell.exe') }
+    $took = [int]((Get-Date) - $at).TotalSeconds
+    Note 'WebApps closes by itself once the window has been closed' ($closed -and $ended -and -not $early) "window closed: $closed, ended: $([bool]$ended) after $took seconds"
+    Open-Store
+    [void](Wait-For 40 { Listening 4721 })
+    $now = Wait-For 10 { $v = (Get-AppxPackage -Name WebAppsTest).Version; if ($v -eq '0.0.2.0') { $v } }
+    Note 'the next opening has the update' ([bool]$now) "version $((Get-AppxPackage -Name WebAppsTest).Version)"
     $up = Wait-For 40 { Listening 4721 }
     $proc = Named 'webapps-shell.exe' | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
     $apps = ''
     if ($up) { $apps = (Invoke-WebRequest 'http://127.0.0.1:4721/shell/apps' -Headers @{ Authorization = "Bearer $($before.Trim())" } -UseBasicParsing -TimeoutSec 20).Content }
-    Note 'the update keeps the data and the apps' ($up -and $before -eq [IO.File]::ReadAllText("$own\token") -and $apps -like "*$appId*") "service: $([Pkg]::Of($proc.ProcessId))"
+    Note 'the update keeps the data and the apps' ($up -and $before -eq [IO.File]::ReadAllText("$own\token") -and $apps -like "*$appId*" -and $apps -like "*$keptId*") "service: $([Pkg]::Of($proc.ProcessId))"
 }
 Stop-Shell 4721
 Stop-Browsers

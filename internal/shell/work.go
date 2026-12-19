@@ -83,7 +83,7 @@ func (s *shell) validActions(actions []funcSpec) bool {
 // Prefer the first available runtime, except that a thread must stay with
 // the runtime that issued it to this installation and folder.
 func (ts *turns) workRuntime(ctx context.Context, spec turnSpec) string {
-	for _, rt := range ts.s.Runtimes(context.WithoutCancel(ctx)) {
+	for _, rt := range ts.s.agentsOn(context.WithoutCancel(ctx)) {
 		if rt.Installed && rt.SignedIn {
 			spec.Runtime = rt.Runtime
 			if spec.Session == "" || ts.ownsSession(spec) {

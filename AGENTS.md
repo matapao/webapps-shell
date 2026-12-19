@@ -43,6 +43,7 @@ go build -o "$work/webapps-shell" .
 | Rooms and local resource sockets | `internal/rooms`, `ui/rooms.ts`, `ui/wires.ts` |
 | Devices, pairing and remote access | `internal/shell/{direct,remote,seat,relay,enroll}.go`, pinned Indre transport |
 | Encrypted browser channel | `cmd/pagehost`, `internal/pagehost`, `internal/channel`, `internal/shell/{channel,wrap}.go` |
+| Windows package, data move and idle end | `installers/msix`, `internal/shell/{packaged_windows,adopt,rest}.go` |
 | External chats, enrollment and operations | `internal/shell/assistants.go`, `internal/hubconfig`, `deploy/` |
 
 ## Preserve the boundaries
@@ -82,5 +83,8 @@ go build -o "$work/webapps-shell" .
   Build the Mac disk image on a Mac with `MAC_SIGN` and `MAC_NOTARY` for release.
   An app bundle built with `APP` produces a package and also needs `MAC_INSTALLER_SIGN`.
   Preserve file and link handling. Installers leave a running shell alone until the next launch.
+- For changes to the Windows package in `installers/msix`, run the Windows package workflow. The package keeps its
+  data in `~/.webapps-shell`, outside AppData, and takes over the installer's folder once. It ends when unused,
+  as Windows updates no package that runs.
 - Keep documentation in README.md and AGENTS.md only. Keep local notes, handoffs and lab files outside Git.
 - Leave pushes, tags, releases and GitHub settings to the owner unless explicitly authorized.

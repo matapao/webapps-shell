@@ -275,6 +275,16 @@ func (ts *turns) busyLocked(app, folder string) bool {
 	return false
 }
 
+// worksLocked says whether a turn works on the runtime now.
+func (ts *turns) worksLocked(runtime string) bool {
+	for _, t := range ts.byID {
+		if !t.ended() && t.spec.Runtime == runtime {
+			return true
+		}
+	}
+	return false
+}
+
 // makeFolder is the folder a turn that makes the app works in: the app's own.
 func makeFolder(id string) string { return "make:" + id }
 
@@ -377,6 +387,9 @@ func (ts *turns) Start(spec turnSpec) (*turn, error) {
 	}
 	if ts.stopping || ts.base.Err() != nil {
 		return nil, errors.New("WebApps is closing")
+	}
+	if !ts.s.agentOn(spec.Runtime) {
+		return nil, fmt.Errorf("%s is off in WebApps. Turn it on in Settings", runtimeName(spec.Runtime))
 	}
 	if spec.Make != "" {
 		if spec.App != "shell" {

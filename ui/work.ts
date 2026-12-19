@@ -53,7 +53,8 @@ export function actionFields(action: Action, proposal?: Arguments) {
   return { el, read: () => Object.fromEntries(inputs.map((field, i) => [action.fields[i]!, field.value])) };
 }
 
-export function setupWork(appFor: (id: string) => App | undefined, stopped: () => boolean, open: () => void, close: () => void) {
+/** ask says whether an agent is on. With none, the panel shows only what waits for the person and what works. */
+export function setupWork(appFor: (id: string) => App | undefined, stopped: () => boolean, ask: () => boolean, open: () => void, close: () => void) {
   const drawer = $("chat-drawer", HTMLDialogElement);
   const home = $("pane-chat");
   const stage = $("stage");
@@ -104,6 +105,7 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
   // focused cross-origin frame, even when its document has the actual focus.
   const slots = () => stage.querySelectorAll(":scope > .slot:not([hidden])");
   function focused(panes = slots()): Target | undefined {
+    if (!ask()) return;
     const frame = panes.length === 1 ? panes[0]?.querySelector("iframe.app-frame")
       : document.activeElement === quick ? launcher?.frame : document.activeElement;
     if (!(frame instanceof HTMLIFrameElement)) return;
@@ -116,7 +118,7 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
     const panes = slots();
     const t = focused(panes);
     // A split never implies a destination, even with just one registration.
-    pick.hidden = !!t || panes.length < 2 || !Array.from(targets.values()).some(target => target.actions.length && current(target));
+    pick.hidden = !ask() || !!t || panes.length < 2 || !Array.from(targets.values()).some(target => target.actions.length && current(target));
     if (pick.hidden && picker.open) picker.close();
     if (t === launcher) return;
     launcher = t;
@@ -270,11 +272,13 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
 
   function select(t?: Target, showFeed = false) {
     if (t && (!current(t) || !t.actions.length)) return close();
+    showFeed ||= !ask();
     closeForm();
     if (!showFeed) stopRows();
     if (selected?.root) selected.root.hidden = true;
     selected = t;
-    title.textContent = t ? appName(t.app) : w("chat");
+    title.textContent = t ? appName(t.app) : w(ask() ? "chat" : "activity");
+    activity.hidden = !ask();
     home.hidden = !!t || showFeed;
     feed.hidden = !showFeed;
     actions.hidden = !t || showFeed;
@@ -454,6 +458,8 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
   return {
     refresh,
     pending(n: number) { requests = n; badge(); },
+    /** The agents were turned on or off. */
+    agentsChanged() { if (!drawer.open) select(); syncLauncher(); },
     close() {
       polling?.abort();
       polling = undefined;
@@ -464,7 +470,7 @@ export function setupWork(appFor: (id: string) => App | undefined, stopped: () =
     },
     shown() {
       void refresh();
-      if (!feed.hidden) activity.focus();
+      if (!feed.hidden) (ask() ? activity : $("chat-close")).focus();
       else if (selected?.root?.querySelector("form[hidden]")) actions.focus();
       else (selected?.root?.querySelector("textarea") ?? $("chat-input")).focus();
     },

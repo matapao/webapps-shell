@@ -19,6 +19,7 @@ interface Runtime {
   name: string;
   installed: boolean;
   signedIn: boolean;
+  on?: boolean;
   version?: string;
   program?: string;
   login: string;
@@ -136,7 +137,7 @@ interface ConvOptions {
 
 // ------------------------------------------------------------ runtimes ---
 
-let runtimes: Runtime[] = []; // from GET /shell/runtimes
+let runtimes: Runtime[] = []; // from GET /shell/runtimes, those that are on
 let runtimesError = "";
 let runtimesAt = 0;
 let loadingRuntimes = false;
@@ -150,7 +151,7 @@ async function loadRuntimes(): Promise<void> {
   loadingRuntimes = true;
   try {
     const got = await api("/shell/runtimes");
-    runtimes = listIn<Runtime>(got, "runtimes");
+    runtimes = listIn<Runtime>(got, "runtimes").filter((r) => r.on);
     runtimesError = "";
   } catch (err) {
     if (errorStatus(err) === 401) return;
@@ -160,6 +161,11 @@ async function loadRuntimes(): Promise<void> {
   }
   runtimesAt = Date.now();
   for (const c of conversations) c.runtimesChanged();
+}
+
+/** The person turned an agent on or off: every conversation offers those that are on now. */
+export function agentsChanged(): void {
+  void loadRuntimes();
 }
 
 /** How a turn's done event says it ended. */

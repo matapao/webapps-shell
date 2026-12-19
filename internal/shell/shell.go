@@ -89,6 +89,7 @@ type shell struct {
 	// a newer one (launch.go). stepDown is nil where nothing serves it.
 	exe, program string
 	stepDown     func()
+	usage        usage // whether anything still needs it (rest.go)
 
 	catalogue string      // the catalogue shown first (catalogue.go)
 	agents    agentSetups // where the person's agents keep their MCP servers (connectors.go)
@@ -155,7 +156,17 @@ func DefaultData() string {
 	if err != nil {
 		dir = os.TempDir()
 	}
-	return filepath.Join(dir, "webapps-shell")
+	dir = filepath.Join(dir, "webapps-shell")
+	if runtime.GOOS == "windows" {
+		// The installer's WebApps goes on with what the packaged one took over (adopt.go).
+		if home, err := os.UserHomeDir(); err == nil {
+			own := filepath.Join(home, packageData)
+			if packaged() || !exists(filepath.Join(dir, "apps")) && exists(filepath.Join(own, "apps")) {
+				return own
+			}
+		}
+	}
+	return dir
 }
 
 // openShell readies the data folder: its token, its registry and its apps'
@@ -170,7 +181,7 @@ func openShell(ctx context.Context, srv *gates.Server, data, addr string) (*shel
 	if err != nil {
 		return nil, err
 	}
-	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, profile: profile, states: map[string]*appState{}, namer: newNamer(data), catalogue: DefaultCatalogue, agents: defaultSetups()}
+	s := &shell{srv: srv, g: srv.Graph(), data: data, addr: addr, profile: profile, states: map[string]*appState{}, namer: newNamer(data), agents: defaultSetups()}
 	if err := s.initReach(); err != nil {
 		return nil, err
 	}
@@ -562,6 +573,7 @@ type runtimeStatus struct {
 	Login     string `json:"login"`
 	Install   string `json:"install"`
 	Detail    string `json:"detail,omitempty"`
+	On        bool   `json:"on,omitempty"` // it may work here (parts.go), told to the person alone
 }
 
 // runtimeName is how people name the runtime a turn names.
@@ -578,7 +590,7 @@ func (s *shell) Runtimes(ctx context.Context) []runtimeStatus {
 		return s.rtCache
 	}
 	var out []runtimeStatus
-	for _, name := range []string{"claude-code", "codex"} {
+	for _, name := range agentNames {
 		rt, _ := agentruntimes.ForTurn(name)
 		st := runtimeStatus{Runtime: name, Name: rt.Name, Login: rt.Login, Install: rt.InstallLine()}
 		if p, err := rt.Locate(); err != nil {
@@ -661,6 +673,7 @@ func folderPath(r *http.Request) string {
 // Routes serves the shell's page, the apps, and the shell's API.
 func (s *shell) Routes(mux *http.ServeMux) {
 	s.nameRoutes(mux)
+	s.partRoutes(mux)
 	// Scope local tab storage and token exchange before a tab asks its peers.
 	// This public identifier confers no access to the profile.
 	mux.HandleFunc("GET /shell/seat", func(w http.ResponseWriter, r *http.Request) {
@@ -767,7 +780,11 @@ func (s *shell) Routes(mux *http.ServeMux) {
 			apps = append(apps, v)
 		}
 		revMu.RUnlock()
-		writeJSON(w, 200, map[string]any{"apps": apps})
+		out := map[string]any{"apps": apps}
+		if who == "" {
+			out["parts"] = readParts(s.data)
+		}
+		writeJSON(w, 200, out)
 	}))
 	// The person opened the app: how its last turn ended is seen.
 	mux.HandleFunc("POST /shell/apps/{id}/seen", s.guard(personOnly(func(w http.ResponseWriter, r *http.Request) {
@@ -795,7 +812,18 @@ func (s *shell) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /shell/runtimes", s.guard(func(w http.ResponseWriter, r *http.Request) {
 		// What is found is kept for every window a while, so one request going
 		// away doesn't cut the checks short.
-		writeJSON(w, 200, map[string]any{"runtimes": s.Runtimes(context.WithoutCancel(r.Context()))})
+		ctx := context.WithoutCancel(r.Context())
+		if callerOf(r) != "" {
+			writeJSON(w, 200, map[string]any{"runtimes": s.agentsOn(ctx)})
+			return
+		}
+		// Settings shows the person those that are off too.
+		list := slices.Clone(s.Runtimes(ctx))
+		on := readParts(s.data).Agents
+		for i := range list {
+			list[i].On = slices.Contains(on, list[i].Runtime)
+		}
+		writeJSON(w, 200, map[string]any{"runtimes": list})
 	}))
 	mux.HandleFunc("GET /shell/activity", s.guard(func(w http.ResponseWriter, r *http.Request) {
 		who := callerOf(r)

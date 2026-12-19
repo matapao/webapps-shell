@@ -11,10 +11,11 @@ import { setupRemote, showDeviceCode, showGuestCode } from "./remote.js";
 import { api, requireHomeWorker, wrappedHome, errorMessage, errorStatus, isRecord, listIn, text, takeToken, useProfile, useToken, onUnauthorised, askPeers, answerPeers } from "./api.js";
 import { appLabel, byId as $, h, icon, withCode } from "./dom.js";
 import { icons } from "./icons.js";
-import { forgetConversation, setupChat } from "./chat.js";
+import { agentsChanged, forgetConversation, setupChat } from "./chat.js";
 import { setupActivity } from "./activity.js";
 import { savedArt, statusOf, tileFor, type App } from "./home.js";
 import { setupWork } from "./work.js";
+import { partsIn, setupParts, type Parts } from "./parts.js";
 import { setupBoxes } from "./cards.js";
 import { composeView, endpoint, showGuest, showWebView, webView, webViewPane, type Content, type WebView } from "./webviews.js";
 import { CREATOR, LAYOUTS, MAX_PANES, isWebView, viewKey, hashOf, makeKey, makeOf, sizesFor, viewOf, type Layout, type View } from "./layout.js";
@@ -61,6 +62,39 @@ let seat: { label: string; edit: boolean; guestView: string } | null = null;
 /** Whether this page may make and change apps, with the person's own agent. */
 // The device home has no maker agent. Individual apps can run their own tasks there.
 const canEdit = (): boolean => !publicMode && seat === null;
+
+/** The parts the person has on, as they were here last until the shell tells them with the apps. */
+let parts: Parts = partsIn({ parts: prefs.get("parts") });
+const canMake = (): boolean => canEdit() && parts.creator;
+const canAsk = (): boolean => canEdit() && parts.agents;
+/** What the assistant's panel is called: without an agent it shows only what waits for the person. */
+const panelTitle = (): string => w(canAsk() ? "chat" : "activity");
+let chat: ReturnType<typeof setupChat> | null = null;
+let chatStarted = false;
+
+/** The home's buttons, for the parts that are on. What waits for the person is always theirs to open. */
+function showParts(): void {
+  const ask = $("to-chat");
+  ask.hidden = !canAsk() && !pending;
+  ask.title = panelTitle();
+  if (!pending) ask.setAttribute("aria-label", panelTitle());
+  for (const id of ["to-make", "to-view"]) {
+    const make = document.getElementById(id);
+    if (make) make.hidden = !canMake();
+  }
+  $("apps-how").replaceChildren(...(canEdit() && !parts.creator ? [w("addFirst")] : withCode(w("appsHow"), "webapps-shell install <folder>")));
+}
+
+function takeParts(next: Parts): void {
+  const asked = canAsk();
+  parts = next;
+  prefs.set("parts", { creator: parts.creator, agents: parts.agents ? ["on"] : [] });
+  showParts();
+  if (asked !== canAsk()) work?.agentsChanged();
+  if (!canAsk() || chatStarted) return;
+  chatStarted = true;
+  chat?.start();
+}
 
 function closeHomeMenus(): void {
   for (const menu of document.querySelectorAll<HTMLElement>("#home [popover]")) menu.hidePopover?.();
@@ -133,10 +167,11 @@ function route(): void {
   if (v.kind === "panes") {
     const known = v.panes.filter((k) => {
       if (isWebView(k)) return canEdit() && documents.has(k);
-      if (k === CREATOR) return canEdit() && appsLoaded;
+      const open = view.kind === "panes" && view.panes.includes(k); // turned off in another window meanwhile
+      if (k === CREATOR) return canEdit() && (parts.creator || open) && appsLoaded;
       // A public home makes no app, nor a device that changes nothing.
       const made = makeOf(k);
-      if (made && !canEdit() && !seat?.edit) return false;
+      if (made && !(canEdit() ? parts.creator || open : seat?.edit)) return false;
       return byID.has(made || k);
     });
     if (known.length < v.panes.length) {
@@ -147,7 +182,10 @@ function route(): void {
       return;
     }
   }
-  if (!canEdit() && v.kind === "home" && v.chat) v = { kind: "home" }; // a public home has no chat, nor a device that changes nothing
+  // A public home has no chat, nor a device that changes nothing. Without an agent the panel opens while something
+  // waits, and stays until it is closed.
+  const asks = canEdit() && (parts.agents || pending > 0 || !appsLoaded || $("chat-drawer", HTMLDialogElement).open);
+  if (!asks && v.kind === "home" && v.chat) return go({ kind: "home" }, true);
   const previous = view.kind === "panes" ? view.panes : [];
   const cameHome = v.kind === "home" && view.kind !== "home";
   // The chat opened from the home is closed by going back to it: so Back closes it too.
@@ -186,6 +224,7 @@ function route(): void {
     input.value = shellName;
     $("name-saved").textContent = "";
     void showConnectors($("connectors"));
+    void readParts?.();
   }
   setTitle();
   for (const fn of viewListeners) fn();
@@ -267,6 +306,7 @@ function setTitle(): void {
 let pending = 0;
 function setPendingTotal(n: number): void {
   pending = n;
+  showParts();
   work?.pending(n);
   setTitle();
 }
@@ -276,6 +316,8 @@ function setPendingTotal(n: number): void {
 /** Whether the chat was opened from the home in this tab, so closing it is going back. */
 let chatPushed = false;
 let work: ReturnType<typeof setupWork> | undefined;
+/** Reads the settings' switches for the parts again. */
+let readParts: (() => Promise<void>) | undefined;
 
 function showChat(open: boolean): void {
   const drawer = $("chat-drawer", HTMLDialogElement);
@@ -290,7 +332,8 @@ function showChat(open: boolean): void {
     drawer.close();
     drawer.hidden = true;
     work?.close();
-    if (view.kind === "home") $("to-chat").focus();
+    if (view.kind === "home") ($("to-chat").hidden ? $("to-settings") : $("to-chat")).focus();
+    showParts();
   }
 }
 
@@ -349,7 +392,7 @@ async function pollStatus(): Promise<void> {
       const now = indexApps(listIn<App>(got, "apps"));
       if (before === apps) {
         previewUpdates(now);
-        if (editChanged(got) || now.size !== apps.length || apps.some((a) => !sameInstallation(a, now.get(a.id)) || a.starter !== now.get(a.id)?.starter)) {
+        if (editChanged(got) || partsChanged(got) || now.size !== apps.length || apps.some((a) => !sameInstallation(a, now.get(a.id)) || a.starter !== now.get(a.id)?.starter)) {
           await loadApps();
         } else if (view.kind === "home") {
           for (const app of apps) {
@@ -449,7 +492,7 @@ function renderModeBar(): void {
   }
   const done = h("button", { type: "button", class: "button", text: mode === "edit" ? w("done") : w("cancel"), onclick: () => setMode("none") });
   if (mode === "edit") {
-    bar.replaceChildren(h("p", { text: w(canEdit() ? "manageHint" : "editHint") }), h("span", { class: "mode-actions" }, done));
+    bar.replaceChildren(h("p", { text: w(canMake() ? "manageHint" : canEdit() ? "deleteHint" : "editHint") }), h("span", { class: "mode-actions" }, done));
     return;
   }
   const options = LAYOUTS.filter((l) => picked.length > 2 || l === "cols" || l === "rows");
@@ -498,7 +541,8 @@ function renderApps(): void {
     // A plain link: a click opens the app in this tab, Cmd or Ctrl and click (or the middle button) in a new one,
     // and the browser's own menu offers a new window, copying the address, and the rest. Choosing, it is the choice.
     const chosen = picked.indexOf(app.id);
-    const href = mode === "edit" ? "#make=" + encodeURIComponent(app.id) : "#app=" + encodeURIComponent(app.id);
+    const change = mode === "edit" && (canMake() || !canEdit());
+    const href = change ? "#make=" + encodeURIComponent(app.id) : "#app=" + encodeURIComponent(app.id);
     const link = h(
       "a",
       { class: "app-tile" + (chosen >= 0 ? " picked" : ""), href, title: app.version ? `${app.name} ${app.version}` : app.name,
@@ -506,7 +550,7 @@ function renderApps(): void {
       tileFor(app, publicMode),
       h("span", { class: "app-name", text: app.name || app.id }),
       pickMark(chosen),
-      mode === "edit" ? h("span", { class: "edit-mark" }, icon(icons.pencil), w("changeShort")) : null,
+      change ? h("span", { class: "edit-mark" }, icon(icons.pencil), w("changeShort")) : null,
       app.locked ? h("span", { class: "visually-hidden", text: ", " + w("locked") }) : null,
       app.changed ? h("span", { class: "app-changed", text: w("changedOutside") }) : null,
       statusOf(app),
@@ -543,7 +587,7 @@ function renderApps(): void {
       h("span", { class: "muted small", text: doc.id.startsWith("t") ? w("viewUnsaved") : "WebView" }), pickMark(index))));
     }
     const selected = picked.indexOf(CREATOR);
-    grid.append(h("li", {}, h("button", {
+    if (canMake()) grid.append(h("li", {}, h("button", {
       class: "app-tile creator-tile" + (selected >= 0 ? " picked" : ""), type: "button",
       id: choosing ? "pick-creator" : "to-creator", "aria-pressed": choosing ? String(selected >= 0) : null,
       onclick: () => choosing ? pick(CREATOR) : go(viewOf("#create")),
@@ -553,7 +597,7 @@ function renderApps(): void {
   if (mode !== "split") {
     for (const s of saved) {
       const v = viewOf("#" + s.view);
-      if (v.kind !== "panes" || !v.panes.every((k) => byID.has(makeOf(k) || k))) continue;
+      if (v.kind !== "panes" || !v.panes.every((k) => byID.has(makeOf(k) || k) && (!makeOf(k) || canMake() || !canEdit()))) continue;
       const link = h(
         "a",
         { class: "app-tile view-tile", href: "#" + s.view, title: s.name },
@@ -579,7 +623,7 @@ function renderApps(): void {
   $("apps-empty").hidden = apps.length + documents.size > 0;
   // The owner can use Creator beside the first app.
   const split = $("to-split", HTMLButtonElement);
-  split.disabled = apps.length + documents.size < (canEdit() ? 1 : 2) || (publicMode && phoneScreen);
+  split.disabled = apps.length + documents.size < (canMake() ? 1 : 2) || (publicMode && phoneScreen);
   if (publicMode) split.hidden = split.disabled;
   renderModeBar();
   if (focused?.id) document.getElementById(focused.id)?.focus({ preventScroll: true });
@@ -750,6 +794,7 @@ function makerFor(id: string): HTMLElement {
     const installation = appOf(id)?.installation ?? "";
     m = makeMaker(id, {
       agent: canEdit(),
+      ask: canAsk,
       app: () => appOf(id),
       nameOf: (other) => appOf(other)?.name || other,
       isStopped: () => stopped,
@@ -789,6 +834,11 @@ function editChanged(got: unknown): got is { edit: boolean } {
   return !!seat && isRecord(got) && typeof got.edit === "boolean" && got.edit !== seat.edit;
 }
 
+function partsChanged(got: unknown): boolean {
+  const now = partsIn(got);
+  return canEdit() && (now.creator !== parts.creator || now.agents !== parts.agents);
+}
+
 let loading = 0;
 async function loadApps(): Promise<void> {
   const request = ++loading;
@@ -822,6 +872,7 @@ async function loadApps(): Promise<void> {
     apps = next;
     byID = indexed;
     if (chooser?.el.isConnected) refreshChooser();
+    if (canEdit()) takeParts(partsIn(got));
     if (views) saved = listIn<SavedView>(views, "views");
     if (docs) {
       for (const [key, doc] of documents) if (!doc.id.startsWith("t")) documents.delete(key);
@@ -902,10 +953,10 @@ async function start(): Promise<void> {
   for (const [id, key] of [
     ["name-title", "nameTitle"], ["name-label", "nameLabel"], ["name-help", "nameHelp"], ["name-save", "save"],
     ["tour-again-title", "tourAgainTitle"], ["tour-again-help", "tourAgainHelp"], ["tour-again", "tourAgain"],
-    ["activity-title", "activity"], ["activity-empty", "activityNone"], ["connectors-title", "connTitle"],
+    ["parts-title", "partsTitle"], ["activity-title", "activity"], ["activity-empty", "activityNone"], ["connectors-title", "connTitle"],
   ] as const) $(id).textContent = w(key);
   $("apps-none").textContent = w("appsNone");
-  $("apps-how").replaceChildren(...withCode(w("appsHow"), "webapps-shell install <folder>"));
+  showParts();
   // HTML maxlength counts UTF-16 units. The server accepts 60 Unicode code points.
   for (const id of ["welcome-name", "name-input", "view-name", "make-name"]) {
     const input = $(id, HTMLInputElement);
@@ -948,7 +999,13 @@ async function start(): Promise<void> {
     if (e.key !== "Escape" || e.defaultPrevented || document.querySelector("dialog[open]")) return;
     if (mode !== "none") setMode("none");
   });
-  tour = setupTour(() => prefs.set("tour", "done"));
+  tour = setupTour(() => prefs.set("tour", "done"), () => !canEdit() || parts.creator);
+  if (canEdit()) readParts = setupParts(() => parts, (next) => {
+    takeParts(next);
+    renderApps();
+    agentsChanged();
+    if (view.kind !== "settings") route(); // left before the answer came: Creator shows it too
+  });
   $("tour-again").addEventListener("click", showTour);
   $("settings-home").prepend(icon(icons.grid));
   $("welcome").addEventListener("submit", (e) => {
@@ -966,10 +1023,11 @@ async function start(): Promise<void> {
       creator: creatorFor, webView: openDocument,
       openCreator: (app) => go({ kind: "panes", layout: "cols", panes: [app, CREATOR], sizes: [50, 50] }),
       editStarter: (app) => changePane(app, makeKey(app)),
+      creatorOn: canMake,
     }) });
   const chatVisible = (): boolean => !stopped && assistant.open && document.visibilityState === "visible";
   // Only the owner may see a combined queue across apps.
-  const boxes = seat ? null : setupBoxes({ visible: chatVisible, onPending: setPendingTotal, isStopped: () => stopped });
+  const boxes = seat ? null : setupBoxes({ visible: chatVisible, onPending: setPendingTotal, title: panelTitle, isStopped: () => stopped });
   const computer = seat
     ? {}
     : {
@@ -980,7 +1038,7 @@ async function start(): Promise<void> {
         },
         addDevice: (scope: Parameters<typeof showDeviceCode>[0]) => showDeviceCode(scope, apps),
       };
-  const chat = canEdit()
+  chat = canEdit()
     ? setupChat({
         isStopped: () => stopped,
         onAppSaved: async (id) => {
@@ -994,17 +1052,17 @@ async function start(): Promise<void> {
         ],
       })
     : null;
-  if (chat) work = setupWork(appOf, () => stopped, () => {
+  if (chat) work = setupWork(appOf, () => stopped, canAsk, () => {
     showChat(true);
     boxes?.viewChanged();
-    chat.shown();
+    chat?.shown();
   }, closeChat);
   const pollActivity = setupActivity(() => !stopped && view.kind === "settings");
   viewListeners.push(() => {
     void pollActivity();
     void work?.refresh();
     boxes?.viewChanged();
-    if (chatVisible()) chat?.shown();
+    if (chatVisible() && canAsk()) chat?.shown();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
@@ -1016,6 +1074,7 @@ async function start(): Promise<void> {
   window.addEventListener("hashchange", route);
   window.addEventListener("focus", () => {
     if (view.kind !== "settings") void loadApps();
+    else void readParts?.(); // an agent may have been installed or signed in meanwhile
   });
 
   const adding = seat ? null : takeAddStart();
@@ -1041,7 +1100,6 @@ async function start(): Promise<void> {
   });
   void loadApps().then(() => pollStatus());
   void boxes?.poll();
-  chat?.start();
 }
 
 /** Identify the home first. An unavailable home must never resume a previous profile's session. */

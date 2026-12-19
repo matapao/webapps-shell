@@ -37,8 +37,8 @@ import (
 	"github.com/matapao/webapps-shell/internal/jsonutil"
 )
 
-// DefaultCatalogue is the catalogue the shell shows first: none, until one is given (serve -catalogue).
-const DefaultCatalogue = ""
+// DefaultCatalogue is the catalogue Add an app shows first, unless another or none is given (serve -catalogue).
+const DefaultCatalogue = "https://webapps.sh" + wellKnown
 
 const (
 	maxAppEntries = 10000
@@ -921,6 +921,9 @@ func (s *shell) applyInstall(folder, where string, plan installation) (AppInfo, 
 // against the same optional graph as Serve.
 func (o Options) InstallFrom(ctx context.Context, what, id string) (AppInfo, error) {
 	data := o.Data
+	if err := adoptData(ctx, "", data); err != nil {
+		return AppInfo{}, err
+	}
 	base, err := baseGraph(o.Graph)
 	if err != nil {
 		return AppInfo{}, err

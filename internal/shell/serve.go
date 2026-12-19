@@ -35,7 +35,7 @@ type Options struct {
 	AskIn      string // which boxes a client that declares elicitation is asked about: none, outbox or both
 	Rules      string // the file approvers' rules are kept in (default: rules.json in Data)
 	Log        string // the file the decision log is appended to (default: log.jsonl in Data)
-	Catalogue  string // the catalogue of apps shown first (empty by default)
+	Catalogue  string // the catalogue of apps shown first, or none
 	Enroll     string // where a shell never at a hub enrolls as its hub switch is turned on (enroll.go): an EnrollConf's file
 }
 
@@ -50,6 +50,9 @@ func Serve(ctx context.Context, o Options) error {
 	ln, listenErr := (&net.ListenConfig{}).Listen(ctx, "tcp", o.Addr)
 	if listenErr != nil && !o.Stdio {
 		return listenErr
+	}
+	if err := adoptData(ctx, o.Addr, o.Data); err != nil {
+		return err
 	}
 	if ln != nil {
 		defer func() { _ = ln.Close() }()
@@ -78,6 +81,9 @@ func Serve(ctx context.Context, o Options) error {
 		return err
 	}
 	if err := recoverUpdates(o.Data); err != nil {
+		return err
+	}
+	if err := startParts(o.Data); err != nil {
 		return err
 	}
 	if o.Rules == "" {
@@ -109,9 +115,8 @@ func Serve(ctx context.Context, o Options) error {
 	}
 	s.exe, s.program = thisProgram()
 	s.stepDown = stop
-	if o.Catalogue != "" {
-		s.catalogue = o.Catalogue
-	}
+	s.usage.window = time.Now()
+	s.catalogue = o.Catalogue
 	if err := s.loadEnrollment(o.Enroll, installerEnrollment); err != nil {
 		return err
 	}
@@ -135,7 +140,7 @@ func Serve(ctx context.Context, o Options) error {
 	done := make(chan error, 2)
 	// Browser pairing belongs only to the local TCP listener. The public
 	// and device forwarders above share the ordinary routes, never this one.
-	hs := &http.Server{Handler: s.localBrowser(s.hosts(mux), sameBrowserUser), ReadHeaderTimeout: 30 * time.Second,
+	hs := &http.Server{Handler: s.usage.counted(s.localBrowser(s.hosts(mux), sameBrowserUser)), ReadHeaderTimeout: 30 * time.Second,
 		ConnContext: browserConn, BaseContext: func(net.Listener) context.Context { return ctx }}
 	if listenErr != nil {
 		slog.Warn("HTTP not started, stdio only", "err", listenErr)
@@ -145,6 +150,9 @@ func Serve(ctx context.Context, o Options) error {
 		slog.Info("approvals API", "url", "http://"+o.Addr+"/boxes", "askedInClient", o.AskIn)
 		slog.Info("data", "folder", o.Data)
 		slog.Info("Use webapps-shell open to open this profile")
+		if packaged() && !o.Stdio {
+			go s.restWhenUnused(ctx)
+		}
 	}
 
 	// Discoveries the graph file configures run in the background, so no
@@ -203,6 +211,9 @@ func OpenBrowser(ctx context.Context, addr, data, app, what string) error {
 func open(ctx context.Context, addr, data, app, what string, window bool) error {
 	if !localAddr(addr) {
 		return errors.New("WebApps opens at a loopback address only")
+	}
+	if err := adoptData(ctx, addr, data); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(data, 0700); err != nil {
 		return err

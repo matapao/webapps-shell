@@ -35,6 +35,8 @@ interface FileChange {
 interface MakerOptions {
   /** Devices may manage versions, but never start or resume an agent. */
   agent: boolean;
+  /** Whether an agent is on, to talk with. Without one the person edits the files themselves. */
+  ask: () => boolean;
   /** The app, as the shell said last. */
   app: () => App | undefined;
   /** An app's name by its id. */
@@ -137,7 +139,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   const locked = (): boolean => Boolean(app().locked);
   let historyRequest = 0;
   let changesRequest = 0;
-  let tab: Tab = o.agent ? "chat" : "history";
+  let tab: Tab = !o.agent ? "history" : o.ask() ? "chat" : "files";
   let selected = ""; // the version whose changes show; "" the newest
   let versions: Revision[] = [];
 
@@ -149,7 +151,7 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
   const syncPreview = (): void => {
     if (frame.hidden === !!app().starter) return;
     frame.hidden = !!app().starter;
-    if (frame.hidden) frameBox.append(starterPreview(app().name));
+    if (frame.hidden) frameBox.append(starterPreview(app().name, undefined, o.ask()));
     else {
       frameBox.querySelector(".preview-empty")?.remove();
       reload();
@@ -230,13 +232,14 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
     const b = h("button", { class: "maker-tab", type: "button", role: "tab", id: uid("tab-" + t.key), "aria-controls": uid("panel-" + t.key), text: w(t.word) });
     b.addEventListener("click", () => showTab(t.key));
     b.addEventListener("keydown", (e) => {
-      const i = tabs.findIndex((x) => x.key === t.key);
+      const here = tabs.filter((x) => !tabButtons.get(x.key)?.hidden);
+      const i = here.findIndex((x) => x.key === t.key);
       let to = -1;
-      if (e.key === "ArrowRight") to = (i + 1) % tabs.length;
-      else if (e.key === "ArrowLeft") to = (i - 1 + tabs.length) % tabs.length;
+      if (e.key === "ArrowRight") to = (i + 1) % here.length;
+      else if (e.key === "ArrowLeft") to = (i - 1 + here.length) % here.length;
       else if (e.key === "Home") to = 0;
-      else if (e.key === "End") to = tabs.length - 1;
-      const next = tabs[to];
+      else if (e.key === "End") to = here.length - 1;
+      const next = here[to];
       if (!next) return;
       e.preventDefault();
       showTab(next.key);
@@ -438,13 +441,28 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
       });
   });
 
+  // An agent may be turned on or off in the settings while this is kept.
+  let started = false;
+  function syncAgent(): void {
+    const on = o.agent && o.ask();
+    const chat = tabButtons.get("chat");
+    if (chat && chat.hidden === on) {
+      chat.hidden = !on;
+      frameBox.querySelector(".preview-empty")?.replaceWith(starterPreview(app().name, undefined, on));
+    }
+    if (!on && tab === "chat") showTab("files");
+    if (!on || started) return;
+    started = true;
+    conversation?.start();
+  }
+
   side.append(head, tablist, ...panels.values());
   const el = h("section", { class: "maker", "aria-labelledby": title.id }, view, side);
   renderHead();
   showTab(tab);
   syncPreview();
   if (!frame.hidden) reload();
-  conversation?.start();
+  syncAgent();
 
   let shownLocked = locked();
   return {
@@ -456,7 +474,8 @@ export function makeMaker(id: string, o: MakerOptions): Maker {
     shown() {
       renderHead();
       syncPreview();
-      conversation?.shown();
+      syncAgent();
+      if (started && o.ask()) conversation?.shown();
       if (shownLocked !== locked()) {
         shownLocked = locked();
         conversation?.refresh();

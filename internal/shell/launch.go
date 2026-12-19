@@ -109,6 +109,7 @@ func (s *shell) launch(w http.ResponseWriter, r *http.Request) {
 		var ticket string
 		if !strings.HasPrefix(nonce, windowProbe) {
 			ticket = s.launches.issue(now, false)
+			s.usage.byTab()
 		}
 		writeJSON(w, 200, map[string]string{"ticket": ticket, "proof": launchMAC(s.token, s.data, "response", nonce+":"+ticket)})
 		return
@@ -132,6 +133,11 @@ func (s *shell) handsOver(r *http.Request) bool {
 	if s.stepDown == nil || !replaced && r.Header.Get("X-WebApps-Update") != "1" {
 		return false
 	}
+	return s.closeTurns()
+}
+
+// closeTurns says whether no turn works, and lets none start after.
+func (s *shell) closeTurns() bool {
 	ts := s.turns
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -143,7 +149,7 @@ func (s *shell) handsOver(r *http.Request) bool {
 			return false
 		}
 	}
-	ts.stopping = true // and no turn starts after
+	ts.stopping = true
 	return true
 }
 

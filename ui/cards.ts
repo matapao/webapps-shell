@@ -123,6 +123,8 @@ interface BoxesOptions {
   visible: () => boolean;
   /** How many calls wait across the installation. */
   onPending: (n: number) => void;
+  /** What the panel they show in is called now. */
+  title: () => string;
   isStopped: () => boolean;
 }
 
@@ -132,7 +134,7 @@ interface Boxes {
   viewChanged: () => void;
 }
 
-export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Boxes {
+export function setupBoxes({ visible, onPending, title, isStopped }: BoxesOptions): Boxes {
   let pending: BoxItem[] = [];
   let busy = false;
   let timer = 0;
@@ -194,7 +196,7 @@ export function setupBoxes({ visible, onPending, isStopped }: BoxesOptions): Box
     badge.hidden = n === 0;
     badge.textContent = n > 99 ? "99+" : String(n);
     const link = $("to-chat");
-    link.setAttribute("aria-label", n ? `${w("chat")}, ${label}` : w("chat"));
+    link.setAttribute("aria-label", n ? `${title()}, ${label}` : title());
     if (visible()) render();
     onPending(n);
   }

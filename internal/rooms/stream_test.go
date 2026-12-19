@@ -113,6 +113,14 @@ func TestStreamScope(t *testing.T) {
 			}
 		}
 	}
+	// The socket beside it answers its close, as a page does. Forget waits for that.
+	go func() {
+		for {
+			if _, _, err := screen.ws.Read(ctx); err != nil {
+				return
+			}
+		}
+	}()
 	m.Forget("games")
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 		t.Fatal(err)

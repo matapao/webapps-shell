@@ -70,7 +70,12 @@ $ours = 'webapps.exe', 'webapps-shell.exe', 'claude.exe', 'codex.exe', 'node.exe
 $theirs = New-Object Collections.Generic.List[string]
 # The program and those that started it, the nearest first, from the log, and from where the log begins, what still runs.
 function Get-Line($id, $at) {
-    $starts = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $began } -ErrorAction SilentlyContinue)
+    $until = (Get-Date).AddSeconds(10)
+    do { # the log can be a moment behind
+        $starts = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $began } -ErrorAction SilentlyContinue)
+        $logged = $starts | Where-Object { [uint32]$_.Properties[4].Value -eq $id -and $_.TimeCreated -le $at } | Select-Object -First 1
+        if (-not $logged) { Start-Sleep -Milliseconds 250 }
+    } until ($logged -or (Get-Date) -gt $until)
     $line = @(); $commands = @(); $parent = $null
     while ($line.Count -lt 20) {
         $start = $starts | Where-Object { [uint32]$_.Properties[4].Value -eq $id -and $_.TimeCreated -le $at } | Select-Object -First 1

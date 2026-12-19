@@ -1361,7 +1361,10 @@ async function freshHome() {
   poll();
   await until(() => query("#badge-chat").hidden, "the decided request still waits");
   check(query("#chat-drawer").open, "the panel closed by itself");
+  // It goes back in the history, which the browser does in its own time: no number of queued tasks waits for that.
+  const went = new Promise((done) => window.addEventListener("popstate", done, { once: true }));
   query("#chat-close").click();
+  await went;
   await until(() => !query("#chat-drawer").open && !shows("#to-chat") && document.activeElement === query("#to-settings"), "the panel did not go with its last request");
   check(!asked(), "looked for agents before the settings opened");
   // Creator, in the settings.

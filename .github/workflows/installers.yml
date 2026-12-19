@@ -116,6 +116,29 @@ jobs:
       - name: Run it
         shell: bash
         run: installers/smoke.sh "$dir/webapps-shell.exe"
+      - name: Opened as a person opens it, it shows no terminal
+        shell: powershell
+        run: installers/windows/open.ps1 $env:dir
+      - name: An update of a version that opened the command-line program
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $link = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\WebApps.lnk'
+          $entry = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+          $entry.TargetPath = "$env:dir\webapps-shell.exe"
+          $entry.WindowStyle = 7
+          $entry.Save()
+          [IO.File]::WriteAllText("$env:dir\start-menu-sha256", (Get-FileHash $link).Hash.ToLower())
+          foreach ($key in 'WebApps.App', 'webapps') {
+            Set-Item "HKCU:\Software\Classes\$key\shell\open\command" "`"$env:dir\webapps-shell.exe`" open `"%1`""
+          }
+          Remove-Item "$env:dir\WebApps.exe"
+          $setup = Get-ChildItem dist -Filter "*-windows-$env:ARCH-setup.exe" | Select-Object -First 1
+          ./installers/windows/silent.ps1 $setup.FullName
+      - name: The update shows no terminal either
+        shell: powershell
+        run: installers/windows/open.ps1 $env:dir
       - name: An app's own setup, installed silently over it
         shell: pwsh
         env:
@@ -169,7 +192,7 @@ jobs:
         shell: pwsh
         run: |
           ./installers/windows/silent.ps1 (Join-Path $env:dir 'unins000.exe')
-          if (Test-Path (Join-Path $env:dir 'webapps-shell.exe')) { throw 'still installed' }
+          if ((Test-Path (Join-Path $env:dir 'webapps-shell.exe')) -or (Test-Path (Join-Path $env:dir 'WebApps.exe'))) { throw 'still installed' }
           if (Test-Path (Join-Path $env:dir 'apps')) { throw 'what it carries is still there' }
           $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
           if (Test-Path (Join-Path $programs 'Mitt kontor.lnk')) { throw 'its named entry is still there' }

@@ -5,6 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Second,
     [Parameter(Mandatory)][string]$Probe,
     [Parameter(Mandatory)][string]$Program,
+    [Parameter(Mandatory)][string]$Windowed,
+    [Parameter(Mandatory)][string]$Model,
     [Parameter(Mandatory)][string]$Old,
     [Parameter(Mandatory)][string]$Out
 )
@@ -30,6 +32,15 @@ function Wait-For($seconds, $script) {
         Start-Sleep -Milliseconds 250
     } while ((Get-Date) -lt $until)
     return $null
+}
+
+. "$PSScriptRoot\..\windows\terminals.ps1"
+# Nothing WebApps or an agent does may show a terminal, not even a minimised one.
+function No-Terminal($label) {
+    $seen = @(Get-Terminals)
+    Note "$label, no terminal" (-not $seen) ($seen -join '; ')
+    $others = @(Get-OtherTerminals)
+    if ($others) { Note "$label, terminals of the computer's own" $null ($others -join '; ') }
 }
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -145,6 +156,8 @@ $alias = "$env:LOCALAPPDATA\Microsoft\WindowsApps\webapps-shell.exe"
 $os = Get-CimInstance Win32_OperatingSystem
 Note 'Windows' $null "$($os.Caption) $($os.Version), $env:PROCESSOR_ARCHITECTURE, session $([Diagnostics.Process]::GetCurrentProcess().SessionId)"
 
+Step 'the watch for terminals' { Note 'the watch for terminals sees one' $true "$(Start-Watch)" }
+
 # Where the official installer puts Claude Code.
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.local\bin" | Out-Null
 Copy-Item $Probe "$env:USERPROFILE\.local\bin\claude.exe"
@@ -187,15 +200,11 @@ Step 'A, the move' {
     $profileDir = Wait-For 20 { Get-ChildItem $local -Directory -Filter 'window-*' | Where-Object { Test-Path "$($_.FullName)\lockfile" } | Select-Object -First 1 }
     Note 'A, the browser marks its open window' ([bool]$profileDir) "$($profileDir.Name)"
 
-    $terminals = @(Get-Process WindowsTerminal, OpenConsole -ErrorAction SilentlyContinue).Count
     Open-Store
     $box = Wait-For 30 { Message }
     Start-Sleep 1; Shot 'A-message'
     Note 'A, under the open window it says why, and moves nothing' ([bool]$box -and (Test-Path "$local\token") -and -not (Test-Path "$own\token") -and (Listening 4721)) "message: $([bool]$box)"
     if ($box) {
-        $console = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($box.Id)").Name -join ', '
-        $more = @(Get-Process WindowsTerminal, OpenConsole -ErrorAction SilentlyContinue).Count - $terminals
-        Note 'A, no console window behind it' (-not $console -and $more -le 0) "$($box.Path | Split-Path -Leaf), started: '$console', more terminals: $more"
         Stop-Process -Id $box.Id -Force
     }
 
@@ -213,6 +222,7 @@ Step 'A, the move' {
     Note 'A, once closed, the apps and data move' ($same -and $apps -like "*$keptId*") "left behind: $left files, in the package's folder: $(Test-Path $cache), service: '$([Pkg]::Of($service.ProcessId))', message: $([bool]$box)"
     Note 'A, its browser profile moved too' (Test-Path "$own\$($profileDir.Name)\Local State") "$own\$($profileDir.Name)"
 }
+No-Terminal 'A'
 Stop-Shell 4721
 Stop-Browsers
 Step 'A, the old program afterwards' {
@@ -221,6 +231,16 @@ Step 'A, the old program afterwards' {
     [void](Wait-For 30 { Listening 4721 })
     $service = Shells | Where-Object { $_.CommandLine -like '*serve*' } | Select-Object -First 1
     Note "A, the installer's next version goes on with the moved data" ($service.CommandLine -like '*.webapps-shell*' -and -not (Test-Path "$local\token")) "$($service.CommandLine)"
+    No-Terminal "A, the installer's next version"
+
+    # A shortcut to 0.1.9 that someone keeps on the taskbar opens the command-line program, minimised. Windows makes
+    # its terminal before the program runs: it has to be gone at once.
+    Stop-Shell 4721
+    Stop-Browsers
+    $before = [Terminals]::Open
+    Start-Process $installed 'open -addr 127.0.0.1:4721' -WindowStyle Minimized
+    $gone = Wait-For 5 { [Terminals]::Open -le $before -and (Get-Terminals) }
+    Note "A, an old shortcut's terminal closes at once" ([bool]$gone -and [bool](Wait-For 30 { Listening 4721 })) "$gone"
 }
 # The move again from the start, five times. The first time a file in the folder stays open for a while, as the
 # old program's log does until it has ended.
@@ -252,6 +272,7 @@ Step 'A, the move again' {
     Note 'A, the move waits for a file that is still open' $waited ''
     Note 'A, the move works every time' ($done -eq 5) "$done of 5, a message at: $($said -join ', ')"
 }
+No-Terminal 'A, the move again'
 Stop-Shell 4721
 Stop-Browsers
 
@@ -277,6 +298,7 @@ Step 'new, no data before' {
     Stop-Browsers
     if (-not (Wait-For 20 { try { if (Test-Path $own) { [IO.Directory]::Delete($own, $true) }; [IO.Directory]::Move($aside, $own); $true } catch { $false } })) { throw 'the data of A is not back' }
 }
+No-Terminal 'new'
 Stop-Shell 4721
 Stop-Browsers
 
@@ -304,6 +326,7 @@ Step 'B, a .webapp file' {
     Start-Sleep 5; Shot 'B-file'
     Note 'B, a .webapp file opens WebApps on the offer' ([bool]$page) "$($page.Name)"
 }
+No-Terminal 'B, opening, an agent, a link and a file'
 
 # An update comes while the window is open, waits, and is there at the next opening after the window has been closed.
 Step 'update' {
@@ -334,18 +357,70 @@ Step 'update' {
     if ($up) { $apps = (Invoke-WebRequest 'http://127.0.0.1:4721/shell/apps' -Headers @{ Authorization = "Bearer $($before.Trim())" } -UseBasicParsing -TimeoutSec 20).Content }
     Note 'the update keeps the data and the apps' ($up -and $before -eq [IO.File]::ReadAllText("$own\token") -and $apps -like "*$appId*" -and $apps -like "*$keptId*") "service: $([Pkg]::Of($proc.ProcessId))"
 }
+No-Terminal 'update'
 Stop-Shell 4721
 Stop-Browsers
 
-# The real programs, for their version and sign-in state alone.
+# The real programs, where npm puts them for a person: first their version and sign-in state.
 Step 'real agents' {
     Remove-Item "$env:USERPROFILE\.local\bin\claude.exe"
-    & cmd.exe /c 'npm install -g @anthropic-ai/claude-code @openai/codex >nul 2>&1'
+    & cmd.exe /c 'npm install -g --prefix "%APPDATA%\npm" @anthropic-ai/claude-code @openai/codex >nul 2>&1'
     $r = Run $alias 'runtimes http://127.0.0.1:4721/mcp' 180
     [IO.File]::WriteAllText((Join-Path $Out 'runtimes.txt'), $r.text)
     Note 'the real Claude Code starts inside the package' ($r.text -match 'Claude Code \d') (($r.text -split "`n" | Select-String '^Claude Code') -join ' ')
     Note 'the real Codex starts inside the package' ($r.text -match 'Codex \S*\s*\S*\d') (($r.text -split "`n" | Select-String '^Codex') -join ' ')
 }
+
+No-Terminal 'real agents, found'
+
+# Then at work on an app, each running a command. The service they think with is a stand-in on this computer.
+$modelLog = "$env:USERPROFILE\msix-probe\model.jsonl"
+function Asked {
+    $f = [IO.File]::Open($modelLog, 'Open', 'Read', 'ReadWrite')
+    try { @((New-Object IO.StreamReader $f).ReadToEnd() -split "`n" | Where-Object { $_ }) } finally { $f.Close() }
+}
+$claudeCode = @{ name = 'Claude Code'; runtime = 'claude-code'; sandbox = '' }
+$codex = @{ name = 'Codex'; runtime = 'codex'; sandbox = 'sandbox_mode = "danger-full-access"' }
+$sandboxed = foreach ($kind in 'unelevated', 'elevated') {
+    @{ name = "Codex in its $kind sandbox"; runtime = 'codex'; sandbox = "sandbox_mode = `"workspace-write`"`nwindows.sandbox = `"$kind`"" }
+}
+function Agents-Work($label, $agents) {
+    if (-not (Wait-For 40 { (Listening 4721) -and (Test-Path "$own\token") })) { throw 'not open' }
+    $h = @{ Authorization = "Bearer $(([IO.File]::ReadAllText("$own\token")).Trim())" }
+    $base = 'http://127.0.0.1:4721'
+    [void](Invoke-RestMethod "$base/shell/parts" -Method Put -Headers $h -ContentType 'application/json' -Body '{"creator":true,"agents":{"claude-code":true,"codex":true}}' -TimeoutSec 30)
+    [void](Invoke-WebRequest "$base/shell/runtimes" -Headers $h -UseBasicParsing -TimeoutSec 90)
+    No-Terminal "$label, WebApps looks for the agents"
+    foreach ($a in $agents) {
+        $provider = "`n[model_providers.standin]`nname = `"stand-in`"`nbase_url = `"http://127.0.0.1:4790/v1`"`nwire_api = `"responses`"`n"
+        [IO.File]::WriteAllText("$env:USERPROFILE\.codex\config.toml", "model = `"stand-in`"`nmodel_provider = `"standin`"`napproval_policy = `"never`"`n$($a.sandbox)`n$provider")
+        $before = @(Asked).Count
+        $turn = @{ app = 'shell'; runtime = $a.runtime; make = $appId; prompt = 'Run it' } | ConvertTo-Json
+        try { $stream = (Invoke-WebRequest "$base/shell/turns" -Method Post -Headers $h -ContentType 'application/json' -Body $turn -UseBasicParsing -TimeoutSec 150).Content } catch { $stream = "request: $($_.Exception.Message) $($_.ErrorDetails.Message)" }
+        if ($stream -is [byte[]]) { $stream = [Text.Encoding]::UTF8.GetString($stream) }
+        $new = @(Asked | Select-Object -Skip $before)
+        $file = "$label $($a.name)" -replace '\W+', '-'
+        [IO.File]::WriteAllText((Join-Path $Out "$file.txt"), "$stream`n$($new -join "`n")")
+        $ran = [bool]($new | Where-Object { $_ -like "*$($a.runtime)*" -and $_ -like '*r42*' })
+        Note "$label, $($a.name) runs a command" $ran $stream.Substring([Math]::Max(0, $stream.Length - 160))
+        No-Terminal "$label, $($a.name) at work"
+    }
+}
+Step 'real agents at work' {
+    New-Item -ItemType Directory -Force "$env:USERPROFILE\.claude", "$env:USERPROFILE\.codex" | Out-Null
+    $settings = @{ env = @{ ANTHROPIC_BASE_URL = 'http://127.0.0.1:4790'; ANTHROPIC_API_KEY = 'stand-in'; CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1' }; permissions = @{ allow = @('Bash', 'PowerShell') } }
+    [IO.File]::WriteAllText("$env:USERPROFILE\.claude\settings.json", ($settings | ConvertTo-Json -Depth 5))
+    # Each runs Git, a program that takes a second, and a sum, whose answer is in no request before it ran.
+    $i = New-Object Diagnostics.ProcessStartInfo (Resolve-Path $Model).Path, "127.0.0.1:4790 `"$modelLog`" `"git --version; ping -n 2 127.0.0.1; echo r`$((6*7))`""
+    $i.UseShellExecute = $false
+    $script:service = [Diagnostics.Process]::Start($i)
+    if (-not (Wait-For 20 { Listening 4790 })) { throw 'the stand-in did not start' }
+    Open-Store
+    Agents-Work 'Store version' (@($claudeCode, $codex) + $sandboxed)
+    Shot 'agents'
+}
+Stop-Shell 4721
+Stop-Browsers
 
 Step 'uninstall' {
     Get-AppxPackage -Name WebAppsTest | Remove-AppxPackage
@@ -354,9 +429,26 @@ Step 'uninstall' {
     Note 'uninstall and the data in AppData' $null "in the package's folder: $(Test-Path "$cache\token"), in AppData itself: $(Test-Path "$local\token")"
 }
 
+# The same from the installer's two programs: the Start menu's, then the one for the command line.
+Step "the installer's version, agents at work" {
+    Copy-Item $Program $installed -Force
+    Copy-Item $Windowed "$(Split-Path $installed)\WebApps.exe" -Force
+    Start-Process "$(Split-Path $installed)\WebApps.exe" 'open -addr 127.0.0.1:4721'
+    Agents-Work 'installed version' @($claudeCode, $codex)
+    Stop-Shell 4721
+    Stop-Browsers
+    [void](Run $installed 'open -addr 127.0.0.1:4721')
+    Agents-Work 'from the command line' @($claudeCode, $codex)
+}
+Stop-Shell 4721
+Stop-Browsers
+if ($service -and -not $service.HasExited) { $service.Kill() }
+
 foreach ($log in @("$own\shell.log")) { if (Test-Path $log) { Copy-Item $log $Out } }
 $results | ConvertTo-Json | Set-Content (Join-Path $Out 'results.json')
 if ($env:GITHUB_STEP_SUMMARY) {
     $rows = @('| Result | Check | Detail |', '| --- | --- | --- |') + ($results | ForEach-Object { "| $($_.result) | $($_.check) | $($_.detail -replace '\|', '/') |" })
     ($rows -join "`n") + "`n" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
 }
+$failed = @($results | Where-Object result -EQ 'FAIL')
+if ($failed) { throw "failed: $($failed.check -join '; ')" }

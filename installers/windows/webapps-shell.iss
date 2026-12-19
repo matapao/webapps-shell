@@ -2,7 +2,8 @@
 ; installs WebApps, or updates the WebApps already there (one AppId), and its Start menu entry opens WebApps.
 ; build.sh compiles it once per architecture:
 ;   iscc /DArch=x64 /DVersion=0.1.0 /DStage=x64 /DStem=webapps-shell /DFirstArgs=open /DFirstTitle=WebApps webapps-shell.iss
-; Stage: the folder with webapps-shell.exe, icon.ico and, for an app, apps\<its id>, which WebApps adds to the apps it
+; Stage: the folder with WebApps.exe (which opens it, with no console window), webapps-shell.exe (the same program
+; for the command line), icon.ico and, for an app, apps\<its id>, which WebApps adds to the apps it
 ; has as it starts. Stem and FileVersion: the setup's file name (webapps-shell, or the app's id and version). FirstArgs
 ; and FirstTitle: what the Finished page opens (open, or open -app <its id>), and its name.
 ; Steps: Welcome, Select Destination, Ready, Installing, Finished (with "Open <FirstTitle>").
@@ -66,6 +67,7 @@ OutputBaseFilename={#Stem}-{#FileVersion}-windows-{#Arch}-setup
 
 [Files]
 Source: "{#Stage}\webapps-shell.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\WebApps.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 ; The app it carries, which the program installs when it opens.
 Source: "{#Stage}\carried-files"; DestDir: "{app}\.webapps-update\new"; Flags: ignoreversion uninsneveruninstall skipifsourcedoesntexist
@@ -73,21 +75,21 @@ Source: "{#Stage}\apps\*"; DestDir: "{app}\.webapps-update\new\apps"; Flags: ign
 
 [Icons]
 ; Keep the verified shortcut's name when updating.
-Name: "{autoprograms}\{code:ShortcutName}"; Filename: "{app}\webapps-shell.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: runminimized uninsneveruninstall; AfterInstall: PinShortcut
+Name: "{autoprograms}\{code:ShortcutName}"; Filename: "{app}\WebApps.exe"; Parameters: "open"; WorkingDir: "{app}"; IconFilename: "{app}\icon.ico"; Flags: uninsneveruninstall; AfterInstall: PinShortcut
 
 [Registry]
 ; Leave any other application's handlers alone.
 Root: HKCU; Subkey: "Software\Classes\.webapp"; ValueType: string; ValueName: ""; ValueData: "WebApps.App"; Check: RegisterExtension
 Root: HKCU; Subkey: "Software\Classes\WebApps.App"; ValueType: string; ValueName: ""; ValueData: "WebApps app"; Check: RegisterPackages
 Root: HKCU; Subkey: "Software\Classes\WebApps.App\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"; Check: RegisterPackages
-Root: HKCU; Subkey: "Software\Classes\WebApps.App\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\webapps-shell.exe"" open ""%1"""; Check: RegisterPackages
+Root: HKCU; Subkey: "Software\Classes\WebApps.App\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\WebApps.exe"" open ""%1"""; Check: RegisterPackages
 Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: ""; ValueData: "URL:WebApps link"; Check: RegisterLinks
 Root: HKCU; Subkey: "Software\Classes\webapps"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Check: RegisterLinks
 Root: HKCU; Subkey: "Software\Classes\webapps\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\icon.ico,0"; Check: RegisterLinks
-Root: HKCU; Subkey: "Software\Classes\webapps\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\webapps-shell.exe"" open ""%1"""; Check: RegisterLinks
+Root: HKCU; Subkey: "Software\Classes\webapps\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\WebApps.exe"" open ""%1"""; Check: RegisterLinks
 
 [Run]
-Filename: "{app}\webapps-shell.exe"; Parameters: "{#FirstArgs}"; Description: "Open {#FirstTitle}"; Flags: postinstall nowait skipifsilent runminimized
+Filename: "{app}\WebApps.exe"; Parameters: "{#FirstArgs}"; Description: "Open {#FirstTitle}"; Flags: postinstall nowait skipifsilent
 
 [UninstallDelete]
 Type: files; Name: "{app}\start-menu-name"
@@ -283,7 +285,8 @@ begin
   try
     Wsh := CreateOleObject('WScript.Shell');
     Link := Wsh.CreateShortcut(Path);
-    Result := ((CompareText(Link.TargetPath, ExpandConstant('{app}\webapps-shell.exe')) = 0) and
+    Result := (((CompareText(Link.TargetPath, ExpandConstant('{app}\WebApps.exe')) = 0) or
+                (CompareText(Link.TargetPath, ExpandConstant('{app}\webapps-shell.exe')) = 0)) and
                (CompareText(Link.Arguments, 'open') = 0)) or
               ((CompareText(Link.TargetPath, ExpandConstant('{app}\desktop\WebApps.exe')) = 0) and
                (CompareText(Link.Arguments, '') = 0));
@@ -338,7 +341,8 @@ end;
 
 function OwnHandler(const Key: String): Boolean;
 begin
-  Result := HasValue(Key + CommandKey, '', ExpandConstant('"{app}\webapps-shell.exe" open "%1"')) or
+  Result := HasValue(Key + CommandKey, '', ExpandConstant('"{app}\WebApps.exe" open "%1"')) or
+            HasValue(Key + CommandKey, '', ExpandConstant('"{app}\webapps-shell.exe" open "%1"')) or
             HasValue(Key + CommandKey, '', ExpandConstant('"{app}\desktop\WebApps.exe" -- "%1"'));
 end;
 
@@ -397,7 +401,8 @@ end;
 
 function CanReplace(const Dir: String): Boolean;
 begin
-  Result := Available(Dir + '\webapps-shell.exe') and not IsLink(Dir + '\desktop') and
+  Result := Available(Dir + '\webapps-shell.exe') and Available(Dir + '\WebApps.exe') and
+            not IsLink(Dir + '\desktop') and
             Available(Dir + '\desktop\WebApps.exe');
 end;
 
@@ -409,7 +414,7 @@ begin
   Dir := ExpandConstant('{app}');
   Receipt := Dir + '\.webapps-install';
   Result := 'Choose an empty directory or an existing WebApps installation.';
-  if IsLink(Dir) or IsLink(Dir + '\webapps-shell.exe') or IsLink(Dir + '\icon.ico') or
+  if IsLink(Dir) or IsLink(Dir + '\webapps-shell.exe') or IsLink(Dir + '\WebApps.exe') or IsLink(Dir + '\icon.ico') or
      IsLink(Dir + '\unins000.exe') or IsLink(Dir + '\start-menu-sha256') or
      IsLink(Dir + '\start-menu-name') or IsLink(Receipt) or DirExists(Receipt) then Exit;
   // New versions record the root before installing any files. Older versions
@@ -417,7 +422,7 @@ begin
   if FileExists(Receipt) then begin
     if not LoadStringFromFile(Receipt, Marker) or (UTF8Decode(Marker) <> Dir) then Exit;
   end else if not (FileExists(Dir + '\unins000.exe') and FileExists(Dir + '\start-menu-sha256')) and
-     (FileExists(Dir + '\webapps-shell.exe') or FileExists(Dir + '\icon.ico') or
+     (FileExists(Dir + '\webapps-shell.exe') or FileExists(Dir + '\WebApps.exe') or FileExists(Dir + '\icon.ico') or
       FileExists(Dir + '\start-menu-name') or FileExists(Dir + '\carried-files') or
       FileExists(Dir + '\start-menu-sha256') or DirExists(Dir + '\apps') or
       FileExists(Dir + '\desktop-files') or DirExists(Dir + '\desktop') or

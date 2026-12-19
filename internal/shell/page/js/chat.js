@@ -11,7 +11,7 @@ import { replyText } from "./reply.js";
 import { questionCard, questionHistory } from "./questions.js";
 import { childCount, elapsed, eventDetails, progressLabel, Timeline } from "./progress.js";
 // ------------------------------------------------------------ runtimes ---
-let runtimes = []; // from GET /shell/runtimes
+let runtimes = []; // from GET /shell/runtimes, those that are on
 let runtimesError = "";
 let runtimesAt = 0;
 let loadingRuntimes = false;
@@ -24,7 +24,7 @@ async function loadRuntimes() {
     loadingRuntimes = true;
     try {
         const got = await api("/shell/runtimes");
-        runtimes = listIn(got, "runtimes");
+        runtimes = listIn(got, "runtimes").filter((r) => r.on);
         runtimesError = "";
     }
     catch (err) {
@@ -38,6 +38,10 @@ async function loadRuntimes() {
     runtimesAt = Date.now();
     for (const c of conversations)
         c.runtimesChanged();
+}
+/** The person turned an agent on or off: every conversation offers those that are on now. */
+export function agentsChanged() {
+    void loadRuntimes();
 }
 /** How a turn's done event says it ended. */
 function endOf(d) {

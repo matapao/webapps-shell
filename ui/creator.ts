@@ -10,9 +10,9 @@ export function creatorMark(): HTMLElement {
 }
 
 /** Only the unchanged WebApps starter files qualify. Never inspect an app's frame. */
-export function starterPreview(name: string, open?: () => void): HTMLElement {
+export function starterPreview(name: string, open?: () => void, ask = true): HTMLElement {
   return h("div", { class: "preview-empty" }, creatorMark(), h("strong", { text: name }),
-    h("span", { text: w(open ? "draftHint" : "previewSoon") }),
+    h("span", { text: w(open ? "draftHint" : ask ? "previewSoon" : "previewFiles") }),
     open && h("button", { class: "button primary", type: "button", onclick: open, text: w("openCreator") }));
 }
 

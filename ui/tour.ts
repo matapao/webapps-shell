@@ -11,16 +11,21 @@ interface Step {
   at: string;
   title: Word;
   text: Word;
+  /** Only with Creator on, or only with it off. */
+  creator?: boolean;
 }
 
 const STEPS: Step[] = [
   { at: "#app-grid > li:first-child", title: "tourAppsTitle", text: "tourApps" },
   { at: "#to-make", title: "make", text: "tourMake" },
+  { at: "#to-add", title: "addTitle", text: "addFirst", creator: false },
   { at: "#to-split", title: "tourSplitTitle", text: "tourSplit" },
-  { at: "#to-edit", title: "tourEditTitle", text: "tourEdit" },
+  { at: "#to-edit", title: "tourEditTitle", text: "tourEdit", creator: true },
+  { at: "#to-edit", title: "tourEditTitle", text: "deleteHint", creator: false },
   { at: "#to-chat", title: "tourChatTitle", text: "tourChat" },
   { at: "#to-remote", title: "tourDevicesTitle", text: "tourDevices" },
-  { at: "#to-settings", title: "tourSettingsTitle", text: "tourSettings" },
+  { at: "#to-settings", title: "tourSettingsTitle", text: "tourSettings", creator: true },
+  { at: "#to-settings", title: "tourSettingsTitle", text: "tourSettingsMore", creator: false },
 ];
 
 export interface Tour {
@@ -30,14 +35,15 @@ export interface Tour {
   stop: () => void;
 }
 
-/** The tour; done is called once it is finished or skipped. */
-export function setupTour(done: () => void): Tour {
+/** The tour; done is called once it is finished or skipped, and creator says whether Creator is on. */
+export function setupTour(done: () => void, creator: () => boolean): Tour {
   const box = $("tour");
   let at = -1;
   let target: HTMLElement | null = null;
 
-  const shown = (sel: string): HTMLElement | null => {
-    const el = document.querySelector<HTMLElement>(sel);
+  const shown = (step: Step): HTMLElement | null => {
+    if (step.creator !== undefined && step.creator !== creator()) return null;
+    const el = document.querySelector<HTMLElement>(step.at);
     return el && !el.matches(":disabled") && el.getClientRects().length > 0 ? el : null;
   };
 
@@ -61,14 +67,14 @@ export function setupTour(done: () => void): Tour {
       return;
     }
     at = i;
-    target = shown(step.at);
+    target = shown(step);
     if (!target) {
       show(i + 1, focus); // what it names isn't here (a public home has no chat): the next
       return;
     }
     target.classList.add("tour-target");
     // Counted over the steps whose button is here: Devices shows only once a way for them is on.
-    const here = STEPS.filter((s) => shown(s.at));
+    const here = STEPS.filter(shown);
     const n = here.indexOf(step) + 1;
     const last = n === here.length;
     const next = h("button", { type: "button", class: "button primary", "aria-describedby": "tour-count tour-title tour-text",

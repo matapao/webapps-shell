@@ -1,0 +1,111 @@
+name: Windows package
+# Whether WebApps works as a Windows app package (MSIX), as the Microsoft Store distributes it. Nothing is
+# published: the package is signed with a certificate made for the run.
+on:
+  pull_request:
+    paths:
+      - installers/msix/**
+      - internal/shell/adopt*.go
+      - internal/shell/launch.go
+      - internal/shell/packaged_*.go
+      - internal/shell/rest.go
+      - internal/shell/serve.go
+      - .github/workflows/msix.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: msix-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  behaviour:
+    name: Behaviour on ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: windows-2025 }
+          - { arch: arm64, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: powershell
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and pack two versions
+        run: |
+          $env:CGO_ENABLED = '0'
+          go build -trimpath -ldflags '-s -w' -o build\webapps-shell.exe .
+          if ($LASTEXITCODE) { exit 1 }
+          go build -trimpath -o build\claude.exe .\installers\msix\probe
+          if ($LASTEXITCODE) { exit 1 }
+          # WebApps 0.1.9, the last version before the package.
+          git worktree add --detach "$env:RUNNER_TEMP\old" 24df633
+          if ($LASTEXITCODE) { exit 1 }
+          Push-Location "$env:RUNNER_TEMP\old"
+          go build -trimpath -ldflags '-s -w' -o "$env:GITHUB_WORKSPACE\build\old.exe" .
+          if ($LASTEXITCODE) { exit 1 }
+          Pop-Location
+          foreach ($n in 1, 2) {
+            .\installers\msix\pack.ps1 -Program build\webapps-shell.exe -Output "build\webapps-$n.msix" -Arch $env:ARCH -Version "0.0.$n.0" -Arguments '-addr 127.0.0.1:4721' -Sign
+          }
+      - name: Install, open, use, update and remove it
+        timeout-minutes: 25
+        run: .\installers\msix\test.ps1 -First (Resolve-Path build\webapps-1.msix) -Second (Resolve-Path build\webapps-2.msix) -Probe build\claude.exe -Program build\webapps-shell.exe -Old build\old.exe -Out results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: msix-${{ matrix.arch }}
+          path: results/
+          retention-days: 7
+
+  certification:
+    name: Windows App Certification Kit
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and pack
+        run: |
+          $env:CGO_ENABLED = '0'
+          go build -trimpath -ldflags '-s -w' -o build\webapps-shell.exe .
+          if ($LASTEXITCODE) { exit 1 }
+          .\installers\msix\pack.ps1 -Program build\webapps-shell.exe -Output build\webapps.msix -Arch x64 -Arguments '-addr 127.0.0.1:4721' -Sign
+      - name: Certify
+        timeout-minutes: 30
+        run: |
+          New-Item -ItemType Directory -Force results | Out-Null
+          $kit = "${env:ProgramFiles(x86)}\Windows Kits\10\App Certification Kit\appcert.exe"
+          & $kit reset
+          & $kit test -appxpackagepath (Resolve-Path build\webapps.msix) -reportoutputpath "$PWD\results\wack.xml"
+          "exit $LASTEXITCODE"
+          [xml]$x = Get-Content results\wack.xml
+          "OVERALL $($x.REPORT.OVERALL_RESULT)"
+          foreach ($t in $x.SelectNodes('//TEST')) { "$($t.RESULT.InnerText)  optional=$($t.OPTIONAL)  $($t.NAME)  $(($t.SelectNodes('.//MESSAGE') | ForEach-Object { $_.TEXT }) -join '; ')" }
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: msix-certification
+          path: results/
+          retention-days: 7

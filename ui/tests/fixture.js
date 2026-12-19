@@ -69,6 +69,11 @@ let offlineApp = role === "seat-pwa";
 const app = (id, installation) => ({ id, installation, build: "original", name: id.toUpperCase(), url: "/frame?" + installation });
 let apps = [app("a", "first"), app("b", "second")];
 if (role === "seat-pwa") apps[1].url = location.origin + "/.webapps/open/b";
+// WebApps as it is first opened: no app, no Creator and no agent.
+const fresh = role === "fresh";
+if (fresh) apps = [];
+let parts = fresh ? { creator: false, agents: [] } : { creator: true, agents: ["claude-code", "codex"] };
+let refusing;
 let views = [];
 const requests = [];
 const body = (path, method = "POST") => requests.find((r) => r.path === path && r.method === method)?.body;
@@ -123,16 +128,25 @@ window.fetch = async (path, { method, body, headers } = {}) => {
       if (role === "offline") throw new Error("offline");
       return new Response(null, { status: 204, headers: { "X-WebApps-Profile": profile } });
     case "/shell/webviews": return json({ views: [] });
-    case "/shell/apps": return json(seat ? { apps, edit } : { apps });
+    case "/shell/apps": return json(seat ? { apps, edit } : { apps, parts });
+    case "/shell/parts": {
+      if (refusing) return json({ error: refusing }, 409);
+      const { creator = parts.creator, agents = {} } = JSON.parse(body);
+      parts = { creator, agents: [...parts.agents.filter((name) => !(name in agents)), ...Object.keys(agents).filter((name) => agents[name])] };
+      return json(parts);
+    }
     case "/shell/apps/c": return deleting.promise;
     case "/shell/turns": return json({ turns: [] });
     case "/shell/turns/answer":
       if (delayedAnswers) await delayedAnswers.promise;
       return new Response(null, { status: 204 });
     case "/shell/turns/stop": return stopping.promise;
-    case "/shell/name": return method === "PUT" ? renaming?.promise ?? json({ name: "New", error: "icon failed" }) : json({ name: "Fixture", named: seat });
-    case "/shell/runtimes": return json({ runtimes: [
-      { runtime: "codex", name: "Codex", installed: true, signedIn: false, login: "codex login" },
+    case "/shell/name": return method === "PUT" ? renaming?.promise ?? json({ name: "New", error: "icon failed" }) : json({ name: "Fixture", named: seat || fresh });
+    case "/shell/runtimes": return json({ runtimes: fresh ? [
+      { runtime: "claude-code", name: "Claude Code", installed: true, signedIn: true, on: parts.agents.includes("claude-code") },
+      { runtime: "codex", name: "Codex", installed: false, signedIn: false },
+    ] : [
+      { on: true, runtime: "codex", name: "Codex", installed: true, signedIn: false, login: "codex login" },
     ] });
     case "/shell/activity": return json({ items: [
       { at: "2026-01-01", kind: "app", text: "first" },
@@ -555,7 +569,7 @@ async function approvals() {
     content: box === "inbox" ? { text: "demo", digest: "b" } : undefined,
   }));
   let open = true;
-  const boxes = setupBoxes({ visible: () => open, onPending() {}, isStopped: () => false });
+  const boxes = setupBoxes({ visible: () => open, onPending() {}, title: () => w("chat"), isStopped: () => false });
   await boxes.poll();
   const shown = query("#held").textContent;
   if (role === "legacy") check(shown.includes(w("reviewNumbers")), "rounded request number without warning");
@@ -703,8 +717,8 @@ async function providerPicker() {
   let root, els, chat, request, output, body, turns = 0;
   window.fetch = async (path, init) => {
     if (path === "/shell/runtimes") return json({ runtimes: [
-      { runtime: "codex", name: "Codex", installed: true, signedIn: true },
-      { runtime: "claude-code", name: "Claude Code", installed: true, signedIn: true },
+      { on: true, runtime: "codex", name: "Codex", installed: true, signedIn: true },
+      { on: true, runtime: "claude-code", name: "Claude Code", installed: true, signedIn: true },
     ] });
     if (path !== "/shell/turns") return original(path, init);
     turns++;
@@ -1312,6 +1326,93 @@ async function creatorSplit() {
   await until(() => !query("#home").hidden && query('#app-grid [data-app="a"]'), "apps not restored after Creator");
 }
 
+async function freshHome() {
+  const shows = (selector) => !!query(selector)?.getClientRects().length;
+  const asked = () => requests.some((r) => r.path === "/shell/runtimes");
+  const refresh = () => window.dispatchEvent(new Event("focus"));
+  const poll = () => document.dispatchEvent(new Event("visibilitychange"));
+  await until(() => shows("#apps-empty"), "new home not ready");
+  check(!shows("#to-chat") && !shows("#to-make") && !shows("#to-view") && !query("#to-creator") && shows("#to-add"), "a part shows before it is turned on");
+  check(query("#apps-how").textContent === w("addFirst"), "the empty home names something that isn't there");
+  // The tour names only what is there.
+  const steps = [];
+  for (let next = query("#tour .primary"); next?.isConnected && shows("#tour"); next = query("#tour .primary")) {
+    steps.push(query("#tour-title").textContent + ": " + query("#tour-text").textContent);
+    next.click();
+  }
+  check(steps.join("\n") === [w("addTitle") + ": " + w("addFirst"), w("tourEditTitle") + ": " + w("deleteHint"),
+    w("tourSettingsTitle") + ": " + w("tourSettingsMore")].join("\n"), "tour: " + steps.join("\n"));
+  for (const hash of ["create", "chat"]) {
+    location.hash = hash;
+    await nextTask();
+    check(shows("#home") && !query(".creator-start") && !query("#chat-drawer").open, hash + " opened by its address");
+  }
+  // What waits for the person shows without an agent.
+  cards = [{ id: "held", box: "outbox", status: "pending", created: "2026-01-01", node: "fixture",
+    request: { effect: "write", action: "Send", digest: "a", payload: {} }, flags: [] }];
+  poll();
+  await until(() => shows("#to-chat"), "a waiting request was hidden");
+  check(query("#to-chat").title === w("activity") && query("#to-chat").getAttribute("aria-label").startsWith(w("activity")), "named an assistant that is off");
+  query("#to-chat").click();
+  await until(() => query("#chat-drawer").matches(":modal"), "waiting request did not open");
+  await until(() => shows("#held-cards > *"), "waiting request missing from its panel");
+  check(!shows("#composer") && !shows(".work-activity") && query("#chat-title").textContent === w("activity"), "a conversation without an agent");
+  cards = [];
+  poll();
+  await until(() => query("#badge-chat").hidden, "the decided request still waits");
+  check(query("#chat-drawer").open, "the panel closed by itself");
+  query("#chat-close").click();
+  await until(() => !query("#chat-drawer").open && !shows("#to-chat") && document.activeElement === query("#to-settings"), "the panel did not go with its last request");
+  check(!asked(), "looked for agents before the settings opened");
+  // Creator, in the settings.
+  const back = async (hash, selector) => {
+    location.hash = hash;
+    await until(() => shows(selector), "no " + selector);
+  };
+  await back("settings", "#part-codex");
+  check(!query("#part-creator").checked && !query("#part-claude-code").checked && !query("#part-claude-code").disabled, "wrong switches");
+  check(query("#part-codex").disabled && query("#part-codex-about").textContent === w("partMissing", "Codex"), "offered an agent that isn't here");
+  query("#part-creator").click();
+  await until(() => query("#part-creator").checked && !query("#part-creator").disabled, "Creator stayed off");
+  check(JSON.stringify(body("/shell/parts", "PUT")) === '{"creator":true}', "another part was changed");
+  apps = [app("a", "first")];
+  await back("", "#to-creator");
+  check(shows("#to-make") && shows("#to-view") && !shows("#to-chat"), "Creator did not show by itself");
+  refresh();
+  await until(() => query('[data-app="a"]'), "app missing");
+  await back("make=a", ".panel-files");
+  const tab = (name) => query('.maker-tab[id*="tab-' + name + '"]');
+  check(!shows("#" + tab("chat").id) && tab("files").getAttribute("aria-selected") === "true", "Creator opened on a conversation without an agent");
+  tab("files").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+  check(document.activeElement === tab("history"), "the keys went to a hidden tab");
+  // The agent the person has. The other one isn't offered.
+  await back("settings", "#part-claude-code");
+  await until(() => !query("#part-claude-code").disabled, "agent unavailable");
+  refusing = "Claude Code is working";
+  query("#part-claude-code").click();
+  await until(() => !query("#parts-error").hidden, "a refusal went unseen");
+  check(query("#parts-error").textContent === refusing && !query("#part-claude-code").checked && !parts.agents.length, "a refused change shows as made");
+  refusing = "";
+  query("#part-claude-code").click();
+  await until(() => parts.agents.length && query("#part-claude-code").checked && !query("#part-claude-code").disabled, "agent stayed off");
+  check(query("#parts-error").hidden, "an old error stayed");
+  await back("make=a", ".maker-tabs");
+  check(shows("#" + tab("chat").id), "the conversation stayed hidden with an agent on");
+  await back("", "#to-chat");
+  check(query("#to-chat").title === w("chat"), "the assistant kept the other name");
+  query("#to-chat").click();
+  await until(() => shows("#composer") && query("#runtime-picker input"), "no assistant");
+  check(document.querySelectorAll("#runtime-picker input").length === 1 && query("#runtime-picker input").value === "claude-code", "offered an agent that is off");
+  query("#chat-close").click();
+  // Off in another window: gone here as well.
+  parts = { creator: false, agents: [] };
+  refresh();
+  await until(() => !shows("#to-chat") && !query("#to-creator") && !shows("#to-make"), "a part stayed after it was turned off");
+  query("#to-edit").click();
+  check(query('[data-app="a"]').getAttribute("href") === "#app=a" && query("#delete-tile-a") && !query(".edit-mark") &&
+    query("#mode-bar").textContent.includes(w("deleteHint")), "Edit offers a change without Creator");
+}
+
 async function noCreator() {
   check(!query("#to-creator"), "non-owner received Creator on the home");
   query("#to-split").click();
@@ -1526,7 +1627,7 @@ async function exercise() {
   }));
   sessionStorage.setItem(prefix + "token", "fixture");
   sessionStorage.setItem(prefix + "chat", JSON.stringify({ messages: [{ role: "user", text: "current" }] }));
-  localStorage.setItem("webapps-shell-tour", '"done"');
+  if (!fresh) localStorage.setItem("webapps-shell-tour", '"done"');
   if (role === "pair") {
     sessionStorage.removeItem(prefix + "token");
     localStorage.setItem(prefix + "browser", "expired");
@@ -1548,6 +1649,7 @@ async function exercise() {
     check(requests.length === 1 && !channels.length, "replayed a session during a connection failure");
     return;
   }
+  if (fresh) return freshHome();
   await until(() => query('[data-app="a"]'), "home not ready");
   check(getComputedStyle(query("#home")).backgroundImage.includes("radial-gradient"), "missing home wallpaper");
   check(!query("#steer-preview, #to-code, #dock a[download]"), "public controls in private home");

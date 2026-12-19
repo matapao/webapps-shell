@@ -2,8 +2,8 @@ package shell
 
 // Public names: the home and the apps this shell serves to anyone through the
 // gateway, as a web server does. Each public name gets its own files and
-// rooms. The person's API, an app's API, app packages and device
-// pairing stay private.
+// rooms. The person's API, an app's API, device pairing and every app package
+// the operator doesn't offer (offered.go) stay private.
 
 import (
 	"context"
@@ -126,6 +126,9 @@ func (rm *remote) serveInstaller(w http.ResponseWriter, r *http.Request, name st
 	w.Header().Set("Cache-Control", "no-store")
 	file, media := rm.listedInstaller(r, name)
 	if file == "" {
+		file, media = rm.offeredPackage(r, name)
+	}
+	if file == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -236,6 +239,9 @@ func (rm *remote) public(w http.ResponseWriter, r *http.Request, next http.Handl
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
 		h.Set("Cache-Control", "no-cache")
 		writeJSON(w, 200, map[string]any{"name": rm.s.namer.Name(), "apps": rm.publicApps(), "installers": rm.publicInstallers()})
+		return
+	case home && p == wellKnown:
+		rm.serveOffered(w, r)
 		return
 	case home && homeFile(p):
 		h.Set("Content-Security-Policy", "frame-ancestors 'none'")

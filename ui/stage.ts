@@ -26,6 +26,8 @@ interface StageOptions {
   webView?: (key: string) => HTMLElement;
   /** Open Creator beside the running app without leaving the stage. */
   openCreator?: (app: string) => void;
+  /** Whether Creator is on: the person turns it on and off in the settings. */
+  creatorOn?: () => boolean;
   editStarter?: (app: string) => void;
 }
 
@@ -291,7 +293,7 @@ export function setupStage(o: StageOptions): Stage {
   function slotFor(key: string): HTMLElement {
     let slot = slots.get(key);
     const app = o.app(key);
-    const edit = o.editStarter;
+    const edit = o.creatorOn?.() ? o.editStarter : undefined;
     const starter = !!(app?.starter && edit);
     if (slot && slot.classList.contains("starter") === starter) return slot;
     slot?.remove();
@@ -465,7 +467,7 @@ export function setupStage(o: StageOptions): Stage {
         for (const slot of slots.values()) slot.classList.remove("turned");
       }
       view = v;
-      if (appAction) appAction.hidden = !singleApp();
+      if (appAction) appAction.hidden = !singleApp() || (!o.paired && !o.creatorOn?.());
       if (nav) nav.title.textContent = v.panes.map((key) => paneLabel(key, o.app)).join(" · ");
       stage.hidden = false;
       for (const [key, slot] of slots) {

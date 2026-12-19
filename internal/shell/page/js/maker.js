@@ -80,7 +80,7 @@ export function makeMaker(id, o) {
     const locked = () => Boolean(app().locked);
     let historyRequest = 0;
     let changesRequest = 0;
-    let tab = o.agent ? "chat" : "history";
+    let tab = !o.agent ? "history" : o.ask() ? "chat" : "files";
     let selected = ""; // the version whose changes show; "" the newest
     let versions = [];
     // ------------------------------------------------------------ the app ---
@@ -92,7 +92,7 @@ export function makeMaker(id, o) {
             return;
         frame.hidden = !!app().starter;
         if (frame.hidden)
-            frameBox.append(starterPreview(app().name));
+            frameBox.append(starterPreview(app().name, undefined, o.ask()));
         else {
             frameBox.querySelector(".preview-empty")?.remove();
             reload();
@@ -154,17 +154,18 @@ export function makeMaker(id, o) {
         const b = h("button", { class: "maker-tab", type: "button", role: "tab", id: uid("tab-" + t.key), "aria-controls": uid("panel-" + t.key), text: w(t.word) });
         b.addEventListener("click", () => showTab(t.key));
         b.addEventListener("keydown", (e) => {
-            const i = tabs.findIndex((x) => x.key === t.key);
+            const here = tabs.filter((x) => !tabButtons.get(x.key)?.hidden);
+            const i = here.findIndex((x) => x.key === t.key);
             let to = -1;
             if (e.key === "ArrowRight")
-                to = (i + 1) % tabs.length;
+                to = (i + 1) % here.length;
             else if (e.key === "ArrowLeft")
-                to = (i - 1 + tabs.length) % tabs.length;
+                to = (i - 1 + here.length) % here.length;
             else if (e.key === "Home")
                 to = 0;
             else if (e.key === "End")
-                to = tabs.length - 1;
-            const next = tabs[to];
+                to = here.length - 1;
+            const next = here[to];
             if (!next)
                 return;
             e.preventDefault();
@@ -360,6 +361,22 @@ export function makeMaker(id, o) {
             copyButton.disabled = locked();
         });
     });
+    // An agent may be turned on or off in the settings while this is kept.
+    let started = false;
+    function syncAgent() {
+        const on = o.agent && o.ask();
+        const chat = tabButtons.get("chat");
+        if (chat && chat.hidden === on) {
+            chat.hidden = !on;
+            frameBox.querySelector(".preview-empty")?.replaceWith(starterPreview(app().name, undefined, on));
+        }
+        if (!on && tab === "chat")
+            showTab("files");
+        if (!on || started)
+            return;
+        started = true;
+        conversation?.start();
+    }
     side.append(head, tablist, ...panels.values());
     const el = h("section", { class: "maker", "aria-labelledby": title.id }, view, side);
     renderHead();
@@ -367,7 +384,7 @@ export function makeMaker(id, o) {
     syncPreview();
     if (!frame.hidden)
         reload();
-    conversation?.start();
+    syncAgent();
     let shownLocked = locked();
     return {
         el,
@@ -378,7 +395,9 @@ export function makeMaker(id, o) {
         shown() {
             renderHead();
             syncPreview();
-            conversation?.shown();
+            syncAgent();
+            if (started && o.ask())
+                conversation?.shown();
             if (shownLocked !== locked()) {
                 shownLocked = locked();
                 conversation?.refresh();

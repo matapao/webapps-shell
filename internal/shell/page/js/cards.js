@@ -44,7 +44,7 @@ function flagWords(f, service = "") {
         default: return f.text;
     }
 }
-export function setupBoxes({ visible, onPending, isStopped }) {
+export function setupBoxes({ visible, onPending, title, isStopped }) {
     let pending = [];
     let busy = false;
     let timer = 0;
@@ -110,7 +110,7 @@ export function setupBoxes({ visible, onPending, isStopped }) {
         badge.hidden = n === 0;
         badge.textContent = n > 99 ? "99+" : String(n);
         const link = $("to-chat");
-        link.setAttribute("aria-label", n ? `${w("chat")}, ${label}` : w("chat"));
+        link.setAttribute("aria-label", n ? `${title()}, ${label}` : title());
         if (visible())
             render();
         onPending(n);

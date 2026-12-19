@@ -37,9 +37,9 @@ try {
         Wait-For "the end of $key" { $opened.Refresh(); $opened.HasExited -or $opened.MainWindowTitle -eq 'WebApps' }
         "$key opened, ended: $($opened.HasExited)"
     }
-    $seen = [Terminals]::Take()
+    $seen = @(Get-Terminals)
     if ($seen) { throw "a terminal: $($seen -join '; ')" }
-    "No terminal. The computer's own: $([Terminals]::Others() -join '; ')"
+    "No terminal. The computer's own: $(@(Get-OtherTerminals) -join '; ')"
 } finally {
     Mine | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Wait-For 'the end' { -not (Mine) }

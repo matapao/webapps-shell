@@ -37,9 +37,9 @@ function Wait-For($seconds, $script) {
 . "$PSScriptRoot\..\windows\terminals.ps1"
 # Nothing WebApps or an agent does may show a terminal, not even a minimised one.
 function No-Terminal($label) {
-    $seen = [Terminals]::Take()
+    $seen = @(Get-Terminals)
     Note "$label, no terminal" (-not $seen) ($seen -join '; ')
-    $others = [Terminals]::Others()
+    $others = @(Get-OtherTerminals)
     if ($others) { Note "$label, terminals of the computer's own" $null ($others -join '; ') }
 }
 
@@ -239,7 +239,7 @@ Step 'A, the old program afterwards' {
     Stop-Browsers
     $before = [Terminals]::Open
     Start-Process $installed 'open -addr 127.0.0.1:4721' -WindowStyle Minimized
-    $gone = Wait-For 5 { [Terminals]::Open -le $before -and [Terminals]::Take() }
+    $gone = Wait-For 5 { [Terminals]::Open -le $before -and (Get-Terminals) }
     Note "A, an old shortcut's terminal closes at once" ([bool]$gone -and [bool](Wait-For 30 { Listening 4721 })) "$gone"
 }
 # The move again from the start, five times. The first time a file in the folder stays open for a while, as the

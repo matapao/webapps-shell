@@ -39,6 +39,9 @@ public static class Pkg {
   [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetPackageFullName(IntPtr h, ref uint n, StringBuilder s);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
+  public static uint InFront() { uint pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid); return pid; }
   public static string Of(uint pid) {
     IntPtr h = OpenProcess(0x1000, false, pid);
     if (h == IntPtr.Zero) return "?";
@@ -157,6 +160,14 @@ Step 'install' {
 # A: someone who has WebApps 0.1.9 from its own installer, with an app and an open window, gets the packaged one.
 $installed = "$env:LOCALAPPDATA\Programs\WebApps\webapps-shell.exe"
 function Open-Store { Start-Process "shell:AppsFolder\$($pkg.PackageFamilyName)!WebApps" }
+# As a person does, with the keyboard: Windows lets a window come to the front after a person's input alone.
+function Open-WithKeys {
+    [Windows.Forms.SendKeys]::SendWait('^{ESC}'); Start-Sleep 3
+    [Windows.Forms.SendKeys]::SendWait('WebApps'); Start-Sleep 5
+    Shot 'start-menu'
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    [bool](Wait-For 30 { Listening 4721 })
+}
 function Message { Get-Process WebApps, webapps-shell -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'WebApps' } | Select-Object -First 1 }
 function Windows-Of($port) { @(Named 'msedge.exe' | Where-Object { $_.CommandLine -like '*--app=*' -and $_.CommandLine -like "*127.0.0.1:$port*" }) }
 # As a person closes it, with its close button.
@@ -249,11 +260,16 @@ Step 'new, no data before' {
     if (Test-Path $local) { throw "$local is still there" }
     $aside = "$env:USERPROFILE\msix-probe-aside"
     if (-not (Wait-For 20 { try { [IO.Directory]::Move($own, $aside); $true } catch { $false } })) { throw 'the data is in use' }
-    Open-Store
+    $keys = Open-WithKeys
+    if (-not $keys) { Open-Store }
     if (-not (Wait-For 40 { (Listening 4721) -and (Test-Path "$own\token") -and (Windows-Of 4721) })) { throw 'not open' }
     $h = @{ Authorization = "Bearer $(([IO.File]::ReadAllText("$own\token")).Trim())" }
     $first = Invoke-RestMethod 'http://127.0.0.1:4721/shell/apps' -Headers $h -TimeoutSec 30
     Start-Sleep 8; Shot 'new'
+    $front = Get-CimInstance Win32_Process -Filter "ProcessId=$([Pkg]::InFront())"
+    $inFront = $front.Name -eq 'msedge.exe' -and $front.CommandLine -like '*127.0.0.1:4721*'
+    # The ARM64 runner is behind Windows' own setup page, where the Start menu doesn't open.
+    Note 'new, opened with the keyboard, its window is in front' $(if ($keys) { $inFront }) "by the keys: $keys, in front: $($front.Name)"
     Note 'new, it starts with apps alone' (-not $first.parts.creator -and -not @($first.parts.agents).Count -and $first.parts) ($first.parts | ConvertTo-Json -Compress)
     $on = Invoke-RestMethod 'http://127.0.0.1:4721/shell/parts' -Method Put -Headers $h -ContentType 'application/json' -Body '{"creator":true,"agents":{"claude-code":true}}' -TimeoutSec 30
     Note 'new, Settings turns on Creator and Claude Code' ($on.creator -and $on.agents -contains 'claude-code') ($on | ConvertTo-Json -Compress)
